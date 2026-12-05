@@ -16,13 +16,14 @@ use crate::config::{
 };
 use crate::db::WealthDb;
 use crate::goals::{
-    build_history_from_sparkline, fetch_goal_item_details, GoalDetailsPayload, TrackedGoal,
+    build_history_from_sparkline, fetch_goal_item_details, send_goal_reached_notification,
+    GoalDetailsPayload, TrackedGoal,
 };
 use crate::login_window::{parse_login_stdout, WebLoginResult};
 use crate::poe_api::{
     CharacterSummary, NormalizedItem, PoeApiClient, StashTabMeta, SYNC_CANCELLED_ERR,
 };
-use crate::pricing::{fetch_active_leagues, PriceEntry, PriceTable};
+use crate::pricing::{fetch_active_leagues, format_chaos_or_div, PriceEntry, PriceTable};
 use crate::rate_limit::{GggRateLimiter, QuotaSnapshot};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,6 +192,8 @@ pub enum TrackerCommand {
     RemoveTrackedGoal(i64),
     SetActiveGoal(i64),
     SetGoalQuantity { id: i64, qty: u32 },
+    ToggleGoalNotify(i64),
+    TestGoalNotification(i64),
     RefreshGoalDetails(i64),
     GoalDetailsLoaded { id: i64, payload: GoalDetailsPayload },
     LaunchWebLogin,
@@ -382,11 +385,14 @@ impl TrackerHandle {
                 raw_category: "UniqueAccessory".to_string(),
                 target_qty: 1,
                 is_active_goal: true,
+                notify_on_reach: true,
+                notified_reached: false,
                 added_at: now,
                 icon: String::new(),
                 base_type: "Heavy Belt".to_string(),
                 level_required: Some(44),
                 item_class: 3,
+                properties: vec!["Belts".to_string()],
                 implicit_mods: vec!["+(25-35) to Strength".to_string()],
                 explicit_mods: vec![
                     "+(30-50) to Dexterity".to_string(),
@@ -397,7 +403,9 @@ impl TrackerHandle {
                         .to_string(),
                 ],
                 flavour_text: "Rivers of power course through your veins.".to_string(),
+                description: String::new(),
                 listing_count: 148,
+                last_unit_chaos: 55100.0,
                 history: vec![
                     crate::goals::GoalHistoryPoint {
                         timestamp: now - chrono::Duration::days(6),
@@ -475,12 +483,21 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
     let goals = db.load_goals(&config.league).unwrap_or_default();
     let stale_goal_ids: Vec<i64> = goals
         .iter()
-        .filter(|g| g.history.is_empty() || g.icon.is_empty())
+        .filter(|g| {
+            g.history.is_empty()
+                || g.icon.is_empty()
+                || g.properties.is_empty()
+                || g.last_unit_chaos <= 0.0
+                || (g.implicit_mods.is_empty()
+                    && g.explicit_mods.is_empty()
+                    && g.description.is_empty())
+        })
         .map(|g| g.id)
         .collect();
     let last_stash_sync = db
         .last_stash_sync_time(&config.league)
         .or_else(|| net_worth_history.last().map(|p| p.timestamp));
+    let last_backpack_sync = db.last_backpack_sync_time(&config.league, &config.character_name);
 
     let limiter = GggRateLimiter::new();
     let api = PoeApiClient::new(limiter.clone())?;
@@ -510,7 +527,7 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         in_safe_zone: true,
         active_run: None,
         last_stash_sync,
-        last_backpack_sync: None,
+        last_backpack_sync,
         busy_message: None,
         sync_progress: None,
         status_banner: if sess.is_empty() {
@@ -584,6 +601,59 @@ fn reload_valuation_from_db(g: &mut TrackerState, db: &WealthDb) {
         .load_backpack_items(&g.config.league, &g.config.character_name)
         .unwrap_or_default();
     recompute_valuation(g, &stash, &bag);
+    check_and_fire_goal_notifications(g, db);
+}
+
+fn check_and_fire_goal_notifications(g: &mut TrackerState, db: &WealthDb) {
+    let div_rate = g.divine_chaos();
+    let total_chaos = g.total_chaos;
+    let mut fired_titles: Vec<(i64, String, u32, f64)> = Vec::new();
+    let mut reset_ids: Vec<i64> = Vec::new();
+
+    for goal in &g.goals {
+        if !goal.notify_on_reach {
+            continue;
+        }
+        let unit_chaos = g
+            .lookup_goal_price(goal)
+            .map(|e| e.chaos)
+            .filter(|&v| v > 0.0)
+            .or_else(|| (goal.last_unit_chaos > 0.0).then_some(goal.last_unit_chaos))
+            .or_else(|| goal.history.last().map(|p| p.chaos_value))
+            .unwrap_or(0.0);
+        let target_chaos = unit_chaos * goal.target_qty.max(1) as f64;
+        if target_chaos <= 1.0 {
+            continue;
+        }
+        if total_chaos >= target_chaos && !goal.notified_reached {
+            fired_titles.push((goal.id, goal.name.clone(), goal.target_qty, target_chaos));
+        } else if total_chaos < target_chaos * 0.95 && goal.notified_reached {
+            reset_ids.push(goal.id);
+        }
+    }
+
+    for id in reset_ids {
+        let _ = db.set_goal_notified_reached(id, false);
+        if let Some(goal) = g.goals.iter_mut().find(|x| x.id == id) {
+            goal.notified_reached = false;
+        }
+    }
+
+    for (id, name, qty, target_chaos) in fired_titles {
+        let _ = db.set_goal_notified_reached(id, true);
+        if let Some(goal) = g.goals.iter_mut().find(|x| x.id == id) {
+            goal.notified_reached = true;
+        }
+        let qty_pfx = if qty > 1 { format!("{qty}x ") } else { String::new() };
+        let title = format!("Goal Reached: {qty_pfx}{name}");
+        let body = format!(
+            "Budget {} covers target price {} (Stash + Bag).",
+            format_chaos_or_div(total_chaos, div_rate),
+            format_chaos_or_div(target_chaos, div_rate)
+        );
+        send_goal_reached_notification(&title, &body);
+        g.status_banner = format!("Goal reached: {qty_pfx}{name} — desktop alert sent.");
+    }
 }
 
 async fn run_tracker_loop(
@@ -860,7 +930,7 @@ async fn run_tracker_loop(
                                         })
                                         .map(|it| it.icon.clone())
                                         .unwrap_or_default();
-                                    let spark_hist = g
+                                    let matched_price = g
                                         .prices
                                         .by_name
                                         .get(&name.to_ascii_lowercase())
@@ -873,23 +943,38 @@ async fn run_tracker_loop(
                                                                 .eq_ignore_ascii_case(&raw_category))
                                                 })
                                                 .or_else(|| rows.first())
-                                        })
+                                        });
+                                    let last_unit_chaos =
+                                        matched_price.map(|e| e.chaos).unwrap_or(0.0);
+                                    let spark_hist = matched_price
                                         .map(|e| build_history_from_sparkline(e.chaos, &e.sparkline))
                                         .unwrap_or_default();
-                                    if !fallback_icon.is_empty() || !spark_hist.is_empty() {
+                                    if !fallback_icon.is_empty()
+                                        || !spark_hist.is_empty()
+                                        || last_unit_chaos > 0.0
+                                    {
                                         Some(GoalDetailsPayload {
                                             icon: fallback_icon,
                                             base_type: String::new(),
                                             level_required: None,
                                             item_class: if raw_category.starts_with("Unique") {
                                                 3
+                                            } else if raw_category == "DivinationCard" {
+                                                6
+                                            } else if raw_category == "SkillGem"
+                                                || raw_category == "ImbuedGem"
+                                            {
+                                                4
                                             } else {
                                                 5
                                             },
+                                            properties: Vec::new(),
                                             implicit_mods: Vec::new(),
                                             explicit_mods: Vec::new(),
                                             flavour_text: String::new(),
+                                            description: String::new(),
                                             listing_count: 0,
+                                            last_unit_chaos,
                                             history: spark_hist,
                                         })
                                     } else {
@@ -935,8 +1020,59 @@ async fn run_tracker_loop(
                         let _ = db.set_goal_qty(id, qty);
                         let mut g = handle.state.lock();
                         g.goals = db.load_goals(&league).unwrap_or_default();
+                        check_and_fire_goal_notifications(&mut g, &db);
                         drop(g);
                         handle.request_repaint();
+                    }
+                    TrackerCommand::ToggleGoalNotify(id) => {
+                        let (league, next_enabled) = {
+                            let g = handle.state.lock();
+                            let cur = g
+                                .goals
+                                .iter()
+                                .find(|x| x.id == id)
+                                .map(|x| x.notify_on_reach)
+                                .unwrap_or(false);
+                            (g.config.league.clone(), !cur)
+                        };
+                        let _ = db.set_goal_notify(id, next_enabled);
+                        let mut g = handle.state.lock();
+                        g.goals = db.load_goals(&league).unwrap_or_default();
+                        if let Some(goal) = g.goals.iter().find(|x| x.id == id) {
+                            g.status_banner = if next_enabled {
+                                format!(
+                                    "Goal alert armed for {} (right-click bell to test desktop notification).",
+                                    goal.name
+                                )
+                            } else {
+                                format!("Goal alert muted for {}.", goal.name)
+                            };
+                        }
+                        if next_enabled {
+                            check_and_fire_goal_notifications(&mut g, &db);
+                        }
+                        drop(g);
+                        handle.request_repaint();
+                    }
+                    TrackerCommand::TestGoalNotification(id) => {
+                        let g = handle.state.lock();
+                        if let Some(goal) = g.goals.iter().find(|x| x.id == id) {
+                            let div_rate = g.divine_chaos();
+                            let unit_c = g
+                                .lookup_goal_price(goal)
+                                .map(|e| e.chaos)
+                                .filter(|&v| v > 0.0)
+                                .unwrap_or(goal.last_unit_chaos);
+                            let target_c = unit_c * goal.target_qty.max(1) as f64;
+                            send_goal_reached_notification(
+                                &format!("PoE Wealth Alert Test: {}", goal.name),
+                                &format!(
+                                    "Desktop alert active. Budget {} / Target {}.",
+                                    format_chaos_or_div(g.total_chaos, div_rate),
+                                    format_chaos_or_div(target_c, div_rate)
+                                ),
+                            );
+                        }
                     }
                     TrackerCommand::RefreshGoalDetails(id) => {
                         spawn_goal_details_fetch(&handle, id);
@@ -953,6 +1089,7 @@ async fn run_tracker_loop(
                                 goal.history.len()
                             );
                         }
+                        check_and_fire_goal_notifications(&mut g, &db);
                         drop(g);
                         handle.request_repaint();
                     }

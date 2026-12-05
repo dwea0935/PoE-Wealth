@@ -159,15 +159,20 @@ impl WealthDb {
                 raw_category        TEXT NOT NULL DEFAULT '',
                 target_qty          INTEGER NOT NULL DEFAULT 1,
                 is_active_goal      INTEGER NOT NULL DEFAULT 0,
+                notify_on_reach     INTEGER NOT NULL DEFAULT 0,
+                notified_reached    INTEGER NOT NULL DEFAULT 0,
                 added_at            TEXT NOT NULL,
                 icon                TEXT NOT NULL DEFAULT '',
                 base_type           TEXT NOT NULL DEFAULT '',
                 level_required      INTEGER,
                 item_class          INTEGER NOT NULL DEFAULT 3,
+                properties_json     TEXT NOT NULL DEFAULT '[]',
                 implicit_mods_json  TEXT NOT NULL DEFAULT '[]',
                 explicit_mods_json  TEXT NOT NULL DEFAULT '[]',
                 flavour_text        TEXT NOT NULL DEFAULT '',
+                description         TEXT NOT NULL DEFAULT '',
                 listing_count       INTEGER NOT NULL DEFAULT 0,
+                last_unit_chaos     REAL NOT NULL DEFAULT 0.0,
                 history_json        TEXT NOT NULL DEFAULT '[]',
                 UNIQUE (league, name, variant)
             );
@@ -176,11 +181,17 @@ impl WealthDb {
         )
         .context("Failed initializing SQLite schema")?;
 
-        // Seamless upgrade for existing databases created before `run_loot.icon` existed
-        let _ = conn.execute(
+        // Seamless schema upgrades for existing databases
+        for ddl in [
             "ALTER TABLE run_loot ADD COLUMN icon TEXT NOT NULL DEFAULT ''",
-            [],
-        );
+            "ALTER TABLE tracked_goals ADD COLUMN notify_on_reach INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE tracked_goals ADD COLUMN notified_reached INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE tracked_goals ADD COLUMN properties_json TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE tracked_goals ADD COLUMN description TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE tracked_goals ADD COLUMN last_unit_chaos REAL NOT NULL DEFAULT 0.0",
+        ] {
+            let _ = conn.execute(ddl, []);
+        }
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -646,6 +657,27 @@ impl WealthDb {
             .map(|dt| dt.with_timezone(&Utc))
     }
 
+    pub fn last_backpack_sync_time(
+        &self,
+        league: &str,
+        character_name: &str,
+    ) -> Option<DateTime<Utc>> {
+        if character_name.trim().is_empty() {
+            return None;
+        }
+        let conn = self.conn.lock();
+        let ts: Option<String> = conn
+            .query_row(
+                "SELECT MAX(updated_at) FROM backpack_items WHERE league = ?1 AND character_name = ?2",
+                params![league, character_name],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        ts.and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+    }
+
     pub fn upsert_tracked_goal(
         &self,
         league: &str,
@@ -693,6 +725,7 @@ impl WealthDb {
 
     pub fn update_goal_details(&self, id: i64, payload: &GoalDetailsPayload) -> Result<()> {
         let conn = self.conn.lock();
+        let prop_json = serde_json::to_string(&payload.properties).unwrap_or_else(|_| "[]".into());
         let imp_json = serde_json::to_string(&payload.implicit_mods).unwrap_or_else(|_| "[]".into());
         let exp_json = serde_json::to_string(&payload.explicit_mods).unwrap_or_else(|_| "[]".into());
         let hist_json = serde_json::to_string(&payload.history).unwrap_or_else(|_| "[]".into());
@@ -702,11 +735,14 @@ impl WealthDb {
                  base_type = CASE WHEN ?3 <> '' THEN ?3 ELSE base_type END,
                  level_required = COALESCE(?4, level_required),
                  item_class = ?5,
-                 implicit_mods_json = CASE WHEN ?6 <> '[]' THEN ?6 ELSE implicit_mods_json END,
-                 explicit_mods_json = CASE WHEN ?7 <> '[]' THEN ?7 ELSE explicit_mods_json END,
-                 flavour_text = CASE WHEN ?8 <> '' THEN ?8 ELSE flavour_text END,
-                 listing_count = CASE WHEN ?9 > 0 THEN ?9 ELSE listing_count END,
-                 history_json = CASE WHEN ?10 <> '[]' THEN ?10 ELSE history_json END
+                 properties_json = CASE WHEN ?6 <> '[]' THEN ?6 ELSE properties_json END,
+                 implicit_mods_json = CASE WHEN ?7 <> '[]' THEN ?7 ELSE implicit_mods_json END,
+                 explicit_mods_json = CASE WHEN ?8 <> '[]' THEN ?8 ELSE explicit_mods_json END,
+                 flavour_text = CASE WHEN ?9 <> '' THEN ?9 ELSE flavour_text END,
+                 description = CASE WHEN ?10 <> '' THEN ?10 ELSE description END,
+                 listing_count = CASE WHEN ?11 > 0 THEN ?11 ELSE listing_count END,
+                 last_unit_chaos = CASE WHEN ?12 > 0.0 THEN ?12 ELSE last_unit_chaos END,
+                 history_json = CASE WHEN ?13 <> '[]' THEN ?13 ELSE history_json END
              WHERE id = ?1",
             params![
                 id,
@@ -714,10 +750,13 @@ impl WealthDb {
                 payload.base_type,
                 payload.level_required.map(|v| v as i64),
                 payload.item_class as i64,
+                prop_json,
                 imp_json,
                 exp_json,
                 payload.flavour_text,
+                payload.description,
                 payload.listing_count as i64,
+                payload.last_unit_chaos,
                 hist_json,
             ],
         )?;
@@ -743,8 +782,26 @@ impl WealthDb {
         let conn = self.conn.lock();
         let clamped = qty.clamp(1, 9999) as i64;
         conn.execute(
-            "UPDATE tracked_goals SET target_qty = ?2 WHERE id = ?1",
+            "UPDATE tracked_goals SET target_qty = ?2, notified_reached = 0 WHERE id = ?1",
             params![id, clamped],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_goal_notify(&self, id: i64, enabled: bool) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE tracked_goals SET notify_on_reach = ?2, notified_reached = 0 WHERE id = ?1",
+            params![id, if enabled { 1 } else { 0 }],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_goal_notified_reached(&self, id: i64, notified: bool) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE tracked_goals SET notified_reached = ?2 WHERE id = ?1",
+            params![id, if notified { 1 } else { 0 }],
         )?;
         Ok(())
     }
@@ -759,22 +816,24 @@ impl WealthDb {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT id, league, name, variant, raw_category, target_qty, is_active_goal,
-                    added_at, icon, base_type, level_required, item_class,
-                    implicit_mods_json, explicit_mods_json, flavour_text,
-                    listing_count, history_json
+                    notify_on_reach, notified_reached, added_at, icon, base_type, level_required,
+                    item_class, properties_json, implicit_mods_json, explicit_mods_json,
+                    flavour_text, description, listing_count, last_unit_chaos, history_json
              FROM tracked_goals
              WHERE league = ?1
              ORDER BY is_active_goal DESC, id DESC",
         )?;
         let rows = stmt
             .query_map(params![league], |r| {
-                let added_s: String = r.get(7)?;
+                let added_s: String = r.get(9)?;
                 let added_at = DateTime::parse_from_rfc3339(&added_s)
                     .map(|dt| dt.with_timezone(&Utc))
                     .unwrap_or_else(|_| Utc::now());
-                let imp_json: String = r.get(12)?;
-                let exp_json: String = r.get(13)?;
-                let hist_json: String = r.get(16)?;
+                let prop_json: String = r.get(14)?;
+                let imp_json: String = r.get(15)?;
+                let exp_json: String = r.get(16)?;
+                let hist_json: String = r.get(21)?;
+                let properties: Vec<String> = serde_json::from_str(&prop_json).unwrap_or_default();
                 let implicit_mods: Vec<String> =
                     serde_json::from_str(&imp_json).unwrap_or_default();
                 let explicit_mods: Vec<String> =
@@ -789,15 +848,20 @@ impl WealthDb {
                     raw_category: r.get(4)?,
                     target_qty: r.get::<_, i64>(5)?.max(1) as u32,
                     is_active_goal: r.get::<_, i64>(6)? != 0,
+                    notify_on_reach: r.get::<_, i64>(7)? != 0,
+                    notified_reached: r.get::<_, i64>(8)? != 0,
                     added_at,
-                    icon: r.get(8)?,
-                    base_type: r.get(9)?,
-                    level_required: r.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u32),
-                    item_class: r.get::<_, i64>(11)?.clamp(0, 255) as u8,
+                    icon: r.get(10)?,
+                    base_type: r.get(11)?,
+                    level_required: r.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u32),
+                    item_class: r.get::<_, i64>(13)?.clamp(0, 255) as u8,
+                    properties,
                     implicit_mods,
                     explicit_mods,
-                    flavour_text: r.get(14)?,
-                    listing_count: r.get::<_, i64>(15)?.max(0) as u32,
+                    flavour_text: r.get(17)?,
+                    description: r.get(18)?,
+                    listing_count: r.get::<_, i64>(19)?.max(0) as u32,
+                    last_unit_chaos: r.get::<_, f64>(20)?.max(0.0),
                     history,
                 })
             })?
@@ -955,6 +1019,7 @@ mod tests {
                 base_type: "Heavy Belt".into(),
                 level_required: Some(44),
                 item_class: 3,
+                properties: vec!["Belts".into()],
                 implicit_mods: vec!["+(25-35) to Strength".into()],
                 explicit_mods: vec![
                     "+(30-50) to Dexterity".into(),
@@ -962,7 +1027,9 @@ mod tests {
                         .into(),
                 ],
                 flavour_text: "Rivers of power course through your veins.".into(),
+                description: String::new(),
                 listing_count: 142,
+                last_unit_chaos: 55000.0,
                 history: vec![GoalHistoryPoint {
                     timestamp: now,
                     chaos_value: 55000.0,
@@ -971,6 +1038,7 @@ mod tests {
             },
         )
         .unwrap();
+        db.set_goal_notify(g1, true).unwrap();
         db.set_goal_qty(g2, 2).unwrap();
         db.set_active_goal("Covens", g2).unwrap();
 
@@ -980,6 +1048,9 @@ mod tests {
         assert!(loaded_goals[0].is_active_goal);
         assert_eq!(loaded_goals[0].target_qty, 2);
         assert_eq!(loaded_goals[1].base_type, "Heavy Belt");
+        assert_eq!(loaded_goals[1].properties, vec!["Belts"]);
+        assert!(loaded_goals[1].notify_on_reach);
+        assert!((loaded_goals[1].last_unit_chaos - 55000.0).abs() < 0.01);
         assert_eq!(loaded_goals[1].explicit_mods.len(), 2);
         assert_eq!(loaded_goals[1].history.len(), 1);
 

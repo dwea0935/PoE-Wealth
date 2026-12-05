@@ -22,17 +22,22 @@ pub struct TrackedGoal {
     pub raw_category: String,
     pub target_qty: u32,
     pub is_active_goal: bool,
+    pub notify_on_reach: bool,
+    pub notified_reached: bool,
     pub added_at: DateTime<Utc>,
 
-    // Enriched item tooltip + historic price data from poe.ninja
+    // Enriched item tooltip + historic price data from poe.ninja + PoEDB
     pub icon: String,
     pub base_type: String,
     pub level_required: Option<u32>,
     pub item_class: u8,
+    pub properties: Vec<String>,
     pub implicit_mods: Vec<String>,
     pub explicit_mods: Vec<String>,
     pub flavour_text: String,
+    pub description: String,
     pub listing_count: u32,
+    pub last_unit_chaos: f64,
     pub history: Vec<GoalHistoryPoint>,
 }
 
@@ -42,10 +47,13 @@ pub struct GoalDetailsPayload {
     pub base_type: String,
     pub level_required: Option<u32>,
     pub item_class: u8,
+    pub properties: Vec<String>,
     pub implicit_mods: Vec<String>,
     pub explicit_mods: Vec<String>,
     pub flavour_text: String,
+    pub description: String,
     pub listing_count: u32,
+    pub last_unit_chaos: f64,
     pub history: Vec<GoalHistoryPoint>,
 }
 
@@ -86,7 +94,6 @@ pub fn estimate_goal_eta(
         let window_start = snapshots.len().saturating_sub(8);
         let slice = &snapshots[window_start..];
         let newest = &slice[slice.len() - 1];
-        // Pick the earliest point in this recent window that is at least 2 minutes older than newest
         if let Some((idx, oldest)) = slice
             .iter()
             .enumerate()
@@ -132,13 +139,13 @@ pub fn estimate_goal_eta(
         progress_frac,
         chaos_per_hour: None,
         eta_hours: None,
-        basis_label: "Need 2+ spaced DB snapshots (or completed runs) for ETA".to_string(),
+        basis_label: "Need 2+ spaced DB snapshots (or completed runs)".to_string(),
     }
 }
 
 pub fn format_eta_hours(hours: f64) -> String {
     if hours <= 0.01 {
-        return "Ready now".to_string();
+        return "Can buy now".to_string();
     }
     let total_mins = (hours * 60.0).round() as u64;
     if total_mins < 60 {
@@ -157,6 +164,69 @@ pub fn format_eta_hours(hours: f64) -> String {
         let rem_h = h % 24;
         format!("~{d}d {rem_h}h")
     }
+}
+
+/// Sends a reliable, persistent FreeDesktop notification via GNOME Shell's D-Bus daemon
+/// (`urgency=CRITICAL` + `resident=true` + `desktop-entry=local.poe.wealth`) so alerts
+/// actually break through fullscreen games and background sessions without stealing focus.
+pub fn send_goal_reached_notification(title: &str, body: &str) {
+    let title_owned = title.to_string();
+    let body_owned = body.to_string();
+    tokio::spawn(async move {
+        let gdbus_ok = tokio::process::Command::new("gdbus")
+            .args([
+                "call",
+                "--session",
+                "--dest",
+                "org.freedesktop.Notifications",
+                "--object-path",
+                "/org/freedesktop/Notifications",
+                "--method",
+                "org.freedesktop.Notifications.Notify",
+                "PoE Wealth",
+                "0",
+                "local.poe.wealth",
+                &title_owned,
+                &body_owned,
+                "[]",
+                "{'urgency': <byte 2>, 'resident': <true>, 'desktop-entry': <'local.poe.wealth'>, 'category': <'transfer.complete'>, 'sound-name': <'complete'>}",
+                "0",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await
+            .is_ok_and(|s| s.success());
+
+        if !gdbus_ok {
+            let _ = tokio::process::Command::new("notify-send")
+                .args([
+                    "--app-name=PoE Wealth",
+                    "--icon=local.poe.wealth",
+                    "--urgency=critical",
+                    "-h",
+                    "string:desktop-entry:local.poe.wealth",
+                    "-h",
+                    "boolean:resident:true",
+                    "-h",
+                    "string:sound-name:complete",
+                    &title_owned,
+                    &body_owned,
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await;
+        }
+
+        // Subtle non-blocking desktop chime via PulseAudio/PipeWire sound theme
+        let _ = tokio::process::Command::new("canberra-gtk-play")
+            .args(["-i", "complete", "-d", "PoE Wealth Goal Reached"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await;
+    });
 }
 
 fn is_exchange_category(raw_cat: &str) -> bool {
@@ -183,8 +253,8 @@ fn is_exchange_category(raw_cat: &str) -> bool {
     )
 }
 
-/// Fetches rich item details (icon, implicit/explicit mods, flavour text, full league price history)
-/// from `poe.ninja`'s official stash or exchange detail endpoints, with sparkline fallback.
+/// Fetches rich item details (icon, properties, implicit/explicit mods, flavour text,
+/// usage description, and full league price history) from `poe.ninja` + `poedb.tw`.
 pub async fn fetch_goal_item_details(
     league: &str,
     name: &str,
@@ -209,17 +279,62 @@ pub async fn fetch_goal_item_details(
     }
     .unwrap_or_else(|| GoalDetailsPayload {
         icon: String::new(),
-        base_type: raw_category.to_string(),
+        base_type: String::new(),
         level_required: None,
         item_class: guess_item_class(raw_category),
+        properties: Vec::new(),
         implicit_mods: Vec::new(),
         explicit_mods: Vec::new(),
         flavour_text: String::new(),
+        description: String::new(),
         listing_count: 0,
+        last_unit_chaos: fallback_entry.map(|e| e.chaos).unwrap_or(0.0),
         history: Vec::new(),
     });
 
-    // If the detail history is empty, reconstruct 7-day history directly from poe.ninja's sparkline!
+    // Ensure fallback live unit price is populated
+    if payload.last_unit_chaos <= 0.0 {
+        if let Some(entry) = fallback_entry {
+            payload.last_unit_chaos = entry.chaos;
+        }
+    }
+
+    // Enrich from PoEDB whenever mods/description/flavour/icon are missing (e.g. currencies,
+    // divination cards, fossils, scarabs, essences, or uniques where poe.ninja omitted text)
+    let needs_poedb = (payload.implicit_mods.is_empty() && payload.explicit_mods.is_empty())
+        || (payload.flavour_text.is_empty() && payload.description.is_empty())
+        || payload.icon.is_empty()
+        || payload.properties.is_empty();
+    if needs_poedb {
+        if let Ok(enr) = fetch_poedb_tooltip(&client, name).await {
+            if payload.icon.is_empty() && !enr.icon.is_empty() {
+                payload.icon = enr.icon;
+            }
+            if payload.base_type.is_empty() && !enr.base_type.is_empty() {
+                payload.base_type = enr.base_type;
+            }
+            if payload.level_required.is_none() {
+                payload.level_required = enr.level_required;
+            }
+            if payload.properties.is_empty() && !enr.properties.is_empty() {
+                payload.properties = enr.properties;
+            }
+            if payload.implicit_mods.is_empty() && !enr.implicit_mods.is_empty() {
+                payload.implicit_mods = enr.implicit_mods;
+            }
+            if payload.explicit_mods.is_empty() && !enr.explicit_mods.is_empty() {
+                payload.explicit_mods = enr.explicit_mods;
+            }
+            if payload.flavour_text.is_empty() && !enr.flavour_text.is_empty() {
+                payload.flavour_text = enr.flavour_text;
+            }
+            if payload.description.is_empty() && !enr.description.is_empty() {
+                payload.description = enr.description;
+            }
+        }
+    }
+
+    // Reconstruct 7-day history from poe.ninja's sparkline if detail history was empty
     if payload.history.is_empty() {
         if let Some(entry) = fallback_entry {
             payload.history = build_history_from_sparkline(entry.chaos, &entry.sparkline);
@@ -254,13 +369,40 @@ async fn fetch_stash_item_details(
         .and_then(|v| v.as_array())
         .context("No lines in item overview")?;
 
+    let var_lower = variant.trim().to_ascii_lowercase();
     let matched = lines
         .iter()
         .find(|l| {
             let n = l.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let v = l.get("variant").and_then(|v| v.as_str()).unwrap_or("");
-            n.eq_ignore_ascii_case(name)
-                && (variant.is_empty() || v.eq_ignore_ascii_case(variant))
+            if !n.eq_ignore_ascii_case(name) {
+                return false;
+            }
+            if var_lower.is_empty() {
+                return true;
+            }
+            let v = l
+                .get("variant")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let b = l
+                .get("baseType")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let combined = if v.is_empty() {
+                b.clone()
+            } else if b.is_empty() {
+                v.clone()
+            } else {
+                format!("{v}, {b}")
+            };
+            v == var_lower
+                || combined == var_lower
+                || b == var_lower
+                || (!v.is_empty() && var_lower.starts_with(&v))
         })
         .or_else(|| {
             lines.iter().find(|l| {
@@ -271,42 +413,9 @@ async fn fetch_stash_item_details(
         })
         .context("Item not found in poe.ninja overview")?;
 
-    let icon = matched
-        .get("icon")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let base_type = matched
-        .get("baseType")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let level_required = matched
-        .get("levelRequired")
-        .and_then(|v| v.as_u64())
-        .filter(|&lv| lv > 0)
-        .map(|lv| lv as u32);
-    let item_class = matched
-        .get("itemClass")
-        .and_then(|v| v.as_u64())
-        .map(|c| c.min(255) as u8)
-        .unwrap_or_else(|| guess_item_class(raw_category));
-    let implicit_mods = extract_mod_texts(matched.get("implicitModifiers"));
-    let explicit_mods = extract_mod_texts(matched.get("explicitModifiers"));
-    let flavour_text = matched
-        .get("flavourText")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .replace('\r', "")
-        .trim()
-        .to_string();
-    let listing_count = matched
-        .get("listingCount")
-        .or_else(|| matched.get("count"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as u32;
-
     let mut history = Vec::new();
+    let mut detail_line: Option<serde_json::Value> = None;
+
     if let Some(details_id) = matched.get("detailsId").and_then(|v| v.as_str()) {
         let det_url = format!(
             "https://poe.ninja/poe1/api/economy/stash/current/item/details?league={}&type={}&id={}",
@@ -316,6 +425,9 @@ async fn fetch_stash_item_details(
         );
         if let Ok(resp) = client.get(&det_url).send().await {
             if let Ok(det) = resp.json::<serde_json::Value>().await {
+                if let Some(ln) = det.get("line") {
+                    detail_line = Some(ln.clone());
+                }
                 let now = Utc::now();
                 if let Some(arr) = det.get("history").and_then(|v| v.as_array()) {
                     for pt in arr {
@@ -336,15 +448,95 @@ async fn fetch_stash_item_details(
         }
     }
 
+    // `poe.ninja` puts implicitModifiers & explicitModifiers inside `details.line`!
+    let src = detail_line.as_ref().unwrap_or(matched);
+
+    let icon = src
+        .get("icon")
+        .or_else(|| matched.get("icon"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let base_type = src
+        .get("baseType")
+        .or_else(|| matched.get("baseType"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let level_required = src
+        .get("levelRequired")
+        .or_else(|| matched.get("levelRequired"))
+        .and_then(|v| v.as_u64())
+        .filter(|&lv| lv > 0)
+        .map(|lv| lv as u32);
+    let item_class = src
+        .get("itemClass")
+        .or_else(|| matched.get("itemClass"))
+        .and_then(|v| v.as_u64())
+        .map(|c| c.min(255) as u8)
+        .unwrap_or_else(|| guess_item_class(raw_category));
+    let implicit_mods = extract_mod_texts(src.get("implicitModifiers"));
+    let explicit_mods = extract_mod_texts(src.get("explicitModifiers"));
+    let flavour_text = src
+        .get("flavourText")
+        .or_else(|| matched.get("flavourText"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .replace('\r', "")
+        .trim()
+        .to_string();
+    let listing_count = src
+        .get("listingCount")
+        .or_else(|| src.get("count"))
+        .or_else(|| matched.get("listingCount"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+    let last_unit_chaos = src
+        .get("chaosValue")
+        .or_else(|| matched.get("chaosValue"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+
+    let mut properties = Vec::new();
+    if let Some(it_type) = src.get("itemType").and_then(|v| v.as_str()) {
+        if !it_type.is_empty() && !it_type.eq_ignore_ascii_case(&base_type) {
+            properties.push(it_type.to_string());
+        }
+    }
+    if let Some(gl) = src.get("gemLevel").and_then(|v| v.as_u64()).filter(|&n| n > 0) {
+        let gq = src.get("gemQuality").and_then(|v| v.as_u64()).unwrap_or(0);
+        if gq > 0 {
+            properties.push(format!("Gem Level {gl}, Quality +{gq}%"));
+        } else {
+            properties.push(format!("Gem Level {gl}"));
+        }
+    }
+    if let Some(mt) = src.get("mapTier").and_then(|v| v.as_u64()).filter(|&n| n > 0) {
+        properties.push(format!("Map Tier: {mt}"));
+    }
+    if let Some(lk) = src.get("links").and_then(|v| v.as_u64()).filter(|&n| n >= 5) {
+        properties.push(format!("{lk}-Link"));
+    }
+    if src
+        .get("corrupted")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        properties.push("Corrupted".to_string());
+    }
+
     Ok(GoalDetailsPayload {
         icon,
         base_type,
         level_required,
         item_class,
+        properties,
         implicit_mods,
         explicit_mods,
         flavour_text,
+        description: String::new(),
         listing_count,
+        last_unit_chaos,
         history,
     })
 }
@@ -391,6 +583,7 @@ async fn fetch_exchange_details(
 
     let mut history = Vec::new();
     let mut listing_count = 0u32;
+    let mut last_unit_chaos = 0.0f64;
     if !details_id.is_empty() {
         let det_url = format!(
             "https://poe.ninja/poe1/api/economy/exchange/current/details?league={}&type={}&id={}",
@@ -401,7 +594,6 @@ async fn fetch_exchange_details(
         if let Ok(resp) = client.get(&det_url).send().await {
             if let Ok(det) = resp.json::<serde_json::Value>().await {
                 if let Some(pairs) = det.get("pairs").and_then(|v| v.as_array()) {
-                    // Prefer the `chaos` pair; otherwise convert `divine` pair using live divine rate
                     let chosen = pairs
                         .iter()
                         .find(|p| p.get("id").and_then(|v| v.as_str()) == Some("chaos"))
@@ -434,6 +626,9 @@ async fn fetch_exchange_details(
                                 }
                             }
                             history.sort_by_key(|p| p.timestamp);
+                            if let Some(last) = history.last() {
+                                last_unit_chaos = last.chaos_value;
+                            }
                         }
                     }
                 }
@@ -446,12 +641,210 @@ async fn fetch_exchange_details(
         base_type: cat_label,
         level_required: None,
         item_class: guess_item_class(raw_category),
+        properties: Vec::new(),
         implicit_mods: Vec::new(),
         explicit_mods: Vec::new(),
         flavour_text: String::new(),
+        description: String::new(),
         listing_count,
+        last_unit_chaos,
         history,
     })
+}
+
+#[derive(Default)]
+struct PoedbTooltipData {
+    icon: String,
+    base_type: String,
+    level_required: Option<u32>,
+    properties: Vec<String>,
+    implicit_mods: Vec<String>,
+    explicit_mods: Vec<String>,
+    flavour_text: String,
+    description: String,
+}
+
+async fn fetch_poedb_tooltip(client: &reqwest::Client, name: &str) -> Result<PoedbTooltipData> {
+    let slug = poedb_slug(name);
+    if slug.is_empty() {
+        anyhow::bail!("Empty PoEDB slug");
+    }
+    let url = format!("https://poedb.tw/us/{}", urlencoding::encode(&slug));
+    let resp = client
+        .get(&url)
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        anyhow::bail!("PoEDB returned HTTP {}", resp.status());
+    }
+    let html = resp.text().await?;
+    parse_poedb_popup_html(&html).context("No newItemPopup in PoEDB HTML")
+}
+
+fn poedb_slug(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.trim().chars() {
+        match ch {
+            ' ' => out.push('_'),
+            '\'' | '\u{2019}' | ',' | '"' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn parse_poedb_popup_html(html: &str) -> Option<PoedbTooltipData> {
+    let start = html.find("class=\"newItemPopup")?;
+    let slice = &html[start..html.len().min(start + 12_000)];
+    let end = slice
+        .find("class=\"row row-cols-")
+        .or_else(|| slice.find("class=\"itemboximage\""))
+        .map(|idx| (idx + 600).min(slice.len()))
+        .unwrap_or(slice.len());
+    let popup = &slice[..end];
+
+    let mut data = PoedbTooltipData::default();
+
+    // Base type inside `<div class="itemName typeLine"><span class="lc">...</span></div>`
+    if let Some(bt_idx) = popup.find("itemName typeLine") {
+        if let Some(lc_rel) = popup[bt_idx..].find("class=\"lc\">") {
+            let s = bt_idx + lc_rel + "class=\"lc\">".len();
+            if let Some(e_rel) = popup[s..].find("</span>") {
+                data.base_type = clean_html_text(&popup[s..s + e_rel]);
+            }
+        }
+    }
+
+    // Properties
+    for raw in extract_div_blocks(popup, "class=\"property\">") {
+        let txt = clean_html_text(&raw);
+        if !txt.is_empty() && !txt.starts_with("Quality:") {
+            data.properties.push(txt);
+        }
+    }
+
+    // Level requirement
+    for raw in extract_div_blocks(popup, "class=\"requirements\">") {
+        let txt = clean_html_text(&raw);
+        if let Some(rest) = txt.split("Requires Level").nth(1) {
+            let digits: String = rest
+                .trim()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(lv) = digits.parse::<u32>() {
+                data.level_required = Some(lv);
+            }
+        }
+    }
+
+    // Implicit modifiers
+    for raw in extract_div_blocks(popup, "class=\"implicitMod\">") {
+        for line in split_html_lines(&raw) {
+            if !line.is_empty() {
+                data.implicit_mods.push(line);
+            }
+        }
+    }
+
+    // Explicit modifiers
+    for raw in extract_div_blocks(popup, "class=\"explicitMod\">") {
+        for line in split_html_lines(&raw) {
+            if !line.is_empty() {
+                data.explicit_mods.push(line);
+            }
+        }
+    }
+
+    // Flavour text
+    for raw in extract_div_blocks(popup, "class=\"FlavourText\">") {
+        let lines = split_html_lines(&raw);
+        let joined = lines.join("\n");
+        if !joined.is_empty() {
+            data.flavour_text = joined;
+            break;
+        }
+    }
+
+    // Usage / helper description (e.g. Right click this item...)
+    for raw in extract_div_blocks(popup, "class=\"default fst-italic\">") {
+        let lines: Vec<String> = split_html_lines(&raw)
+            .into_iter()
+            .filter(|l| !l.eq_ignore_ascii_case("Shift click to unstack."))
+            .collect();
+        if !lines.is_empty() {
+            data.description = lines.join("\n");
+            break;
+        }
+    }
+
+    // Fallback official WebP artwork from PoEDB
+    if let Some(img_idx) = popup.find("class=\"itemboximage\"") {
+        let after = &popup[img_idx..];
+        if let Some(src_idx) = after.find("src=\"https://") {
+            let s = src_idx + 5;
+            if let Some(q) = after[s..].find('"') {
+                data.icon = after[s..s + q].to_string();
+            }
+        }
+    }
+
+    Some(data)
+}
+
+fn extract_div_blocks(html: &str, open_marker: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel) = html[pos..].find(open_marker) {
+        let content_start = pos + rel + open_marker.len();
+        if let Some(close_rel) = html[content_start..].find("</div>") {
+            out.push(html[content_start..content_start + close_rel].to_string());
+            pos = content_start + close_rel + "</div>".len();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn split_html_lines(raw: &str) -> Vec<String> {
+    let normalized = raw
+        .replace("<br />", "\n")
+        .replace("<br/>", "\n")
+        .replace("<br>", "\n")
+        .replace("<span class=\"ndash\">—</span>", "-")
+        .replace("<span class='ndash'>—</span>", "-");
+    normalized
+        .lines()
+        .map(clean_html_text)
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+fn clean_html_text(raw: &str) -> String {
+    let mut stripped = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => stripped.push(ch),
+            _ => {}
+        }
+    }
+    let decoded = stripped
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+        .replace('\u{2014}', "-")
+        .replace('\r', "");
+    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn extract_mod_texts(val: Option<&serde_json::Value>) -> Vec<String> {
@@ -459,11 +852,24 @@ fn extract_mod_texts(val: Option<&serde_json::Value>) -> Vec<String> {
         .map(|arr| {
             arr.iter()
                 .filter_map(|m| {
-                    m.get("text")
+                    let text = m
+                        .get("text")
                         .and_then(|t| t.as_str())
                         .or_else(|| m.as_str())
                         .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
+                        .filter(|s| !s.is_empty())?;
+                    // Filter gilded-fossil / corruption noise optional mods, keeping real roll mods
+                    let is_opt = m
+                        .get("optional")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(false);
+                    if is_opt
+                        && (text.eq_ignore_ascii_case("Item sells for much more to vendors")
+                            || text.starts_with("Allocates "))
+                    {
+                        return None;
+                    }
+                    Some(text)
                 })
                 .collect()
         })
@@ -529,11 +935,64 @@ mod tests {
                 item_count: 15,
             },
         ];
-        // Rate = +4000c over 2h = 2000 c/hr. Remaining = 20000 - 14000 = 6000c => 3.0 hours!
         let est = estimate_goal_eta(20_000.0, 14_000.0, &snaps, 0.0);
         assert!((est.chaos_per_hour.unwrap() - 2000.0).abs() < 1.0);
         assert!((est.eta_hours.unwrap() - 3.0).abs() < 0.05);
         assert_eq!(format_eta_hours(est.eta_hours.unwrap()), "~3h");
         assert!((est.progress_frac - 0.7).abs() < 0.01);
+        assert_eq!(format_eta_hours(0.0), "Can buy now");
+    }
+
+    #[test]
+    fn parses_poedb_popup_for_uniques_currencies_and_div_cards() {
+        let mirror_html = r#"
+        <div class="newItemPopup CurrencyPopup  ">
+          <div class="itemHeader singleLine">
+            <div class="itemName typeLine"><span class="lc">Mirror of Kalandra</span></div>
+          </div>
+          <div class="content">
+            <div class="Stats">
+              <div class="property">Stackable Currency</div><div class="property">Stack Size: <span class='colourDefault'>1 / 10</span></div><div class="separator"></div><div class="explicitMod">Creates a mirrored copy of an item</div>
+            </div>
+            <div class="separator"></div>
+            <div class="default fst-italic">
+              Right click this item then left click an equipable non-unique item to apply it. Mirrored copies cannot be modified.
+              Shift click to unstack.
+            </div>
+          </div>
+        </div>
+        <div class="itemboximage"><img src="https://cdn.poedb.tw/image/Art/2DItems/Currency/CurrencyDuplicate.webp"/></div>
+        "#;
+        let m = parse_poedb_popup_html(mirror_html).expect("parse mirror");
+        assert_eq!(m.properties, vec!["Stackable Currency", "Stack Size: 1 / 10"]);
+        assert_eq!(m.explicit_mods, vec!["Creates a mirrored copy of an item"]);
+        assert!(m.description.contains("Right click this item"));
+        assert!(!m.description.contains("Shift click"));
+        assert!(m.icon.ends_with("CurrencyDuplicate.webp"));
+
+        let mb_html = r#"
+        <div class="newItemPopup UniquePopup  ">
+          <div class="itemHeader doubleLine">
+            <div class="itemName"><span class="lc">Mageblood</span></div>
+            <div class="itemName typeLine"><span class="lc">Heavy Belt</span></div>
+          </div>
+          <div class="content">
+            <div class="Stats">
+              <div class="property">Belts</div>
+              <div class="requirements">Requires Level <span class="colourDefault">44</span></div>
+              <div class="implicitMod"><span class='mod-value'>+(25<span class="ndash">—</span>35)</span> to Strength</div>
+              <div class="explicitMod">Magic Utility Flasks cannot be Used</div>
+              <div class="explicitMod">Leftmost <span class='mod-value'>(2<span class="ndash">—</span>4)</span> Magic Utility Flasks constantly apply their Flask Effects to you</div>
+            </div>
+            <div class="FlavourText">Rivers of power course through your veins.</div>
+          </div>
+        </div>
+        "#;
+        let mb = parse_poedb_popup_html(mb_html).expect("parse mageblood");
+        assert_eq!(mb.base_type, "Heavy Belt");
+        assert_eq!(mb.level_required, Some(44));
+        assert_eq!(mb.implicit_mods, vec!["+(25-35) to Strength"]);
+        assert_eq!(mb.explicit_mods.len(), 2);
+        assert_eq!(mb.flavour_text, "Rivers of power course through your veins.");
     }
 }
