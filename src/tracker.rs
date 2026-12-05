@@ -1485,7 +1485,7 @@ async fn run_tracker_loop(
                     }
                 }
 
-                // Automatic full-economy snapshot (default every 10m)
+                // Automatic full-economy snapshot (default every 30m to stay cleanly inside GGG's 1800s quota)
                 if snap_interval > 0 && can_snapshot {
                     mins_since_auto_stash += 1;
                     if mins_since_auto_stash >= snap_interval {

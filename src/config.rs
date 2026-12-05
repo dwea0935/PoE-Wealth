@@ -53,7 +53,7 @@ pub struct AppConfig {
     /// Minimum item total value in Chaos to include in totals/tables (filters out 0.1c noise).
     #[serde(default = "default_min_chaos")]
     pub min_item_chaos: f64,
-    /// Automatically take a full-economy snapshot every N minutes (`0` = manual only, default `10`).
+    /// Automatically take a full-economy snapshot every N minutes (`0` = manual only, default `30`).
     #[serde(default = "default_auto_snapshot_mins")]
     pub auto_snapshot_mins: u32,
     /// Automatically refresh `poe.ninja` prices every N minutes (`0` = manual only, default `5`).
@@ -80,7 +80,7 @@ fn default_true() -> bool {
 }
 
 fn default_auto_snapshot_mins() -> u32 {
-    10
+    30
 }
 
 fn default_auto_price_refresh_mins() -> u32 {

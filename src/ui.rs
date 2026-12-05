@@ -2976,12 +2976,15 @@ impl PoeWealthApp {
                             .color(TEXT_SECONDARY),
                     );
                     ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(
-                            "Click Take Snapshot above (or wait for the automatic 10-minute sync) to record your full stash valuation and per-item economy diffs.",
+                    let empty_hint = if state.config.auto_snapshot_mins > 0 {
+                        format!(
+                            "Click Take Snapshot above (or wait for the automatic {}-minute sync) to record your full stash valuation and per-item economy diffs.",
+                            state.config.auto_snapshot_mins
                         )
-                        .color(TEXT_MUTED),
-                    );
+                    } else {
+                        "Click Take Snapshot above to record your full stash valuation and per-item economy diffs.".to_string()
+                    };
+                    ui.label(RichText::new(empty_hint).color(TEXT_MUTED));
                 });
             });
             return;
@@ -6032,6 +6035,9 @@ impl PoeWealthApp {
                                 egui::DragValue::new(&mut self.draft_cfg.auto_snapshot_mins)
                                     .range(0..=180)
                                     .suffix(" min"),
+                            )
+                            .on_hover_text(
+                                "Default 30 min aligns with GGG's 1800s stash quota (1 full sync per 30m leaves plenty of headroom for manual snapshots).",
                             )
                             .changed()
                         {

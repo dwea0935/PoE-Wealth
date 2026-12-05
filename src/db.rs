@@ -822,7 +822,7 @@ impl WealthDb {
     }
 
     /// Tiered anti-bloat retention & SQLite compaction so the DB permanently stays < ~2 MB:
-    /// - Last 48h: keep every 10-minute snapshot with full item deltas.
+    /// - Last 48h: keep every snapshot with full item deltas.
     /// - 2d..14d: keep 1 snapshot per hour (latest in each hour bucket).
     /// - 14d..180d: keep 1 snapshot per day (latest in each day bucket).
     /// - >7d: prune per-item `snapshot_deltas` (keeping chart summary points intact).

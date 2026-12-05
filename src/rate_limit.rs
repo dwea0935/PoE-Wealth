@@ -139,24 +139,35 @@ impl GggRateLimiter {
                         let budget = win.max_hits.saturating_sub(safety).max(1);
                         let effective_used = (win.local_hits.len() as u32).max(win.server_hits);
                         if effective_used >= budget {
-                            let release_wait = win
-                                .local_hits
-                                .front()
-                                .map(|&oldest| {
-                                    let release_at = oldest
-                                        + Duration::from_secs(win.period_secs)
-                                        + Duration::from_millis(350);
-                                    release_at.saturating_duration_since(now)
-                                })
-                                .or_else(|| {
-                                    last_srv.map(|t| {
-                                        let release_at = t
+                            let release_wait = if win.local_hits.len() as u32 >= budget {
+                                // We own the oldest hits in this rolling window -> exact expiry time.
+                                win.local_hits
+                                    .front()
+                                    .map(|&oldest| {
+                                        let release_at = oldest
                                             + Duration::from_secs(win.period_secs)
                                             + Duration::from_millis(350);
                                         release_at.saturating_duration_since(now)
                                     })
-                                })
-                                .unwrap_or(Duration::from_secs(3));
+                                    .unwrap_or(Duration::from_secs(3))
+                            } else {
+                                // Older hits came from a prior session/browser: don't blindly sleep
+                                // an entire 1800s window from our newest local hit; wait a bounded
+                                // probe interval (up to 60s) and decay stale server_hits once elapsed.
+                                let probe = Duration::from_secs(win.period_secs.min(60));
+                                let waited = last_srv
+                                    .map(|t| now.saturating_duration_since(t))
+                                    .unwrap_or(Duration::ZERO);
+                                if waited >= probe {
+                                    win.server_hits = win.server_hits.saturating_sub(1);
+                                    Duration::ZERO
+                                } else {
+                                    probe - waited
+                                }
+                            };
+                            if release_wait.is_zero() {
+                                continue;
+                            }
                             let w = release_wait.max(Duration::from_millis(500));
                             let reason = format!("GGG {}s window", win.period_secs);
                             let replace = wait.as_ref().is_none_or(|(prev, _)| w > *prev);
