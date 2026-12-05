@@ -594,13 +594,36 @@ async fn fetch_exchange_details(
         if let Ok(resp) = client.get(&det_url).send().await {
             if let Ok(det) = resp.json::<serde_json::Value>().await {
                 if let Some(pairs) = det.get("pairs").and_then(|v| v.as_array()) {
+                    // Pick the most liquid pair between `chaos` and `divine` (e.g. Mirror of Kalandra
+                    // trades in `divine` with 20M+ volume while `chaos` has 0 volume and bogus rates!)
                     let chosen = pairs
                         .iter()
-                        .find(|p| p.get("id").and_then(|v| v.as_str()) == Some("chaos"))
-                        .or_else(|| {
-                            pairs
-                                .iter()
-                                .find(|p| p.get("id").and_then(|v| v.as_str()) == Some("divine"))
+                        .filter(|p| {
+                            matches!(
+                                p.get("id").and_then(|v| v.as_str()),
+                                Some("chaos" | "divine")
+                            )
+                        })
+                        .max_by(|a, b| {
+                            let va = a
+                                .get("volumePrimaryValue")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0);
+                            let vb = b
+                                .get("volumePrimaryValue")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0);
+                            let ha = a
+                                .get("history")
+                                .and_then(|v| v.as_array())
+                                .map(|x| x.len())
+                                .unwrap_or(0);
+                            let hb = b
+                                .get("history")
+                                .and_then(|v| v.as_array())
+                                .map(|x| x.len())
+                                .unwrap_or(0);
+                            va.total_cmp(&vb).then_with(|| ha.cmp(&hb))
                         })
                         .or_else(|| pairs.first());
                     if let Some(pair) = chosen {

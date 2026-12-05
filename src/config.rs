@@ -3,6 +3,32 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CurrencyRatePair {
+    /// Currency being valued (e.g. "Divine Orb", "Mirror of Kalandra", "Hinekora's Lock")
+    pub base: String,
+    /// Currency to convert into (e.g. "Chaos Orb", "Divine Orb")
+    pub quote: String,
+}
+
+pub fn default_currency_rate_pairs() -> Vec<CurrencyRatePair> {
+    vec![
+        CurrencyRatePair {
+            base: "Divine Orb".to_string(),
+            quote: "Chaos Orb".to_string(),
+        },
+        CurrencyRatePair {
+            base: "Mirror of Kalandra".to_string(),
+            quote: "Divine Orb".to_string(),
+        },
+        CurrencyRatePair {
+            base: "Hinekora's Lock".to_string(),
+            quote: "Divine Orb".to_string(),
+        },
+    ]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
@@ -33,9 +59,12 @@ pub struct AppConfig {
     /// Automatically pace-refresh tracked stash tabs every N minutes (`0` = manual only).
     #[serde(default = "default_stash_refresh_mins")]
     pub auto_stash_refresh_mins: u32,
-    /// Include equipped gear on character in net worth (default `false` — tracks liquid stash + backpack).
+    /// Include equipped gear on character in net worth (default `false` — tracks liquid stash).
     #[serde(default)]
     pub include_equipped_gear: bool,
+    /// Configurable currency conversion pairs displayed on the Overview Rates card (1 to 3 pairs).
+    #[serde(default = "default_currency_rate_pairs")]
+    pub currency_rate_pairs: Vec<CurrencyRatePair>,
 }
 
 fn default_realm() -> String {
@@ -71,6 +100,7 @@ impl Default for AppConfig {
             auto_run_tracking: true,
             auto_stash_refresh_mins: 0,
             include_equipped_gear: false,
+            currency_rate_pairs: default_currency_rate_pairs(),
         }
     }
 }

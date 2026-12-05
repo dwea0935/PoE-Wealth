@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::client_log::{spawn_client_log_watcher, ZoneEvent};
 use crate::config::{
     database_path, history_path, load_config, load_poesessid, runs_history_path, save_config,
-    save_poesessid, AppConfig,
+    save_poesessid, AppConfig, CurrencyRatePair,
 };
 use crate::db::WealthDb;
 use crate::goals::{
@@ -197,10 +197,12 @@ pub enum TrackerCommand {
     RefreshTrackedStash,
     SnapshotBackpackNow,
     FinishManualRun,
+    DeleteRun(i64),
     ResetSession,
     SaveSettings { config: AppConfig, new_poesessid: Option<String> },
     SelectCharacter(String),
     UpdateStashViewTabs(Option<Vec<String>>),
+    UpdateCurrencyRatePairs(Vec<CurrencyRatePair>),
     AddTrackedGoal { name: String, variant: String, raw_category: String },
     RemoveTrackedGoal(i64),
     SetActiveGoal(i64),
@@ -307,9 +309,42 @@ impl TrackerHandle {
                         name: "Mirror of Kalandra".to_string(),
                         category: "Currency".to_string(),
                         variant: String::new(),
-                        chaos: 132000.0,
+                        chaos: 236_000.0,
                         change_7d_pct: Some(4.2),
                         sparkline: vec![0.0, 0.5, 1.2, 2.0, 2.8, 3.6, 4.2],
+                    }],
+                );
+                by_name.insert(
+                    "hinekora's lock".to_string(),
+                    vec![PriceEntry {
+                        name: "Hinekora's Lock".to_string(),
+                        category: "Currency".to_string(),
+                        variant: String::new(),
+                        chaos: 19_950.0,
+                        change_7d_pct: Some(3.1),
+                        sparkline: vec![0.0, 0.4, 0.8, 1.5, 2.1, 2.7, 3.1],
+                    }],
+                );
+                by_name.insert(
+                    "divine orb".to_string(),
+                    vec![PriceEntry {
+                        name: "Divine Orb".to_string(),
+                        category: "Currency".to_string(),
+                        variant: String::new(),
+                        chaos: 190.0,
+                        change_7d_pct: Some(1.2),
+                        sparkline: vec![0.0; 7],
+                    }],
+                );
+                by_name.insert(
+                    "chaos orb".to_string(),
+                    vec![PriceEntry {
+                        name: "Chaos Orb".to_string(),
+                        category: "Currency".to_string(),
+                        variant: String::new(),
+                        chaos: 1.0,
+                        change_7d_pct: Some(0.0),
+                        sparkline: vec![0.0; 7],
                     }],
                 );
                 PriceTable {
@@ -517,7 +552,7 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
     let stale_goal_ids: Vec<i64> = goals
         .iter()
         .filter(|g| {
-            g.history.is_empty()
+            g.history.len() <= 5
                 || g.icon.is_empty()
                 || g.properties.is_empty()
                 || g.last_unit_chaos <= 0.0
@@ -878,6 +913,25 @@ async fn run_tracker_loop(
                         handle.state.lock().active_run = None;
                         handle.request_repaint();
                     }
+                    TrackerCommand::DeleteRun(run_id) => {
+                        let _ = db.delete_run(run_id);
+                        let mut g = handle.state.lock();
+                        if let Some(pos) = g.runs.iter().position(|r| r.id == Some(run_id)) {
+                            let removed = g.runs.remove(pos);
+                            if removed.ended_at >= g.session_started_at {
+                                g.session_profit_chaos -= removed.total_chaos;
+                            }
+                            g.status_banner = format!("Deleted run ({}) from history.", removed.zone);
+                        }
+                        if g.active_run
+                            .as_ref()
+                            .is_some_and(|a| a.saved_run_id == Some(run_id))
+                        {
+                            g.active_run = None;
+                        }
+                        drop(g);
+                        handle.request_repaint();
+                    }
                     TrackerCommand::ResetSession => {
                         let mut g = handle.state.lock();
                         g.session_started_at = Utc::now();
@@ -967,6 +1021,17 @@ async fn run_tracker_loop(
                     TrackerCommand::UpdateStashViewTabs(tab_ids) => {
                         let mut g = handle.state.lock();
                         g.config.stash_view_tab_ids = tab_ids;
+                        let _ = save_config(&g.config);
+                        drop(g);
+                        handle.request_repaint();
+                    }
+                    TrackerCommand::UpdateCurrencyRatePairs(mut pairs) => {
+                        pairs.truncate(3);
+                        if pairs.is_empty() {
+                            pairs = crate::config::default_currency_rate_pairs();
+                        }
+                        let mut g = handle.state.lock();
+                        g.config.currency_rate_pairs = pairs;
                         let _ = save_config(&g.config);
                         drop(g);
                         handle.request_repaint();

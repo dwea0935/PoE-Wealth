@@ -12,12 +12,12 @@ struct DecodedIcon {
     image: Option<ColorImage>,
 }
 
-/// Non-blocking, disk-cached Path of Exile item/currency icon loader.
+/// Non-blocking, disk-cached Path of Exile item/currency/UI icon loader.
 ///
-/// - Caches raw icon bytes permanently in `~/.config/poe-wealth/icons/<fnv64>.img` so restarts
+/// - Caches raw bytes permanently in `~/.config/poe-wealth/icons/<fnv64>.img` so restarts
 ///   render every icon from local disk in <1ms with zero network traffic.
-/// - Downloads missing icons concurrently from `web.poecdn.com` (completely separate from GGG's
-///   rate-limited character/stash API) and uploads them to GPU textures on demand.
+/// - Downloads missing icons concurrently from `web.poecdn.com` / `cdn.poedb.tw` and uploads
+///   them to GPU textures on demand with true RGBA alpha transparency.
 pub struct IconCache {
     textures: HashMap<String, Option<TextureHandle>>,
     in_flight: HashSet<String>,
@@ -135,13 +135,108 @@ impl IconCache {
                 );
             }
         } else if !url.trim().is_empty() {
-            // Subtle translucent placeholder only while the icon is still downloading
             painter.rect_filled(
                 rect.shrink(3.0),
                 CornerRadius::same(3),
                 Color32::from_rgba_unmultiplied(148, 160, 180, 18),
             );
         }
+    }
+
+    /// Paints the authentic 3-piece in-game Path of Exile item tooltip header texture
+    /// (`ItemsHeader*Left`, `ItemsHeader*Middle`, `ItemsHeader*Right`) inside `rect`,
+    /// preserving the natural aspect ratio of both ornate filigree endcaps.
+    pub fn paint_poe_header(
+        &mut self,
+        painter: &egui::Painter,
+        rect: Rect,
+        item_class: u8,
+        fallback_bg: Color32,
+        fallback_border: Color32,
+    ) {
+        let (left_u, mid_u, right_u, _) = poe_tooltip_art_urls(item_class);
+        let left_info = self
+            .get_or_request(left_u)
+            .map(|t| (t.id(), t.size_vec2()));
+        let mid_info = self
+            .get_or_request(mid_u)
+            .map(|t| (t.id(), t.size_vec2()));
+        let right_info = self
+            .get_or_request(right_u)
+            .map(|t| (t.id(), t.size_vec2()));
+
+        if let (Some((lid, lsz)), Some((mid, _)), Some((rid, rsz))) =
+            (left_info, mid_info, right_info)
+        {
+            let h = rect.height().max(1.0);
+            let lw = (h * (lsz.x / lsz.y.max(1.0))).min(rect.width() * 0.35);
+            let rw = (h * (rsz.x / rsz.y.max(1.0))).min(rect.width() * 0.35);
+            let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+
+            let l_rect = Rect::from_min_max(rect.min, egui::pos2(rect.left() + lw, rect.bottom()));
+            let r_rect =
+                Rect::from_min_max(egui::pos2(rect.right() - rw, rect.top()), rect.max);
+            let m_rect = Rect::from_min_max(
+                egui::pos2(l_rect.right() - 0.5, rect.top()),
+                egui::pos2(r_rect.left() + 0.5, rect.bottom()),
+            );
+
+            if m_rect.width() > 0.5 {
+                painter.image(mid, m_rect, uv, Color32::WHITE);
+            }
+            painter.image(lid, l_rect, uv, Color32::WHITE);
+            painter.image(rid, r_rect, uv, Color32::WHITE);
+        } else {
+            painter.rect_filled(rect, CornerRadius::ZERO, fallback_bg);
+            painter.line_segment(
+                [
+                    egui::pos2(rect.left(), rect.bottom() - 0.5),
+                    egui::pos2(rect.right(), rect.bottom() - 0.5),
+                ],
+                egui::Stroke::new(1.0_f32, fallback_border),
+            );
+        }
+    }
+
+    /// Paints the authentic in-game Path of Exile tapered ornate separator texture
+    /// (`ItemsSeparator*`) centered cleanly inside `rect`.
+    pub fn paint_poe_separator(
+        &mut self,
+        painter: &egui::Painter,
+        rect: Rect,
+        item_class: u8,
+        fallback_col: Color32,
+    ) {
+        let (_, _, _, sep_u) = poe_tooltip_art_urls(item_class);
+        if let Some(tex) = self.get_or_request(sep_u) {
+            let sz = tex.size_vec2();
+            if sz.x > 0.0 && sz.y > 0.0 {
+                let target_w = (rect.width() - 16.0).clamp(60.0, 260.0);
+                let target_h = (target_w * (sz.y / sz.x)).clamp(4.0, rect.height());
+                let draw_r = Rect::from_center_size(rect.center(), Vec2::new(target_w, target_h));
+                painter.image(
+                    tex.id(),
+                    draw_r,
+                    Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+                return;
+            }
+        }
+        let half = (rect.width() * 0.42).max(20.0);
+        let col = Color32::from_rgba_unmultiplied(
+            fallback_col.r(),
+            fallback_col.g(),
+            fallback_col.b(),
+            145,
+        );
+        painter.line_segment(
+            [
+                egui::pos2(rect.center().x - half, rect.center().y),
+                egui::pos2(rect.center().x + half, rect.center().y),
+            ],
+            egui::Stroke::new(1.0_f32, col),
+        );
     }
 }
 
@@ -160,7 +255,6 @@ async fn load_or_fetch_icon(http: &reqwest::Client, dir: &Path, url: &str) -> Op
     let bytes = resp.bytes().await.ok()?;
     let img = decode_image_bytes(&bytes)?;
 
-    // Persist atomically so future launches decode straight from disk with zero CDN calls.
     let tmp = path.with_extension("tmp");
     if tokio::fs::write(&tmp, &bytes).await.is_ok() {
         let _ = tokio::fs::rename(&tmp, &path).await;
@@ -187,6 +281,49 @@ pub fn icon_cache_key(url: &str) -> String {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     format!("{hash:016x}")
+}
+
+/// Official in-game Path of Exile item tooltip header caps, middle tile, and ornate separator URLs.
+pub fn poe_tooltip_art_urls(
+    item_class: u8,
+) -> (&'static str, &'static str, &'static str, &'static str) {
+    match item_class {
+        // Unique / Relic
+        3 | 9 => (
+            "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsHeaderUniqueLeft.webp",
+            "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsHeaderUniqueMiddle.webp",
+            "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsHeaderUniqueRight.webp",
+            "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsSeparatorUnique.webp",
+        ),
+        // Skill Gem
+        4 => (
+            "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsHeaderGemLeft.webp",
+            "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsHeaderGemMiddle.webp",
+            "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsHeaderGemRight.webp",
+            "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsSeparatorGem.webp",
+        ),
+        // Divination Card / Normal
+        0 | 6 => (
+            "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsHeaderWhiteLeft.webp",
+            "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsHeaderWhiteMiddle.webp",
+            "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsHeaderWhiteRight.webp",
+            "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsSeparatorWhite.webp",
+        ),
+        // Rare
+        2 => (
+            "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsHeaderRareLeft.webp",
+            "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsHeaderRareMiddle.webp",
+            "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsHeaderRareRight.webp",
+            "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsSeparatorRare.webp",
+        ),
+        // Currency / Fragment / Stackable
+        _ => (
+            "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsHeaderCurrencyLeft.webp",
+            "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsHeaderCurrencyMiddle.webp",
+            "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsHeaderCurrencyRight.webp",
+            "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsSeparatorCurrency.webp",
+        ),
+    }
 }
 
 /// Official in-game Path of Exile stash tab icon URLs (`Art/2DArt/UIImages/InGame/MTX/*.webp`),
@@ -226,7 +363,6 @@ mod tests {
         assert_ne!(k1, k3);
         assert_eq!(k1.len(), 16);
 
-        // Minimal valid 1x1 RGBA PNG
         let mut png_bytes = Vec::new();
         let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([212, 169, 91, 255]));
         img.write_to(

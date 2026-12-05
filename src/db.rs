@@ -626,6 +626,12 @@ impl WealthDb {
         Ok(())
     }
 
+    pub fn delete_run(&self, run_id: i64) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM runs WHERE id = ?1", params![run_id])?;
+        Ok(())
+    }
+
     pub fn load_runs(&self, league: &str, limit: usize) -> Result<Vec<RunRecord>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
@@ -1060,6 +1066,9 @@ mod tests {
         assert_eq!(loaded_runs[0].loot[0].name, "Uzaza's Valley");
         assert_eq!(loaded_runs[0].loot[1].quantity, -2);
         assert!((loaded_runs[0].total_chaos - 15956.0).abs() < 0.01);
+
+        db.delete_run(run_id).unwrap();
+        assert!(db.load_runs("Covens", 50).unwrap().is_empty());
 
         // Tracked goals round-trip
         let g1 = db

@@ -29,6 +29,9 @@ pub struct PriceTable {
     pub divine_chaos: f64,
     /// Indexed by lowercased item name -> all matching rows (variants / categories).
     pub by_name: HashMap<String, Vec<PriceEntry>>,
+    /// Official icon URLs for currencies (lowercased name -> `https://web.poecdn.com/...`).
+    #[serde(default)]
+    pub currency_icons: HashMap<String, String>,
     pub total_entries: usize,
 }
 
@@ -89,6 +92,7 @@ impl Default for PriceTable {
             fetched_at: Utc::now(),
             divine_chaos: 190.0,
             by_name: HashMap::new(),
+            currency_icons: HashMap::new(),
             total_entries: 0,
         }
     }
@@ -101,7 +105,11 @@ impl PriceTable {
         let raw = std::fs::read_to_string(path).ok()?;
         let table: Self = serde_json::from_str(&raw).ok()?;
         let age = Utc::now().signed_duration_since(table.fetched_at);
-        if table.schema_v >= 2 && age.num_minutes() <= max_age_mins && table.total_entries > 0 {
+        if table.schema_v >= 2
+            && !table.currency_icons.is_empty()
+            && age.num_minutes() <= max_age_mins
+            && table.total_entries > 0
+        {
             Some(table)
         } else {
             None
@@ -141,7 +149,37 @@ impl PriceTable {
             .await
             .context("Failed parsing poe.ninja dense overviews JSON")?;
 
-        let table = Self::from_dense_root(league, root);
+        let mut table = Self::from_dense_root(league, root);
+
+        // Enrich currency icon URLs from poe.ninja's Currency exchange overview (1 lightweight call)
+        let icon_url = format!(
+            "https://poe.ninja/poe1/api/economy/exchange/current/overview?league={}&type=Currency",
+            urlencoding::encode(league.trim())
+        );
+        if let Ok(ic_resp) = client
+            .get(&icon_url)
+            .header("User-Agent", "poe-wealth/0.1.0")
+            .send()
+            .await
+        {
+            if let Ok(val) = ic_resp.json::<serde_json::Value>().await {
+                if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
+                    for it in items {
+                        let name = it.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        let img = it.get("image").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        if !name.is_empty() && !img.is_empty() {
+                            let full = if img.starts_with('/') {
+                                format!("https://web.poecdn.com{img}")
+                            } else {
+                                img.to_string()
+                            };
+                            table.currency_icons.insert(name.to_ascii_lowercase(), full);
+                        }
+                    }
+                }
+            }
+        }
+
         table.save_cache();
         Ok(table)
     }
@@ -210,8 +248,72 @@ impl PriceTable {
             fetched_at: Utc::now(),
             divine_chaos,
             by_name,
+            currency_icons: HashMap::new(),
             total_entries,
         }
+    }
+
+    /// Returns the chaos value of a named currency (`"Chaos Orb"` = 1.0, `"Divine Orb"` = `divine_chaos`).
+    pub fn currency_chaos(&self, name: &str) -> Option<f64> {
+        let key = name.trim().to_ascii_lowercase();
+        if key == "chaos orb" {
+            return Some(1.0);
+        }
+        if key == "divine orb" {
+            return Some(self.divine_chaos.max(20.0));
+        }
+        let rows = self.by_name.get(&key)?;
+        rows.iter()
+            .find(|e| e.category == "Currency")
+            .or_else(|| rows.first())
+            .map(|e| e.chaos)
+            .filter(|v| v.is_finite() && *v > 0.0)
+    }
+
+    /// Converts 1 unit of `base` currency into `quote` currency (`base_chaos / quote_chaos`).
+    pub fn convert_currency(&self, base: &str, quote: &str) -> Option<f64> {
+        let b = self.currency_chaos(base)?;
+        let q = self.currency_chaos(quote)?;
+        if q <= 0.0 {
+            return None;
+        }
+        Some(b / q)
+    }
+
+    /// Resolves the official `web.poecdn.com` icon URL for any currency, with built-in fallbacks
+    /// for major Path of Exile currencies so icons render cleanly even before a fresh cache refresh.
+    pub fn currency_icon_url(&self, name: &str) -> String {
+        let key = name.trim().to_ascii_lowercase();
+        if let Some(u) = self.currency_icons.get(&key) {
+            if !u.is_empty() {
+                return u.clone();
+            }
+        }
+        known_currency_icon_url(&key).to_string()
+    }
+
+    /// Returns all selectable currency names sorted cleanly by value descending (with Chaos Orb included).
+    pub fn available_currency_names(&self) -> Vec<String> {
+        let mut pairs: Vec<(String, f64)> = self
+            .by_name
+            .values()
+            .flatten()
+            .filter(|e| e.category == "Currency")
+            .map(|e| (e.name.clone(), e.chaos))
+            .collect();
+        if !pairs.iter().any(|(n, _)| n.eq_ignore_ascii_case("Chaos Orb")) {
+            pairs.push(("Chaos Orb".to_string(), 1.0));
+        }
+        if !pairs.iter().any(|(n, _)| n.eq_ignore_ascii_case("Divine Orb")) {
+            pairs.push(("Divine Orb".to_string(), self.divine_chaos));
+        }
+        pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut seen = std::collections::HashSet::new();
+        pairs
+            .into_iter()
+            .filter(|(n, _)| seen.insert(n.to_ascii_lowercase()))
+            .map(|(n, _)| n)
+            .collect()
     }
 
     /// Resolves the unit chaos value of a normalized PoE item using category, links, gem level/quality,
@@ -429,6 +531,43 @@ fn friendly_category(raw: &str) -> String {
         other => other,
     }
     .to_string()
+}
+
+pub fn format_rate_value(val: f64) -> String {
+    if !val.is_finite() || val <= 0.0 {
+        return "--".to_string();
+    }
+    if val >= 100.0 {
+        format!("{val:.0}")
+    } else if val >= 10.0 {
+        format!("{val:.1}")
+    } else if val >= 1.0 {
+        format!("{val:.2}")
+    } else if val >= 0.01 {
+        format!("{val:.3}")
+    } else {
+        format!("{val:.4}")
+    }
+}
+
+fn known_currency_icon_url(lower_name: &str) -> &'static str {
+    match lower_name {
+        "chaos orb" => "https://web.poecdn.com/gen/image/WzI1LDE0LHsiZiI6IjJESXRlbXMvQ3VycmVuY3kvQ3VycmVuY3lSZXJvbGxSYXJlIiwic2NhbGUiOjF9XQ/46a2347805/CurrencyRerollRare.png",
+        "divine orb" => "https://web.poecdn.com/gen/image/WzI1LDE0LHsiZiI6IjJESXRlbXMvQ3VycmVuY3kvQ3VycmVuY3lNb2RWYWx1ZXMiLCJzY2FsZSI6MX1d/ec48896769/CurrencyModValues.png",
+        "mirror of kalandra" => "https://web.poecdn.com/gen/image/WzI1LDE0LHsiZiI6IjJESXRlbXMvQ3VycmVuY3kvQ3VycmVuY3lEdXBsaWNhdGUiLCJzY2FsZSI6MX1d/8d7fea29d1/CurrencyDuplicate.png",
+        "hinekora's lock" => "https://web.poecdn.com/gen/image/WzI1LDE0LHsiZiI6IjJESXRlbXMvQ3VycmVuY3kvSGluZWtvcmFzTG9jayIsInNjYWxlIjoxfV0/b188026e7f/HinekorasLock.png",
+        "mirror shard" => "https://web.poecdn.com/gen/image/WzI1LDE0LHsiZiI6IjJESXRlbXMvQ3VycmVuY3kvTWlycm9yU2hhcmQiLCJzY2FsZSI6MX1d/698183ea2b/MirrorShard.png",
+        "fracturing orb" => "https://web.poecdn.com/gen/image/WzI1LDE0LHsiZiI6IjJESXRlbXMvQ3VycmVuY3kvRnJhY3R1cmluZ09yYkNvbWJpbmVkIiwic2NhbGUiOjF9XQ/3fb18e8a5b/FracturingOrbCombined.png",
+        "exalted orb" => "https://web.poecdn.com/gen/image/WzI1LDE0LHsiZiI6IjJESXRlbXMvQ3VycmVuY3kvQ3VycmVuY3lBZGRNb2RUb1JhcmUiLCJzY2FsZSI6MX1d/33f2656aea/CurrencyAddModToRare.png",
+        "sacred orb" => "https://web.poecdn.com/gen/image/WzI1LDE0LHsiZiI6IjJESXRlbXMvQ3VycmVuY3kvU2FjcmVkT3JiIiwic2NhbGUiOjF9XQ/0380fd0dba/SacredOrb.png",
+        "orb of annulment" => "https://web.poecdn.com/gen/image/WzI1LDE0LHsiZiI6IjJESXRlbXMvQ3VycmVuY3kvQW5udWxsT3JiIiwic2NhbGUiOjF9XQ/0858a418ac/AnnullOrb.png",
+        "awakener's orb" => "https://web.poecdn.com/gen/image/WzI1LDE0LHsiZiI6IjJESXRlbXMvQ3VycmVuY3kvVHJhbnNmZXJPcmIiLCJzY2FsZSI6MX1d/f3b1c1566f/TransferOrb.png",
+        "orb of conflict" => "https://web.poecdn.com/gen/image/WzI1LDE0LHsiZiI6IjJESXRlbXMvQ3VycmVuY3kvQ29uZmxpY3RPcmJSYW5rMSIsInNjYWxlIjoxfV0/7e02c990fc/ConflictOrbRank1.png",
+        "ancient orb" => "https://web.poecdn.com/gen/image/WzI1LDE0LHsiZiI6IjJESXRlbXMvQ3VycmVuY3kvQW5jaWVudE9yYiIsInNjYWxlIjoxfV0/83015d0dc9/AncientOrb.png",
+        "vaal orb" => "https://web.poecdn.com/gen/image/WzI1LDE0LHsiZiI6IjJESXRlbXMvQ3VycmVuY3kvQ3VycmVuY3lWYWFsIiwic2NhbGUiOjF9XQ/593fe2e22e/CurrencyVaal.png",
+        "orb of alchemy" => "https://web.poecdn.com/gen/image/WzI1LDE0LHsiZiI6IjJESXRlbXMvQ3VycmVuY3kvQ3VycmVuY3lVcGdyYWRlVG9SYXJlIiwic2NhbGUiOjF9XQ/0c72cd1d44/CurrencyUpgradeToRare.png",
+        _ => "",
+    }
 }
 
 pub fn format_chaos_or_div(chaos: f64, divine_chaos: f64) -> String {
