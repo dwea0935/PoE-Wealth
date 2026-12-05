@@ -153,9 +153,12 @@ pub struct TrackerState {
     pub session_started_at: DateTime<Utc>,
     pub session_baseline_chaos: f64,
     pub session_profit_chaos: f64,
+    /// Snapshot-locked elapsed seconds for the current session (updates strictly on snapshots).
+    pub session_elapsed_secs: u64,
     pub current_zone: String,
     pub in_safe_zone: bool,
     pub next_auto_snapshot_at: Option<DateTime<Utc>>,
+    pub next_price_refresh_at: Option<DateTime<Utc>>,
     pub last_stash_sync: Option<DateTime<Utc>>,
     pub last_backpack_sync: Option<DateTime<Utc>>,
     pub busy_message: Option<String>,
@@ -172,26 +175,18 @@ impl TrackerState {
         self.prices.divine_chaos.max(20.0)
     }
 
+    /// Farming rate in Divine/hr — locked strictly to completed snapshot intervals
+    /// (updates in exact lockstep whenever a snapshot is taken, deleted, or session is reset).
     pub fn session_div_per_hour(&self) -> f64 {
-        let elapsed_secs = Utc::now()
-            .signed_duration_since(self.session_started_at)
-            .num_seconds()
-            .max(1) as f64;
-        if elapsed_secs < 10.0 || self.session_profit_chaos <= 0.0 {
-            return 0.0;
-        }
-        (self.session_profit_chaos / self.divine_chaos()) / (elapsed_secs / 3600.0)
+        self.session_chaos_per_hour() / self.divine_chaos()
     }
 
+    /// Farming rate in Chaos/hr — locked strictly to completed snapshot intervals.
     pub fn session_chaos_per_hour(&self) -> f64 {
-        let elapsed_secs = Utc::now()
-            .signed_duration_since(self.session_started_at)
-            .num_seconds()
-            .max(1) as f64;
-        if elapsed_secs < 10.0 || self.session_profit_chaos <= 0.0 {
+        if self.session_elapsed_secs < 10 || self.session_profit_chaos <= 0.0 {
             return 0.0;
         }
-        self.session_profit_chaos / (elapsed_secs / 3600.0)
+        self.session_profit_chaos / (self.session_elapsed_secs as f64 / 3600.0)
     }
 
     pub fn lookup_goal_price(&self, goal: &TrackedGoal) -> Option<&PriceEntry> {
@@ -537,9 +532,11 @@ impl TrackerHandle {
             session_started_at: now - chrono::Duration::minutes(30),
             session_baseline_chaos: 20000.0,
             session_profit_chaos: 4320.0,
+            session_elapsed_secs: 1200,
             current_zone: "Azurite Mine Encampment".to_string(),
             in_safe_zone: true,
             next_auto_snapshot_at: Some(now + chrono::Duration::minutes(10)),
+            next_price_refresh_at: Some(now + chrono::Duration::minutes(5)),
             last_stash_sync: Some(now),
             last_backpack_sync: Some(now),
             busy_message: Some("Scanning tab 14/36: \"Maps\" (pacing 18s for GGG 60s window)".to_string()),
@@ -628,6 +625,14 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
     let next_auto_snapshot_at = (config.auto_snapshot_mins > 0).then(|| {
         now_init + chrono::Duration::minutes(config.auto_snapshot_mins as i64)
     });
+    let next_price_refresh_at = (config.auto_price_refresh_mins > 0).then(|| {
+        now_init + chrono::Duration::minutes(config.auto_price_refresh_mins as i64)
+    });
+    // Anchor session to the start of the active contiguous play session (consecutive gaps <= 2h,
+    // newest snapshot within 2h of now) so restarting the app preserves live session stats, while
+    // `Reset Session` zeroes cleanly on demand.
+    let (initial_session_start, initial_session_baseline) =
+        detect_active_session_anchor(&snapshots, now_init);
 
     let mut init_state = TrackerState {
         poesessid_configured: !sess.is_empty(),
@@ -644,12 +649,14 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         net_worth_history,
         snapshots,
         goals,
-        session_started_at: now_init,
-        session_baseline_chaos: 0.0,
+        session_started_at: initial_session_start,
+        session_baseline_chaos: initial_session_baseline,
         session_profit_chaos: 0.0,
+        session_elapsed_secs: 0,
         current_zone: "Waiting for Client.txt...".to_string(),
         in_safe_zone: true,
         next_auto_snapshot_at,
+        next_price_refresh_at,
         last_stash_sync,
         last_backpack_sync,
         busy_message: None,
@@ -673,16 +680,29 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
 
     if !stash_items.is_empty() || !backpack_items.is_empty() {
         recompute_valuation(&mut init_state, &stash_items, &backpack_items);
+        // Seed the rolling baseline immediately from cached SQLite stash if empty so the
+        // very first snapshot after launch/upgrade computes full item-level economy diffs!
+        if db
+            .load_snapshot_baseline(&init_state.config.league)
+            .map(|b| b.is_empty())
+            .unwrap_or(true)
+            && !init_state.items.is_empty()
+        {
+            let _ = db.replace_snapshot_baseline(
+                &init_state.config.league,
+                &build_economy_baseline(&init_state.items),
+            );
+        }
     } else if let Some(last_pt) = init_state.net_worth_history.last() {
         init_state.stash_chaos = last_pt.stash_chaos;
         init_state.backpack_chaos = last_pt.backpack_chaos;
         init_state.total_chaos = last_pt.total_chaos;
     }
-    init_state.session_baseline_chaos = init_state
-        .snapshots
-        .last()
-        .map(|s| s.total_chaos)
-        .unwrap_or(init_state.total_chaos);
+    if init_state.snapshots.is_empty() {
+        init_state.session_baseline_chaos = init_state.total_chaos;
+    } else {
+        recompute_session_from_snapshots(&mut init_state);
+    }
 
     let state = Arc::new(Mutex::new(init_state));
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -806,6 +826,7 @@ async fn run_tracker_loop(
 
     let mut auto_stash_tick = tokio::time::interval(Duration::from_secs(60));
     let mut mins_since_auto_stash: u32 = 0;
+    let mut mins_since_price_refresh: u32 = 0;
     let mut login_in_flight = false;
 
     loop {
@@ -821,7 +842,11 @@ async fn run_tracker_loop(
                         }
                     }
                     TrackerCommand::RefreshPrices { force } => {
-                        let league = handle.state.lock().config.league.clone();
+                        let (league, price_mins) = {
+                            let g = handle.state.lock();
+                            (g.config.league.clone(), g.config.auto_price_refresh_mins)
+                        };
+                        mins_since_price_refresh = 0;
                         let need_fetch = force || PriceTable::load_cached(&league, 25).is_none();
                         if !need_fetch {
                             if let Some(cached) = PriceTable::load_cached(&league, 25) {
@@ -831,6 +856,9 @@ async fn run_tracker_loop(
                                     cached.total_entries, cached.league, cached.divine_chaos
                                 );
                                 g.prices = cached;
+                                g.next_price_refresh_at = (price_mins > 0).then(|| {
+                                    Utc::now() + chrono::Duration::minutes(price_mins as i64)
+                                });
                                 reload_valuation_from_db(&mut g, &db);
                                 drop(g);
                                 handle.request_repaint();
@@ -847,6 +875,9 @@ async fn run_tracker_loop(
                                 );
                                 g.last_error = None;
                                 g.prices = table;
+                                g.next_price_refresh_at = (price_mins > 0).then(|| {
+                                    Utc::now() + chrono::Duration::minutes(price_mins as i64)
+                                });
                                 reload_valuation_from_db(&mut g, &db);
                             }
                             Err(err) => {
@@ -1024,6 +1055,7 @@ async fn run_tracker_loop(
                             .map(|s| s.total_chaos)
                             .unwrap_or(g.total_chaos);
                         g.session_profit_chaos = 0.0;
+                        g.session_elapsed_secs = 0;
                         g.status_banner = "Session profit & div/hr timer reset.".to_string();
                         drop(g);
                         handle.request_repaint();
@@ -1045,16 +1077,28 @@ async fn run_tracker_loop(
                         } else {
                             let mut g = handle.state.lock();
                             let league_changed = config.league != prev_league;
-                            let interval_changed =
+                            let snap_interval_changed =
                                 config.auto_snapshot_mins != g.config.auto_snapshot_mins;
+                            let price_interval_changed =
+                                config.auto_price_refresh_mins != g.config.auto_price_refresh_mins;
                             g.config = config.clone();
                             g.poesessid_configured = !poesessid.is_empty();
-                            if interval_changed {
+                            if snap_interval_changed {
                                 mins_since_auto_stash = 0;
                                 g.next_auto_snapshot_at = (config.auto_snapshot_mins > 0).then(|| {
                                     Utc::now()
                                         + chrono::Duration::minutes(config.auto_snapshot_mins as i64)
                                 });
+                            }
+                            if price_interval_changed {
+                                mins_since_price_refresh = 0;
+                                g.next_price_refresh_at =
+                                    (config.auto_price_refresh_mins > 0).then(|| {
+                                        Utc::now()
+                                            + chrono::Duration::minutes(
+                                                config.auto_price_refresh_mins as i64,
+                                            )
+                                    });
                             }
                             if league_changed {
                                 let db_p = PathBuf::from(&g.db_path);
@@ -1413,23 +1457,42 @@ async fn run_tracker_loop(
             }
 
             _ = auto_stash_tick.tick() => {
-                let (interval_mins, ready) = {
+                let (snap_interval, price_interval, can_snapshot, can_price) = {
                     let g = handle.state.lock();
+                    let idle = !handle.is_stash_sync_running() && g.busy_message.is_none();
                     (
                         g.config.auto_snapshot_mins,
+                        g.config.auto_price_refresh_mins,
                         !poesessid.is_empty()
                             && !g.config.account_name.trim().is_empty()
-                            && !handle.is_stash_sync_running()
-                            && g.busy_message.is_none(),
+                            && idle,
+                        idle,
                     )
                 };
-                if interval_mins > 0 && ready {
+
+                // Lightweight automatic poe.ninja price refresh (default every 5m, zero GGG quota)
+                if price_interval > 0 && can_price {
+                    mins_since_price_refresh += 1;
+                    if mins_since_price_refresh >= price_interval {
+                        mins_since_price_refresh = 0;
+                        let _ = handle
+                            .cmd_tx
+                            .send(TrackerCommand::RefreshPrices { force: true });
+                    } else {
+                        let rem = price_interval.saturating_sub(mins_since_price_refresh);
+                        handle.state.lock().next_price_refresh_at =
+                            Some(Utc::now() + chrono::Duration::minutes(rem as i64));
+                    }
+                }
+
+                // Automatic full-economy snapshot (default every 10m)
+                if snap_interval > 0 && can_snapshot {
                     mins_since_auto_stash += 1;
-                    if mins_since_auto_stash >= interval_mins {
+                    if mins_since_auto_stash >= snap_interval {
                         mins_since_auto_stash = 0;
                         let _ = handle.cmd_tx.send(TrackerCommand::TakeAutoSnapshot);
                     } else {
-                        let rem = interval_mins.saturating_sub(mins_since_auto_stash);
+                        let rem = snap_interval.saturating_sub(mins_since_auto_stash);
                         handle.state.lock().next_auto_snapshot_at =
                             Some(Utc::now() + chrono::Duration::minutes(rem as i64));
                         handle.request_repaint();
@@ -1496,6 +1559,16 @@ async fn refresh_tracked_stash_flow(
     is_auto: bool,
 ) {
     let cfg = handle.state.lock().config.clone();
+    // Capture pre-sync economy baseline BEFORE crawling tabs so even the very first snapshot
+    // after launch/migration diffs cleanly against the previously cached stash!
+    let pre_sync_baseline = {
+        let stored = db.load_snapshot_baseline(&cfg.league).unwrap_or_default();
+        if stored.is_empty() {
+            build_economy_baseline(&handle.state.lock().items)
+        } else {
+            stored
+        }
+    };
     let cancel = handle.sync_cancel.as_ref();
     set_sync_status(handle, Some("Discovering stash tabs...".to_string()), None);
 
@@ -1682,7 +1755,7 @@ async fn refresh_tracked_stash_flow(
 
     if synced_tabs > 0 {
         let now = Utc::now();
-        let prev_baseline = db.load_snapshot_baseline(&cfg.league).unwrap_or_default();
+        let prev_baseline = pre_sync_baseline;
 
         let (curr_baseline, snap_candidate, skip_idle_auto, db_path_buf) = {
             let mut g = handle.state.lock();
@@ -1779,21 +1852,99 @@ async fn refresh_tracked_stash_flow(
     set_sync_status(handle, None, None);
 }
 
+fn detect_active_session_anchor(
+    snapshots: &[EconomySnapshot],
+    now: DateTime<Utc>,
+) -> (DateTime<Utc>, f64) {
+    let Some(last) = snapshots.last() else {
+        return (now, 0.0);
+    };
+    if now.signed_duration_since(last.timestamp).num_minutes() > 120 {
+        return (now, last.total_chaos);
+    }
+    let mut anchor_idx = snapshots.len() - 1;
+    while anchor_idx > 0 {
+        let gap_mins = snapshots[anchor_idx]
+            .timestamp
+            .signed_duration_since(snapshots[anchor_idx - 1].timestamp)
+            .num_minutes();
+        if gap_mins <= 120 {
+            anchor_idx -= 1;
+        } else {
+            break;
+        }
+    }
+    (
+        snapshots[anchor_idx].timestamp,
+        snapshots[anchor_idx].total_chaos,
+    )
+}
+
 fn recompute_session_from_snapshots(g: &mut TrackerState) {
     g.net_worth_history = g
         .snapshots
         .iter()
         .map(EconomySnapshot::to_net_worth_point)
         .collect();
-    let latest_session = g
+
+    let in_session: Vec<&EconomySnapshot> = g
         .snapshots
         .iter()
-        .rev()
-        .find(|s| s.timestamp >= g.session_started_at);
-    g.session_profit_chaos = match latest_session {
-        Some(latest) => latest.total_chaos - g.session_baseline_chaos,
-        None => 0.0,
-    };
+        .filter(|s| s.timestamp >= g.session_started_at)
+        .collect();
+    if in_session.is_empty() {
+        g.session_profit_chaos = 0.0;
+        g.session_elapsed_secs = 0;
+        return;
+    }
+
+    let first = in_session[0];
+    let last = *in_session.last().unwrap();
+    let has_prior_snapshot = g
+        .snapshots
+        .iter()
+        .any(|s| s.timestamp < g.session_started_at);
+
+    if first.timestamp == g.session_started_at {
+        // Anchored directly to an existing snapshot (auto-detected play session):
+        // profit & elapsed span strictly from `first` to `last`.
+        g.session_baseline_chaos = first.total_chaos;
+        if in_session.len() >= 2 {
+            g.session_profit_chaos = last.total_chaos - first.total_chaos;
+            g.session_elapsed_secs = last
+                .timestamp
+                .signed_duration_since(first.timestamp)
+                .num_seconds()
+                .max(1) as u64;
+        } else {
+            g.session_profit_chaos = 0.0;
+            g.session_elapsed_secs = 0;
+        }
+    } else if has_prior_snapshot {
+        // Explicit `Reset Session` taken after prior snapshots: measure against the reset baseline & time.
+        g.session_profit_chaos = last.total_chaos - g.session_baseline_chaos;
+        g.session_elapsed_secs = last
+            .timestamp
+            .signed_duration_since(g.session_started_at)
+            .num_seconds()
+            .max(1) as u64;
+    } else {
+        // Original baseline snapshot was deleted (no earlier snapshot exists): re-anchor cleanly
+        // to the earliest surviving session snapshot so Session & div/hr update live.
+        g.session_started_at = first.timestamp;
+        g.session_baseline_chaos = first.total_chaos;
+        if in_session.len() >= 2 {
+            g.session_profit_chaos = last.total_chaos - first.total_chaos;
+            g.session_elapsed_secs = last
+                .timestamp
+                .signed_duration_since(first.timestamp)
+                .num_seconds()
+                .max(1) as u64;
+        } else {
+            g.session_profit_chaos = 0.0;
+            g.session_elapsed_secs = 0;
+        }
+    }
 }
 
 /// Aggregates canonical full-economy stacks (excluding temporary Backpack items to prevent
@@ -1844,7 +1995,7 @@ pub fn diff_economy_snapshots(
         all_keys.insert(k.as_str());
     }
 
-    let threshold = min_item_chaos.max(0.5);
+    let threshold = min_item_chaos.max(0.1);
     let mut deltas = Vec::new();
     for key in all_keys {
         let p = prev.get(key);
@@ -2156,5 +2307,60 @@ mod tests {
         assert!((st.stash_chaos - 1900.0).abs() < 0.01);
         assert!((st.backpack_chaos - 950.0).abs() < 0.01);
         assert!((st.total_chaos - 1900.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn session_recomputes_live_across_snapshot_add_delete_and_reset() {
+        let now = Utc::now();
+        let mk = |id: i64, mins_ago: i64, total: f64| EconomySnapshot {
+            id,
+            timestamp: now - chrono::Duration::minutes(mins_ago),
+            duration_secs: 600,
+            total_chaos: total,
+            delta_chaos: 0.0,
+            divine_chaos: 190.0,
+            stash_chaos: total,
+            backpack_chaos: 0.0,
+            item_count: 10,
+            trigger_kind: "manual".into(),
+            deltas: Vec::new(),
+        };
+
+        let mut st = TrackerHandle::dummy_for_test().state.lock().clone();
+        st.prices.divine_chaos = 190.0;
+        st.snapshots = vec![
+            mk(1, 90, 1000.0),
+            mk(2, 60, 1380.0),
+            mk(3, 30, 1570.0),
+        ];
+
+        // Auto-detected play session anchors at snapshot 1 (90m ago -> 30m ago = 1h span, +570c = +3 div/hr)
+        let (anchor_ts, anchor_base) = detect_active_session_anchor(&st.snapshots, now);
+        st.session_started_at = anchor_ts;
+        st.session_baseline_chaos = anchor_base;
+        recompute_session_from_snapshots(&mut st);
+        assert!((st.session_profit_chaos - 570.0).abs() < 0.01);
+        assert_eq!(st.session_elapsed_secs, 3600);
+        assert!((st.session_div_per_hour() - 3.0).abs() < 0.01);
+
+        // Adding a new snapshot immediately updates Session profit & div/hr in lockstep
+        st.snapshots.push(mk(4, 0, 1950.0));
+        recompute_session_from_snapshots(&mut st);
+        assert!((st.session_profit_chaos - 950.0).abs() < 0.01);
+        assert_eq!(st.session_elapsed_secs, 5400);
+
+        // Deleting the oldest snapshot re-anchors cleanly to snapshot 2 (1380 -> 1950 = +570c / 1h = 3 div/hr)
+        st.snapshots.remove(0);
+        recompute_session_from_snapshots(&mut st);
+        assert!((st.session_profit_chaos - 570.0).abs() < 0.01);
+        assert_eq!(st.session_elapsed_secs, 3600);
+
+        // Reset Session zeroes profit & elapsed until a new snapshot arrives
+        st.session_started_at = now + chrono::Duration::seconds(1);
+        st.session_baseline_chaos = 1950.0;
+        recompute_session_from_snapshots(&mut st);
+        assert_eq!(st.session_profit_chaos, 0.0);
+        assert_eq!(st.session_elapsed_secs, 0);
+        assert_eq!(st.session_div_per_hour(), 0.0);
     }
 }

@@ -56,6 +56,9 @@ pub struct AppConfig {
     /// Automatically take a full-economy snapshot every N minutes (`0` = manual only, default `10`).
     #[serde(default = "default_auto_snapshot_mins")]
     pub auto_snapshot_mins: u32,
+    /// Automatically refresh `poe.ninja` prices every N minutes (`0` = manual only, default `5`).
+    #[serde(default = "default_auto_price_refresh_mins")]
+    pub auto_price_refresh_mins: u32,
     /// Include equipped gear on character in net worth (default `false` — tracks liquid stash).
     #[serde(default)]
     pub include_equipped_gear: bool,
@@ -80,6 +83,10 @@ fn default_auto_snapshot_mins() -> u32 {
     10
 }
 
+fn default_auto_price_refresh_mins() -> u32 {
+    5
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -95,6 +102,7 @@ impl Default for AppConfig {
             stash_view_tab_ids: None,
             min_item_chaos: default_min_chaos(),
             auto_snapshot_mins: default_auto_snapshot_mins(),
+            auto_price_refresh_mins: default_auto_price_refresh_mins(),
             include_equipped_gear: false,
             currency_rate_pairs: default_currency_rate_pairs(),
         }

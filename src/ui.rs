@@ -64,6 +64,17 @@ enum CurrencyUnit {
     Chaos,
 }
 
+#[derive(Debug, Clone)]
+struct GoalSearchItem {
+    name: String,
+    variant: String,
+    category: String,
+    name_lower: String,
+    variant_lower: String,
+    icon: String,
+    chaos: f64,
+}
+
 pub struct PoeWealthApp {
     handle: TrackerHandle,
     active_tab: NavTab,
@@ -76,8 +87,18 @@ pub struct PoeWealthApp {
     sort_desc: bool,
     selected_snapshot_id: Option<i64>,
 
-    // Goals tab UI state
+    // Goals tab UI state (pre-indexed O(1)-alloc per-keystroke search + animated borderless dropdown)
     goal_search_query: String,
+    goal_search_index: Vec<GoalSearchItem>,
+    goal_search_index_stamp: Option<(chrono::DateTime<Utc>, usize)>,
+    goal_search_last_query: String,
+    goal_search_matches: Vec<usize>,
+    goal_search_open: bool,
+    goal_search_anim_h: f32,
+    goal_search_highlight: usize,
+    goal_search_anchor: egui::Pos2,
+    goal_search_width: f32,
+    goal_search_input_rect: egui::Rect,
     selected_goal_id: Option<i64>,
     pending_select_goal: Option<(String, String)>,
     goal_chart_unit: CurrencyUnit,
@@ -93,13 +114,6 @@ pub struct PoeWealthApp {
     rates_picker_open: bool,
     rates_picker_anchor: egui::Pos2,
     rates_trigger_rect: egui::Rect,
-
-    // Throttled Overview Farming Rate readout (refreshes every 3 minutes or on session/profit change)
-    cached_rate_div_hr: f64,
-    cached_rate_chaos_hr: f64,
-    cached_rate_updated_at: Option<Instant>,
-    cached_rate_session_started: chrono::DateTime<Utc>,
-    cached_rate_profit_chaos: f64,
 
     // Settings form draft state
     draft_cfg: AppConfig,
@@ -353,6 +367,16 @@ impl PoeWealthApp {
             sort_desc: true,
             selected_snapshot_id: None,
             goal_search_query: String::new(),
+            goal_search_index: Vec::new(),
+            goal_search_index_stamp: None,
+            goal_search_last_query: String::new(),
+            goal_search_matches: Vec::new(),
+            goal_search_open: false,
+            goal_search_anim_h: 0.0,
+            goal_search_highlight: 0,
+            goal_search_anchor: egui::Pos2::ZERO,
+            goal_search_width: 264.0,
+            goal_search_input_rect: egui::Rect::NOTHING,
             selected_goal_id: None,
             pending_select_goal: None,
             goal_chart_unit: CurrencyUnit::Divine,
@@ -364,11 +388,6 @@ impl PoeWealthApp {
             rates_picker_open: false,
             rates_picker_anchor: egui::Pos2::ZERO,
             rates_trigger_rect: egui::Rect::NOTHING,
-            cached_rate_div_hr: 0.0,
-            cached_rate_chaos_hr: 0.0,
-            cached_rate_updated_at: None,
-            cached_rate_session_started: Utc::now(),
-            cached_rate_profit_chaos: 0.0,
             draft_cfg,
             draft_poesessid: String::new(),
             show_poesessid: false,
@@ -484,7 +503,6 @@ impl eframe::App for PoeWealthApp {
             g.quota = self.handle.limiter.snapshot();
             g.clone()
         };
-        let _ = self.overview_farming_rate(&state, Instant::now());
 
         if !self.settings_dirty {
             self.draft_cfg = state.config.clone();
@@ -528,6 +546,15 @@ impl eframe::App for PoeWealthApp {
                 NavTab::Goals => self.render_goals(ui, &state),
                 NavTab::Settings => self.render_settings(ui, &state),
             });
+
+        // Render Goals search dropdown AFTER CentralPanel so keystrokes update anchor & matches
+        // on the exact same frame with zero 1-frame lag!
+        if self.goal_search_open && self.active_tab == NavTab::Goals {
+            self.render_goal_search_popup(ctx, &state);
+        } else if self.active_tab != NavTab::Goals {
+            self.goal_search_open = false;
+            self.goal_search_anim_h = 0.0;
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -536,29 +563,6 @@ impl eframe::App for PoeWealthApp {
 }
 
 impl PoeWealthApp {
-    /// Returns `(div_per_hour, chaos_per_hour)` for the Overview Farming Rate card,
-    /// refreshing strictly once every 3 minutes (or immediately when a run updates profit / session resets)
-    /// so the card never jitters on every frame/tick.
-    fn overview_farming_rate(&mut self, state: &TrackerState, now: Instant) -> (f64, f64) {
-        const REFRESH_INTERVAL: Duration = Duration::from_secs(180);
-        let session_changed = state.session_started_at != self.cached_rate_session_started;
-        let profit_changed = (state.session_profit_chaos - self.cached_rate_profit_chaos).abs() > 0.01;
-        let expired = self
-            .cached_rate_updated_at
-            .is_none_or(|t| now.saturating_duration_since(t) >= REFRESH_INTERVAL);
-
-        if session_changed || profit_changed || expired {
-            let chaos_hr = state.session_chaos_per_hour();
-            let div_hr = chaos_hr / state.divine_chaos();
-            self.cached_rate_chaos_hr = chaos_hr;
-            self.cached_rate_div_hr = div_hr;
-            self.cached_rate_updated_at = Some(now);
-            self.cached_rate_session_started = state.session_started_at;
-            self.cached_rate_profit_chaos = state.session_profit_chaos;
-        }
-        (self.cached_rate_div_hr, self.cached_rate_chaos_hr)
-    }
-
     fn switch_tab(&mut self, next: NavTab) {
         if self.active_tab != next {
             self.tab_lip_from = self.tab_last_bounds;
@@ -828,6 +832,448 @@ impl PoeWealthApp {
             });
             if clicked_outside {
                 self.char_picker_open = false;
+            }
+        }
+    }
+
+    /// Builds a flat, deduplicated, value-sorted search index once per `poe.ninja` price refresh
+    /// so per-keystroke Goal item search executes in <0.5ms with zero per-item String allocations.
+    fn ensure_goal_search_index(&mut self, prices: &crate::pricing::PriceTable) {
+        let stamp = (prices.fetched_at, prices.total_entries);
+        if self.goal_search_index_stamp == Some(stamp)
+            && (!self.goal_search_index.is_empty() || prices.total_entries == 0)
+        {
+            return;
+        }
+        let mut seen: HashSet<(&str, &str, &str)> = HashSet::new();
+        let mut items: Vec<GoalSearchItem> = Vec::with_capacity(prices.total_entries.min(60_000));
+        for entries in prices.by_name.values() {
+            for e in entries {
+                if e.category == "BaseType" {
+                    continue;
+                }
+                if !seen.insert((e.name.as_str(), e.variant.as_str(), e.category.as_str())) {
+                    continue;
+                }
+                let name_lower = e.name.to_ascii_lowercase();
+                let variant_lower = e.variant.to_ascii_lowercase();
+                let icon = prices
+                    .currency_icons
+                    .get(&name_lower)
+                    .cloned()
+                    .unwrap_or_default();
+                items.push(GoalSearchItem {
+                    name: e.name.clone(),
+                    variant: e.variant.clone(),
+                    category: e.category.clone(),
+                    name_lower,
+                    variant_lower,
+                    icon,
+                    chaos: e.chaos,
+                });
+            }
+        }
+        items.sort_by(|a, b| {
+            b.chaos
+                .total_cmp(&a.chaos)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        self.goal_search_index = items;
+        self.goal_search_index_stamp = Some(stamp);
+        // Force match list refresh on next keystroke / frame if query is active
+        self.goal_search_last_query.clear();
+        if !self.goal_search_query.is_empty() {
+            self.update_goal_search_matches();
+        }
+    }
+
+    /// Recomputes top matching item indices strictly when `goal_search_query` changes (per keystroke).
+    /// Supports instant 1-character queries and multi-token queries (e.g. `mageblood 4`).
+    fn update_goal_search_matches(&mut self) {
+        if self.goal_search_query == self.goal_search_last_query {
+            return;
+        }
+        self.goal_search_last_query = self.goal_search_query.clone();
+        self.goal_search_matches.clear();
+        self.goal_search_highlight = 0;
+
+        let q = self.goal_search_query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return;
+        }
+        const MAX_RESULTS: usize = 24;
+        let tokens: Vec<&str> = q.split_whitespace().collect();
+        let mut tier0: Vec<usize> = Vec::with_capacity(MAX_RESULTS);
+        let mut tier1: Vec<usize> = Vec::with_capacity(MAX_RESULTS);
+        let mut tier2: Vec<usize> = Vec::with_capacity(MAX_RESULTS);
+
+        for (idx, item) in self.goal_search_index.iter().enumerate() {
+            if tokens.len() == 1 {
+                let tok = tokens[0];
+                if item.name_lower.starts_with(tok) {
+                    if tier0.len() < MAX_RESULTS {
+                        tier0.push(idx);
+                    }
+                } else if item.name_lower.contains(tok) {
+                    if tier1.len() < MAX_RESULTS {
+                        tier1.push(idx);
+                    }
+                } else if !item.variant_lower.is_empty()
+                    && item.variant_lower.contains(tok)
+                    && tier2.len() < MAX_RESULTS
+                {
+                    tier2.push(idx);
+                }
+            } else {
+                let all_match = tokens.iter().all(|tok| {
+                    item.name_lower.contains(tok) || item.variant_lower.contains(tok)
+                });
+                if all_match {
+                    if item.name_lower.starts_with(tokens[0]) {
+                        if tier0.len() < MAX_RESULTS {
+                            tier0.push(idx);
+                        }
+                    } else if tier1.len() < MAX_RESULTS {
+                        tier1.push(idx);
+                    }
+                }
+            }
+            if tier0.len() >= MAX_RESULTS {
+                break;
+            }
+        }
+
+        self.goal_search_matches.extend(tier0);
+        for idx in tier1 {
+            if self.goal_search_matches.len() >= MAX_RESULTS {
+                break;
+            }
+            self.goal_search_matches.push(idx);
+        }
+        for idx in tier2 {
+            if self.goal_search_matches.len() >= MAX_RESULTS {
+                break;
+            }
+            self.goal_search_matches.push(idx);
+        }
+    }
+
+    fn select_goal_search_match(&mut self, index_in_catalog: usize) {
+        if let Some(entry) = self.goal_search_index.get(index_in_catalog).cloned() {
+            self.pending_select_goal = Some((entry.name.clone(), entry.variant.clone()));
+            self.handle.send(TrackerCommand::AddTrackedGoal {
+                name: entry.name,
+                variant: entry.variant,
+                raw_category: entry.category,
+            });
+        }
+        self.goal_search_query.clear();
+        self.goal_search_last_query.clear();
+        self.goal_search_matches.clear();
+        self.goal_search_highlight = 0;
+        self.goal_search_open = false;
+        self.goal_search_anim_h = 0.0;
+    }
+
+    /// Smoothly animated, borderless floating search dropdown for Goals item tracking, styled
+    /// identically to the top-left Character Picker (no borders/arrows, soft drop shadow, thin
+    /// semi-transparent scrollbar shown strictly when > 5 matches exist).
+    fn render_goal_search_popup(&mut self, ctx: &egui::Context, state: &TrackerState) {
+        self.ensure_goal_search_index(&state.prices);
+        self.update_goal_search_matches();
+
+        if self.goal_search_query.trim().is_empty() {
+            self.goal_search_open = false;
+            self.goal_search_anim_h = 0.0;
+            return;
+        }
+
+        let (esc, down, up, enter, dt, screen_rect) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::Escape),
+                i.key_pressed(egui::Key::ArrowDown),
+                i.key_pressed(egui::Key::ArrowUp),
+                i.key_pressed(egui::Key::Enter),
+                i.stable_dt.clamp(0.001, 0.05),
+                i.screen_rect,
+            )
+        });
+        if esc {
+            self.goal_search_open = false;
+            self.goal_search_anim_h = 0.0;
+            return;
+        }
+        if !self.goal_search_matches.is_empty() {
+            if down {
+                self.goal_search_highlight =
+                    (self.goal_search_highlight + 1) % self.goal_search_matches.len();
+            } else if up {
+                self.goal_search_highlight = if self.goal_search_highlight == 0 {
+                    self.goal_search_matches.len() - 1
+                } else {
+                    self.goal_search_highlight - 1
+                };
+            } else if enter {
+                let hi = self
+                    .goal_search_highlight
+                    .min(self.goal_search_matches.len() - 1);
+                let cat_idx = self.goal_search_matches[hi];
+                self.select_goal_search_match(cat_idx);
+                return;
+            }
+        }
+
+        const MAX_VISIBLE: usize = 5;
+        const ROW_H: f32 = 34.0;
+        let match_count = self.goal_search_matches.len();
+        let needs_scroll = match_count > MAX_VISIBLE;
+        let target_h = if match_count == 0 {
+            ROW_H
+        } else {
+            match_count.clamp(1, MAX_VISIBLE) as f32 * ROW_H
+        };
+
+        // Smooth ease-out height glide (~110ms) as results open, narrow, or expand per keystroke
+        if self.goal_search_anim_h <= 1.0 {
+            self.goal_search_anim_h = ROW_H.min(target_h);
+            ctx.request_repaint();
+        }
+        let diff = target_h - self.goal_search_anim_h;
+        if diff.abs() > 0.5 {
+            let alpha = 1.0 - (-dt / 0.045).exp();
+            self.goal_search_anim_h += diff * alpha;
+            ctx.request_repaint();
+        } else {
+            self.goal_search_anim_h = target_h;
+        }
+        let list_h = self.goal_search_anim_h.max(ROW_H * 0.5);
+
+        let popup_w = self.goal_search_width.max(276.0);
+        let anchor_x = self
+            .goal_search_anchor
+            .x
+            .min((screen_rect.right() - popup_w - 18.0).max(8.0));
+        let anchor_y = self
+            .goal_search_anchor
+            .y
+            .min((screen_rect.bottom() - list_h - 18.0).max(8.0));
+
+        let div_rate = state.divine_chaos();
+        let match_indices = self.goal_search_matches.clone();
+        let highlight_pos = self
+            .goal_search_highlight
+            .min(match_indices.len().saturating_sub(1));
+        let mut picked_catalog_idx: Option<usize> = None;
+        let mut hovered_row_pos: Option<usize> = None;
+
+        let area_resp = egui::Area::new(egui::Id::new("goal_search_floating_popup"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(anchor_x, anchor_y))
+            .interactable(true)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(15, 19, 27, 248))
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(7))
+                    .shadow(egui::Shadow {
+                        offset: [0, 8],
+                        blur: 22,
+                        spread: 0,
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 165),
+                    })
+                    .inner_margin(Margin::symmetric(5, 5))
+                    .show(ui, |ui| {
+                        ui.set_min_width(popup_w);
+                        ui.set_max_width(popup_w);
+
+                        // Identical thin semi-transparent scrollbar as the top-left Character Picker
+                        {
+                            let sc = &mut ui.style_mut().spacing.scroll;
+                            sc.floating = true;
+                            sc.bar_width = 4.0;
+                            sc.floating_width = 4.0;
+                            sc.floating_allocated_width = 0.0;
+                            sc.bar_inner_margin = 2.0;
+                            sc.bar_outer_margin = 2.0;
+                            sc.foreground_color = true;
+
+                            let vis = ui.visuals_mut();
+                            vis.extreme_bg_color = Color32::TRANSPARENT;
+                            vis.widgets.inactive.bg_fill =
+                                Color32::from_rgba_unmultiplied(148, 160, 180, 72);
+                            vis.widgets.inactive.bg_stroke = Stroke::NONE;
+                            vis.widgets.hovered.bg_fill =
+                                Color32::from_rgba_unmultiplied(212, 169, 91, 140);
+                            vis.widgets.hovered.bg_stroke = Stroke::NONE;
+                            vis.widgets.active.bg_fill =
+                                Color32::from_rgba_unmultiplied(212, 169, 91, 195);
+                            vis.widgets.active.bg_stroke = Stroke::NONE;
+                        }
+
+                        if match_indices.is_empty() {
+                            let (row_r, _) = ui.allocate_exact_size(
+                                Vec2::new(popup_w, list_h),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter_at(row_r).text(
+                                egui::pos2(row_r.left() + 8.0, row_r.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                "No matching league items found",
+                                FontId::proportional(11.5),
+                                TEXT_MUTED,
+                            );
+                        } else {
+                            let vis_mode = if needs_scroll {
+                                egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+                            } else {
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+                            };
+                            egui::ScrollArea::vertical()
+                                .id_salt("goal_search_floating_scroll")
+                                .min_scrolled_height(list_h)
+                                .max_height(list_h)
+                                .auto_shrink([false, false])
+                                .scroll_bar_visibility(vis_mode)
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    for (pos_i, &cat_idx) in match_indices.iter().enumerate() {
+                                        let Some(entry) = self.goal_search_index.get(cat_idx)
+                                        else {
+                                            continue;
+                                        };
+                                        let is_hi = pos_i == highlight_pos;
+                                        let (row_r, resp) = ui.allocate_exact_size(
+                                            Vec2::new(popup_w, ROW_H),
+                                            egui::Sense::click(),
+                                        );
+                                        if resp.hovered() {
+                                            hovered_row_pos = Some(pos_i);
+                                        }
+                                        if is_hi {
+                                            ui.painter().rect_filled(
+                                                row_r,
+                                                CornerRadius::same(4),
+                                                Color32::from_rgba_unmultiplied(212, 169, 91, 26),
+                                            );
+                                        } else if resp.hovered() {
+                                            ui.painter().rect_filled(
+                                                row_r,
+                                                CornerRadius::same(4),
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 13),
+                                            );
+                                        }
+
+                                        let mut text_left = row_r.left() + 8.0;
+                                        if !entry.icon.is_empty() {
+                                            let icon_r = egui::Rect::from_center_size(
+                                                egui::pos2(text_left + 9.0, row_r.center().y),
+                                                Vec2::splat(18.0),
+                                            );
+                                            self.icons.paint_icon_in_rect(
+                                                ui.painter(),
+                                                icon_r,
+                                                &entry.icon,
+                                            );
+                                            text_left += 24.0;
+                                        }
+
+                                        let price_str = format_chaos_or_div(entry.chaos, div_rate);
+                                        let price_g = ui.painter().layout_no_wrap(
+                                            price_str,
+                                            Self::font_mono_bold(11.0),
+                                            ACCENT_GOLD,
+                                        );
+                                        let price_x = row_r.right() - 8.0 - price_g.size().x;
+                                        let name_max_w = (price_x - text_left - 8.0).max(60.0);
+
+                                        let mut name_job = egui::text::LayoutJob::single_section(
+                                            entry.name.clone(),
+                                            egui::TextFormat {
+                                                font_id: if is_hi {
+                                                    Self::font_semibold(11.5)
+                                                } else {
+                                                    FontId::proportional(11.5)
+                                                },
+                                                color: if is_hi {
+                                                    ACCENT_GOLD
+                                                } else {
+                                                    TEXT_PRIMARY
+                                                },
+                                                ..Default::default()
+                                            },
+                                        );
+                                        name_job.wrap = egui::text::TextWrapping {
+                                            max_width: name_max_w,
+                                            max_rows: 1,
+                                            break_anywhere: true,
+                                            overflow_character: Some('.'),
+                                        };
+                                        let name_g = ui.painter().layout_job(name_job);
+
+                                        let sub_txt = if entry.variant.is_empty() {
+                                            entry.category.clone()
+                                        } else {
+                                            format!("{}  |  {}", entry.variant, entry.category)
+                                        };
+                                        let mut sub_job = egui::text::LayoutJob::single_section(
+                                            sub_txt,
+                                            egui::TextFormat {
+                                                font_id: FontId::proportional(9.5),
+                                                color: TEXT_MUTED,
+                                                ..Default::default()
+                                            },
+                                        );
+                                        sub_job.wrap = egui::text::TextWrapping {
+                                            max_width: name_max_w,
+                                            max_rows: 1,
+                                            break_anywhere: true,
+                                            overflow_character: Some('.'),
+                                        };
+                                        let sub_g = ui.painter().layout_job(sub_job);
+
+                                        let p = ui.painter_at(row_r);
+                                        let text_h = name_g.size().y + sub_g.size().y;
+                                        let top_y = row_r.center().y - text_h * 0.5;
+                                        p.galley(egui::pos2(text_left, top_y), name_g, TEXT_PRIMARY);
+                                        p.galley(
+                                            egui::pos2(text_left, top_y + 14.5),
+                                            sub_g,
+                                            TEXT_MUTED,
+                                        );
+                                        p.galley(
+                                            egui::pos2(
+                                                price_x,
+                                                row_r.center().y - price_g.size().y * 0.5,
+                                            ),
+                                            price_g,
+                                            ACCENT_GOLD,
+                                        );
+
+                                        if resp.clicked() {
+                                            picked_catalog_idx = Some(cat_idx);
+                                        }
+                                    }
+                                });
+                        }
+                    });
+            });
+
+        if let Some(h_pos) = hovered_row_pos {
+            self.goal_search_highlight = h_pos;
+        }
+        if let Some(cat_idx) = picked_catalog_idx {
+            self.select_goal_search_match(cat_idx);
+        } else {
+            let clicked_outside = ctx.input(|i| {
+                i.pointer.primary_clicked()
+                    && i.pointer.interact_pos().is_some_and(|pos| {
+                        !area_resp.response.rect.contains(pos)
+                            && !self.goal_search_input_rect.contains(pos)
+                    })
+            });
+            if clicked_outside {
+                self.goal_search_open = false;
+                self.goal_search_anim_h = 0.0;
             }
         }
     }
@@ -1712,7 +2158,25 @@ impl PoeWealthApp {
                 .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                 .corner_radius(CornerRadius::same(5))
                 .min_size(Vec2::new(100.0, 30.0));
-                if ui.add_enabled(!busy, prices_btn).clicked() {
+                let price_tip = if state.config.auto_price_refresh_mins == 0 {
+                    "Fetch latest poe.ninja prices for all tabs (auto-refresh off)".to_string()
+                } else if let Some(next_p) = state.next_price_refresh_at {
+                    let rem = next_p.signed_duration_since(Utc::now()).num_minutes().max(1);
+                    format!(
+                        "Fetch latest poe.ninja prices for all tabs (auto every {}m, next ~{}m)",
+                        state.config.auto_price_refresh_mins, rem
+                    )
+                } else {
+                    format!(
+                        "Fetch latest poe.ninja prices for all tabs (auto every {}m)",
+                        state.config.auto_price_refresh_mins
+                    )
+                };
+                if ui
+                    .add_enabled(!busy, prices_btn)
+                    .on_hover_text(price_tip)
+                    .clicked()
+                {
                     self.handle
                         .send(TrackerCommand::RefreshPrices { force: true });
                 }
@@ -1916,7 +2380,8 @@ impl PoeWealthApp {
         let stash_div = state.stash_chaos / div_rate;
         let bag_div = state.backpack_chaos / div_rate;
         let session_div = state.session_profit_chaos / div_rate;
-        let (div_hr, chaos_hr) = self.overview_farming_rate(state, Instant::now());
+        let div_hr = state.session_div_per_hour();
+        let chaos_hr = state.session_chaos_per_hour();
 
         let outer_avail_w = (ui.available_width() - 4.0).max(320.0);
         let outer_avail_h = ui.available_height();
@@ -1974,7 +2439,7 @@ impl PoeWealthApp {
                             "FARMING RATE",
                             &format!("{div_hr:.2} div/hr"),
                             TEXT_PRIMARY,
-                            &format!("{chaos_hr:.0} c/hr  (updates every 3m)"),
+                            &format!("{chaos_hr:.0} c/hr  (updates per snapshot)"),
                         );
                         self.render_currency_rates_card(ui, state, card_w);
                     });
@@ -2026,7 +2491,7 @@ impl PoeWealthApp {
                             "FARMING RATE",
                             &format!("{div_hr:.2} div/hr"),
                             TEXT_PRIMARY,
-                            &format!("{chaos_hr:.0} c/hr  (updates every 3m)"),
+                            &format!("{chaos_hr:.0} c/hr  (updates per snapshot)"),
                         );
                         self.render_currency_rates_card(ui, state, card_w);
                     });
@@ -2567,18 +3032,14 @@ impl PoeWealthApp {
                     sa = sa.vertical_scroll_offset(off);
                 }
                 let mut delete_snap_id: Option<i64> = None;
-                let today_date = Local::now().date_naive();
                 let out = sa.show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 5.0;
                     for snap in state.snapshots.iter().rev() {
                         let selected = selected_id == Some(snap.id);
                         let row_bg = if selected { BG_HOVER } else { BG_CARD_ALT };
                         let local_t = snap.timestamp.with_timezone(&Local);
-                        let time_str = if local_t.date_naive() == today_date {
-                            local_t.format("%H:%M").to_string()
-                        } else {
-                            local_t.format("%b %d %H:%M").to_string()
-                        };
+                        // Uniform ISO 8601 date-time (`YYYY-MM-DD HH:MM`) across every snapshot
+                        let time_str = local_t.format("%Y-%m-%d %H:%M").to_string();
                         let span_str = if snap.duration_secs == 0 {
                             "base".to_string()
                         } else if snap.duration_secs < 3600 {
@@ -2625,38 +3086,59 @@ impl PoeWealthApp {
                                         let p = ui.painter_at(main_r);
                                         let cy = main_r.center().y;
 
-                                        // Left: Timestamp + Full Net Worth
-                                        let ts_g = p.layout_no_wrap(
-                                            time_str.clone(),
-                                            Self::font_mono(11.0),
-                                            TEXT_MUTED,
-                                        );
-                                        let ts_w = ts_g.size().x;
-                                        p.galley(
-                                            egui::pos2(main_r.left() + 2.0, cy - ts_g.size().y * 0.5),
-                                            ts_g,
-                                            TEXT_MUTED,
-                                        );
+                                        // Fixed-width aligned monospace columns from left:
+                                        // [YYYY-MM-DD HH:MM] [span] [method] [Net Worth] ... [Signed Delta]
+                                        let ts_col_w = p
+                                            .layout_no_wrap(
+                                                "0000-00-00 00:00".to_string(),
+                                                Self::font_mono(10.5),
+                                                TEXT_MUTED,
+                                            )
+                                            .size()
+                                            .x
+                                            + 8.0;
+                                        let span_col_w = p
+                                            .layout_no_wrap(
+                                                "99.9h".to_string(),
+                                                Self::font_mono(10.0),
+                                                TEXT_MUTED,
+                                            )
+                                            .size()
+                                            .x
+                                            + 8.0;
+                                        let method_col_w = p
+                                            .layout_no_wrap(
+                                                "manual".to_string(),
+                                                Self::font_mono(10.0),
+                                                TEXT_MUTED,
+                                            )
+                                            .size()
+                                            .x
+                                            + 10.0;
 
-                                        let nw_str = format_chaos_or_div(
-                                            snap.total_chaos,
-                                            snap.divine_chaos,
+                                        let ts_g = p.layout_no_wrap(
+                                            time_str,
+                                            Self::font_mono(10.5),
+                                            TEXT_MUTED,
+                                        );
+                                        let span_g = p.layout_no_wrap(
+                                            span_str,
+                                            Self::font_mono(10.0),
+                                            TEXT_MUTED,
+                                        );
+                                        let method_g = p.layout_no_wrap(
+                                            snap.trigger_kind.clone(),
+                                            Self::font_mono(10.0),
+                                            TEXT_MUTED,
                                         );
                                         let nw_g = p.layout_no_wrap(
-                                            nw_str,
+                                            format_chaos_or_div(
+                                                snap.total_chaos,
+                                                snap.divine_chaos,
+                                            ),
                                             Self::font_semibold(12.0),
                                             TEXT_PRIMARY,
                                         );
-                                        p.galley(
-                                            egui::pos2(
-                                                main_r.left() + ts_w + 12.0,
-                                                cy - nw_g.size().y * 0.5,
-                                            ),
-                                            nw_g,
-                                            TEXT_PRIMARY,
-                                        );
-
-                                        // Right: Signed Delta + Span/Trigger tag
                                         let delta_col = if snap.delta_chaos > 0.05 {
                                             ACCENT_GREEN
                                         } else if snap.delta_chaos < -0.05 {
@@ -2672,28 +3154,61 @@ impl PoeWealthApp {
                                             Self::font_mono_bold(12.0),
                                             delta_col,
                                         );
+
+                                        let ts_x = main_r.left() + 2.0;
+                                        let span_x = ts_x + ts_col_w;
+                                        let method_x = span_x + span_col_w;
                                         let delta_x = main_r.right() - delta_g.size().x - 2.0;
+
+                                        // Paint ISO timestamp (always aligned)
+                                        p.galley(
+                                            egui::pos2(ts_x, cy - ts_g.size().y * 0.5),
+                                            ts_g,
+                                            TEXT_MUTED,
+                                        );
+
+                                        // Determine whether span & method columns fit cleanly before net worth + delta
+                                        let nw_w = nw_g.size().x;
+                                        let show_method =
+                                            method_x + method_col_w + nw_w + 8.0 <= delta_x;
+                                        let show_span =
+                                            span_x + span_col_w + nw_w + 8.0 <= delta_x;
+
+                                        let nw_x = if show_method {
+                                            p.galley(
+                                                egui::pos2(span_x, cy - span_g.size().y * 0.5),
+                                                span_g,
+                                                TEXT_MUTED,
+                                            );
+                                            p.galley(
+                                                egui::pos2(method_x, cy - method_g.size().y * 0.5),
+                                                method_g,
+                                                TEXT_MUTED,
+                                            );
+                                            method_x + method_col_w
+                                        } else if show_span {
+                                            p.galley(
+                                                egui::pos2(span_x, cy - span_g.size().y * 0.5),
+                                                span_g,
+                                                TEXT_MUTED,
+                                            );
+                                            span_x + span_col_w
+                                        } else {
+                                            ts_x + ts_col_w
+                                        };
+
+                                        if nw_x + nw_w + 4.0 <= delta_x {
+                                            p.galley(
+                                                egui::pos2(nw_x, cy - nw_g.size().y * 0.5),
+                                                nw_g,
+                                                TEXT_PRIMARY,
+                                            );
+                                        }
                                         p.galley(
                                             egui::pos2(delta_x, cy - delta_g.size().y * 0.5),
                                             delta_g,
                                             delta_col,
                                         );
-
-                                        let meta_txt =
-                                            format!("{}  {}", span_str, snap.trigger_kind);
-                                        let meta_g = p.layout_no_wrap(
-                                            meta_txt,
-                                            Self::font_mono(10.0),
-                                            TEXT_MUTED,
-                                        );
-                                        let meta_x = delta_x - meta_g.size().x - 10.0;
-                                        if meta_x > main_r.left() + ts_w + 88.0 {
-                                            p.galley(
-                                                egui::pos2(meta_x, cy - meta_g.size().y * 0.5),
-                                                meta_g,
-                                                TEXT_MUTED,
-                                            );
-                                        }
 
                                         if main_resp.clicked() {
                                             self.selected_snapshot_id = Some(snap.id);
@@ -2808,7 +3323,7 @@ impl PoeWealthApp {
                         egui::Label::new(
                             RichText::new(format!(
                                 "{}  |  Net Worth: {}  |  {} item changes ({})",
-                                local_t.format("%b %d, %H:%M"),
+                                local_t.format("%Y-%m-%d %H:%M"),
                                 format_chaos_or_div(snap.total_chaos, snap.divine_chaos),
                                 snap.deltas.len(),
                                 span_lbl
@@ -2818,6 +3333,31 @@ impl PoeWealthApp {
                         )
                         .truncate(),
                     );
+                    let item_flow_chaos: f64 = snap.deltas.iter().map(|d| d.total_chaos).sum();
+                    let market_shift_chaos = snap.delta_chaos - item_flow_chaos;
+                    let show_reconcile =
+                        !snap.deltas.is_empty() && market_shift_chaos.abs() >= 5.0;
+                    if show_reconcile {
+                        ui.add_space(2.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "Item Flow: {}   |   Price Shift: {}",
+                                    format_signed_chaos_or_div(
+                                        item_flow_chaos,
+                                        snap.divine_chaos
+                                    ),
+                                    format_signed_chaos_or_div(
+                                        market_shift_chaos,
+                                        snap.divine_chaos
+                                    )
+                                ))
+                                .font(Self::font_mono(10.0))
+                                .color(TEXT_MUTED),
+                            )
+                            .truncate(),
+                        );
+                    }
                     ui.add_space(10.0);
 
                     if snap.deltas.is_empty() {
@@ -2827,8 +3367,13 @@ impl PoeWealthApp {
                                 format_chaos_or_div(snap.total_chaos, snap.divine_chaos),
                                 snap.item_count
                             )
+                        } else if snap.delta_chaos.abs() >= 1.0 {
+                            format!(
+                                "No item stack quantity changes recorded for this snapshot. The {} net worth change reflects poe.ninja market price movement on held items (or an older snapshot recorded before per-item baseline seeding). All new snapshots automatically track every real stack change.",
+                                format_signed_chaos_or_div(snap.delta_chaos, snap.divine_chaos)
+                            )
                         } else {
-                            "No item stack changes above minimum threshold recorded for this snapshot (or detailed deltas pruned after 7 days)."
+                            "No item stack changes recorded for this snapshot (or detailed deltas pruned after 7 days)."
                                 .to_string()
                         };
                         ui.add(
@@ -2840,7 +3385,8 @@ impl PoeWealthApp {
                             .wrap(),
                         );
                     } else {
-                        let diff_h = (list_h - 88.0).max(140.0);
+                        let diff_h =
+                            (list_h - if show_reconcile { 106.0 } else { 88.0 }).max(140.0);
                         let diff_step = self
                             .scroll_feels
                             .entry("snapshot_diff")
@@ -3586,7 +4132,8 @@ impl PoeWealthApp {
                     ui.set_max_width(left_w);
                     ui.spacing_mut().item_spacing.y = 0.0;
 
-                    // 1. Search & Track Card
+                    // 1. Search & Track Card (pre-indexed instant per-keystroke local search + animated borderless dropdown)
+                    self.ensure_goal_search_index(&state.prices);
                     column_card(ui, left_w, 0.0, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
@@ -3608,7 +4155,7 @@ impl PoeWealthApp {
                         ui.add_space(6.0);
 
                         let search_w = ui.available_width();
-                        ui.add(
+                        let edit_resp = ui.add(
                             egui::TextEdit::singleline(&mut self.goal_search_query)
                                 .hint_text("Search item (e.g. Mageblood)...")
                                 .margin(Margin::symmetric(8, 5))
@@ -3617,126 +4164,26 @@ impl PoeWealthApp {
                                 .vertical_align(egui::Align::Center),
                         );
 
-                        let q = self.goal_search_query.trim().to_ascii_lowercase();
-                        if q.len() >= 2 {
-                            let mut matches: Vec<(bool, &crate::pricing::PriceEntry)> = state
-                                .prices
-                                .by_name
-                                .values()
-                                .flatten()
-                                .filter(|e| {
-                                    e.category != "BaseType"
-                                        && (e.name.to_ascii_lowercase().contains(&q)
-                                            || e.variant.to_ascii_lowercase().contains(&q))
-                                })
-                                .map(|e| (e.name.to_ascii_lowercase().starts_with(&q), e))
-                                .collect();
-                            matches.sort_by(|a, b| {
-                                b.0.cmp(&a.0)
-                                    .then_with(|| b.1.chaos.total_cmp(&a.1.chaos))
-                                    .then_with(|| a.1.name.cmp(&b.1.name))
-                            });
-                            let mut seen: HashSet<(&str, &str, &str)> = HashSet::new();
-                            let top: Vec<&crate::pricing::PriceEntry> = matches
-                                .into_iter()
-                                .map(|(_, e)| e)
-                                .filter(|e| {
-                                    seen.insert((
-                                        e.name.as_str(),
-                                        e.variant.as_str(),
-                                        e.category.as_str(),
-                                    ))
-                                })
-                                .take(8)
-                                .collect();
+                        self.goal_search_input_rect = edit_resp.rect;
+                        self.goal_search_anchor =
+                            egui::pos2(edit_resp.rect.left(), edit_resp.rect.bottom() + 4.0);
+                        self.goal_search_width = edit_resp.rect.width().max(264.0);
 
-                            ui.add_space(6.0);
-                            if top.is_empty() {
-                                ui.label(
-                                    RichText::new("No matching league items found.")
-                                        .font(FontId::proportional(11.0))
-                                        .color(TEXT_MUTED),
-                                );
+                        if edit_resp.changed() {
+                            self.update_goal_search_matches();
+                            self.goal_search_open = !self.goal_search_query.trim().is_empty();
+                            if !self.goal_search_open {
+                                self.goal_search_anim_h = 0.0;
                             } else {
-                                egui::ScrollArea::vertical()
-                                    .id_salt("goal_search_results_scroll")
-                                    .auto_shrink([false, true])
-                                    .max_height(180.0)
-                                    .show(ui, |ui| {
-                                        for entry in top {
-                                            let resp = egui::Frame::new()
-                                                .fill(BG_CARD_ALT)
-                                                .corner_radius(CornerRadius::same(4))
-                                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                                .inner_margin(Margin::symmetric(8, 5))
-                                                .show(ui, |ui| {
-                                                    ui.set_width(ui.available_width());
-                                                    ui.horizontal(|ui| {
-                                                        ui.with_layout(
-                                                            egui::Layout::right_to_left(
-                                                                egui::Align::Center,
-                                                            ),
-                                                            |ui| {
-                                                                ui.label(
-                                                                    RichText::new(
-                                                                        format_chaos_or_div(
-                                                                            entry.chaos,
-                                                                            div_rate,
-                                                                        ),
-                                                                    )
-                                                                    .font(Self::font_mono_bold(11.0))
-                                                                    .color(ACCENT_GOLD),
-                                                                );
-                                                                ui.add_space(6.0);
-                                                                ui.with_layout(
-                                                                    egui::Layout::left_to_right(
-                                                                        egui::Align::Center,
-                                                                    ),
-                                                                    |ui| {
-                                                                        let lbl = if entry
-                                                                            .variant
-                                                                            .is_empty()
-                                                                        {
-                                                                            entry.name.clone()
-                                                                        } else {
-                                                                            format!(
-                                                                                "{} ({})",
-                                                                                entry.name,
-                                                                                entry.variant
-                                                                            )
-                                                                        };
-                                                                        ui.add(
-                                                                            egui::Label::new(
-                                                                                RichText::new(lbl)
-                                                                                    .font(FontId::proportional(11.5))
-                                                                                    .color(TEXT_PRIMARY),
-                                                                            )
-                                                                            .truncate(),
-                                                                        );
-                                                                    },
-                                                                );
-                                                            },
-                                                        );
-                                                    });
-                                                })
-                                                .response
-                                                .interact(egui::Sense::click());
-                                            if resp.clicked() {
-                                                self.pending_select_goal = Some((
-                                                    entry.name.clone(),
-                                                    entry.variant.clone(),
-                                                ));
-                                                self.handle.send(TrackerCommand::AddTrackedGoal {
-                                                    name: entry.name.clone(),
-                                                    variant: entry.variant.clone(),
-                                                    raw_category: entry.category.clone(),
-                                                });
-                                                self.goal_search_query.clear();
-                                            }
-                                            ui.add_space(3.0);
-                                        }
-                                    });
+                                ui.ctx().request_repaint();
                             }
+                        } else if edit_resp.has_focus() && !self.goal_search_query.trim().is_empty()
+                        {
+                            self.update_goal_search_matches();
+                            self.goal_search_open = true;
+                        } else if self.goal_search_query.trim().is_empty() {
+                            self.goal_search_open = false;
+                            self.goal_search_anim_h = 0.0;
                         }
                     });
 
@@ -5593,6 +6040,29 @@ impl PoeWealthApp {
                     },
                 );
             });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Auto price refresh interval (0 = manual)")
+                        .font(FontId::proportional(12.0))
+                        .color(TEXT_SECONDARY),
+                );
+                ui.with_layout(
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.draft_cfg.auto_price_refresh_mins)
+                                    .range(0..=60)
+                                    .suffix(" min"),
+                            )
+                            .changed()
+                        {
+                            self.settings_dirty = true;
+                        }
+                    },
+                );
+            });
 
             ui.add_space(14.0);
             ui.separator();
@@ -7304,6 +7774,16 @@ mod tests {
             sort_desc: true,
             selected_snapshot_id: None,
             goal_search_query: String::new(),
+            goal_search_index: Vec::new(),
+            goal_search_index_stamp: None,
+            goal_search_last_query: String::new(),
+            goal_search_matches: Vec::new(),
+            goal_search_open: false,
+            goal_search_anim_h: 0.0,
+            goal_search_highlight: 0,
+            goal_search_anchor: egui::Pos2::ZERO,
+            goal_search_width: 264.0,
+            goal_search_input_rect: egui::Rect::NOTHING,
             selected_goal_id: None,
             pending_select_goal: None,
             goal_chart_unit: CurrencyUnit::Divine,
@@ -7315,11 +7795,6 @@ mod tests {
             rates_picker_open: false,
             rates_picker_anchor: egui::Pos2::ZERO,
             rates_trigger_rect: egui::Rect::NOTHING,
-            cached_rate_div_hr: 0.0,
-            cached_rate_chaos_hr: 0.0,
-            cached_rate_updated_at: None,
-            cached_rate_session_started: Utc::now(),
-            cached_rate_profit_chaos: 0.0,
             draft_cfg: AppConfig::default(),
             draft_poesessid: String::new(),
             show_poesessid: false,
@@ -7738,25 +8213,126 @@ mod tests {
     }
 
     #[test]
-    fn farming_rate_card_throttles_updates_to_three_minutes() {
-        let mut app = make_test_app();
+    fn farming_rate_updates_in_lockstep_with_snapshots() {
+        let app = make_test_app();
         let mut state = app.handle.state.lock().clone();
-        state.session_profit_chaos = 380.0;
-        state.session_started_at = Utc::now() - chrono::Duration::minutes(30);
+        state.session_profit_chaos = 380.0; // 2.0 div at 190c/div
+        state.session_elapsed_secs = 1800; // 30 minutes between snapshots
+        // Even if session_started_at drifts later, rate is locked to snapshot span (zero tick decay!)
+        state.session_started_at = Utc::now() - chrono::Duration::hours(5);
 
-        let t0 = Instant::now();
-        let (d0, c0) = app.overview_farming_rate(&state, t0);
-        assert!(c0 > 0.0 && d0 > 0.0);
+        assert!((state.session_chaos_per_hour() - 760.0).abs() < 0.01);
+        assert!((state.session_div_per_hour() - 4.0).abs() < 0.01);
 
-        // Manually tamper with cached value to prove calls within 180s reuse the cached readout
-        app.cached_rate_chaos_hr = 999.0;
-        app.cached_rate_div_hr = 5.0;
-        let (d_mid, c_mid) = app.overview_farming_rate(&state, t0 + Duration::from_secs(120));
-        assert_eq!((d_mid, c_mid), (5.0, 999.0));
+        // When no snapshot has completed in the session yet (`session_elapsed_secs == 0`), rate is 0.0
+        state.session_elapsed_secs = 0;
+        assert_eq!(state.session_chaos_per_hour(), 0.0);
+        assert_eq!(state.session_div_per_hour(), 0.0);
+    }
 
-        // At >= 180s (3 minutes), readout refreshes automatically
-        let (d_after, c_after) = app.overview_farming_rate(&state, t0 + Duration::from_secs(181));
-        assert!((c_after - c0).abs() < 5.0 && (d_after - d0).abs() < 0.05);
+    #[test]
+    fn goal_search_updates_per_keystroke_and_renders_floating_dropdown() {
+        let ctx = egui::Context::default();
+        install_crisp_fonts(&ctx);
+        apply_obsidian_theme(&ctx);
+
+        let mut app = make_test_app();
+        app.active_tab = NavTab::Goals;
+        let mut state = app.handle.state.lock().clone();
+        // Populate sample league items in PriceTable
+        let add_entry = |prices: &mut crate::pricing::PriceTable,
+                         name: &str,
+                         variant: &str,
+                         category: &str,
+                         chaos: f64| {
+            prices
+                .by_name
+                .entry(name.to_ascii_lowercase())
+                .or_default()
+                .push(crate::pricing::PriceEntry {
+                    name: name.to_string(),
+                    category: category.to_string(),
+                    variant: variant.to_string(),
+                    chaos,
+                    change_7d_pct: Some(4.0),
+                    sparkline: vec![0.0, 2.0, 4.0],
+                });
+            prices.total_entries += 1;
+        };
+        add_entry(&mut state.prices, "Mirror of Kalandra", "", "Currency", 230_000.0);
+        add_entry(&mut state.prices, "Mageblood", "4 Flasks", "UniqueAccessory", 55_000.0);
+        add_entry(&mut state.prices, "Mageblood", "2 Flasks", "UniqueAccessory", 30_000.0);
+        add_entry(&mut state.prices, "Headhunter", "", "UniqueAccessory", 18_000.0);
+
+        app.ensure_goal_search_index(&state.prices);
+
+        // Single-character keystroke "m" immediately returns Mirror + both Mageblood variants
+        app.goal_search_query = "m".to_string();
+        app.update_goal_search_matches();
+        assert_eq!(app.goal_search_matches.len(), 3);
+        assert_eq!(
+            app.goal_search_index[app.goal_search_matches[0]].name,
+            "Mirror of Kalandra"
+        );
+
+        // Second keystroke "ma" narrows cleanly to Mageblood variants
+        app.goal_search_query = "ma".to_string();
+        app.update_goal_search_matches();
+        assert_eq!(app.goal_search_matches.len(), 2);
+        assert!(app
+            .goal_search_matches
+            .iter()
+            .all(|&i| app.goal_search_index[i].name == "Mageblood"));
+
+        // Multi-token query "mag 4" narrows to the exact 4 Flasks variant
+        app.goal_search_query = "mag 4".to_string();
+        app.update_goal_search_matches();
+        assert_eq!(app.goal_search_matches.len(), 1);
+        assert_eq!(
+            app.goal_search_index[app.goal_search_matches[0]].variant,
+            "4 Flasks"
+        );
+
+        // Verify the borderless floating dropdown renders cleanly (2 passes for egui::Area sizing)
+        app.goal_search_open = true;
+        app.goal_search_anchor = egui::pos2(24.0, 180.0);
+        app.goal_search_width = 276.0;
+        let mut last_shapes = Vec::new();
+        for _ in 0..2 {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(1180.0, 740.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.render_goal_search_popup(ctx, &state);
+                },
+            );
+            last_shapes = out.shapes;
+        }
+        let mut texts = Vec::new();
+        fn collect(s: &egui::Shape, out: &mut Vec<String>) {
+            match s {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => {
+                    for x in v {
+                        collect(x, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &last_shapes {
+            collect(&cs.shape, &mut texts);
+        }
+        assert!(
+            texts.iter().any(|t| t.contains("Mageblood")),
+            "Goal search floating dropdown should display matched items; saw: {:?}",
+            texts
+        );
     }
 
     #[test]

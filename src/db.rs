@@ -699,12 +699,56 @@ impl WealthDb {
         Ok(snap_id)
     }
 
+    /// Deletes a snapshot (cascading its deltas) and re-links consecutive `delta_chaos`
+    /// and `duration_secs` across surviving snapshots in that league so `Best Gain` and
+    /// timeline deltas remain mathematically consistent immediately.
     pub fn delete_economy_snapshot(&self, snapshot_id: i64) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute(
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let league: Option<String> = tx
+            .query_row(
+                "SELECT league FROM economy_snapshots WHERE id = ?1",
+                params![snapshot_id],
+                |r| r.get(0),
+            )
+            .ok();
+        tx.execute(
             "DELETE FROM economy_snapshots WHERE id = ?1",
             params![snapshot_id],
         )?;
+        if let Some(lg) = league {
+            let surviving: Vec<(i64, String, f64)> = {
+                let mut st = tx.prepare(
+                    "SELECT id, timestamp, total_chaos FROM economy_snapshots
+                     WHERE league = ?1 ORDER BY timestamp ASC, id ASC",
+                )?;
+                let mut rows = st.query(params![lg])?;
+                let mut acc = Vec::new();
+                while let Some(r) = rows.next()? {
+                    acc.push((r.get(0)?, r.get(1)?, r.get(2)?));
+                }
+                acc
+            };
+            let mut upd = tx.prepare(
+                "UPDATE economy_snapshots SET duration_secs = ?2, delta_chaos = ?3 WHERE id = ?1",
+            )?;
+            let mut prev: Option<(DateTime<Utc>, f64)> = None;
+            for (id, ts_s, total_c) in surviving {
+                let ts = DateTime::parse_from_rfc3339(&ts_s)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now());
+                let (dur, delta) = match prev {
+                    Some((pts, pc)) => (
+                        ts.signed_duration_since(pts).num_seconds().max(0),
+                        total_c - pc,
+                    ),
+                    None => (0, 0.0),
+                };
+                upd.execute(params![id, dur, delta])?;
+                prev = Some((ts, total_c));
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1331,6 +1375,71 @@ mod tests {
 
         db.delete_economy_snapshot(sid).unwrap();
         assert!(db.load_economy_snapshots("Covens", 50).unwrap().is_empty());
+
+        // Verify deleting a middle snapshot immediately re-links consecutive deltas & durations
+        let s1 = db
+            .insert_economy_snapshot(
+                "RelinkTest",
+                &EconomySnapshot {
+                    id: 0,
+                    timestamp: now - chrono::Duration::minutes(30),
+                    duration_secs: 0,
+                    total_chaos: 1000.0,
+                    delta_chaos: 0.0,
+                    divine_chaos: 190.0,
+                    stash_chaos: 1000.0,
+                    backpack_chaos: 0.0,
+                    item_count: 5,
+                    trigger_kind: "manual".into(),
+                    deltas: Vec::new(),
+                },
+            )
+            .unwrap();
+        let s2 = db
+            .insert_economy_snapshot(
+                "RelinkTest",
+                &EconomySnapshot {
+                    id: 0,
+                    timestamp: now - chrono::Duration::minutes(20),
+                    duration_secs: 600,
+                    total_chaos: 1500.0,
+                    delta_chaos: 500.0,
+                    divine_chaos: 190.0,
+                    stash_chaos: 1500.0,
+                    backpack_chaos: 0.0,
+                    item_count: 6,
+                    trigger_kind: "auto".into(),
+                    deltas: Vec::new(),
+                },
+            )
+            .unwrap();
+        let s3 = db
+            .insert_economy_snapshot(
+                "RelinkTest",
+                &EconomySnapshot {
+                    id: 0,
+                    timestamp: now - chrono::Duration::minutes(10),
+                    duration_secs: 600,
+                    total_chaos: 1800.0,
+                    delta_chaos: 300.0,
+                    divine_chaos: 190.0,
+                    stash_chaos: 1800.0,
+                    backpack_chaos: 0.0,
+                    item_count: 7,
+                    trigger_kind: "auto".into(),
+                    deltas: Vec::new(),
+                },
+            )
+            .unwrap();
+        db.delete_economy_snapshot(s2).unwrap();
+        let relinked = db.load_economy_snapshots("RelinkTest", 50).unwrap();
+        assert_eq!(relinked.len(), 2);
+        assert_eq!(relinked[0].id, s1);
+        assert_eq!(relinked[0].duration_secs, 0);
+        assert!((relinked[0].delta_chaos - 0.0).abs() < 0.01);
+        assert_eq!(relinked[1].id, s3);
+        assert_eq!(relinked[1].duration_secs, 1200);
+        assert!((relinked[1].delta_chaos - 800.0).abs() < 0.01);
 
         // Verify tiered anti-bloat retention (48h full, 2-14d hourly, 14-180d daily, >7d deltas pruned, >180d dropped)
         let make_snap = |ts: DateTime<Utc>, val: f64| EconomySnapshot {
