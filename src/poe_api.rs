@@ -360,21 +360,6 @@ pub struct NormalizedItem {
 }
 
 impl NormalizedItem {
-    /// Stable aggregation key used for diffing backpack snapshots between zone enter and exit.
-    pub fn diff_key(&self) -> String {
-        format!(
-            "{}|{}|f{}|l{}|gl{:?}|gq{:?}|c{}|mt{:?}",
-            self.display_name,
-            self.base_type,
-            self.frame_type,
-            self.links,
-            self.gem_level,
-            self.gem_quality,
-            self.corrupted as u8,
-            self.map_tier
-        )
-    }
-
     pub fn is_backpack(&self) -> bool {
         self.inventory_id == "MainInventory"
     }

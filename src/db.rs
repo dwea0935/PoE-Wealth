@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use crate::goals::{GoalDetailsPayload, GoalHistoryPoint, TrackedGoal};
 use crate::poe_api::{CharacterSummary, NormalizedItem, StashTabMeta, TabColour};
-use crate::tracker::{NetWorthPoint, RunLootDelta, RunRecord};
+use crate::tracker::{
+    BaselineStack, DbMaintenanceStats, EconomySnapshot, NetWorthPoint, SnapshotItemDelta,
+};
 
 /// Persistent SQLite storage (`~/.config/poe-wealth/poe-wealth.db`, WAL mode)
 /// holding synced stash items, backpack items, stash tab metadata, characters,
@@ -41,6 +43,7 @@ impl WealthDb {
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
             PRAGMA busy_timeout = 5000;
+            PRAGMA auto_vacuum = INCREMENTAL;
 
             CREATE TABLE IF NOT EXISTS characters (
                 league      TEXT NOT NULL,
@@ -151,6 +154,44 @@ impl WealthDb {
             );
             CREATE INDEX IF NOT EXISTS idx_run_loot_run ON run_loot (run_id);
 
+            CREATE TABLE IF NOT EXISTS economy_snapshots (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                league          TEXT NOT NULL,
+                timestamp       TEXT NOT NULL,
+                duration_secs   INTEGER NOT NULL DEFAULT 0,
+                total_chaos     REAL NOT NULL,
+                delta_chaos     REAL NOT NULL DEFAULT 0.0,
+                divine_chaos    REAL NOT NULL,
+                stash_chaos     REAL NOT NULL,
+                backpack_chaos  REAL NOT NULL,
+                item_count      INTEGER NOT NULL,
+                trigger_kind    TEXT NOT NULL DEFAULT 'manual'
+            );
+            CREATE INDEX IF NOT EXISTS idx_econ_snap_league_ts ON economy_snapshots (league, timestamp);
+
+            CREATE TABLE IF NOT EXISTS snapshot_deltas (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                snapshot_id INTEGER NOT NULL REFERENCES economy_snapshots(id) ON DELETE CASCADE,
+                name        TEXT NOT NULL,
+                category    TEXT NOT NULL,
+                quantity    INTEGER NOT NULL,
+                unit_chaos  REAL NOT NULL,
+                total_chaos REAL NOT NULL,
+                icon        TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_snap_deltas_snap ON snapshot_deltas (snapshot_id);
+
+            CREATE TABLE IF NOT EXISTS snapshot_baseline_items (
+                league      TEXT NOT NULL,
+                item_key    TEXT NOT NULL,
+                name        TEXT NOT NULL,
+                category    TEXT NOT NULL,
+                quantity    INTEGER NOT NULL,
+                unit_chaos  REAL NOT NULL,
+                icon        TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (league, item_key)
+            );
+
             CREATE TABLE IF NOT EXISTS tracked_goals (
                 id                  INTEGER PRIMARY KEY AUTOINCREMENT,
                 league              TEXT NOT NULL,
@@ -191,6 +232,60 @@ impl WealthDb {
             "ALTER TABLE tracked_goals ADD COLUMN last_unit_chaos REAL NOT NULL DEFAULT 0.0",
         ] {
             let _ = conn.execute(ddl, []);
+        }
+
+        // One-time seamless migration: seed `economy_snapshots` from legacy `net_worth_snapshots`
+        let econ_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM economy_snapshots", [], |r| r.get(0))
+            .unwrap_or(0);
+        if econ_count == 0 {
+            let mut prev_by_league: std::collections::HashMap<String, (DateTime<Utc>, f64)> =
+                std::collections::HashMap::new();
+            let legacy_rows: Vec<(String, String, f64, f64, f64, f64, i64)> = conn
+                .prepare(
+                    "SELECT league, timestamp, total_chaos, divine_chaos, stash_chaos, backpack_chaos, item_count
+                     FROM net_worth_snapshots ORDER BY id ASC",
+                )
+                .and_then(|mut st| {
+                    st.query_map([], |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                        ))
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                })
+                .unwrap_or_default();
+            if !legacy_rows.is_empty() {
+                if let Ok(mut ins) = conn.prepare(
+                    "INSERT INTO economy_snapshots
+                     (league, timestamp, duration_secs, total_chaos, delta_chaos, divine_chaos,
+                      stash_chaos, backpack_chaos, item_count, trigger_kind)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'manual')",
+                ) {
+                    for (league, ts_s, total_c, div_c, stash_c, bag_c, cnt) in legacy_rows {
+                        let ts = DateTime::parse_from_rfc3339(&ts_s)
+                            .map(|d| d.with_timezone(&Utc))
+                            .unwrap_or_else(|_| Utc::now());
+                        let (dur, delta) = match prev_by_league.get(&league) {
+                            Some(&(prev_ts, prev_c)) => (
+                                ts.signed_duration_since(prev_ts).num_seconds().max(0),
+                                total_c - prev_c,
+                            ),
+                            None => (0, 0.0),
+                        };
+                        let _ = ins.execute(params![
+                            league, ts_s, dur, total_c, delta, div_c, stash_c, bag_c, cnt
+                        ]);
+                        prev_by_league.insert(league, (ts, total_c));
+                    }
+                }
+            }
         }
 
         Ok(Self {
@@ -492,201 +587,349 @@ impl WealthDb {
         Ok(rows)
     }
 
-    pub fn insert_net_worth_snapshot(&self, league: &str, pt: &NetWorthPoint) -> Result<()> {
+    /// Loads the single compact rolling economy baseline map (`item_key -> BaselineStack`)
+    /// used strictly to compute item-level diffs for the next snapshot (never grows with history).
+    pub fn load_snapshot_baseline(
+        &self,
+        league: &str,
+    ) -> Result<std::collections::HashMap<String, BaselineStack>> {
         let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO net_worth_snapshots
-             (league, timestamp, total_chaos, divine_chaos, stash_chaos, backpack_chaos, item_count)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        let mut stmt = conn.prepare(
+            "SELECT item_key, name, category, quantity, unit_chaos, icon
+             FROM snapshot_baseline_items WHERE league = ?1",
+        )?;
+        let mut out = std::collections::HashMap::new();
+        let mut rows = stmt.query(params![league])?;
+        while let Some(r) = rows.next()? {
+            let key: String = r.get(0)?;
+            out.insert(
+                key,
+                BaselineStack {
+                    name: r.get(1)?,
+                    category: r.get(2)?,
+                    quantity: r.get::<_, i64>(3)?.max(0) as u32,
+                    unit_chaos: r.get(4)?,
+                    icon: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    /// Atomically replaces the single compact rolling economy baseline map for `league`.
+    pub fn replace_snapshot_baseline(
+        &self,
+        league: &str,
+        stacks: &std::collections::HashMap<String, BaselineStack>,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM snapshot_baseline_items WHERE league = ?1",
+            params![league],
+        )?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO snapshot_baseline_items
+                 (league, item_key, name, category, quantity, unit_chaos, icon)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for (key, s) in stacks {
+                stmt.execute(params![
+                    league,
+                    key,
+                    s.name,
+                    s.category,
+                    s.quantity as i64,
+                    s.unit_chaos,
+                    s.icon,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Persists one economy snapshot together with ONLY its changed item deltas (capped to top 120).
+    pub fn insert_economy_snapshot(
+        &self,
+        league: &str,
+        snap: &EconomySnapshot,
+    ) -> Result<i64> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO economy_snapshots
+             (league, timestamp, duration_secs, total_chaos, delta_chaos, divine_chaos,
+              stash_chaos, backpack_chaos, item_count, trigger_kind)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 league,
-                pt.timestamp.to_rfc3339(),
-                pt.total_chaos,
-                pt.divine_chaos,
-                pt.stash_chaos,
-                pt.backpack_chaos,
-                pt.item_count as i64,
+                snap.timestamp.to_rfc3339(),
+                snap.duration_secs as i64,
+                snap.total_chaos,
+                snap.delta_chaos,
+                snap.divine_chaos,
+                snap.stash_chaos,
+                snap.backpack_chaos,
+                snap.item_count as i64,
+                snap.trigger_kind,
             ],
+        )?;
+        let snap_id = tx.last_insert_rowid();
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO snapshot_deltas
+                 (snapshot_id, name, category, quantity, unit_chaos, total_chaos, icon)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for d in snap.deltas.iter().take(120) {
+                stmt.execute(params![
+                    snap_id,
+                    d.name,
+                    d.category,
+                    d.quantity as i64,
+                    d.unit_chaos,
+                    d.total_chaos,
+                    d.icon,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(snap_id)
+    }
+
+    pub fn delete_economy_snapshot(&self, snapshot_id: i64) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM economy_snapshots WHERE id = ?1",
+            params![snapshot_id],
         )?;
         Ok(())
     }
 
-    pub fn load_net_worth_snapshots(
+    pub fn load_economy_snapshots(
         &self,
         league: &str,
         limit: usize,
-    ) -> Result<Vec<NetWorthPoint>> {
+    ) -> Result<Vec<EconomySnapshot>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT timestamp, total_chaos, divine_chaos, stash_chaos, backpack_chaos, item_count
+            "SELECT id, timestamp, duration_secs, total_chaos, delta_chaos, divine_chaos,
+                    stash_chaos, backpack_chaos, item_count, trigger_kind
              FROM (
-                SELECT id, timestamp, total_chaos, divine_chaos, stash_chaos, backpack_chaos, item_count
-                FROM net_worth_snapshots
+                SELECT id, timestamp, duration_secs, total_chaos, delta_chaos, divine_chaos,
+                       stash_chaos, backpack_chaos, item_count, trigger_kind
+                FROM economy_snapshots
                 WHERE league = ?1
-                ORDER BY id DESC
+                ORDER BY timestamp DESC, id DESC
                 LIMIT ?2
              ) sub
-             ORDER BY id ASC",
+             ORDER BY timestamp ASC, id ASC",
         )?;
-        let rows = stmt
-            .query_map(params![league, limit as i64], |r| {
-                let ts_s: String = r.get(0)?;
-                let timestamp = DateTime::parse_from_rfc3339(&ts_s)
-                    .map(|dt| dt.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now());
-                Ok(NetWorthPoint {
-                    timestamp,
-                    total_chaos: r.get(1)?,
-                    divine_chaos: r.get(2)?,
-                    stash_chaos: r.get(3)?,
-                    backpack_chaos: r.get(4)?,
-                    item_count: r.get::<_, i64>(5)?.max(0) as usize,
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows)
-    }
-
-    pub fn insert_run(&self, league: &str, character_name: &str, run: &RunRecord) -> Result<i64> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO runs
-             (league, character_name, started_at, ended_at, duration_secs, zone, total_chaos, divine_chaos)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                league,
-                character_name,
-                run.started_at.to_rfc3339(),
-                run.ended_at.to_rfc3339(),
-                run.duration_secs as i64,
-                run.zone,
-                run.total_chaos,
-                run.divine_chaos,
-            ],
-        )?;
-        let run_id = tx.last_insert_rowid();
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO run_loot (run_id, name, category, quantity, unit_chaos, total_chaos, icon)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            )?;
-            for item in &run.loot {
-                stmt.execute(params![
-                    run_id,
-                    item.name,
-                    item.category,
-                    item.quantity as i64,
-                    item.unit_chaos,
-                    item.total_chaos,
-                    item.icon,
-                ])?;
-            }
-        }
-        tx.commit()?;
-        Ok(run_id)
-    }
-
-    /// Updates an existing SQLite run row in-place when multiple portals share the same map seed.
-    pub fn update_run(&self, run_id: i64, run: &RunRecord) -> Result<()> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        tx.execute(
-            "UPDATE runs
-             SET ended_at = ?2, duration_secs = ?3, zone = ?4, total_chaos = ?5, divine_chaos = ?6
-             WHERE id = ?1",
-            params![
-                run_id,
-                run.ended_at.to_rfc3339(),
-                run.duration_secs as i64,
-                run.zone,
-                run.total_chaos,
-                run.divine_chaos,
-            ],
-        )?;
-        tx.execute("DELETE FROM run_loot WHERE run_id = ?1", params![run_id])?;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO run_loot (run_id, name, category, quantity, unit_chaos, total_chaos, icon)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            )?;
-            for item in &run.loot {
-                stmt.execute(params![
-                    run_id,
-                    item.name,
-                    item.category,
-                    item.quantity as i64,
-                    item.unit_chaos,
-                    item.total_chaos,
-                    item.icon,
-                ])?;
-            }
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn delete_run(&self, run_id: i64) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute("DELETE FROM runs WHERE id = ?1", params![run_id])?;
-        Ok(())
-    }
-
-    pub fn load_runs(&self, league: &str, limit: usize) -> Result<Vec<RunRecord>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT id, started_at, ended_at, duration_secs, zone, total_chaos, divine_chaos
-             FROM (
-                SELECT id, started_at, ended_at, duration_secs, zone, total_chaos, divine_chaos
-                FROM runs
-                WHERE league = ?1
-                ORDER BY id DESC
-                LIMIT ?2
-             ) sub
-             ORDER BY id ASC",
-        )?;
-        let mut loot_stmt = conn.prepare(
+        let mut delta_stmt = conn.prepare(
             "SELECT name, category, quantity, unit_chaos, total_chaos, icon
-             FROM run_loot WHERE run_id = ?1 ORDER BY total_chaos DESC",
+             FROM snapshot_deltas
+             WHERE snapshot_id = ?1
+             ORDER BY (total_chaos >= 0) DESC, ABS(total_chaos) DESC",
         )?;
 
-        let mut runs = Vec::new();
+        let mut out = Vec::new();
         let mut rows = stmt.query(params![league, limit as i64])?;
         while let Some(r) = rows.next()? {
-            let run_id: i64 = r.get(0)?;
-            let started_s: String = r.get(1)?;
-            let ended_s: String = r.get(2)?;
-            let started_at = DateTime::parse_from_rfc3339(&started_s)
+            let id: i64 = r.get(0)?;
+            let ts_s: String = r.get(1)?;
+            let timestamp = DateTime::parse_from_rfc3339(&ts_s)
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
-            let ended_at = DateTime::parse_from_rfc3339(&ended_s)
-                .map(|dt| dt.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now());
-            let loot = loot_stmt
-                .query_map(params![run_id], |lr| {
-                    Ok(RunLootDelta {
-                        name: lr.get(0)?,
-                        category: lr.get(1)?,
-                        quantity: lr.get::<_, i64>(2)?.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                        unit_chaos: lr.get(3)?,
-                        total_chaos: lr.get(4)?,
-                        icon: lr.get::<_, Option<String>>(5)?.unwrap_or_default(),
+            let deltas = delta_stmt
+                .query_map(params![id], |dr| {
+                    Ok(SnapshotItemDelta {
+                        name: dr.get(0)?,
+                        category: dr.get(1)?,
+                        quantity: dr
+                            .get::<_, i64>(2)?
+                            .clamp(i32::MIN as i64, i32::MAX as i64)
+                            as i32,
+                        unit_chaos: dr.get(3)?,
+                        total_chaos: dr.get(4)?,
+                        icon: dr.get::<_, Option<String>>(5)?.unwrap_or_default(),
                     })
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
 
-            runs.push(RunRecord {
-                id: Some(run_id),
-                started_at,
-                ended_at,
-                duration_secs: r.get::<_, i64>(3)?.max(0) as u64,
-                zone: r.get(4)?,
-                total_chaos: r.get(5)?,
-                divine_chaos: r.get(6)?,
-                loot,
+            out.push(EconomySnapshot {
+                id,
+                timestamp,
+                duration_secs: r.get::<_, i64>(2)?.max(0) as u64,
+                total_chaos: r.get(3)?,
+                delta_chaos: r.get(4)?,
+                divine_chaos: r.get(5)?,
+                stash_chaos: r.get(6)?,
+                backpack_chaos: r.get(7)?,
+                item_count: r.get::<_, i64>(8)?.max(0) as usize,
+                trigger_kind: r
+                    .get::<_, Option<String>>(9)?
+                    .unwrap_or_else(|| "manual".to_string()),
+                deltas,
             });
         }
-        Ok(runs)
+        Ok(out)
+    }
+
+    /// Tiered anti-bloat retention & SQLite compaction so the DB permanently stays < ~2 MB:
+    /// - Last 48h: keep every 10-minute snapshot with full item deltas.
+    /// - 2d..14d: keep 1 snapshot per hour (latest in each hour bucket).
+    /// - 14d..180d: keep 1 snapshot per day (latest in each day bucket).
+    /// - >7d: prune per-item `snapshot_deltas` (keeping chart summary points intact).
+    /// - >180d or >1000 rows per league: prune oldest snapshots.
+    /// - Reclaims freed pages via `incremental_vacuum` (or full `VACUUM` + WAL truncate when requested).
+    pub fn maintain_snapshots(
+        &self,
+        league: &str,
+        now: DateTime<Utc>,
+        db_path: Option<&Path>,
+        full_vacuum: bool,
+    ) -> Result<DbMaintenanceStats> {
+        let mut pruned_snapshots = 0usize;
+        let mut pruned_deltas = 0usize;
+
+        {
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction()?;
+
+            // 1. Prune detailed item deltas older than 7 days
+            let delta_cutoff = (now - chrono::Duration::days(7)).to_rfc3339();
+            pruned_deltas += tx.execute(
+                "DELETE FROM snapshot_deltas
+                 WHERE snapshot_id IN (
+                    SELECT id FROM economy_snapshots
+                    WHERE league = ?1 AND timestamp < ?2
+                 )",
+                params![league, delta_cutoff],
+            )?;
+
+            // 2. Load snapshot (id, timestamp) rows to compute tiered retention deletions cleanly
+            let all_rows: Vec<(i64, DateTime<Utc>)> = {
+                let mut st = tx.prepare(
+                    "SELECT id, timestamp FROM economy_snapshots
+                     WHERE league = ?1 ORDER BY timestamp ASC, id ASC",
+                )?;
+                let mut collected = Vec::new();
+                let mut rows = st.query(params![league])?;
+                while let Some(r) = rows.next()? {
+                    let id: i64 = r.get(0)?;
+                    let ts_s: String = r.get(1)?;
+                    let ts = DateTime::parse_from_rfc3339(&ts_s)
+                        .map(|d| d.with_timezone(&Utc))
+                        .unwrap_or(now);
+                    collected.push((id, ts));
+                }
+                collected
+            };
+
+            let cut_48h = now - chrono::Duration::hours(48);
+            let cut_14d = now - chrono::Duration::days(14);
+            let cut_180d = now - chrono::Duration::days(180);
+
+            let mut to_delete: Vec<i64> = Vec::new();
+            let mut hour_latest: std::collections::HashMap<i64, i64> =
+                std::collections::HashMap::new();
+            let mut day_latest: std::collections::HashMap<i64, i64> =
+                std::collections::HashMap::new();
+
+            for &(id, ts) in &all_rows {
+                if ts < cut_180d {
+                    to_delete.push(id);
+                } else if ts < cut_14d {
+                    let day_bucket = ts.timestamp().div_euclid(86_400);
+                    if let Some(prev_id) = day_latest.insert(day_bucket, id) {
+                        to_delete.push(prev_id);
+                    }
+                } else if ts < cut_48h {
+                    let hour_bucket = ts.timestamp().div_euclid(3_600);
+                    if let Some(prev_id) = hour_latest.insert(hour_bucket, id) {
+                        to_delete.push(prev_id);
+                    }
+                }
+            }
+
+            if !to_delete.is_empty() {
+                let mut del_st =
+                    tx.prepare("DELETE FROM economy_snapshots WHERE id = ?1")?;
+                for id in &to_delete {
+                    pruned_snapshots += del_st.execute(params![id])?;
+                }
+            }
+
+            // 3. Enforce hard 1,000-row cap per league
+            pruned_snapshots += tx.execute(
+                "DELETE FROM economy_snapshots
+                 WHERE league = ?1
+                   AND id NOT IN (
+                       SELECT id FROM economy_snapshots
+                       WHERE league = ?1
+                       ORDER BY id DESC
+                       LIMIT 1000
+                   )",
+                params![league],
+            )?;
+
+            // Also trim legacy `net_worth_snapshots` & `runs` if user explicitly compacts DB
+            if full_vacuum {
+                let _ = tx.execute("DELETE FROM net_worth_snapshots", []);
+                let _ = tx.execute("DELETE FROM runs", []);
+            }
+
+            tx.commit()?;
+
+            if full_vacuum {
+                let _ = conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
+            } else {
+                let _ = conn.execute_batch("PRAGMA incremental_vacuum(64);");
+            }
+        }
+
+        let mut stats = self.db_stats(league, db_path);
+        stats.pruned_snapshots = pruned_snapshots;
+        stats.pruned_deltas = pruned_deltas;
+        Ok(stats)
+    }
+
+    pub fn db_stats(&self, league: &str, db_path: Option<&Path>) -> DbMaintenanceStats {
+        let conn = self.conn.lock();
+        let total_snapshots: usize = conn
+            .query_row(
+                "SELECT COUNT(*) FROM economy_snapshots WHERE league = ?1",
+                params![league],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            .max(0) as usize;
+        let total_delta_rows: usize = conn
+            .query_row("SELECT COUNT(*) FROM snapshot_deltas", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap_or(0)
+            .max(0) as usize;
+        drop(conn);
+
+        let db_size_bytes = db_path
+            .map(|p| {
+                let main_sz = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                let wal_p = Path::new(&format!("{}-wal", p.display())).to_path_buf();
+                let wal_sz = std::fs::metadata(wal_p).map(|m| m.len()).unwrap_or(0);
+                main_sz + wal_sz
+            })
+            .unwrap_or(0);
+
+        DbMaintenanceStats {
+            db_size_bytes,
+            total_snapshots,
+            total_delta_rows,
+            pruned_snapshots: 0,
+            pruned_deltas: 0,
+        }
     }
 
     pub fn last_stash_sync_time(&self, league: &str) -> Option<DateTime<Utc>> {
@@ -915,36 +1158,39 @@ impl WealthDb {
         Ok(rows)
     }
 
-    /// One-time migration from earlier JSONL history logs into SQLite if tables are empty.
-    pub fn migrate_legacy_jsonl(
-        &self,
-        league: &str,
-        character_name: &str,
-        nw_jsonl: &Path,
-        runs_jsonl: &Path,
-    ) {
-        let existing_nw = self
-            .load_net_worth_snapshots(league, 1)
+    /// One-time migration from earlier JSONL history logs into `economy_snapshots` if empty.
+    pub fn migrate_legacy_jsonl(&self, league: &str, nw_jsonl: &Path) {
+        let existing = self
+            .load_economy_snapshots(league, 1)
             .map(|v| !v.is_empty())
             .unwrap_or(false);
-        if !existing_nw {
+        if !existing {
             if let Ok(raw) = std::fs::read_to_string(nw_jsonl) {
+                let mut prev: Option<(DateTime<Utc>, f64)> = None;
                 for line in raw.lines() {
                     if let Ok(pt) = serde_json::from_str::<NetWorthPoint>(line) {
-                        let _ = self.insert_net_worth_snapshot(league, &pt);
-                    }
-                }
-            }
-        }
-        let existing_runs = self
-            .load_runs(league, 1)
-            .map(|v| !v.is_empty())
-            .unwrap_or(false);
-        if !existing_runs {
-            if let Ok(raw) = std::fs::read_to_string(runs_jsonl) {
-                for line in raw.lines() {
-                    if let Ok(rec) = serde_json::from_str::<RunRecord>(line) {
-                        let _ = self.insert_run(league, character_name, &rec);
+                        let (dur, delta) = match prev {
+                            Some((pts, pc)) => (
+                                pt.timestamp.signed_duration_since(pts).num_seconds().max(0) as u64,
+                                pt.total_chaos - pc,
+                            ),
+                            None => (0, 0.0),
+                        };
+                        let snap = EconomySnapshot {
+                            id: 0,
+                            timestamp: pt.timestamp,
+                            duration_secs: dur,
+                            total_chaos: pt.total_chaos,
+                            delta_chaos: delta,
+                            divine_chaos: pt.divine_chaos,
+                            stash_chaos: pt.stash_chaos,
+                            backpack_chaos: pt.backpack_chaos,
+                            item_count: pt.item_count,
+                            trigger_kind: "manual".to_string(),
+                            deltas: Vec::new(),
+                        };
+                        let _ = self.insert_economy_snapshot(league, &snap);
+                        prev = Some((pt.timestamp, pt.total_chaos));
                     }
                 }
             }
@@ -1029,16 +1275,19 @@ mod tests {
         assert!(db.last_stash_sync_time("Covens").is_some());
 
         let now = Utc::now();
-        let mut run = RunRecord {
-            id: None,
-            started_at: now - chrono::Duration::minutes(3),
-            ended_at: now,
-            duration_secs: 180,
-            zone: "Azurite Mine".into(),
+        let snap1 = EconomySnapshot {
+            id: 0,
+            timestamp: now - chrono::Duration::minutes(10),
+            duration_secs: 600,
             total_chaos: 15766.0,
+            delta_chaos: 15766.0,
             divine_chaos: 190.0,
-            loot: vec![
-                RunLootDelta {
+            stash_chaos: 15766.0,
+            backpack_chaos: 0.0,
+            item_count: 18,
+            trigger_kind: "auto".into(),
+            deltas: vec![
+                SnapshotItemDelta {
                     name: "Uzaza's Valley".into(),
                     category: "Unique".into(),
                     quantity: 1,
@@ -1046,7 +1295,7 @@ mod tests {
                     total_chaos: 15770.0,
                     icon: "https://web.poecdn.com/gen/image/test/Uzaza.png".into(),
                 },
-                RunLootDelta {
+                SnapshotItemDelta {
                     name: "Vaal Orb".into(),
                     category: "Currency".into(),
                     quantity: -2,
@@ -1056,19 +1305,86 @@ mod tests {
                 },
             ],
         };
-        let run_id = db.insert_run("Covens", "Dwea_Crackhead", &run).unwrap();
-        run.id = Some(run_id);
-        run.total_chaos = 15956.0;
-        db.update_run(run_id, &run).unwrap();
-        let loaded_runs = db.load_runs("Covens", 50).unwrap();
-        assert_eq!(loaded_runs.len(), 1);
-        assert_eq!(loaded_runs[0].id, Some(run_id));
-        assert_eq!(loaded_runs[0].loot[0].name, "Uzaza's Valley");
-        assert_eq!(loaded_runs[0].loot[1].quantity, -2);
-        assert!((loaded_runs[0].total_chaos - 15956.0).abs() < 0.01);
+        let sid = db.insert_economy_snapshot("Covens", &snap1).unwrap();
+        let loaded_snaps = db.load_economy_snapshots("Covens", 50).unwrap();
+        assert_eq!(loaded_snaps.len(), 1);
+        assert_eq!(loaded_snaps[0].id, sid);
+        assert_eq!(loaded_snaps[0].deltas[0].name, "Uzaza's Valley");
+        assert_eq!(loaded_snaps[0].deltas[1].quantity, -2);
 
-        db.delete_run(run_id).unwrap();
-        assert!(db.load_runs("Covens", 50).unwrap().is_empty());
+        // Rolling baseline replacement never grows unboundedly
+        let mut baseline = std::collections::HashMap::new();
+        baseline.insert(
+            "divine orb|Currency".into(),
+            BaselineStack {
+                name: "Divine Orb".into(),
+                category: "Currency".into(),
+                quantity: 18,
+                unit_chaos: 190.0,
+                icon: String::new(),
+            },
+        );
+        db.replace_snapshot_baseline("Covens", &baseline).unwrap();
+        let loaded_base = db.load_snapshot_baseline("Covens").unwrap();
+        assert_eq!(loaded_base.len(), 1);
+        assert_eq!(loaded_base["divine orb|Currency"].quantity, 18);
+
+        db.delete_economy_snapshot(sid).unwrap();
+        assert!(db.load_economy_snapshots("Covens", 50).unwrap().is_empty());
+
+        // Verify tiered anti-bloat retention (48h full, 2-14d hourly, 14-180d daily, >7d deltas pruned, >180d dropped)
+        let make_snap = |ts: DateTime<Utc>, val: f64| EconomySnapshot {
+            id: 0,
+            timestamp: ts,
+            duration_secs: 600,
+            total_chaos: val,
+            delta_chaos: 10.0,
+            divine_chaos: 190.0,
+            stash_chaos: val,
+            backpack_chaos: 0.0,
+            item_count: 10,
+            trigger_kind: "auto".into(),
+            deltas: vec![SnapshotItemDelta {
+                name: "Chaos Orb".into(),
+                category: "Currency".into(),
+                quantity: 10,
+                unit_chaos: 1.0,
+                total_chaos: 10.0,
+                icon: String::new(),
+            }],
+        };
+        // 3 recent (<48h) -> keep all 3 + deltas
+        for m in [30, 20, 10] {
+            db.insert_economy_snapshot("RetentionTest", &make_snap(now - chrono::Duration::minutes(m), 100.0))
+                .unwrap();
+        }
+        // 3 snapshots in the same hour 4 days ago -> downsample to 1 (still has delta since <7d)
+        let h_base = now - chrono::Duration::days(4);
+        let h_aligned = DateTime::from_timestamp((h_base.timestamp() / 3600) * 3600, 0).unwrap();
+        for m in [5, 25, 45] {
+            db.insert_economy_snapshot("RetentionTest", &make_snap(h_aligned + chrono::Duration::minutes(m), 200.0))
+                .unwrap();
+        }
+        // 2 snapshots in the same day 20 days ago -> downsample to 1 AND deltas pruned (>7d)
+        let d_base = now - chrono::Duration::days(20);
+        let d_aligned = DateTime::from_timestamp((d_base.timestamp() / 86400) * 86400, 0).unwrap();
+        for h in [3, 15] {
+            db.insert_economy_snapshot("RetentionTest", &make_snap(d_aligned + chrono::Duration::hours(h), 300.0))
+                .unwrap();
+        }
+        // 1 expired snapshot (>180 days ago) -> deleted completely
+        db.insert_economy_snapshot("RetentionTest", &make_snap(now - chrono::Duration::days(200), 50.0))
+            .unwrap();
+
+        let stats = db
+            .maintain_snapshots("RetentionTest", now, None, false)
+            .unwrap();
+        assert_eq!(stats.total_snapshots, 5); // 3 recent + 1 hourly + 1 daily
+        assert_eq!(stats.pruned_snapshots, 4); // 2 duplicate hourly + 1 duplicate daily + 1 expired
+        let kept = db.load_economy_snapshots("RetentionTest", 50).unwrap();
+        assert_eq!(kept.len(), 5);
+        assert!(kept[0].deltas.is_empty(), "20-day-old snapshot deltas must be pruned");
+        assert!(!kept[4].deltas.is_empty(), "Recent snapshot deltas must be preserved");
 
         // Tracked goals round-trip
         let g1 = db

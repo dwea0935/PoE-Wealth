@@ -11,7 +11,9 @@ const MINE_ENCAMPMENT_AREA_LEVEL: u32 = 34;
 pub struct ZoneEvent {
     pub zone_name: String,
     pub is_safe_zone: bool,
+    #[allow(dead_code)]
     pub is_live: bool,
+    #[allow(dead_code)]
     pub instance_seed: Option<u64>,
 }
 

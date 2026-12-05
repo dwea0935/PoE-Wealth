@@ -53,12 +53,9 @@ pub struct AppConfig {
     /// Minimum item total value in Chaos to include in totals/tables (filters out 0.1c noise).
     #[serde(default = "default_min_chaos")]
     pub min_item_chaos: f64,
-    /// Automatically snapshot backpack (`get-items`, 1 API call) on zone enter & return to Hideout/Mine Camp.
-    #[serde(default = "default_true")]
-    pub auto_run_tracking: bool,
-    /// Automatically pace-refresh tracked stash tabs every N minutes (`0` = manual only).
-    #[serde(default = "default_stash_refresh_mins")]
-    pub auto_stash_refresh_mins: u32,
+    /// Automatically take a full-economy snapshot every N minutes (`0` = manual only, default `10`).
+    #[serde(default = "default_auto_snapshot_mins")]
+    pub auto_snapshot_mins: u32,
     /// Include equipped gear on character in net worth (default `false` — tracks liquid stash).
     #[serde(default)]
     pub include_equipped_gear: bool,
@@ -79,8 +76,8 @@ fn default_true() -> bool {
     true
 }
 
-fn default_stash_refresh_mins() -> u32 {
-    0
+fn default_auto_snapshot_mins() -> u32 {
+    10
 }
 
 impl Default for AppConfig {
@@ -97,8 +94,7 @@ impl Default for AppConfig {
             tracked_tab_ids: Vec::new(),
             stash_view_tab_ids: None,
             min_item_chaos: default_min_chaos(),
-            auto_run_tracking: true,
-            auto_stash_refresh_mins: 0,
+            auto_snapshot_mins: default_auto_snapshot_mins(),
             include_equipped_gear: false,
             currency_rate_pairs: default_currency_rate_pairs(),
         }
@@ -247,10 +243,6 @@ pub fn save_window_ini(g: &WindowGeometry) -> Result<()> {
 
 pub fn history_path() -> PathBuf {
     app_data_dir().join("net_worth_history.jsonl")
-}
-
-pub fn runs_history_path() -> PathBuf {
-    app_data_dir().join("runs_history.jsonl")
 }
 
 pub fn price_cache_path(league: &str) -> PathBuf {

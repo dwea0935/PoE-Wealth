@@ -41,7 +41,7 @@ const ACCENT_AMBER: Color32 = Color32::from_rgb(217, 155, 78);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavTab {
     Overview,
-    Runs,
+    Snapshots,
     Inventory,
     Goals,
     Settings,
@@ -74,7 +74,7 @@ pub struct PoeWealthApp {
     filter_category: String,
     sort_col: SortColumn,
     sort_desc: bool,
-    selected_run_idx: Option<usize>,
+    selected_snapshot_id: Option<i64>,
 
     // Goals tab UI state
     goal_search_query: String,
@@ -351,7 +351,7 @@ impl PoeWealthApp {
             filter_category: "All".to_string(),
             sort_col: SortColumn::Total,
             sort_desc: true,
-            selected_run_idx: None,
+            selected_snapshot_id: None,
             goal_search_query: String::new(),
             selected_goal_id: None,
             pending_select_goal: None,
@@ -498,8 +498,6 @@ impl eframe::App for PoeWealthApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
         } else if state.quota.waiting_secs > 0.0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
-        } else if state.active_run.as_ref().is_some_and(|r| r.in_map_now) {
-            ctx.request_repaint_after(std::time::Duration::from_secs(2));
         }
 
         self.render_top_panels(ctx, &state);
@@ -525,7 +523,7 @@ impl eframe::App for PoeWealthApp {
             )
             .show(ctx, |ui| match self.active_tab {
                 NavTab::Overview => self.render_overview(ui, &state),
-                NavTab::Runs => self.render_runs(ui, &state),
+                NavTab::Snapshots => self.render_snapshots(ui, &state),
                 NavTab::Inventory => self.render_inventory(ui, &state),
                 NavTab::Goals => self.render_goals(ui, &state),
                 NavTab::Settings => self.render_settings(ui, &state),
@@ -1349,7 +1347,7 @@ impl PoeWealthApp {
             (NavTab::Overview, "Overview"),
             (NavTab::Inventory, "Stash & Bag"),
             (NavTab::Goals, "Goals"),
-            (NavTab::Runs, "Runs"),
+            (NavTab::Snapshots, "Snapshots"),
             (NavTab::Settings, "Settings"),
         ];
 
@@ -1450,32 +1448,15 @@ impl PoeWealthApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
 
-                // Current Zone / Active Run compact pill (truncates gracefully on narrow windows)
+                // Current Zone compact pill (truncates gracefully on narrow windows)
                 let max_zone_w = (ui.available_width() - 16.0).clamp(60.0, 290.0);
                 if max_zone_w >= 85.0 {
-                    let active_in_map = state.active_run.as_ref().filter(|r| r.in_map_now);
-                    let dot_col = if active_in_map.is_some() {
-                        ACCENT_AMBER
-                    } else if state.in_safe_zone {
+                    let dot_col = if state.in_safe_zone {
                         ACCENT_GREEN
                     } else {
                         ACCENT_GOLD
                     };
-                    let zone_text = if let Some(run) = active_in_map {
-                        let secs = run.elapsed_secs as i64
-                            + Utc::now()
-                                .signed_duration_since(run.portal_entered_at)
-                                .num_seconds()
-                                .max(0);
-                        format!(
-                            "RUN {:02}:{:02}  {}",
-                            secs / 60,
-                            secs % 60,
-                            state.current_zone
-                        )
-                    } else {
-                        state.current_zone.clone()
-                    };
+                    let zone_text = state.current_zone.clone();
                     egui::Frame::new()
                         .fill(BG_CARD_ALT)
                         .corner_radius(CornerRadius::same(4))
@@ -1964,20 +1945,27 @@ impl PoeWealthApp {
                                 state.total_chaos, stash_div, bag_div
                             ),
                         );
+                        let sess_sign = if state.session_profit_chaos >= 0.0 {
+                            "+"
+                        } else {
+                            ""
+                        };
                         render_kpi_card(
                             ui,
                             card_w,
                             "SESSION PROFIT",
-                            &format!("+{session_div:.2} div"),
-                            if session_div > 0.0 {
+                            &format!("{sess_sign}{session_div:.2} div"),
+                            if session_div > 0.01 {
                                 ACCENT_GREEN
+                            } else if session_div < -0.01 {
+                                ACCENT_RED
                             } else {
                                 TEXT_PRIMARY
                             },
                             &format!(
-                                "+{:.0} c across {} runs",
+                                "{sess_sign}{:.0} c across {} snapshots",
                                 state.session_profit_chaos,
-                                state.runs.len()
+                                state.snapshots.len()
                             ),
                         );
                         render_kpi_card(
@@ -2005,20 +1993,27 @@ impl PoeWealthApp {
                                 state.total_chaos, stash_div, bag_div
                             ),
                         );
+                        let sess_sign = if state.session_profit_chaos >= 0.0 {
+                            "+"
+                        } else {
+                            ""
+                        };
                         render_kpi_card(
                             ui,
                             card_w,
                             "SESSION PROFIT",
-                            &format!("+{session_div:.2} div"),
-                            if session_div > 0.0 {
+                            &format!("{sess_sign}{session_div:.2} div"),
+                            if session_div > 0.01 {
                                 ACCENT_GREEN
+                            } else if session_div < -0.01 {
+                                ACCENT_RED
                             } else {
                                 TEXT_PRIMARY
                             },
                             &format!(
-                                "+{:.0} c across {} runs",
+                                "{sess_sign}{:.0} c across {} snapshots",
                                 state.session_profit_chaos,
-                                state.runs.len()
+                                state.snapshots.len()
                             ),
                         );
                     });
@@ -2377,125 +2372,148 @@ impl PoeWealthApp {
         }
     }
 
-    fn render_runs(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
+    fn render_snapshots(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
         let div_rate = state.divine_chaos();
-        let total_runs = state.runs.len();
-        let avg_chaos = if total_runs > 0 {
-            state.runs.iter().map(|r| r.total_chaos).sum::<f64>() / total_runs as f64
-        } else {
-            0.0
-        };
-        let best_chaos = state
-            .runs
+        let total_snaps = state.snapshots.len();
+        let best_delta = state
+            .snapshots
             .iter()
-            .map(|r| r.total_chaos)
+            .map(|s| s.delta_chaos)
             .fold(0.0f64, f64::max);
+        let db_mb = state.db_stats.db_size_bytes as f64 / (1024.0 * 1024.0);
+        let sync_running = self.handle.is_stash_sync_running();
+        let busy = state.busy_message.is_some();
 
-        let avail_w = ui.available_width();
+        let avail_w = (ui.available_width() - 2.0).max(320.0);
 
+        // Top Summary & Control Strip
         column_card(ui, avail_w, 0.0, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("AUTO RUN NET PROFIT (CLIENT.TXT)")
+                    RichText::new("FULL-ECONOMY SNAPSHOTS")
                         .font(Self::font_semibold(10.0))
                         .color(TEXT_MUTED),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if sync_running {
+                        let stop_btn = egui::Button::new(
+                            RichText::new("Stop Sync")
+                                .font(Self::font_semibold(11.5))
+                                .color(ACCENT_RED),
+                        )
+                        .fill(BG_CARD_ALT)
+                        .stroke(Stroke::new(1.0_f32, ACCENT_RED))
+                        .corner_radius(CornerRadius::same(4))
+                        .min_size(Vec2::new(82.0, 24.0));
+                        if ui.add(stop_btn).clicked() {
+                            self.handle.cancel_stash_sync();
+                        }
+                    } else {
+                        let snap_btn = egui::Button::new(
+                            RichText::new("Take Snapshot")
+                                .font(Self::font_semibold(11.5))
+                                .color(if busy { TEXT_MUTED } else { ACCENT_GOLD }),
+                        )
+                        .fill(BG_CARD_ALT)
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if busy { BORDER_SUBTLE } else { ACCENT_GOLD_DIM },
+                        ))
+                        .corner_radius(CornerRadius::same(4))
+                        .min_size(Vec2::new(104.0, 24.0));
+                        if ui.add_enabled(!busy, snap_btn).clicked() {
+                            self.handle.send(TrackerCommand::RefreshTrackedStash);
+                        }
+                    }
                     if ui
-                        .button(
-                            RichText::new("Reset Session")
-                                .font(FontId::proportional(11.5))
-                                .color(TEXT_SECONDARY),
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Reset Session")
+                                    .font(FontId::proportional(11.5))
+                                    .color(TEXT_SECONDARY),
+                            )
+                            .corner_radius(CornerRadius::same(4))
+                            .min_size(Vec2::new(92.0, 24.0)),
                         )
                         .clicked()
                     {
                         self.handle.send(TrackerCommand::ResetSession);
                     }
-                    if state.active_run.as_ref().is_some_and(|r| r.in_map_now) {
-                        ui.add_space(6.0);
-                        if ui
-                            .button(
-                                RichText::new("Finish Run Now")
-                                    .font(Self::font_semibold(11.5))
-                                    .color(ACCENT_GOLD),
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Compact DB")
+                                    .font(FontId::proportional(11.0))
+                                    .color(TEXT_MUTED),
                             )
-                            .clicked()
-                        {
-                            self.handle.send(TrackerCommand::FinishManualRun);
-                        }
+                            .corner_radius(CornerRadius::same(4))
+                            .min_size(Vec2::new(82.0, 24.0)),
+                        )
+                        .on_hover_text(
+                            "Run tiered retention (48h full / 14d hourly / 180d daily) and SQLite VACUUM",
+                        )
+                        .clicked()
+                    {
+                        self.handle.send(TrackerCommand::CompactDatabase);
                     }
                 });
             });
-            ui.add_space(4.0);
-            let char_disp = if state.config.character_name.is_empty() {
-                "No character selected"
+            ui.add_space(5.0);
+            let sess_sign = if state.session_profit_chaos >= 0.0 {
+                "+"
             } else {
-                state.config.character_name.as_str()
+                ""
             };
-            let msg = if let Some(active) = state.active_run.as_ref().filter(|r| r.in_map_now) {
+            let next_str = if state.config.auto_snapshot_mins == 0 {
+                "Auto: manual".to_string()
+            } else if let Some(next_at) = state.next_auto_snapshot_at {
+                let rem_mins = next_at
+                    .signed_duration_since(Utc::now())
+                    .num_minutes()
+                    .max(1);
                 format!(
-                    "Tracking {} (portal #{}) on {}  |  returning to Hideout diffs net loot minus currency spent",
-                    active.zone, active.portals, char_disp
+                    "Auto: every {}m (next ~{}m)",
+                    state.config.auto_snapshot_mins, rem_mins
                 )
             } else {
-                let sess_sign = if state.session_profit_chaos >= 0.0 {
-                    "+"
-                } else {
-                    ""
-                };
-                format!(
-                    "Char: {}   |   Runs: {}   |   Avg: {}   |   Best: {}   |   Session: {}{:.2} div ({:.2} div/hr)",
-                    char_disp,
-                    total_runs,
-                    format_signed_chaos_or_div(avg_chaos, div_rate),
-                    format_signed_chaos_or_div(best_chaos, div_rate),
-                    sess_sign,
-                    state.session_profit_chaos / div_rate,
-                    state.session_div_per_hour()
-                )
+                format!("Auto: every {}m", state.config.auto_snapshot_mins)
             };
+            let summary = format!(
+                "Snapshots: {}   |   Best Gain: {}   |   Session: {}{:.2} div ({:.2} div/hr)   |   {}   |   DB: {:.2} MB",
+                total_snaps,
+                format_signed_chaos_or_div(best_delta, div_rate),
+                sess_sign,
+                state.session_profit_chaos / div_rate,
+                state.session_div_per_hour(),
+                next_str,
+                db_mb
+            );
             ui.add(
                 egui::Label::new(
-                    RichText::new(msg)
-                        .font(Self::font_mono(11.5))
+                    RichText::new(summary)
+                        .font(Self::font_mono(11.0))
                         .color(TEXT_PRIMARY),
                 )
                 .wrap(),
             );
-            if !state.config.character_name.is_empty()
-                && state.last_backpack_sync.is_some()
-                && state.character_item_count <= 3
-            {
-                ui.add_space(4.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!(
-                            "Warning: {} currently has only {} items (may be stripped). Click the character name under POE WEALTH to switch.",
-                            state.config.character_name, state.character_item_count
-                        ))
-                        .font(FontId::proportional(11.0))
-                        .color(ACCENT_AMBER),
-                    )
-                    .wrap(),
-                );
-            }
         });
 
-        ui.add_space(14.0);
+        ui.add_space(12.0);
 
-        if state.runs.is_empty() {
+        if state.snapshots.is_empty() {
             column_card(ui, avail_w, 240.0, |ui| {
-                ui.add_space(74.0);
+                ui.add_space(72.0);
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        RichText::new("No completed runs recorded yet")
+                        RichText::new("No economy snapshots recorded yet")
                             .font(Self::font_semibold(14.0))
                             .color(TEXT_SECONDARY),
                     );
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(
-                            "Enter any map or Delve depth from Hideout / Mine Camp, then return to log exact backpack profit automatically.",
+                            "Click Take Snapshot above (or wait for the automatic 10-minute sync) to record your full stash valuation and per-item economy diffs.",
                         )
                         .color(TEXT_MUTED),
                     );
@@ -2505,307 +2523,399 @@ impl PoeWealthApp {
         }
 
         let split_gap = 14.0;
-        let left_w = ((avail_w - split_gap) * 0.52).floor().max(200.0);
+        let left_w = ((avail_w - split_gap) * 0.50).floor().max(200.0);
         let right_w = (avail_w - split_gap - left_w).floor().max(200.0);
-        let list_h = (ui.available_height() - 48.0).max(260.0);
+        let list_h = ui.available_height().max(240.0);
 
-        let rev_count = state.runs.len();
-        if self.selected_run_idx.is_none() || self.selected_run_idx.unwrap_or(0) >= rev_count {
-            self.selected_run_idx = Some(rev_count - 1);
-        }
+        let selected_id = self
+            .selected_snapshot_id
+            .filter(|id| state.snapshots.iter().any(|s| s.id == *id))
+            .or_else(|| state.snapshots.last().map(|s| s.id));
+        self.selected_snapshot_id = selected_id;
 
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = split_gap;
 
+            // Left Card: Chronological Snapshots (newest first) with clean, non-overlapping clickable row & `x` delete button
             column_card(ui, left_w, list_h, |ui| {
-                ui.label(
-                    RichText::new("COMPLETED RUNS (NEWEST FIRST)")
-                        .font(Self::font_semibold(10.5))
-                        .color(TEXT_MUTED),
-                );
-                ui.add_space(8.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("runs_scroll")
-                    .auto_shrink([false, false])
-                    .max_height((list_h - 46.0).max(180.0))
-                    .show(ui, |ui| {
-                        let mut delete_run_id: Option<i64> = None;
-                        for idx in (0..rev_count).rev() {
-                            let run = &state.runs[idx];
-                            let selected = self.selected_run_idx == Some(idx);
-                            let row_bg = if selected { BG_HOVER } else { BG_CARD_ALT };
-                            let mut row_delete_clicked = false;
-                            let resp = egui::Frame::new()
-                                .fill(row_bg)
-                                .corner_radius(CornerRadius::same(5))
-                                .stroke(Stroke::new(
-                                    1.0_f32,
-                                    if selected {
-                                        ACCENT_GOLD_DIM
-                                    } else {
-                                        BORDER_SUBTLE
-                                    },
-                                ))
-                                .inner_margin(Margin::symmetric(10, 8))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        let local_t = run.ended_at.with_timezone(&Local);
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                // Subtle individual run delete button
-                                                if let Some(rid) = run.id {
-                                                    let (del_r, del_resp) = ui.allocate_exact_size(
-                                                        Vec2::new(18.0, 18.0),
-                                                        egui::Sense::click(),
-                                                    );
-                                                    if del_resp.hovered() {
-                                                        ui.painter().rect_filled(
-                                                            del_r,
-                                                            CornerRadius::same(3),
-                                                            Color32::from_rgba_unmultiplied(
-                                                                217, 107, 107, 30,
-                                                            ),
-                                                        );
-                                                    }
-                                                    ui.painter().text(
-                                                        del_r.center(),
-                                                        egui::Align2::CENTER_CENTER,
-                                                        "x",
-                                                        Self::font_mono_bold(11.0),
-                                                        if del_resp.hovered() {
-                                                            ACCENT_RED
-                                                        } else {
-                                                            TEXT_MUTED
-                                                        },
-                                                    );
-                                                    if del_resp.clicked() {
-                                                        delete_run_id = Some(rid);
-                                                        row_delete_clicked = true;
-                                                    }
-                                                    del_resp.on_hover_text(
-                                                        "Delete this run from history",
-                                                    );
-                                                    ui.add_space(6.0);
-                                                }
-                                                ui.label(
-                                                    RichText::new(format_signed_chaos_or_div(
-                                                        run.total_chaos,
-                                                        run.divine_chaos,
-                                                    ))
-                                                    .font(Self::font_mono_bold(12.5))
-                                                    .color(if run.total_chaos > 0.05 {
-                                                        ACCENT_GREEN
-                                                    } else if run.total_chaos < -0.05 {
-                                                        ACCENT_RED
-                                                    } else {
-                                                        TEXT_MUTED
-                                                    }),
-                                                );
-                                                ui.add_space(10.0);
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "{:02}:{:02}",
-                                                        run.duration_secs / 60,
-                                                        run.duration_secs % 60
-                                                    ))
-                                                    .font(Self::font_mono(11.0))
-                                                    .color(TEXT_SECONDARY),
-                                                );
-                                                ui.add_space(8.0);
-                                                ui.with_layout(
-                                                    egui::Layout::left_to_right(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        ui.label(
-                                                            RichText::new(
-                                                                local_t.format("%H:%M").to_string(),
-                                                            )
-                                                            .font(Self::font_mono(11.0))
-                                                            .color(TEXT_MUTED),
-                                                        );
-                                                        ui.add_space(6.0);
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                RichText::new(&run.zone)
-                                                                    .font(Self::font_semibold(12.5))
-                                                                    .color(TEXT_PRIMARY),
-                                                            )
-                                                            .truncate(),
-                                                        );
-                                                    },
-                                                );
-                                            },
-                                        );
-                                    });
-                                })
-                                .response
-                                .interact(egui::Sense::click());
-                            if resp.clicked() && !row_delete_clicked {
-                                self.selected_run_idx = Some(idx);
-                            }
-                            ui.add_space(5.0);
-                        }
-                        if let Some(rid) = delete_run_id {
-                            self.handle.send(TrackerCommand::DeleteRun(rid));
-                        }
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("SNAPSHOTS (NEWEST FIRST)")
+                            .font(Self::font_semibold(10.5))
+                            .color(TEXT_MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("48h full / 14d hourly / 180d daily")
+                                .font(FontId::proportional(10.0))
+                                .color(TEXT_MUTED),
+                        );
                     });
-            });
+                });
+                ui.add_space(8.0);
+                let scroll_h = (list_h - 58.0).max(160.0);
+                let step = self
+                    .scroll_feels
+                    .entry("snapshots_list")
+                    .or_default()
+                    .begin_fixed(ui.ctx());
+                let mut sa = egui::ScrollArea::vertical()
+                    .id_salt("snapshots_scroll")
+                    .auto_shrink([false, false])
+                    .max_height(scroll_h);
+                if let Some(off) = step.override_offset {
+                    sa = sa.vertical_scroll_offset(off);
+                }
+                let mut delete_snap_id: Option<i64> = None;
+                let today_date = Local::now().date_naive();
+                let out = sa.show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    for snap in state.snapshots.iter().rev() {
+                        let selected = selected_id == Some(snap.id);
+                        let row_bg = if selected { BG_HOVER } else { BG_CARD_ALT };
+                        let local_t = snap.timestamp.with_timezone(&Local);
+                        let time_str = if local_t.date_naive() == today_date {
+                            local_t.format("%H:%M").to_string()
+                        } else {
+                            local_t.format("%b %d %H:%M").to_string()
+                        };
+                        let span_str = if snap.duration_secs == 0 {
+                            "base".to_string()
+                        } else if snap.duration_secs < 3600 {
+                            format!("{}m", (snap.duration_secs / 60).max(1))
+                        } else {
+                            format!("{:.1}h", snap.duration_secs as f64 / 3600.0)
+                        };
 
-            column_card(ui, right_w, list_h, |ui| {
-                if let Some(sel_idx) = self.selected_run_idx {
-                    if let Some(run) = state.runs.get(sel_idx) {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("RUN LOOT BREAKDOWN")
-                                    .font(Self::font_semibold(10.5))
-                                    .color(TEXT_MUTED),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if let Some(rid) = run.id {
-                                        let del_btn = egui::Button::new(
-                                            RichText::new("Delete")
-                                                .font(FontId::proportional(10.5))
-                                                .color(ACCENT_RED),
-                                        )
-                                        .fill(Color32::TRANSPARENT)
-                                        .stroke(Stroke::new(
-                                            1.0_f32,
-                                            Color32::from_rgba_unmultiplied(217, 107, 107, 90),
-                                        ))
-                                        .corner_radius(CornerRadius::same(4))
-                                        .min_size(Vec2::new(48.0, 20.0));
-                                        if ui
-                                            .add(del_btn)
-                                            .on_hover_text("Delete this run from SQLite history")
-                                            .clicked()
-                                        {
-                                            self.handle.send(TrackerCommand::DeleteRun(rid));
+                        egui::Frame::new()
+                            .fill(row_bg)
+                            .corner_radius(CornerRadius::same(5))
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if selected {
+                                    ACCENT_GOLD_DIM
+                                } else {
+                                    BORDER_SUBTLE
+                                },
+                            ))
+                            .inner_margin(Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                let inner_row_w = ui.available_width();
+                                let del_w = 22.0_f32;
+                                let click_w = (inner_row_w - del_w - 6.0).max(80.0);
+                                let row_h = 26.0_f32;
+
+                                // Non-overlapping sibling rects: left rect selects snapshot, right rect deletes it!
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(inner_row_w, row_h),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let (main_r, main_resp) = ui.allocate_exact_size(
+                                            Vec2::new(click_w, row_h),
+                                            egui::Sense::click(),
+                                        );
+                                        if main_resp.hovered() && !selected {
+                                            ui.painter().rect_filled(
+                                                main_r,
+                                                CornerRadius::same(3),
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 8),
+                                            );
                                         }
-                                        ui.add_space(8.0);
-                                    }
-                                    ui.label(
-                                        RichText::new(format_signed_chaos_or_div(
-                                            run.total_chaos,
-                                            run.divine_chaos,
-                                        ))
-                                        .font(Self::font_mono_bold(13.0))
-                                        .color(if run.total_chaos > 0.05 {
-                                            ACCENT_GOLD
-                                        } else if run.total_chaos < -0.05 {
+                                        let p = ui.painter_at(main_r);
+                                        let cy = main_r.center().y;
+
+                                        // Left: Timestamp + Full Net Worth
+                                        let ts_g = p.layout_no_wrap(
+                                            time_str.clone(),
+                                            Self::font_mono(11.0),
+                                            TEXT_MUTED,
+                                        );
+                                        let ts_w = ts_g.size().x;
+                                        p.galley(
+                                            egui::pos2(main_r.left() + 2.0, cy - ts_g.size().y * 0.5),
+                                            ts_g,
+                                            TEXT_MUTED,
+                                        );
+
+                                        let nw_str = format_chaos_or_div(
+                                            snap.total_chaos,
+                                            snap.divine_chaos,
+                                        );
+                                        let nw_g = p.layout_no_wrap(
+                                            nw_str,
+                                            Self::font_semibold(12.0),
+                                            TEXT_PRIMARY,
+                                        );
+                                        p.galley(
+                                            egui::pos2(
+                                                main_r.left() + ts_w + 12.0,
+                                                cy - nw_g.size().y * 0.5,
+                                            ),
+                                            nw_g,
+                                            TEXT_PRIMARY,
+                                        );
+
+                                        // Right: Signed Delta + Span/Trigger tag
+                                        let delta_col = if snap.delta_chaos > 0.05 {
+                                            ACCENT_GREEN
+                                        } else if snap.delta_chaos < -0.05 {
                                             ACCENT_RED
                                         } else {
                                             TEXT_MUTED
-                                        }),
-                                    );
-                                },
-                            );
-                        });
-                        ui.add_space(4.0);
+                                        };
+                                        let delta_g = p.layout_no_wrap(
+                                            format_signed_chaos_or_div(
+                                                snap.delta_chaos,
+                                                snap.divine_chaos,
+                                            ),
+                                            Self::font_mono_bold(12.0),
+                                            delta_col,
+                                        );
+                                        let delta_x = main_r.right() - delta_g.size().x - 2.0;
+                                        p.galley(
+                                            egui::pos2(delta_x, cy - delta_g.size().y * 0.5),
+                                            delta_g,
+                                            delta_col,
+                                        );
+
+                                        let meta_txt =
+                                            format!("{}  {}", span_str, snap.trigger_kind);
+                                        let meta_g = p.layout_no_wrap(
+                                            meta_txt,
+                                            Self::font_mono(10.0),
+                                            TEXT_MUTED,
+                                        );
+                                        let meta_x = delta_x - meta_g.size().x - 10.0;
+                                        if meta_x > main_r.left() + ts_w + 88.0 {
+                                            p.galley(
+                                                egui::pos2(meta_x, cy - meta_g.size().y * 0.5),
+                                                meta_g,
+                                                TEXT_MUTED,
+                                            );
+                                        }
+
+                                        if main_resp.clicked() {
+                                            self.selected_snapshot_id = Some(snap.id);
+                                        }
+
+                                        // Independent non-overlapping `x` delete button (zero click interception!)
+                                        let (del_r, del_resp) = ui.allocate_exact_size(
+                                            Vec2::new(del_w, row_h),
+                                            egui::Sense::click(),
+                                        );
+                                        if del_resp.hovered() {
+                                            ui.painter().rect_filled(
+                                                del_r.shrink2(Vec2::new(1.0, 3.0)),
+                                                CornerRadius::same(3),
+                                                Color32::from_rgba_unmultiplied(
+                                                    217, 107, 107, 36,
+                                                ),
+                                            );
+                                        }
+                                        ui.painter().text(
+                                            del_r.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            "x",
+                                            Self::font_mono_bold(11.5),
+                                            if del_resp.hovered() {
+                                                ACCENT_RED
+                                            } else {
+                                                TEXT_MUTED
+                                            },
+                                        );
+                                        if del_resp.clicked() {
+                                            delete_snap_id = Some(snap.id);
+                                        }
+                                        del_resp.on_hover_text(
+                                            "Delete this snapshot from SQLite history",
+                                        );
+                                    },
+                                );
+                            });
+                    }
+                });
+                self.scroll_feels
+                    .entry("snapshots_list")
+                    .or_default()
+                    .end(ui.ctx(), &out, ui.painter());
+                if let Some(sid) = delete_snap_id {
+                    self.handle.send(TrackerCommand::DeleteSnapshot(sid));
+                }
+            });
+
+            // Right Card: Full-Economy Item Diff Breakdown for the selected snapshot
+            column_card(ui, right_w, list_h, |ui| {
+                if let Some(snap) = selected_id
+                    .and_then(|id| state.snapshots.iter().find(|s| s.id == id))
+                {
+                    ui.horizontal(|ui| {
                         ui.label(
+                            RichText::new("ECONOMY DIFF BREAKDOWN")
+                                .font(Self::font_semibold(10.5))
+                                .color(TEXT_MUTED),
+                        );
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                let del_btn = egui::Button::new(
+                                    RichText::new("Delete")
+                                        .font(FontId::proportional(10.5))
+                                        .color(ACCENT_RED),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    Color32::from_rgba_unmultiplied(217, 107, 107, 90),
+                                ))
+                                .corner_radius(CornerRadius::same(4))
+                                .min_size(Vec2::new(50.0, 22.0));
+                                if ui
+                                    .add(del_btn)
+                                    .on_hover_text("Delete this snapshot from SQLite history")
+                                    .clicked()
+                                {
+                                    self.handle.send(TrackerCommand::DeleteSnapshot(snap.id));
+                                }
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new(format_signed_chaos_or_div(
+                                        snap.delta_chaos,
+                                        snap.divine_chaos,
+                                    ))
+                                    .font(Self::font_mono_bold(13.0))
+                                    .color(if snap.delta_chaos > 0.05 {
+                                        ACCENT_GREEN
+                                    } else if snap.delta_chaos < -0.05 {
+                                        ACCENT_RED
+                                    } else {
+                                        TEXT_MUTED
+                                    }),
+                                );
+                            },
+                        );
+                    });
+                    ui.add_space(4.0);
+                    let local_t = snap.timestamp.with_timezone(&Local);
+                    let span_lbl = if snap.duration_secs == 0 {
+                        "baseline".to_string()
+                    } else if snap.duration_secs < 3600 {
+                        format!("{}m span", (snap.duration_secs / 60).max(1))
+                    } else {
+                        format!("{:.1}h span", snap.duration_secs as f64 / 3600.0)
+                    };
+                    ui.add(
+                        egui::Label::new(
                             RichText::new(format!(
-                                "{}  |  {:02}:{:02}  |  {} priced drops",
-                                run.zone,
-                                run.duration_secs / 60,
-                                run.duration_secs % 60,
-                                run.loot.len()
+                                "{}  |  Net Worth: {}  |  {} item changes ({})",
+                                local_t.format("%b %d, %H:%M"),
+                                format_chaos_or_div(snap.total_chaos, snap.divine_chaos),
+                                snap.deltas.len(),
+                                span_lbl
                             ))
                             .font(Self::font_mono(11.0))
                             .color(TEXT_SECONDARY),
-                        );
-                        ui.add_space(10.0);
+                        )
+                        .truncate(),
+                    );
+                    ui.add_space(10.0);
 
-                        if run.loot.is_empty() {
-                            ui.label(
-                                RichText::new(
-                                    "No priced items above minimum threshold gained during this run.",
-                                )
-                                .color(TEXT_MUTED),
-                            );
+                    if snap.deltas.is_empty() {
+                        let empty_msg = if snap.duration_secs == 0 {
+                            format!(
+                                "Baseline snapshot captured ({} across {} valued stacks). Your next snapshot will diff every gained and spent item against this economy state.",
+                                format_chaos_or_div(snap.total_chaos, snap.divine_chaos),
+                                snap.item_count
+                            )
                         } else {
-                            egui::ScrollArea::vertical()
-                                .id_salt("run_loot_scroll")
-                                .auto_shrink([false, false])
-                                .max_height((list_h - 76.0).max(160.0))
-                                .show(ui, |ui| {
-                                    for drop in &run.loot {
-                                        ui.horizontal(|ui| {
+                            "No item stack changes above minimum threshold recorded for this snapshot (or detailed deltas pruned after 7 days)."
+                                .to_string()
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(empty_msg)
+                                    .font(FontId::proportional(11.5))
+                                    .color(TEXT_MUTED),
+                            )
+                            .wrap(),
+                        );
+                    } else {
+                        let diff_h = (list_h - 88.0).max(140.0);
+                        let diff_step = self
+                            .scroll_feels
+                            .entry("snapshot_diff")
+                            .or_default()
+                            .begin_fixed(ui.ctx());
+                        let mut sa = egui::ScrollArea::vertical()
+                            .id_salt("snapshot_diff_scroll")
+                            .auto_shrink([false, false])
+                            .max_height(diff_h);
+                        if let Some(off) = diff_step.override_offset {
+                            sa = sa.vertical_scroll_offset(off);
+                        }
+                        let diff_out = sa.show(ui, |ui| {
+                            for item in &snap.deltas {
+                                ui.horizontal(|ui| {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let is_spent = item.quantity < 0;
+                                            ui.label(
+                                                RichText::new(format_signed_chaos_or_div(
+                                                    item.total_chaos,
+                                                    snap.divine_chaos,
+                                                ))
+                                                .font(Self::font_mono_bold(12.0))
+                                                .color(if is_spent {
+                                                    ACCENT_RED
+                                                } else {
+                                                    ACCENT_GOLD
+                                                }),
+                                            );
+                                            ui.add_space(8.0);
                                             ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                egui::Layout::left_to_right(egui::Align::Center),
                                                 |ui| {
-                                                    let is_spent = drop.quantity < 0;
+                                                    self.icons.paint_icon(ui, &item.icon, 20.0);
+                                                    ui.add_space(4.0);
+                                                    let qty_txt = if item.quantity > 0 {
+                                                        format!("+{}x", item.quantity)
+                                                    } else {
+                                                        format!("{}x", item.quantity)
+                                                    };
                                                     ui.label(
-                                                        RichText::new(format_signed_chaos_or_div(
-                                                            drop.total_chaos,
-                                                            run.divine_chaos,
-                                                        ))
-                                                        .font(Self::font_mono_bold(12.0))
-                                                        .color(if is_spent {
-                                                            ACCENT_RED
-                                                        } else {
-                                                            ACCENT_GOLD
-                                                        }),
+                                                        RichText::new(qty_txt)
+                                                            .font(Self::font_mono(11.5))
+                                                            .color(if is_spent {
+                                                                ACCENT_RED
+                                                            } else {
+                                                                ACCENT_GREEN
+                                                            }),
                                                     );
-                                                    ui.add_space(8.0);
-                                                    ui.with_layout(
-                                                        egui::Layout::left_to_right(
-                                                            egui::Align::Center,
-                                                        ),
-                                                        |ui| {
-                                                            self.icons.paint_icon(
-                                                                ui,
-                                                                &drop.icon,
-                                                                20.0,
-                                                            );
-                                                            ui.add_space(4.0);
-                                                            let qty_txt = if drop.quantity > 0 {
-                                                                format!("+{}x", drop.quantity)
-                                                            } else {
-                                                                format!("{}x", drop.quantity)
-                                                            };
-                                                            ui.label(
-                                                                RichText::new(qty_txt)
-                                                                    .font(Self::font_mono(11.5))
-                                                                    .color(if is_spent {
-                                                                        ACCENT_RED
-                                                                    } else {
-                                                                        TEXT_MUTED
-                                                                    }),
-                                                            );
-                                                            let item_lbl = if is_spent {
-                                                                format!("{} (spent)", drop.name)
-                                                            } else {
-                                                                drop.name.clone()
-                                                            };
-                                                            ui.add(
-                                                                egui::Label::new(
-                                                                    RichText::new(item_lbl)
-                                                                        .font(
-                                                                            FontId::proportional(
-                                                                                12.5,
-                                                                            ),
-                                                                        )
-                                                                        .color(if is_spent {
-                                                                            TEXT_SECONDARY
-                                                                        } else {
-                                                                            TEXT_PRIMARY
-                                                                        }),
-                                                                )
-                                                                .truncate(),
-                                                            );
-                                                        },
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&item.name)
+                                                                .font(FontId::proportional(12.5))
+                                                                .color(if is_spent {
+                                                                    TEXT_SECONDARY
+                                                                } else {
+                                                                    TEXT_PRIMARY
+                                                                }),
+                                                        )
+                                                        .truncate(),
                                                     );
                                                 },
                                             );
-                                        });
-                                        ui.separator();
-                                    }
+                                        },
+                                    );
                                 });
-                        }
+                                ui.separator();
+                            }
+                        });
+                        self.scroll_feels
+                            .entry("snapshot_diff")
+                            .or_default()
+                            .end(ui.ctx(), &diff_out, ui.painter());
                     }
                 }
             });
@@ -5428,16 +5538,6 @@ impl PoeWealthApp {
             ui.add_space(6.0);
             if ui
                 .checkbox(
-                    &mut self.draft_cfg.auto_run_tracking,
-                    "Auto-diff backpack on map / Delve exit (1 API call per run)",
-                )
-                .changed()
-            {
-                self.settings_dirty = true;
-            }
-            ui.add_space(6.0);
-            if ui
-                .checkbox(
                     &mut self.draft_cfg.include_equipped_gear,
                     "Include equipped gear in net worth",
                 )
@@ -5473,7 +5573,7 @@ impl PoeWealthApp {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Auto stash sync interval (0 = manual)")
+                    RichText::new("Auto economy snapshot interval (0 = manual)")
                         .font(FontId::proportional(12.0))
                         .color(TEXT_SECONDARY),
                 );
@@ -5482,7 +5582,7 @@ impl PoeWealthApp {
                     |ui| {
                         if ui
                             .add(
-                                egui::DragValue::new(&mut self.draft_cfg.auto_stash_refresh_mins)
+                                egui::DragValue::new(&mut self.draft_cfg.auto_snapshot_mins)
                                     .range(0..=180)
                                     .suffix(" min"),
                             )
@@ -5801,14 +5901,33 @@ impl PoeWealthApp {
             ui.add_space(12.0);
             ui.separator();
             ui.add_space(8.0);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(format!("SQLite DB: {}", state.db_path))
-                        .font(Self::font_mono(10.0))
-                        .color(TEXT_MUTED),
-                )
-                .truncate(),
-            );
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("Compact DB")
+                        .on_hover_text(
+                            "Prune old snapshot deltas (>7d), downsample >48h hourly & >14d daily, and run VACUUM",
+                        )
+                        .clicked()
+                    {
+                        self.handle.send(TrackerCommand::CompactDatabase);
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let mb = state.db_stats.db_size_bytes as f64 / (1024.0 * 1024.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "SQLite DB: {:.2} MB  |  {} snapshots  (48h full / 14d hourly / 180d daily)",
+                                    mb, state.db_stats.total_snapshots
+                                ))
+                                .font(Self::font_mono(10.0))
+                                .color(TEXT_MUTED),
+                            )
+                            .truncate(),
+                        );
+                    });
+                });
+            });
         });
     }
 }
@@ -7183,7 +7302,7 @@ mod tests {
             filter_category: "All".to_string(),
             sort_col: SortColumn::Total,
             sort_desc: true,
-            selected_run_idx: None,
+            selected_snapshot_id: None,
             goal_search_query: String::new(),
             selected_goal_id: None,
             pending_select_goal: None,
@@ -7235,7 +7354,7 @@ mod tests {
         for tab in [
             NavTab::Settings,
             NavTab::Overview,
-            NavTab::Runs,
+            NavTab::Snapshots,
             NavTab::Inventory,
             NavTab::Goals,
         ] {
@@ -7263,7 +7382,7 @@ mod tests {
                                 central_max = ui.max_rect();
                                 match app.active_tab {
                                     NavTab::Overview => app.render_overview(ui, &state),
-                                    NavTab::Runs => app.render_runs(ui, &state),
+                                    NavTab::Snapshots => app.render_snapshots(ui, &state),
                                     NavTab::Inventory => app.render_inventory(ui, &state),
                                     NavTab::Goals => app.render_goals(ui, &state),
                                     NavTab::Settings => app.render_settings(ui, &state),
@@ -7725,5 +7844,83 @@ mod tests {
             chaos_r.center().y,
             swaps[0].center().y
         );
+    }
+
+    #[test]
+    fn snapshots_list_x_button_dispatches_delete_command_directly() {
+        let ctx = egui::Context::default();
+        install_crisp_fonts(&ctx);
+        apply_obsidian_theme(&ctx);
+
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = make_test_app();
+        app.handle.cmd_tx = cmd_tx;
+        app.active_tab = NavTab::Snapshots;
+        let state = app.handle.state.lock().clone();
+        let size = Vec2::new(1180.0, 740.0);
+
+        // Pass 1: find exact screen coordinates of the first `x` button in the Snapshots list
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_snapshots(ui, &state);
+                });
+            },
+        );
+        let mut x_rects = Vec::new();
+        fn find_x(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text().trim() == "x" => {
+                    out.push(shape.visual_bounding_rect());
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        find_x(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &out.shapes {
+            find_x(&cs.shape, &mut x_rects);
+        }
+        assert_eq!(x_rects.len(), 2, "Expected 2 snapshot rows with x delete buttons");
+        let click_pos = x_rects[0].center();
+
+        // Pass 2 + 3: press & release primary pointer directly on the `x` button
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    events: vec![
+                        egui::Event::PointerMoved(click_pos),
+                        egui::Event::PointerButton {
+                            pos: click_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.render_snapshots(ui, &state);
+                    });
+                },
+            );
+        }
+
+        let cmd = cmd_rx
+            .try_recv()
+            .expect("Clicking `x` on snapshot row must dispatch TrackerCommand::DeleteSnapshot");
+        match cmd {
+            TrackerCommand::DeleteSnapshot(id) => assert_eq!(id, 2),
+            other => panic!("Expected DeleteSnapshot(2), got {:?}", other),
+        }
     }
 }

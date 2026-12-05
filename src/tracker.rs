@@ -11,8 +11,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::client_log::{spawn_client_log_watcher, ZoneEvent};
 use crate::config::{
-    database_path, history_path, load_config, load_poesessid, runs_history_path, save_config,
-    save_poesessid, AppConfig, CurrencyRatePair,
+    database_path, history_path, load_config, load_poesessid, save_config, save_poesessid,
+    AppConfig, CurrencyRatePair,
 };
 use crate::db::WealthDb;
 use crate::goals::{
@@ -57,10 +57,10 @@ pub struct NetWorthPoint {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RunLootDelta {
+pub struct SnapshotItemDelta {
     pub name: String,
     pub category: String,
-    /// Positive = gained inside the map/Delve; negative = currency/consumables spent inside the map.
+    /// Positive = gained since previous snapshot; negative = spent/traded/consumed.
     pub quantity: i32,
     pub unit_chaos: f64,
     pub total_chaos: f64,
@@ -69,31 +69,52 @@ pub struct RunLootDelta {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RunRecord {
-    #[serde(default)]
-    pub id: Option<i64>,
-    pub started_at: DateTime<Utc>,
-    pub ended_at: DateTime<Utc>,
+pub struct EconomySnapshot {
+    pub id: i64,
+    pub timestamp: DateTime<Utc>,
+    /// Seconds elapsed since previous snapshot (`0` for the first baseline snapshot).
     pub duration_secs: u64,
-    pub zone: String,
     pub total_chaos: f64,
+    pub delta_chaos: f64,
     pub divine_chaos: f64,
-    pub loot: Vec<RunLootDelta>,
+    pub stash_chaos: f64,
+    pub backpack_chaos: f64,
+    pub item_count: usize,
+    /// `"auto"` or `"manual"`
+    pub trigger_kind: String,
+    /// Only items whose quantity changed since the previous snapshot (top 120 largest changes).
+    pub deltas: Vec<SnapshotItemDelta>,
+}
+
+impl EconomySnapshot {
+    pub fn to_net_worth_point(&self) -> NetWorthPoint {
+        NetWorthPoint {
+            timestamp: self.timestamp,
+            total_chaos: self.total_chaos,
+            divine_chaos: self.divine_chaos,
+            stash_chaos: self.stash_chaos,
+            backpack_chaos: self.backpack_chaos,
+            item_count: self.item_count,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
-pub struct ActiveRunTracker {
-    pub zone: String,
-    pub seed: Option<u64>,
-    pub started_at: DateTime<Utc>,
-    pub portal_entered_at: DateTime<Utc>,
-    pub elapsed_secs: u64,
-    pub portals: u32,
-    pub in_map_now: bool,
-    pub saved_run_id: Option<i64>,
-    pub last_recorded_chaos: f64,
-    pub baseline_items: HashMap<String, (u32, NormalizedItem)>,
-    pub accumulated_loot: HashMap<String, RunLootDelta>,
+pub struct BaselineStack {
+    pub name: String,
+    pub category: String,
+    pub quantity: u32,
+    pub unit_chaos: f64,
+    pub icon: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DbMaintenanceStats {
+    pub db_size_bytes: u64,
+    pub total_snapshots: usize,
+    pub total_delta_rows: usize,
+    pub pruned_snapshots: usize,
+    pub pruned_deltas: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -127,13 +148,14 @@ pub struct TrackerState {
     pub total_chaos: f64,
     pub character_item_count: usize,
     pub net_worth_history: Vec<NetWorthPoint>,
-    pub runs: Vec<RunRecord>,
+    pub snapshots: Vec<EconomySnapshot>,
     pub goals: Vec<TrackedGoal>,
     pub session_started_at: DateTime<Utc>,
+    pub session_baseline_chaos: f64,
     pub session_profit_chaos: f64,
     pub current_zone: String,
     pub in_safe_zone: bool,
-    pub active_run: Option<ActiveRunTracker>,
+    pub next_auto_snapshot_at: Option<DateTime<Utc>>,
     pub last_stash_sync: Option<DateTime<Utc>>,
     pub last_backpack_sync: Option<DateTime<Utc>>,
     pub busy_message: Option<String>,
@@ -142,6 +164,7 @@ pub struct TrackerState {
     pub last_error: Option<String>,
     pub quota: QuotaSnapshot,
     pub db_path: String,
+    pub db_stats: DbMaintenanceStats,
 }
 
 impl TrackerState {
@@ -195,9 +218,10 @@ pub enum TrackerCommand {
     FetchCharacters,
     FetchStashTabList,
     RefreshTrackedStash,
+    TakeAutoSnapshot,
     SnapshotBackpackNow,
-    FinishManualRun,
-    DeleteRun(i64),
+    DeleteSnapshot(i64),
+    CompactDatabase,
     ResetSession,
     SaveSettings { config: AppConfig, new_poesessid: Option<String> },
     SelectCharacter(String),
@@ -418,33 +442,51 @@ impl TrackerHandle {
                     item_count: 2,
                 },
             ],
-            runs: vec![RunRecord {
-                id: Some(1),
-                started_at: now - chrono::Duration::minutes(5),
-                ended_at: now,
-                zone: "Azurite Mine (Depth 620)".to_string(),
-                duration_secs: 300,
-                total_chaos: 15766.0,
-                divine_chaos: 190.0,
-                loot: vec![
-                    RunLootDelta {
-                        name: "Uzaza's Valley".to_string(),
-                        category: "Unique".to_string(),
-                        quantity: 1,
-                        unit_chaos: 15770.0,
-                        total_chaos: 15770.0,
-                        icon: String::new(),
-                    },
-                    RunLootDelta {
-                        name: "Vaal Orb".to_string(),
-                        category: "Currency".to_string(),
-                        quantity: -2,
-                        unit_chaos: 2.0,
-                        total_chaos: -4.0,
-                        icon: String::new(),
-                    },
-                ],
-            }],
+            snapshots: vec![
+                EconomySnapshot {
+                    id: 1,
+                    timestamp: now - chrono::Duration::minutes(20),
+                    duration_secs: 0,
+                    total_chaos: 20000.0,
+                    delta_chaos: 0.0,
+                    divine_chaos: 190.0,
+                    stash_chaos: 20000.0,
+                    backpack_chaos: 0.0,
+                    item_count: 2,
+                    trigger_kind: "manual".to_string(),
+                    deltas: Vec::new(),
+                },
+                EconomySnapshot {
+                    id: 2,
+                    timestamp: now - chrono::Duration::minutes(10),
+                    duration_secs: 600,
+                    total_chaos: 24320.0,
+                    delta_chaos: 4320.0,
+                    divine_chaos: 190.0,
+                    stash_chaos: 24320.0,
+                    backpack_chaos: 380.0,
+                    item_count: 3,
+                    trigger_kind: "auto".to_string(),
+                    deltas: vec![
+                        SnapshotItemDelta {
+                            name: "Uzaza's Valley".to_string(),
+                            category: "Unique".to_string(),
+                            quantity: 1,
+                            unit_chaos: 4324.0,
+                            total_chaos: 4324.0,
+                            icon: String::new(),
+                        },
+                        SnapshotItemDelta {
+                            name: "Vaal Orb".to_string(),
+                            category: "Currency".to_string(),
+                            quantity: -2,
+                            unit_chaos: 2.0,
+                            total_chaos: -4.0,
+                            icon: String::new(),
+                        },
+                    ],
+                },
+            ],
             goals: vec![TrackedGoal {
                 id: 1,
                 league: "Covens".to_string(),
@@ -493,10 +535,11 @@ impl TrackerHandle {
                 ],
             }],
             session_started_at: now - chrono::Duration::minutes(30),
-            session_profit_chaos: 15770.0,
+            session_baseline_chaos: 20000.0,
+            session_profit_chaos: 4320.0,
             current_zone: "Azurite Mine Encampment".to_string(),
             in_safe_zone: true,
-            active_run: None,
+            next_auto_snapshot_at: Some(now + chrono::Duration::minutes(10)),
             last_stash_sync: Some(now),
             last_backpack_sync: Some(now),
             busy_message: Some("Scanning tab 14/36: \"Maps\" (pacing 18s for GGG 60s window)".to_string()),
@@ -504,10 +547,17 @@ impl TrackerHandle {
                 completed: 14,
                 total: 36,
             }),
-            status_banner: "Configure Account Name & POESESSID in Settings to begin syncing stash and backpack profit.".to_string(),
+            status_banner: "Configure Account Name & POESESSID in Settings to begin syncing stash and economy snapshots.".to_string(),
             last_error: None,
             quota: limiter.snapshot(),
             db_path: "~/.config/poe-wealth/poe-wealth.db".to_string(),
+            db_stats: DbMaintenanceStats {
+                db_size_bytes: 420_000,
+                total_snapshots: 2,
+                total_delta_rows: 2,
+                pruned_snapshots: 0,
+                pruned_deltas: 0,
+            },
         };
         Self {
             state: Arc::new(Mutex::new(state)),
@@ -525,12 +575,10 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
     let sess = load_poesessid();
     let db_file = database_path();
     let db = WealthDb::open(&db_file)?;
-    db.migrate_legacy_jsonl(
-        &config.league,
-        &config.character_name,
-        &history_path(),
-        &runs_history_path(),
-    );
+    db.migrate_legacy_jsonl(&config.league, &history_path());
+    let db_stats = db
+        .maintain_snapshots(&config.league, Utc::now(), Some(&db_file), false)
+        .unwrap_or_else(|_| db.db_stats(&config.league, Some(&db_file)));
 
     let cached_prices = PriceTable::load_cached(&config.league, 60).unwrap_or_else(|| PriceTable {
         league: config.league.clone(),
@@ -544,10 +592,11 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
     let backpack_items = db
         .load_backpack_items(&config.league, &config.character_name)
         .unwrap_or_default();
-    let net_worth_history = db
-        .load_net_worth_snapshots(&config.league, 2000)
+    let snapshots = db
+        .load_economy_snapshots(&config.league, 1000)
         .unwrap_or_default();
-    let runs = db.load_runs(&config.league, 500).unwrap_or_default();
+    let net_worth_history: Vec<NetWorthPoint> =
+        snapshots.iter().map(EconomySnapshot::to_net_worth_point).collect();
     let goals = db.load_goals(&config.league).unwrap_or_default();
     let stale_goal_ids: Vec<i64> = goals
         .iter()
@@ -564,7 +613,7 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         .collect();
     let last_stash_sync = db
         .last_stash_sync_time(&config.league)
-        .or_else(|| net_worth_history.last().map(|p| p.timestamp));
+        .or_else(|| snapshots.last().map(|p| p.timestamp));
     let last_backpack_sync = db.last_backpack_sync_time(&config.league, &config.character_name);
 
     let limiter = GggRateLimiter::new();
@@ -574,6 +623,11 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         !sess.is_empty() && !config.account_name.trim().is_empty() && characters.is_empty();
     let should_bootstrap_tabs =
         !sess.is_empty() && !config.account_name.trim().is_empty() && stash_tabs.is_empty();
+
+    let now_init = Utc::now();
+    let next_auto_snapshot_at = (config.auto_snapshot_mins > 0).then(|| {
+        now_init + chrono::Duration::minutes(config.auto_snapshot_mins as i64)
+    });
 
     let mut init_state = TrackerState {
         poesessid_configured: !sess.is_empty(),
@@ -588,13 +642,14 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         total_chaos: 0.0,
         character_item_count: backpack_items.len(),
         net_worth_history,
-        runs,
+        snapshots,
         goals,
-        session_started_at: Utc::now(),
+        session_started_at: now_init,
+        session_baseline_chaos: 0.0,
         session_profit_chaos: 0.0,
         current_zone: "Waiting for Client.txt...".to_string(),
         in_safe_zone: true,
-        active_run: None,
+        next_auto_snapshot_at,
         last_stash_sync,
         last_backpack_sync,
         busy_message: None,
@@ -612,6 +667,7 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         last_error: None,
         quota: limiter.snapshot(),
         db_path: db_file.to_string_lossy().into_owned(),
+        db_stats,
         config,
     };
 
@@ -622,6 +678,11 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         init_state.backpack_chaos = last_pt.backpack_chaos;
         init_state.total_chaos = last_pt.total_chaos;
     }
+    init_state.session_baseline_chaos = init_state
+        .snapshots
+        .last()
+        .map(|s| s.total_chaos)
+        .unwrap_or(init_state.total_chaos);
 
     let state = Arc::new(Mutex::new(init_state));
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -885,7 +946,8 @@ async fn run_tracker_loop(
                             set_busy(&handle, None);
                         }
                     }
-                    TrackerCommand::RefreshTrackedStash => {
+                    TrackerCommand::RefreshTrackedStash | TrackerCommand::TakeAutoSnapshot => {
+                        let is_auto = matches!(cmd, TrackerCommand::TakeAutoSnapshot);
                         if handle
                             .sync_running
                             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -900,43 +962,68 @@ async fn run_tracker_loop(
                         let db_c = db.clone();
                         let sess_c = poesessid.clone();
                         tokio::spawn(async move {
-                            refresh_tracked_stash_flow(&h, &api_c, &db_c, &sess_c).await;
+                            refresh_tracked_stash_flow(&h, &api_c, &db_c, &sess_c, is_auto).await;
                             h.sync_running.store(false, Ordering::SeqCst);
+                            let mut g = h.state.lock();
+                            let mins = g.config.auto_snapshot_mins;
+                            g.next_auto_snapshot_at = (mins > 0)
+                                .then(|| Utc::now() + chrono::Duration::minutes(mins as i64));
+                            drop(g);
                             h.request_repaint();
                         });
                     }
                     TrackerCommand::SnapshotBackpackNow => {
-                        snapshot_backpack_flow(&handle, &api, &db, &poesessid, false, false).await;
+                        snapshot_backpack_flow(&handle, &api, &db, &poesessid).await;
                     }
-                    TrackerCommand::FinishManualRun => {
-                        snapshot_backpack_flow(&handle, &api, &db, &poesessid, true, false).await;
-                        handle.state.lock().active_run = None;
+                    TrackerCommand::DeleteSnapshot(snap_id) => {
+                        let _ = db.delete_economy_snapshot(snap_id);
+                        let mut g = handle.state.lock();
+                        let league = g.config.league.clone();
+                        let db_p = PathBuf::from(&g.db_path);
+                        g.snapshots = db.load_economy_snapshots(&league, 1000).unwrap_or_default();
+                        recompute_session_from_snapshots(&mut g);
+                        g.db_stats = db.db_stats(&league, Some(&db_p));
+                        g.status_banner = "Deleted snapshot from SQLite history.".to_string();
+                        drop(g);
                         handle.request_repaint();
                     }
-                    TrackerCommand::DeleteRun(run_id) => {
-                        let _ = db.delete_run(run_id);
-                        let mut g = handle.state.lock();
-                        if let Some(pos) = g.runs.iter().position(|r| r.id == Some(run_id)) {
-                            let removed = g.runs.remove(pos);
-                            if removed.ended_at >= g.session_started_at {
-                                g.session_profit_chaos -= removed.total_chaos;
+                    TrackerCommand::CompactDatabase => {
+                        let (league, db_p) = {
+                            let g = handle.state.lock();
+                            (g.config.league.clone(), PathBuf::from(&g.db_path))
+                        };
+                        match db.maintain_snapshots(&league, Utc::now(), Some(&db_p), true) {
+                            Ok(stats) => {
+                                let mut g = handle.state.lock();
+                                g.snapshots =
+                                    db.load_economy_snapshots(&league, 1000).unwrap_or_default();
+                                recompute_session_from_snapshots(&mut g);
+                                let mb = stats.db_size_bytes as f64 / (1024.0 * 1024.0);
+                                g.status_banner = format!(
+                                    "Compacted SQLite DB ({mb:.2} MB, {} snapshots, {} delta rows; pruned {} snaps / {} deltas).",
+                                    stats.total_snapshots,
+                                    stats.total_delta_rows,
+                                    stats.pruned_snapshots,
+                                    stats.pruned_deltas
+                                );
+                                g.db_stats = stats;
                             }
-                            g.status_banner = format!("Deleted run ({}) from history.", removed.zone);
+                            Err(err) => {
+                                handle.state.lock().last_error =
+                                    Some(format!("DB compaction error: {err}"));
+                            }
                         }
-                        if g.active_run
-                            .as_ref()
-                            .is_some_and(|a| a.saved_run_id == Some(run_id))
-                        {
-                            g.active_run = None;
-                        }
-                        drop(g);
                         handle.request_repaint();
                     }
                     TrackerCommand::ResetSession => {
                         let mut g = handle.state.lock();
                         g.session_started_at = Utc::now();
+                        g.session_baseline_chaos = g
+                            .snapshots
+                            .last()
+                            .map(|s| s.total_chaos)
+                            .unwrap_or(g.total_chaos);
                         g.session_profit_chaos = 0.0;
-                        g.active_run = None;
                         g.status_banner = "Session profit & div/hr timer reset.".to_string();
                         drop(g);
                         handle.request_repaint();
@@ -958,16 +1045,27 @@ async fn run_tracker_loop(
                         } else {
                             let mut g = handle.state.lock();
                             let league_changed = config.league != prev_league;
+                            let interval_changed =
+                                config.auto_snapshot_mins != g.config.auto_snapshot_mins;
                             g.config = config.clone();
                             g.poesessid_configured = !poesessid.is_empty();
+                            if interval_changed {
+                                mins_since_auto_stash = 0;
+                                g.next_auto_snapshot_at = (config.auto_snapshot_mins > 0).then(|| {
+                                    Utc::now()
+                                        + chrono::Duration::minutes(config.auto_snapshot_mins as i64)
+                                });
+                            }
                             if league_changed {
+                                let db_p = PathBuf::from(&g.db_path);
                                 g.stash_tabs = db.load_stash_tabs(&config.league).unwrap_or_default();
-                                g.net_worth_history = db
-                                    .load_net_worth_snapshots(&config.league, 2000)
+                                g.snapshots = db
+                                    .load_economy_snapshots(&config.league, 1000)
                                     .unwrap_or_default();
-                                g.runs = db.load_runs(&config.league, 500).unwrap_or_default();
+                                recompute_session_from_snapshots(&mut g);
                                 g.goals = db.load_goals(&config.league).unwrap_or_default();
                                 g.last_stash_sync = db.last_stash_sync_time(&config.league);
+                                g.db_stats = db.db_stats(&config.league, Some(&db_p));
                             }
                             reload_valuation_from_db(&mut g, &db);
                             g.status_banner = "Settings saved locally.".to_string();
@@ -1003,7 +1101,6 @@ async fn run_tracker_loop(
                             let mut g = handle.state.lock();
                             g.config.character_name = trimmed.clone();
                             let _ = save_config(&g.config);
-                            g.active_run = None;
                             g.last_backpack_sync =
                                 db.last_backpack_sync_time(&g.config.league, &trimmed);
                             reload_valuation_from_db(&mut g, &db);
@@ -1014,8 +1111,7 @@ async fn run_tracker_loop(
                         };
                         handle.request_repaint();
                         if should_sync_bag {
-                            snapshot_backpack_flow(&handle, &api, &db, &poesessid, false, false)
-                                .await;
+                            snapshot_backpack_flow(&handle, &api, &db, &poesessid).await;
                         }
                     }
                     TrackerCommand::UpdateStashViewTabs(tab_ids) => {
@@ -1308,42 +1404,19 @@ async fn run_tracker_loop(
             }
 
             Some(zone_ev) = zone_rx.recv() => {
-                let (was_safe, auto_track, can_query) = {
-                    let mut g = handle.state.lock();
-                    let prev_safe = g.in_safe_zone;
-                    g.current_zone = zone_ev.zone_name.clone();
-                    g.in_safe_zone = zone_ev.is_safe_zone;
-                    let can_q = !poesessid.is_empty()
-                        && !g.config.account_name.trim().is_empty()
-                        && !g.config.character_name.trim().is_empty();
-                    (prev_safe, g.config.auto_run_tracking, can_q)
-                };
+                // Live zone status readout from Client.txt (economy diffs are tracked cleanly via periodic full Snapshots)
+                let mut g = handle.state.lock();
+                g.current_zone = zone_ev.zone_name;
+                g.in_safe_zone = zone_ev.is_safe_zone;
+                drop(g);
                 handle.request_repaint();
-
-                if zone_ev.is_live && auto_track && can_query {
-                    if was_safe && !zone_ev.is_safe_zone {
-                        tokio::time::sleep(Duration::from_millis(1200)).await;
-                        start_run_baseline(
-                            &handle,
-                            &api,
-                            &db,
-                            &poesessid,
-                            &zone_ev.zone_name,
-                            zone_ev.instance_seed,
-                        )
-                        .await;
-                    } else if !was_safe && zone_ev.is_safe_zone {
-                        tokio::time::sleep(Duration::from_millis(2000)).await;
-                        snapshot_backpack_flow(&handle, &api, &db, &poesessid, true, true).await;
-                    }
-                }
             }
 
             _ = auto_stash_tick.tick() => {
                 let (interval_mins, ready) = {
                     let g = handle.state.lock();
                     (
-                        g.config.auto_stash_refresh_mins,
+                        g.config.auto_snapshot_mins,
                         !poesessid.is_empty()
                             && !g.config.account_name.trim().is_empty()
                             && !handle.is_stash_sync_running()
@@ -1354,7 +1427,12 @@ async fn run_tracker_loop(
                     mins_since_auto_stash += 1;
                     if mins_since_auto_stash >= interval_mins {
                         mins_since_auto_stash = 0;
-                        let _ = handle.cmd_tx.send(TrackerCommand::RefreshTrackedStash);
+                        let _ = handle.cmd_tx.send(TrackerCommand::TakeAutoSnapshot);
+                    } else {
+                        let rem = interval_mins.saturating_sub(mins_since_auto_stash);
+                        handle.state.lock().next_auto_snapshot_at =
+                            Some(Utc::now() + chrono::Duration::minutes(rem as i64));
+                        handle.request_repaint();
                     }
                 }
             }
@@ -1362,19 +1440,23 @@ async fn run_tracker_loop(
     }
 }
 
-async fn start_run_baseline(
+async fn snapshot_backpack_flow(
     handle: &TrackerHandle,
     api: &PoeApiClient,
     db: &WealthDb,
     poesessid: &str,
-    zone_name: &str,
-    instance_seed: Option<u64>,
 ) {
     let cfg = handle.state.lock().config.clone();
+    if cfg.character_name.trim().is_empty() {
+        return;
+    }
     if !handle.is_stash_sync_running() {
         set_busy(
             handle,
-            Some(format!("Run started ({zone_name}) — snapshotting backpack...")),
+            Some(format!(
+                "Querying {} backpack (1 API call)...",
+                cfg.character_name
+            )),
         );
     }
     match api
@@ -1383,50 +1465,16 @@ async fn start_run_baseline(
     {
         Ok(items) => {
             let _ = db.replace_backpack_items(&cfg.league, &cfg.character_name, &items);
-            let baseline_items = snapshot_backpack_map(&items);
-            let now = Utc::now();
             let mut g = handle.state.lock();
             g.quota = api.limiter().snapshot();
-            g.last_backpack_sync = Some(now);
-
-            // If re-entering the EXACT same map instance seed (mid-map portal back after dumping loot),
-            // keep accumulating into the same run with a fresh post-dump baseline!
-            let resuming_same_map = g.active_run.as_ref().is_some_and(|a| {
-                !a.in_map_now && instance_seed.is_some() && a.seed == instance_seed
-            });
-            if resuming_same_map {
-                if let Some(active) = g.active_run.as_mut() {
-                    active.portals += 1;
-                    active.in_map_now = true;
-                    active.portal_entered_at = now;
-                    active.baseline_items = baseline_items;
-                    let pnum = active.portals;
-                    let z = active.zone.clone();
-                    g.status_banner = format!(
-                        "Resumed {z} (portal #{pnum} on {}, baseline updated)",
-                        cfg.character_name
-                    );
-                }
-            } else {
-                g.active_run = Some(ActiveRunTracker {
-                    zone: zone_name.to_string(),
-                    seed: instance_seed,
-                    started_at: now,
-                    portal_entered_at: now,
-                    elapsed_secs: 0,
-                    portals: 1,
-                    in_map_now: true,
-                    saved_run_id: None,
-                    last_recorded_chaos: 0.0,
-                    baseline_items,
-                    accumulated_loot: HashMap::new(),
-                });
-                g.status_banner = format!(
-                    "Tracking run in {zone_name} on {} (baseline saved)",
-                    cfg.character_name
-                );
-            }
+            g.last_backpack_sync = Some(Utc::now());
             g.last_error = None;
+            g.status_banner = format!(
+                "{} backpack synced ({} bag items, {} total)",
+                cfg.character_name,
+                items.iter().filter(|i| i.is_backpack()).count(),
+                items.len()
+            );
             reload_valuation_from_db(&mut g, db);
         }
         Err(err) => {
@@ -1440,202 +1488,12 @@ async fn start_run_baseline(
     }
 }
 
-async fn snapshot_backpack_flow(
-    handle: &TrackerHandle,
-    api: &PoeApiClient,
-    db: &WealthDb,
-    poesessid: &str,
-    complete_active_run: bool,
-    allow_flush_retry: bool,
-) {
-    let cfg = handle.state.lock().config.clone();
-    if !handle.is_stash_sync_running() {
-        set_busy(
-            handle,
-            Some(format!(
-                "Querying {} backpack (1 API call)...",
-                cfg.character_name
-            )),
-        );
-    }
-    let first_fetch = api
-        .fetch_character_items(&cfg.account_name, &cfg.character_name, &cfg.realm, poesessid)
-        .await;
-
-    let mut items = match first_fetch {
-        Ok(it) => it,
-        Err(err) => {
-            let mut g = handle.state.lock();
-            g.quota = api.limiter().snapshot();
-            g.last_error = Some(format!("{err:#}"));
-            drop(g);
-            if !handle.is_stash_sync_running() {
-                set_busy(handle, None);
-            }
-            return;
-        }
-    };
-
-    // Smart GGG API flush retry: if exiting a map and the backpack snapshot at +2.0s is still
-    // byte-for-byte identical to the map-entry baseline (no items looted, not even a portal scroll
-    // consumed), wait 3.5s and re-query once so delayed GGG zone-exit writes aren't missed.
-    let should_retry = complete_active_run && allow_flush_retry && {
-        let g = handle.state.lock();
-        g.active_run
-            .as_ref()
-            .is_some_and(|a| a.in_map_now && backpacks_identical(&a.baseline_items, &items))
-    };
-    if should_retry {
-        if !handle.is_stash_sync_running() {
-            set_busy(
-                handle,
-                Some("Waiting for GGG inventory flush (retrying in 3.5s)...".to_string()),
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(3500)).await;
-        if let Ok(retried) = api
-            .fetch_character_items(&cfg.account_name, &cfg.character_name, &cfg.realm, poesessid)
-            .await
-        {
-            items = retried;
-        }
-    }
-
-    let _ = db.replace_backpack_items(&cfg.league, &cfg.character_name, &items);
-
-    let mut db_action: Option<(Option<i64>, RunRecord)> = None;
-    {
-        let mut g = handle.state.lock();
-        g.quota = api.limiter().snapshot();
-        g.last_backpack_sync = Some(Utc::now());
-        g.last_error = None;
-
-        if complete_active_run {
-            let has_in_map_run = g.active_run.as_ref().is_some_and(|a| a.in_map_now);
-            if has_in_map_run {
-                let prices_ref = g.prices.clone();
-                let min_c = g.config.min_item_chaos;
-                let div_rate = g.divine_chaos();
-                if let Some(active) = g.active_run.as_mut() {
-                    let ended_at = Utc::now();
-                    let portal_secs = ended_at
-                        .signed_duration_since(active.portal_entered_at)
-                        .num_seconds()
-                        .max(1) as u64;
-                    active.elapsed_secs += portal_secs;
-                    active.in_map_now = false;
-
-                    let portal_deltas =
-                        diff_backpack_loot(&active.baseline_items, &items, &prices_ref, min_c);
-                    for d in portal_deltas {
-                        let key = format!("{}|{}", d.name, d.category);
-                        active
-                            .accumulated_loot
-                            .entry(key)
-                            .and_modify(|e| {
-                                e.quantity += d.quantity;
-                                e.total_chaos += d.total_chaos;
-                                if e.icon.is_empty() && !d.icon.is_empty() {
-                                    e.icon = d.icon.clone();
-                                }
-                            })
-                            .or_insert(d);
-                    }
-                    active.accumulated_loot.retain(|_, v| v.quantity != 0);
-
-                    let mut loot: Vec<RunLootDelta> =
-                        active.accumulated_loot.values().cloned().collect();
-                    // Gained loot descending first, then spent currency (largest cost first)
-                    loot.sort_by(|a, b| match (a.total_chaos >= 0.0, b.total_chaos >= 0.0) {
-                        (true, false) => std::cmp::Ordering::Less,
-                        (false, true) => std::cmp::Ordering::Greater,
-                        (true, true) => b.total_chaos.total_cmp(&a.total_chaos),
-                        (false, false) => a.total_chaos.total_cmp(&b.total_chaos),
-                    });
-
-                    let run_chaos: f64 = loot.iter().map(|l| l.total_chaos).sum();
-                    let zone_label = if active.portals > 1 {
-                        format!("{} ({} portals)", active.zone, active.portals)
-                    } else {
-                        active.zone.clone()
-                    };
-                    let rec = RunRecord {
-                        id: active.saved_run_id,
-                        started_at: active.started_at,
-                        ended_at,
-                        duration_secs: active.elapsed_secs.max(1),
-                        zone: zone_label.clone(),
-                        total_chaos: run_chaos,
-                        divine_chaos: div_rate,
-                        loot,
-                    };
-                    let incremental = run_chaos - active.last_recorded_chaos;
-                    active.last_recorded_chaos = run_chaos;
-                    let saved_id = active.saved_run_id;
-                    let dur_s = rec.duration_secs;
-                    db_action = Some((saved_id, rec));
-
-                    g.session_profit_chaos += incremental;
-                    let sign = if run_chaos >= 0.0 { "+" } else { "" };
-                    g.status_banner = format!(
-                        "Run updated ({zone_label}): {sign}{:.1}c net in {dur_s}s",
-                        run_chaos
-                    );
-                }
-            }
-        } else {
-            g.status_banner = format!(
-                "{} backpack synced ({} bag items, {} total)",
-                cfg.character_name,
-                items.iter().filter(|i| i.is_backpack()).count(),
-                items.len()
-            );
-        }
-
-        reload_valuation_from_db(&mut g, db);
-    }
-
-    if let Some((existing_id, mut rec)) = db_action {
-        match existing_id {
-            Some(rid) => {
-                let _ = db.update_run(rid, &rec);
-                let mut g = handle.state.lock();
-                if let Some(slot) = g.runs.iter_mut().rev().find(|r| r.id == Some(rid)) {
-                    *slot = rec;
-                } else {
-                    g.runs.push(rec);
-                }
-            }
-            None => {
-                if let Ok(new_id) = db.insert_run(&cfg.league, &cfg.character_name, &rec) {
-                    rec.id = Some(new_id);
-                    let mut g = handle.state.lock();
-                    if let Some(active) = g.active_run.as_mut() {
-                        active.saved_run_id = Some(new_id);
-                        if active.seed.is_none() {
-                            g.active_run = None;
-                        }
-                    }
-                    g.runs.push(rec);
-                    if g.runs.len() > 500 {
-                        g.runs.remove(0);
-                    }
-                }
-            }
-        }
-        handle.request_repaint();
-    }
-
-    if !handle.is_stash_sync_running() {
-        set_busy(handle, None);
-    }
-}
-
 async fn refresh_tracked_stash_flow(
     handle: &TrackerHandle,
     api: &PoeApiClient,
     db: &WealthDb,
     poesessid: &str,
+    is_auto: bool,
 ) {
     let cfg = handle.state.lock().config.clone();
     let cancel = handle.sync_cancel.as_ref();
@@ -1822,45 +1680,232 @@ async fn refresh_tracked_stash_flow(
         }
     }
 
-    let point = if synced_tabs > 0 {
+    if synced_tabs > 0 {
+        let now = Utc::now();
+        let prev_baseline = db.load_snapshot_baseline(&cfg.league).unwrap_or_default();
+
+        let (curr_baseline, snap_candidate, skip_idle_auto, db_path_buf) = {
+            let mut g = handle.state.lock();
+            g.quota = api.limiter().snapshot();
+            g.last_stash_sync = Some(now);
+            g.last_error = None;
+            reload_valuation_from_db(&mut g, db);
+
+            let curr_base = build_economy_baseline(&g.items);
+            let deltas = if prev_baseline.is_empty() {
+                Vec::new()
+            } else {
+                diff_economy_snapshots(&prev_baseline, &curr_base, g.config.min_item_chaos)
+            };
+
+            let prev_snap = g.snapshots.last();
+            let (duration_secs, delta_chaos) = match prev_snap {
+                Some(p) => (
+                    now.signed_duration_since(p.timestamp).num_seconds().max(0) as u64,
+                    g.total_chaos - p.total_chaos,
+                ),
+                None => (0, 0.0),
+            };
+
+            // Avoid flooding the DB with duplicate zero-change rows when AFK overnight:
+            // skip an automatic snapshot if nothing changed and the previous snapshot was < 60m ago.
+            let skip_idle = is_auto
+                && deltas.is_empty()
+                && delta_chaos.abs() < 1.0
+                && prev_snap.is_some_and(|p| {
+                    p.deltas.is_empty()
+                        && now.signed_duration_since(p.timestamp).num_minutes() < 60
+                });
+
+            let snap = EconomySnapshot {
+                id: 0,
+                timestamp: now,
+                duration_secs,
+                total_chaos: g.total_chaos,
+                delta_chaos,
+                divine_chaos: g.divine_chaos(),
+                stash_chaos: g.stash_chaos,
+                backpack_chaos: g.backpack_chaos,
+                item_count: g.items.len(),
+                trigger_kind: if is_auto { "auto" } else { "manual" }.to_string(),
+                deltas,
+            };
+            (curr_base, snap, skip_idle, PathBuf::from(&g.db_path))
+        };
+
+        if !cancelled {
+            let _ = db.replace_snapshot_baseline(&cfg.league, &curr_baseline);
+        }
+
+        if !skip_idle_auto {
+            let _ = db.insert_economy_snapshot(&cfg.league, &snap_candidate);
+        }
+
+        let stats = db
+            .maintain_snapshots(&cfg.league, now, Some(&db_path_buf), false)
+            .unwrap_or_else(|_| db.db_stats(&cfg.league, Some(&db_path_buf)));
+        let reloaded = db
+            .load_economy_snapshots(&cfg.league, 1000)
+            .unwrap_or_default();
+
         let mut g = handle.state.lock();
-        g.quota = api.limiter().snapshot();
-        g.last_stash_sync = Some(Utc::now());
-        g.last_error = None;
-        reload_valuation_from_db(&mut g, db);
+        g.snapshots = reloaded;
+        recompute_session_from_snapshots(&mut g);
+        g.db_stats = stats;
         g.status_banner = if cancelled {
             format!(
-                "Sync paused at {synced_tabs}/{total_targets} tabs — {synced_tabs} tabs saved to SQLite"
+                "Snapshot paused at {synced_tabs}/{total_targets} tabs — {synced_tabs} tabs saved"
+            )
+        } else if skip_idle_auto {
+            format!(
+                "Auto-snapshot checked {synced_tabs}/{total_targets} tabs — no economy changes"
             )
         } else {
+            let sign = if snap_candidate.delta_chaos >= 0.0 {
+                "+"
+            } else {
+                ""
+            };
             format!(
-                "Synced all {synced_tabs}/{total_targets} tabs ({} valued stacks saved to SQLite)",
-                g.items.len()
+                "Snapshot saved ({synced_tabs}/{total_targets} tabs, {sign}{}, {} changes)",
+                format_chaos_or_div(snap_candidate.delta_chaos, snap_candidate.divine_chaos),
+                snap_candidate.deltas.len()
             )
         };
-        let pt = NetWorthPoint {
-            timestamp: Utc::now(),
-            total_chaos: g.total_chaos,
-            divine_chaos: g.divine_chaos(),
-            stash_chaos: g.stash_chaos,
-            backpack_chaos: g.backpack_chaos,
-            item_count: g.items.len(),
-        };
-        g.net_worth_history.push(pt.clone());
-        if g.net_worth_history.len() > 2000 {
-            g.net_worth_history.remove(0);
-        }
-        Some(pt)
     } else {
         let mut g = handle.state.lock();
-        g.status_banner = "Stash sync cancelled.".to_string();
-        None
-    };
-
-    if let Some(pt) = point {
-        let _ = db.insert_net_worth_snapshot(&cfg.league, &pt);
+        g.status_banner = "Snapshot cancelled.".to_string();
     }
     set_sync_status(handle, None, None);
+}
+
+fn recompute_session_from_snapshots(g: &mut TrackerState) {
+    g.net_worth_history = g
+        .snapshots
+        .iter()
+        .map(EconomySnapshot::to_net_worth_point)
+        .collect();
+    let latest_session = g
+        .snapshots
+        .iter()
+        .rev()
+        .find(|s| s.timestamp >= g.session_started_at);
+    g.session_profit_chaos = match latest_session {
+        Some(latest) => latest.total_chaos - g.session_baseline_chaos,
+        None => 0.0,
+    };
+}
+
+/// Aggregates canonical full-economy stacks (excluding temporary Backpack items to prevent
+/// stash-to-bag transfer double-counting) into a compact `(name|category) -> BaselineStack` map.
+pub fn build_economy_baseline(items: &[PricedItemRow]) -> HashMap<String, BaselineStack> {
+    let mut map: HashMap<String, BaselineStack> = HashMap::new();
+    for row in items {
+        if row.source_tab == "Backpack" {
+            continue;
+        }
+        let key = format!("{}|{}", row.name.to_ascii_lowercase(), row.category);
+        map.entry(key)
+            .and_modify(|e| {
+                e.quantity = e.quantity.saturating_add(row.quantity);
+                if e.icon.is_empty() && !row.icon.is_empty() {
+                    e.icon = row.icon.clone();
+                }
+                if row.unit_chaos > 0.0 {
+                    e.unit_chaos = row.unit_chaos;
+                }
+            })
+            .or_insert_with(|| BaselineStack {
+                name: row.name.clone(),
+                category: row.category.clone(),
+                quantity: row.quantity,
+                unit_chaos: row.unit_chaos,
+                icon: row.icon.clone(),
+            });
+    }
+    map
+}
+
+/// Computes exact signed per-item economy deltas (`curr - prev`) across the full stash:
+/// - Positive quantities: gained/farmed/bought items since the previous snapshot.
+/// - Negative quantities: spent/consumed/sold items since the previous snapshot.
+///
+/// Capped to top 120 largest changes by absolute Chaos value so SQLite stays compact.
+pub fn diff_economy_snapshots(
+    prev: &HashMap<String, BaselineStack>,
+    curr: &HashMap<String, BaselineStack>,
+    min_item_chaos: f64,
+) -> Vec<SnapshotItemDelta> {
+    let mut all_keys: HashSet<&str> = HashSet::new();
+    for k in prev.keys() {
+        all_keys.insert(k.as_str());
+    }
+    for k in curr.keys() {
+        all_keys.insert(k.as_str());
+    }
+
+    let threshold = min_item_chaos.max(0.5);
+    let mut deltas = Vec::new();
+    for key in all_keys {
+        let p = prev.get(key);
+        let c = curr.get(key);
+        let pq = p.map(|x| x.quantity).unwrap_or(0) as i64;
+        let cq = c.map(|x| x.quantity).unwrap_or(0) as i64;
+        let dq = cq - pq;
+        if dq == 0 {
+            continue;
+        }
+        let (name, category, unit_chaos, icon) = match (c, p) {
+            (Some(cs), Some(ps)) => (
+                cs.name.clone(),
+                cs.category.clone(),
+                if cs.unit_chaos > 0.0 {
+                    cs.unit_chaos
+                } else {
+                    ps.unit_chaos
+                },
+                if !cs.icon.is_empty() {
+                    cs.icon.clone()
+                } else {
+                    ps.icon.clone()
+                },
+            ),
+            (Some(cs), None) => (
+                cs.name.clone(),
+                cs.category.clone(),
+                cs.unit_chaos,
+                cs.icon.clone(),
+            ),
+            (None, Some(ps)) => (
+                ps.name.clone(),
+                ps.category.clone(),
+                ps.unit_chaos,
+                ps.icon.clone(),
+            ),
+            (None, None) => continue,
+        };
+        let total_chaos = unit_chaos * (dq as f64);
+        if total_chaos.abs() < threshold {
+            continue;
+        }
+        deltas.push(SnapshotItemDelta {
+            name,
+            category,
+            quantity: dq.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+            unit_chaos,
+            total_chaos,
+            icon,
+        });
+    }
+
+    deltas.sort_by(|a, b| match (a.total_chaos >= 0.0, b.total_chaos >= 0.0) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (true, true) => b.total_chaos.total_cmp(&a.total_chaos),
+        (false, false) => a.total_chaos.total_cmp(&b.total_chaos),
+    });
+    deltas.truncate(120);
+    deltas
 }
 
 fn recompute_valuation(
@@ -1950,108 +1995,6 @@ fn recompute_valuation(
     g.category_totals = cats;
 }
 
-pub fn snapshot_backpack_map(items: &[NormalizedItem]) -> HashMap<String, (u32, NormalizedItem)> {
-    let mut map: HashMap<String, (u32, NormalizedItem)> = HashMap::new();
-    for item in items.iter().filter(|i| i.is_backpack()) {
-        let key = item.diff_key();
-        map.entry(key)
-            .and_modify(|(cnt, _)| *cnt += item.stack_size)
-            .or_insert_with(|| (item.stack_size, item.clone()));
-    }
-    map
-}
-
-fn backpacks_identical(
-    baseline: &HashMap<String, (u32, NormalizedItem)>,
-    after_items: &[NormalizedItem],
-) -> bool {
-    let mut after_counts: HashMap<String, u32> = HashMap::new();
-    for item in after_items.iter().filter(|i| i.is_backpack()) {
-        *after_counts.entry(item.diff_key()).or_insert(0) += item.stack_size;
-    }
-    if after_counts.len() != baseline.len() {
-        return false;
-    }
-    baseline
-        .iter()
-        .all(|(k, (qty, _))| after_counts.get(k).copied() == Some(*qty))
-}
-
-/// Computes signed per-run net profit deltas (`after - baseline`):
-/// - Positive deltas: priced loot gained during the run (`>= min_item_chaos`).
-/// - Negative deltas: currency/consumables spent inside the map (e.g. Alchs/Scours/Vaals used on
-///   strongboxes/essences, `abs >= min(min_item_chaos, 0.25c)`), ignoring trivial scrolls.
-pub fn diff_backpack_loot(
-    baseline: &HashMap<String, (u32, NormalizedItem)>,
-    after_items: &[NormalizedItem],
-    prices: &PriceTable,
-    min_item_chaos: f64,
-) -> Vec<RunLootDelta> {
-    let mut after_counts: HashMap<String, (u32, &NormalizedItem)> = HashMap::new();
-    for item in after_items.iter().filter(|i| i.is_backpack()) {
-        let key = item.diff_key();
-        after_counts
-            .entry(key)
-            .and_modify(|(cnt, _)| *cnt += item.stack_size)
-            .or_insert((item.stack_size, item));
-    }
-
-    let mut all_keys: HashSet<&str> = HashSet::new();
-    for k in baseline.keys() {
-        all_keys.insert(k.as_str());
-    }
-    for k in after_counts.keys() {
-        all_keys.insert(k.as_str());
-    }
-
-    let spent_threshold = min_item_chaos.clamp(0.05, 0.25);
-    let mut loot = Vec::new();
-    for key in all_keys {
-        let before = baseline.get(key);
-        let after = after_counts.get(key);
-        let before_qty = before.map(|(q, _)| *q).unwrap_or(0) as i64;
-        let after_qty = after.map(|(q, _)| *q).unwrap_or(0) as i64;
-        let delta = after_qty - before_qty;
-        if delta == 0 {
-            continue;
-        }
-        let sample_item: &NormalizedItem = match (after, before) {
-            (Some((_, it)), _) => it,
-            (None, Some((_, it))) => it,
-            (None, None) => continue,
-        };
-        let lower_name = sample_item.display_name.to_ascii_lowercase();
-        if delta < 0 && (lower_name == "portal scroll" || lower_name == "scroll of wisdom") {
-            continue;
-        }
-        let Some(m) = prices.price_item(sample_item) else {
-            continue;
-        };
-        let total_chaos = m.unit_chaos * (delta as f64);
-        if delta > 0 && total_chaos < min_item_chaos {
-            continue;
-        }
-        if delta < 0 && total_chaos.abs() < spent_threshold {
-            continue;
-        }
-        loot.push(RunLootDelta {
-            name: sample_item.display_name.clone(),
-            category: m.category,
-            quantity: delta.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-            unit_chaos: m.unit_chaos,
-            total_chaos,
-            icon: sample_item.icon.clone(),
-        });
-    }
-    loot.sort_by(|a, b| match (a.total_chaos >= 0.0, b.total_chaos >= 0.0) {
-        (true, false) => std::cmp::Ordering::Less,
-        (false, true) => std::cmp::Ordering::Greater,
-        (true, true) => b.total_chaos.total_cmp(&a.total_chaos),
-        (false, false) => a.total_chaos.total_cmp(&b.total_chaos),
-    });
-    loot
-}
-
 fn set_busy(handle: &TrackerHandle, msg: Option<String>) {
     handle.state.lock().busy_message = msg;
     handle.request_repaint();
@@ -2121,7 +2064,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn backpack_diff_computes_exact_per_run_profit() {
+    fn economy_snapshot_diff_computes_exact_gains_spends_and_ignores_backpack() {
+        let make_row = |name: &str, cat: &str, tab: &str, qty: u32, unit: f64| PricedItemRow {
+            name: name.into(),
+            base_type: name.into(),
+            category: cat.into(),
+            source_tab: tab.into(),
+            tab_id: tab.into(),
+            quantity: qty,
+            unit_chaos: unit,
+            total_chaos: unit * qty as f64,
+            change_7d_pct: None,
+            sparkline: Vec::new(),
+            frame_type: 5,
+            links: 0,
+            icon: String::new(),
+        };
+
+        let before_rows = vec![
+            make_row("Divine Orb", "Currency", "Currency", 10, 190.0),
+            make_row("Chaos Orb", "Currency", "Currency", 200, 1.0),
+            make_row("Vaal Orb", "Currency", "Currency", 50, 2.0),
+            // Backpack items must be excluded from snapshot baseline to avoid double-counting
+            make_row("Divine Orb", "Currency", "Backpack", 5, 190.0),
+        ];
+        let after_rows = vec![
+            make_row("Divine Orb", "Currency", "Currency", 12, 190.0),
+            make_row("Chaos Orb", "Currency", "Currency", 240, 1.0),
+            make_row("Vaal Orb", "Currency", "Currency", 45, 2.0),
+            make_row("Faceted Fossil", "Delve", "Delve", 2, 215.0),
+            make_row("Divine Orb", "Currency", "Backpack", 1, 190.0),
+        ];
+
+        let prev = build_economy_baseline(&before_rows);
+        let curr = build_economy_baseline(&after_rows);
+        assert_eq!(prev["divine orb|Currency"].quantity, 10);
+        assert_eq!(curr["divine orb|Currency"].quantity, 12);
+
+        let deltas = diff_economy_snapshots(&prev, &curr, 1.0);
+        assert_eq!(deltas.len(), 4);
+        assert_eq!(deltas[0].name, "Faceted Fossil");
+        assert_eq!(deltas[0].quantity, 2);
+        assert_eq!(deltas[1].name, "Divine Orb");
+        assert_eq!(deltas[1].quantity, 2);
+        assert_eq!(deltas[2].name, "Chaos Orb");
+        assert_eq!(deltas[2].quantity, 40);
+        assert_eq!(deltas[3].name, "Vaal Orb");
+        assert_eq!(deltas[3].quantity, -5);
+        assert!((deltas[3].total_chaos - (-10.0)).abs() < 0.01);
+        let net: f64 = deltas.iter().map(|d| d.total_chaos).sum();
+        assert!((net - (430.0 + 380.0 + 40.0 - 10.0)).abs() < 0.01);
+
+        // Verify withdrawing currency from stash into backpack never double-counts global net worth
         let mut prices = PriceTable::default();
         prices.divine_chaos = 190.0;
         prices.by_name.insert(
@@ -2132,45 +2126,10 @@ mod tests {
                 variant: String::new(),
                 chaos: 190.0,
                 change_7d_pct: Some(5.0),
-                sparkline: vec![0.0, 1.0, 2.0, 3.0, 4.0, 4.5, 5.0],
-            }],
-        );
-        prices.by_name.insert(
-            "faceted fossil".into(),
-            vec![PriceEntry {
-                name: "Faceted Fossil".into(),
-                category: "Fossil".into(),
-                variant: String::new(),
-                chaos: 215.0,
-                change_7d_pct: Some(12.0),
-                sparkline: vec![0.0, 3.0, 5.0, 7.0, 9.0, 11.0, 12.0],
-            }],
-        );
-
-        prices.by_name.insert(
-            "vaal orb".into(),
-            vec![PriceEntry {
-                name: "Vaal Orb".into(),
-                category: "Currency".into(),
-                variant: String::new(),
-                chaos: 2.0,
-                change_7d_pct: Some(0.0),
                 sparkline: vec![0.0; 7],
             }],
         );
-        prices.by_name.insert(
-            "orb of scouring".into(),
-            vec![PriceEntry {
-                name: "Orb of Scouring".into(),
-                category: "Currency".into(),
-                variant: String::new(),
-                chaos: 0.5,
-                change_7d_pct: Some(0.0),
-                sparkline: vec![0.0; 7],
-            }],
-        );
-
-        let make_curr = |name: &str, qty: u32| NormalizedItem {
+        let make_item = |name: &str, qty: u32, inv: &str, tab: &str| NormalizedItem {
             id: format!("{name}-{qty}"),
             display_name: name.into(),
             base_type: name.into(),
@@ -2184,58 +2143,18 @@ mod tests {
             gem_quality: None,
             map_tier: None,
             flask_count_hint: None,
-            inventory_id: "MainInventory".into(),
-            source_tab: "Backpack".into(),
-            tab_id: String::new(),
+            inventory_id: inv.into(),
+            source_tab: tab.into(),
+            tab_id: tab.into(),
             icon: String::new(),
         };
-
-        // Carried 20x Scouring & 20x Vaal into map; spent 3x Vaal, looted 1x Fossil, 1x Divine, 8x Chaos
-        let before = vec![
-            make_curr("Chaos Orb", 10),
-            make_curr("Divine Orb", 1),
-            make_curr("Orb of Scouring", 20),
-            make_curr("Vaal Orb", 20),
-        ];
-        let after = vec![
-            make_curr("Chaos Orb", 18),
-            make_curr("Divine Orb", 2),
-            make_curr("Faceted Fossil", 1),
-            make_curr("Orb of Scouring", 20),
-            make_curr("Vaal Orb", 17),
-        ];
-
-        let baseline = snapshot_backpack_map(&before);
-        assert!(!backpacks_identical(&baseline, &after));
-        assert!(backpacks_identical(&baseline, &before));
-
-        let loot = diff_backpack_loot(&baseline, &after, &prices, 1.0);
-        assert_eq!(loot.len(), 4);
-        assert_eq!(loot[0].name, "Faceted Fossil");
-        assert_eq!(loot[0].quantity, 1);
-        assert_eq!(loot[1].name, "Divine Orb");
-        assert_eq!(loot[1].quantity, 1);
-        assert_eq!(loot[2].name, "Chaos Orb");
-        assert_eq!(loot[2].quantity, 8);
-        assert_eq!(loot[3].name, "Vaal Orb");
-        assert_eq!(loot[3].quantity, -3);
-        assert!((loot[3].total_chaos - (-6.0)).abs() < 0.01);
-        let net_total: f64 = loot.iter().map(|l| l.total_chaos).sum();
-        assert!((net_total - (215.0 + 190.0 + 8.0 - 6.0)).abs() < 0.01);
-
-        // Verify withdrawing currency from stash into backpack never double-counts global net worth
         let mut st = TrackerHandle::dummy_for_test().state.lock().clone();
         st.prices = prices;
-        let stash = vec![NormalizedItem {
-            source_tab: "Currency".into(),
-            tab_id: "t1".into(),
-            inventory_id: String::new(),
-            ..make_curr("Divine Orb", 10)
-        }];
-        let bag = vec![make_curr("Divine Orb", 5), make_curr("Vaal Orb", 20)];
+        let stash = vec![make_item("Divine Orb", 10, "", "Currency")];
+        let bag = vec![make_item("Divine Orb", 5, "MainInventory", "Backpack")];
         recompute_valuation(&mut st, &stash, &bag);
         assert!((st.stash_chaos - 1900.0).abs() < 0.01);
-        assert!((st.backpack_chaos - 990.0).abs() < 0.01);
+        assert!((st.backpack_chaos - 950.0).abs() < 0.01);
         assert!((st.total_chaos - 1900.0).abs() < 0.01);
     }
 }
