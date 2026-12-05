@@ -81,6 +81,8 @@ pub struct PoeWealthApp {
     selected_goal_id: Option<i64>,
     pending_select_goal: Option<(String, String)>,
     goal_chart_unit: CurrencyUnit,
+    goal_tooltip_heights: HashMap<(i64, u32), f32>,
+    copied_goal_toast: Option<(i64, Instant)>,
 
     // Borderless character selector popup anchored under POE WEALTH
     char_picker_open: bool,
@@ -354,6 +356,8 @@ impl PoeWealthApp {
             selected_goal_id: None,
             pending_select_goal: None,
             goal_chart_unit: CurrencyUnit::Divine,
+            goal_tooltip_heights: HashMap::new(),
+            copied_goal_toast: None,
             char_picker_open: false,
             char_picker_anchor: egui::Pos2::ZERO,
             char_trigger_rect: egui::Rect::NOTHING,
@@ -830,7 +834,7 @@ impl PoeWealthApp {
         }
     }
 
-    /// Configurable 1-3 pair icon-based Currency Rates KPI card (exact 96px height matching peer KPI cards).
+    /// Configurable 1-3 pair icon-based Currency Rates KPI card (exact 104px height matching peer KPI cards).
     fn render_currency_rates_card(
         &mut self,
         ui: &mut egui::Ui,
@@ -854,14 +858,14 @@ impl PoeWealthApp {
         let mut card_right = 0.0_f32;
         let mut card_bottom = 0.0_f32;
 
-        column_card(ui, width, 96.0, |ui| {
+        column_card(ui, width, 104.0, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let inner_w = ui.available_width();
             let card_rect_approx = ui.max_rect();
             card_right = card_rect_approx.right() + 14.0;
-            card_bottom = ui.cursor().top() + 66.0 + 16.0;
+            card_bottom = ui.cursor().top() + 74.0 + 16.0;
 
-            // Header row: eyebrow + subtle clickable Edit trigger
+            // Header row: eyebrow + subtle clickable Edit trigger (exact 16px)
             ui.allocate_ui_with_layout(
                 Vec2::new(inner_w, 16.0),
                 egui::Layout::left_to_right(egui::Align::Center),
@@ -910,18 +914,18 @@ impl PoeWealthApp {
                 },
             );
 
-            ui.add_space(6.0);
+            ui.add_space(8.0);
 
-            // Side-by-side icon-driven conversion columns
+            // Side-by-side icon-driven conversion columns (exact 50px -> 16 + 8 + 50 = 74px inner = 104px outer!)
             let sep_w = if count > 1 { 7.0 } else { 0.0 };
             let slot_w = ((inner_w - sep_w * (count - 1) as f32) / count as f32)
                 .floor()
                 .max(38.0);
-            let slot_h = 44.0;
+            let slot_h = 50.0;
             let (base_sz, arrow_w, quote_sz, val_font_sz) = if count == 1 {
-                (20.0_f32, 14.0_f32, 18.0_f32, 19.0_f32)
+                (21.0_f32, 14.0_f32, 19.0_f32, 19.0_f32)
             } else if slot_w >= 72.0 {
-                (18.0, 12.0, 16.0, 15.0)
+                (19.0, 12.0, 17.0, 15.5)
             } else {
                 (15.0, 9.0, 14.0, 13.0)
             };
@@ -939,8 +943,8 @@ impl PoeWealthApp {
                             );
                             ui.painter().line_segment(
                                 [
-                                    egui::pos2(sr.center().x, sr.top() + 5.0),
-                                    egui::pos2(sr.center().x, sr.bottom() - 5.0),
+                                    egui::pos2(sr.center().x, sr.top() + 6.0),
+                                    egui::pos2(sr.center().x, sr.bottom() - 6.0),
                                 ],
                                 Stroke::new(1.0_f32, BORDER_SUBTLE),
                             );
@@ -960,7 +964,7 @@ impl PoeWealthApp {
                         }
 
                         // Row 1: [Base Icon] -> [Quote Icon]
-                        let icon_y = slot.top() + 11.0;
+                        let icon_y = slot.top() + 13.0;
                         let total_ic_w = base_sz + arrow_w + quote_sz;
                         let start_x = slot.center().x - total_ic_w * 0.5;
                         let base_r = egui::Rect::from_center_size(
@@ -1030,7 +1034,7 @@ impl PoeWealthApp {
                         let val_galley = p.layout_job(job);
                         let val_pos = egui::pos2(
                             slot.center().x - val_galley.size().x * 0.5,
-                            slot.bottom() - val_galley.size().y - 1.0,
+                            slot.bottom() - val_galley.size().y - 3.0,
                         );
                         p.galley(val_pos, val_galley, val_col);
 
@@ -1072,14 +1076,14 @@ impl PoeWealthApp {
         });
 
         self.rates_trigger_rect = edit_rect;
-        let popup_w = 396.0_f32;
+        let popup_w = 436.0_f32;
         self.rates_picker_anchor = egui::pos2((card_right - popup_w).max(16.0), card_bottom + 4.0);
         if toggle_open {
             self.rates_picker_open = !self.rates_picker_open;
         }
     }
 
-    /// Floating Currency Rates configurator showing full currency names in dropdowns (up to 3 pairs).
+    /// Floating Currency Rates configurator showing full currency names in grid-aligned dropdowns (up to 3 pairs).
     fn render_currency_rates_popup(&mut self, ctx: &egui::Context, state: &TrackerState) {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.rates_picker_open = false;
@@ -1113,7 +1117,8 @@ impl PoeWealthApp {
             }
         }
 
-        let popup_w = 396.0_f32;
+        let popup_w = 436.0_f32;
+        let inner_w = popup_w - 24.0;
         let mut changed = false;
         let mut close_now = false;
 
@@ -1134,8 +1139,8 @@ impl PoeWealthApp {
                     })
                     .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
-                        ui.set_min_width(popup_w - 24.0);
-                        ui.set_max_width(popup_w - 24.0);
+                        ui.set_min_width(inner_w);
+                        ui.set_max_width(inner_w);
 
                         ui.horizontal(|ui| {
                             ui.label(
@@ -1154,85 +1159,125 @@ impl PoeWealthApp {
                         });
                         ui.add_space(8.0);
 
+                        const ROW_H: f32 = 26.0;
+                        let gap_x = 6.0_f32;
+                        let swap_w = 32.0_f32;
+                        let del_w = 20.0_f32;
+                        let cb_w = ((inner_w - swap_w - del_w - gap_x * 3.0) * 0.5).floor();
                         let mut remove_idx: Option<usize> = None;
                         let total_pairs = pairs.len();
+
                         for (idx, pair) in pairs.iter_mut().enumerate() {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                egui::ComboBox::from_id_salt(format!("rate_pop_base_{idx}"))
-                                    .selected_text(&pair.base)
-                                    .width(142.0)
-                                    .show_ui(ui, |ui| {
-                                        for cname in &currency_names {
-                                            if ui
-                                                .selectable_value(
-                                                    &mut pair.base,
-                                                    cname.clone(),
-                                                    cname,
-                                                )
-                                                .changed()
-                                            {
-                                                changed = true;
-                                            }
-                                        }
-                                    });
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(inner_w, ROW_H),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = gap_x;
+                                    ui.spacing_mut().interact_size.y = ROW_H;
+                                    ui.spacing_mut().button_padding = Vec2::new(6.0, 0.0);
 
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("<->")
-                                                .font(Self::font_mono(10.0))
-                                                .color(TEXT_SECONDARY),
+                                    // Fixed-width Base Currency slot
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(cb_w, ROW_H),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.set_min_width(cb_w);
+                                            ui.set_max_width(cb_w);
+                                            egui::ComboBox::from_id_salt(format!(
+                                                "rate_pop_base_{idx}"
+                                            ))
+                                            .selected_text(&pair.base)
+                                            .width(cb_w)
+                                            .truncate()
+                                            .show_ui(ui, |ui| {
+                                                for cname in &currency_names {
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut pair.base,
+                                                            cname.clone(),
+                                                            cname,
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        changed = true;
+                                                    }
+                                                }
+                                            });
+                                        },
+                                    );
+
+                                    // Centered Swap Button (exact 26px height)
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("<->")
+                                                    .font(Self::font_mono(10.0))
+                                                    .color(TEXT_SECONDARY),
+                                            )
+                                            .corner_radius(CornerRadius::same(4))
+                                            .min_size(Vec2::new(swap_w, ROW_H)),
                                         )
-                                        .min_size(Vec2::new(28.0, 22.0)),
-                                    )
-                                    .on_hover_text("Swap conversion direction")
-                                    .clicked()
-                                {
-                                    std::mem::swap(&mut pair.base, &mut pair.quote);
-                                    changed = true;
-                                }
+                                        .on_hover_text("Swap conversion direction")
+                                        .clicked()
+                                    {
+                                        std::mem::swap(&mut pair.base, &mut pair.quote);
+                                        changed = true;
+                                    }
 
-                                egui::ComboBox::from_id_salt(format!("rate_pop_quote_{idx}"))
-                                    .selected_text(&pair.quote)
-                                    .width(142.0)
-                                    .show_ui(ui, |ui| {
-                                        for cname in &currency_names {
-                                            if ui
-                                                .selectable_value(
-                                                    &mut pair.quote,
-                                                    cname.clone(),
-                                                    cname,
-                                                )
-                                                .changed()
-                                            {
-                                                changed = true;
-                                            }
-                                        }
-                                    });
+                                    // Fixed-width Quote Currency slot
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(cb_w, ROW_H),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.set_min_width(cb_w);
+                                            ui.set_max_width(cb_w);
+                                            egui::ComboBox::from_id_salt(format!(
+                                                "rate_pop_quote_{idx}"
+                                            ))
+                                            .selected_text(&pair.quote)
+                                            .width(cb_w)
+                                            .truncate()
+                                            .show_ui(ui, |ui| {
+                                                for cname in &currency_names {
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut pair.quote,
+                                                            cname.clone(),
+                                                            cname,
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        changed = true;
+                                                    }
+                                                }
+                                            });
+                                        },
+                                    );
 
-                                if ui
-                                    .add_enabled(
-                                        total_pairs > 1,
-                                        egui::Button::new(
-                                            RichText::new("x")
-                                                .font(Self::font_mono_bold(10.5))
-                                                .color(if total_pairs > 1 {
-                                                    TEXT_MUTED
-                                                } else {
-                                                    BORDER_SUBTLE
-                                                }),
+                                    // Centered Remove button (exact 26px height)
+                                    if ui
+                                        .add_enabled(
+                                            total_pairs > 1,
+                                            egui::Button::new(
+                                                RichText::new("x")
+                                                    .font(Self::font_mono_bold(11.0))
+                                                    .color(if total_pairs > 1 {
+                                                        TEXT_MUTED
+                                                    } else {
+                                                        BORDER_SUBTLE
+                                                    }),
+                                            )
+                                            .frame(false)
+                                            .min_size(Vec2::new(del_w, ROW_H)),
                                         )
-                                        .frame(false)
-                                        .min_size(Vec2::new(18.0, 22.0)),
-                                    )
-                                    .on_hover_text("Remove pair")
-                                    .clicked()
-                                {
-                                    remove_idx = Some(idx);
-                                }
-                            });
-                            ui.add_space(4.0);
+                                        .on_hover_text("Remove pair")
+                                        .clicked()
+                                    {
+                                        remove_idx = Some(idx);
+                                    }
+                                },
+                            );
+                            ui.add_space(5.0);
                         }
 
                         if let Some(ri) = remove_idx {
@@ -3389,23 +3434,47 @@ impl PoeWealthApp {
         let split_gap = 12.0;
         let left_w = 296.0_f32.min((avail_w * 0.34).floor()).max(236.0);
         let right_w = (avail_w - left_w - gap).floor().max(320.0);
+        let top_left_w = ((right_w - split_gap) * 0.5).floor().max(200.0);
+        let top_right_w = (right_w - split_gap - top_left_w).floor().max(200.0);
+        let tooltip_w_bucket = ((top_right_w - 30.0).max(120.0) / 16.0).round() as u32;
 
-        // Balanced vertical split: compact Historic Price (~45-50% smaller than before)
-        // so both Goal Tracking and the full authentic PoE Item Tooltip fit cleanly side by side!
-        let bottom_h = ((avail_h - split_gap) * 0.34).clamp(176.0, 304.0).floor();
-        let top_card_h = (avail_h - bottom_h - split_gap).clamp(220.0, 476.0).floor();
-        let col_h = (top_card_h + split_gap + bottom_h).min(avail_h).floor();
+        let selected_goal_preview: Option<&TrackedGoal> = self
+            .selected_goal_id
+            .and_then(|id| state.goals.iter().find(|g| g.id == id))
+            .or_else(|| state.goals.iter().find(|g| g.is_active_goal))
+            .or_else(|| state.goals.first());
+
+        // Dynamic vertical split filling 100% of avail_h (zero bottom dead space):
+        // - Top cards (`Goal Tracking` + `Item Tooltip`) automatically grow to fit tall items like Gems
+        //   up to `avail_h - split_gap - min_chart_card_h`, while staying compact for short currencies.
+        // - `Historic Price` smoothly fills whatever vertical space remains underneath.
+        let min_chart_card_h = 196.0_f32.min((avail_h - split_gap) * 0.36).max(168.0);
+        let max_top_h = (avail_h - split_gap - min_chart_card_h).max(220.0);
+        let min_top_h = ((avail_h - split_gap) * 0.44).clamp(220.0, 388.0).min(max_top_h);
+        let est_tooltip_h = selected_goal_preview
+            .map(|g| {
+                self.goal_tooltip_heights
+                    .get(&(g.id, tooltip_w_bucket))
+                    .copied()
+                    .unwrap_or_else(|| estimate_tooltip_natural_height(g))
+            })
+            .unwrap_or(280.0);
+        let desired_top_h = (est_tooltip_h + 64.0).ceil();
+        let top_card_h = desired_top_h.clamp(min_top_h, max_top_h).floor();
+        let bottom_h = (avail_h - split_gap - top_card_h).max(168.0).floor();
+        let col_h = avail_h.floor();
 
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
 
-            // Left column: Economy Search + Persistent Tracked Items List (flush with right column height)
+            // Left column: Economy Search + Persistent Tracked Items List (full height, zero bottom gap)
             ui.allocate_ui_with_layout(
                 Vec2::new(left_w, col_h),
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
                     ui.set_min_width(left_w);
                     ui.set_max_width(left_w);
+                    ui.spacing_mut().item_spacing.y = 0.0;
 
                     // 1. Search & Track Card
                     column_card(ui, left_w, 0.0, |ui| {
@@ -3793,6 +3862,7 @@ impl PoeWealthApp {
                 |ui| {
                     ui.set_min_width(right_w);
                     ui.set_max_width(right_w);
+                    ui.spacing_mut().item_spacing.y = 0.0;
 
                     let selected_goal: Option<&TrackedGoal> = self
                         .selected_goal_id
@@ -3842,10 +3912,7 @@ impl PoeWealthApp {
                     );
                     let (rarity_col, _, _) = poe_rarity_palette(goal.item_class);
 
-                    let top_left_w = ((right_w - split_gap) * 0.5).floor().max(200.0);
-                    let top_right_w = (right_w - split_gap - top_left_w).floor().max(200.0);
-
-                    // TOP ROW: Goal Tracking Card (left) + Authentic Item Tooltip Card (right), exact same size!
+                    // TOP ROW: Goal Tracking Card (left) + Authentic Item Tooltip Card (right), exact same dynamic height!
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = split_gap;
 
@@ -3855,17 +3922,19 @@ impl PoeWealthApp {
                             let inner_w = ui.available_width();
                             let inner_h = (top_card_h - 30.0).max(180.0);
 
-                            // Control Strip: Eyebrow + Active Goal toggle + Qty stepper + Sync + Bell Toggle
+                            // Control Strip: Eyebrow + uniform 24px controls (`-`, `1x`, `+`, `Set Goal`/`ACTIVE`, `Sync`, `Bell`)
+                            const CTRL_H: f32 = 24.0;
                             ui.allocate_ui_with_layout(
-                                Vec2::new(inner_w, 24.0),
+                                Vec2::new(inner_w, CTRL_H),
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    ui.spacing_mut().interact_size.y = 24.0;
-                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    ui.spacing_mut().interact_size.y = CTRL_H;
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    ui.spacing_mut().button_padding = Vec2::new(7.0, 0.0);
 
-                                    // Bell Notification Toggle (left-click toggle, right-click test)
+                                    // Bell Notification Toggle (exact 24x24, left-click toggle, right-click test)
                                     let (bell_rect, bell_resp) = ui.allocate_exact_size(
-                                        Vec2::new(24.0, 22.0),
+                                        Vec2::new(CTRL_H, CTRL_H),
                                         egui::Sense::click(),
                                     );
                                     paint_bell_button(
@@ -3887,7 +3956,7 @@ impl PoeWealthApp {
                                         "Goal alert OFF — click to notify when budget covers target.\nRight-click to send test alert."
                                     });
 
-                                    // Refresh details button
+                                    // Refresh details button (exact 24px tall)
                                     if ui
                                         .add(
                                             egui::Button::new(
@@ -3895,7 +3964,8 @@ impl PoeWealthApp {
                                                     .font(FontId::proportional(10.5))
                                                     .color(TEXT_SECONDARY),
                                             )
-                                            .min_size(Vec2::new(38.0, 22.0)),
+                                            .corner_radius(CornerRadius::same(4))
+                                            .min_size(Vec2::new(42.0, CTRL_H)),
                                         )
                                         .on_hover_text("Refresh price history and item stats")
                                         .clicked()
@@ -3904,22 +3974,31 @@ impl PoeWealthApp {
                                             .send(TrackerCommand::RefreshGoalDetails(goal.id));
                                     }
 
-                                    // Active Goal badge / button
+                                    // Active Goal badge / button (exact 24px tall)
                                     if goal.is_active_goal {
-                                        egui::Frame::new()
-                                            .fill(Color32::from_rgba_unmultiplied(
-                                                212, 169, 91, 24,
-                                            ))
-                                            .corner_radius(CornerRadius::same(4))
-                                            .stroke(Stroke::new(1.0_f32, ACCENT_GOLD_DIM))
-                                            .inner_margin(Margin::symmetric(6, 2))
-                                            .show(ui, |ui| {
-                                                ui.label(
-                                                    RichText::new("ACTIVE")
-                                                        .font(Self::font_mono_bold(9.5))
-                                                        .color(ACCENT_GOLD),
-                                                );
-                                            });
+                                        let (badge_r, _) = ui.allocate_exact_size(
+                                            Vec2::new(54.0, CTRL_H),
+                                            egui::Sense::hover(),
+                                        );
+                                        let p = ui.painter();
+                                        p.rect_filled(
+                                            badge_r,
+                                            CornerRadius::same(4),
+                                            Color32::from_rgba_unmultiplied(212, 169, 91, 24),
+                                        );
+                                        p.rect_stroke(
+                                            badge_r,
+                                            CornerRadius::same(4),
+                                            Stroke::new(1.0_f32, ACCENT_GOLD_DIM),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        p.text(
+                                            badge_r.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            "ACTIVE",
+                                            Self::font_mono_bold(9.5),
+                                            ACCENT_GOLD,
+                                        );
                                     } else if ui
                                         .add(
                                             egui::Button::new(
@@ -3929,7 +4008,8 @@ impl PoeWealthApp {
                                             )
                                             .fill(BG_CARD_ALT)
                                             .stroke(Stroke::new(1.0_f32, ACCENT_GOLD_DIM))
-                                            .min_size(Vec2::new(56.0, 22.0)),
+                                            .corner_radius(CornerRadius::same(4))
+                                            .min_size(Vec2::new(62.0, CTRL_H)),
                                         )
                                         .clicked()
                                     {
@@ -3937,13 +4017,14 @@ impl PoeWealthApp {
                                             .send(TrackerCommand::SetActiveGoal(goal.id));
                                     }
 
-                                    // Compact Qty stepper (`- 1x +`)
+                                    // Uniform square 24x24 Qty stepper (`- 1x +`)
                                     if ui
                                         .add(
                                             egui::Button::new(
-                                                RichText::new("+").font(Self::font_mono_bold(10.5)),
+                                                RichText::new("+").font(Self::font_mono_bold(11.0)),
                                             )
-                                            .min_size(Vec2::new(18.0, 22.0)),
+                                            .corner_radius(CornerRadius::same(4))
+                                            .min_size(Vec2::new(CTRL_H, CTRL_H)),
                                         )
                                         .clicked()
                                     {
@@ -3961,9 +4042,10 @@ impl PoeWealthApp {
                                         .add_enabled(
                                             goal.target_qty > 1,
                                             egui::Button::new(
-                                                RichText::new("-").font(Self::font_mono_bold(10.5)),
+                                                RichText::new("-").font(Self::font_mono_bold(11.0)),
                                             )
-                                            .min_size(Vec2::new(18.0, 22.0)),
+                                            .corner_radius(CornerRadius::same(4))
+                                            .min_size(Vec2::new(CTRL_H, CTRL_H)),
                                         )
                                         .clicked()
                                     {
@@ -4334,11 +4416,50 @@ impl PoeWealthApp {
                                     });
                             }
 
-                            // Push progress bar cleanly toward the bottom of the card on tall windows
+                            // Small 7-Day Trend Mini-Graph utilizing middle vertical space cleanly!
                             let market_h = if show_market_strip { 62.0 } else { 0.0 };
-                            let used_fixed = 24.0 + 10.0 + 48.0 + 12.0 + 58.0 + market_h + 30.0;
-                            let flex_space = (inner_h - used_fixed).max(8.0);
-                            ui.add_space(flex_space);
+                            let used_before_trend = 24.0 + 10.0 + 48.0 + 12.0 + 58.0 + market_h;
+                            let progress_reserve = 30.0;
+                            let avail_mid_h = (inner_h - used_before_trend - progress_reserve).floor();
+
+                            let trend_pts: Vec<f32> = price_entry
+                                .filter(|e| e.sparkline.len() >= 2)
+                                .map(|e| e.sparkline.clone())
+                                .unwrap_or_else(|| {
+                                    let tail: Vec<&GoalHistoryPoint> = goal
+                                        .history
+                                        .iter()
+                                        .rev()
+                                        .take(7)
+                                        .collect::<Vec<_>>()
+                                        .into_iter()
+                                        .rev()
+                                        .collect();
+                                    if tail.len() >= 2 {
+                                        let base = tail[0].chaos_value.max(0.01);
+                                        tail.iter()
+                                            .map(|p| (((p.chaos_value - base) / base) * 100.0) as f32)
+                                            .collect()
+                                    } else {
+                                        Vec::new()
+                                    }
+                                });
+
+                            if avail_mid_h >= 78.0 && trend_pts.len() >= 2 {
+                                ui.add_space(10.0);
+                                let trend_box_h = (avail_mid_h - 20.0).clamp(62.0, 176.0).floor();
+                                render_goal_7d_mini_chart(
+                                    ui,
+                                    inner_w,
+                                    trend_box_h,
+                                    &trend_pts,
+                                    change_7d,
+                                );
+                                let leftover = (avail_mid_h - 10.0 - trend_box_h).max(8.0);
+                                ui.add_space(leftover);
+                            } else {
+                                ui.add_space(avail_mid_h.max(8.0));
+                            }
 
                             // Stack 3: Progress Bar with Percentage
                             ui.horizontal(|ui| {
@@ -4401,32 +4522,87 @@ impl PoeWealthApp {
                             }
                         });
 
-                        // Top-Right Card: Authentic Path of Exile Item Tooltip (Fontin font, exact same height!)
+                        // Top-Right Card: Authentic Path of Exile Item Tooltip (Fontin SmallCaps, exact same height!)
                         column_card(ui, top_right_w, top_card_h, |ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
-                            ui.horizontal(|ui| {
-                                ui.set_min_height(24.0);
-                                ui.label(
-                                    RichText::new("ITEM TOOLTIP")
-                                        .font(Self::font_semibold(10.0))
-                                        .color(TEXT_MUTED),
-                                );
-                                if goal.listing_count > 0 {
+                            let tip_inner_w = ui.available_width();
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(tip_inner_w, 24.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().interact_size.y = 24.0;
+                                    ui.spacing_mut().button_padding = Vec2::new(8.0, 0.0);
+                                    ui.label(
+                                        RichText::new("ITEM TOOLTIP")
+                                            .font(Self::font_semibold(10.0))
+                                            .color(TEXT_MUTED),
+                                    );
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{} listed",
-                                                    goal.listing_count
-                                                ))
-                                                .font(Self::font_mono(10.5))
-                                                .color(TEXT_MUTED),
-                                            );
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            let just_copied = self
+                                                .copied_goal_toast
+                                                .is_some_and(|(cid, t)| {
+                                                    cid == goal.id
+                                                        && t.elapsed() < Duration::from_millis(1500)
+                                                });
+                                            if just_copied {
+                                                ui.ctx().request_repaint_after(
+                                                    Duration::from_millis(250),
+                                                );
+                                            }
+                                            let copy_lbl = if just_copied {
+                                                "Copied"
+                                            } else {
+                                                "Copy Name"
+                                            };
+                                            let copy_btn = egui::Button::new(
+                                                RichText::new(copy_lbl)
+                                                    .font(FontId::proportional(10.5))
+                                                    .color(if just_copied {
+                                                        ACCENT_GREEN
+                                                    } else {
+                                                        TEXT_SECONDARY
+                                                    }),
+                                            )
+                                            .fill(BG_CARD_ALT)
+                                            .stroke(Stroke::new(
+                                                1.0_f32,
+                                                if just_copied {
+                                                    ACCENT_GREEN
+                                                } else {
+                                                    BORDER_SUBTLE
+                                                },
+                                            ))
+                                            .corner_radius(CornerRadius::same(4))
+                                            .min_size(Vec2::new(68.0, 22.0));
+                                            if ui
+                                                .add(copy_btn)
+                                                .on_hover_text(
+                                                    "Copy exact item name to clipboard",
+                                                )
+                                                .clicked()
+                                            {
+                                                ui.ctx().copy_text(goal.name.clone());
+                                                self.copied_goal_toast =
+                                                    Some((goal.id, Instant::now()));
+                                            }
+
+                                            if goal.listing_count > 0 {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{} listed",
+                                                        goal.listing_count
+                                                    ))
+                                                    .font(Self::font_mono(10.5))
+                                                    .color(TEXT_MUTED),
+                                                );
+                                            }
                                         },
                                     );
-                                }
-                            });
+                                },
+                            );
                             ui.add_space(6.0);
 
                             let scroll_h = (top_card_h - 30.0 - 24.0 - 6.0).max(110.0);
@@ -4451,6 +4627,14 @@ impl PoeWealthApp {
                                     change_7d,
                                 );
                             });
+                            let measured_h = tip_out.content_size.y;
+                            if measured_h > 40.0 {
+                                let key = (goal.id, tooltip_w_bucket);
+                                let prev = self.goal_tooltip_heights.insert(key, measured_h);
+                                if prev.is_none_or(|p| (p - measured_h).abs() > 2.0) {
+                                    ui.ctx().request_repaint();
+                                }
+                            }
                             self.scroll_feels
                                 .entry("goal_tooltip")
                                 .or_default()
@@ -4540,7 +4724,7 @@ impl PoeWealthApp {
                         });
                         ui.add_space(8.0);
 
-                        let chart_h = (bottom_h - 30.0 - 24.0 - 6.0 - 16.0 - 8.0).max(92.0);
+                        let chart_h = (bottom_h - 30.0 - 24.0 - 6.0 - 16.0 - 8.0).max(80.0);
                         if goal.history.is_empty() {
                             ui.add_space((chart_h * 0.4).max(20.0));
                             ui.vertical_centered(|ui| {
@@ -5373,73 +5557,114 @@ impl PoeWealthApp {
                 });
             });
             ui.add_space(6.0);
-            let pair_cb_w = ((ui.available_width() - 86.0) * 0.5).clamp(74.0, 165.0);
+            let row_w = ui.available_width();
+            const SET_ROW_H: f32 = 26.0;
+            let set_gap = 5.0_f32;
+            let set_swap_w = 28.0_f32;
+            let set_del_w = 18.0_f32;
+            let pair_cb_w = ((row_w - set_swap_w - set_del_w - set_gap * 3.0) * 0.5)
+                .floor()
+                .max(70.0);
             let total_pairs = pairs.len();
             let mut remove_pair_idx: Option<usize> = None;
             for (idx, pair) in pairs.iter_mut().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    egui::ComboBox::from_id_salt(format!("set_rate_base_{idx}"))
-                        .selected_text(&pair.base)
-                        .width(pair_cb_w)
-                        .show_ui(ui, |ui| {
-                            for cname in &currency_names {
-                                if ui
-                                    .selectable_value(&mut pair.base, cname.clone(), cname)
-                                    .changed()
-                                {
-                                    rates_changed = true;
-                                }
-                            }
-                        });
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("<->")
-                                    .font(Self::font_mono(10.0))
-                                    .color(TEXT_SECONDARY),
+                ui.allocate_ui_with_layout(
+                    Vec2::new(row_w, SET_ROW_H),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = set_gap;
+                        ui.spacing_mut().interact_size.y = SET_ROW_H;
+                        ui.spacing_mut().button_padding = Vec2::new(6.0, 0.0);
+
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(pair_cb_w, SET_ROW_H),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_width(pair_cb_w);
+                                ui.set_max_width(pair_cb_w);
+                                egui::ComboBox::from_id_salt(format!("set_rate_base_{idx}"))
+                                    .selected_text(&pair.base)
+                                    .width(pair_cb_w)
+                                    .truncate()
+                                    .show_ui(ui, |ui| {
+                                        for cname in &currency_names {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut pair.base,
+                                                    cname.clone(),
+                                                    cname,
+                                                )
+                                                .changed()
+                                            {
+                                                rates_changed = true;
+                                            }
+                                        }
+                                    });
+                            },
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("<->")
+                                        .font(Self::font_mono(10.0))
+                                        .color(TEXT_SECONDARY),
+                                )
+                                .corner_radius(CornerRadius::same(4))
+                                .min_size(Vec2::new(set_swap_w, SET_ROW_H)),
                             )
-                            .min_size(Vec2::new(26.0, 22.0)),
-                        )
-                        .on_hover_text("Swap conversion direction")
-                        .clicked()
-                    {
-                        std::mem::swap(&mut pair.base, &mut pair.quote);
-                        rates_changed = true;
-                    }
-                    egui::ComboBox::from_id_salt(format!("set_rate_quote_{idx}"))
-                        .selected_text(&pair.quote)
-                        .width(pair_cb_w)
-                        .show_ui(ui, |ui| {
-                            for cname in &currency_names {
-                                if ui
-                                    .selectable_value(&mut pair.quote, cname.clone(), cname)
-                                    .changed()
-                                {
-                                    rates_changed = true;
-                                }
-                            }
-                        });
-                    if ui
-                        .add_enabled(
-                            total_pairs > 1,
-                            egui::Button::new(
-                                RichText::new("x")
-                                    .font(Self::font_mono_bold(10.5))
-                                    .color(if total_pairs > 1 {
-                                        TEXT_MUTED
-                                    } else {
-                                        BORDER_SUBTLE
-                                    }),
+                            .on_hover_text("Swap conversion direction")
+                            .clicked()
+                        {
+                            std::mem::swap(&mut pair.base, &mut pair.quote);
+                            rates_changed = true;
+                        }
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(pair_cb_w, SET_ROW_H),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_width(pair_cb_w);
+                                ui.set_max_width(pair_cb_w);
+                                egui::ComboBox::from_id_salt(format!("set_rate_quote_{idx}"))
+                                    .selected_text(&pair.quote)
+                                    .width(pair_cb_w)
+                                    .truncate()
+                                    .show_ui(ui, |ui| {
+                                        for cname in &currency_names {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut pair.quote,
+                                                    cname.clone(),
+                                                    cname,
+                                                )
+                                                .changed()
+                                            {
+                                                rates_changed = true;
+                                            }
+                                        }
+                                    });
+                            },
+                        );
+                        if ui
+                            .add_enabled(
+                                total_pairs > 1,
+                                egui::Button::new(
+                                    RichText::new("x")
+                                        .font(Self::font_mono_bold(11.0))
+                                        .color(if total_pairs > 1 {
+                                            TEXT_MUTED
+                                        } else {
+                                            BORDER_SUBTLE
+                                        }),
+                                )
+                                .frame(false)
+                                .min_size(Vec2::new(set_del_w, SET_ROW_H)),
                             )
-                            .frame(false)
-                            .min_size(Vec2::new(16.0, 22.0)),
-                        )
-                        .clicked()
-                    {
-                        remove_pair_idx = Some(idx);
-                    }
-                });
+                            .clicked()
+                        {
+                            remove_pair_idx = Some(idx);
+                        }
+                    },
+                );
                 ui.add_space(4.0);
             }
             if let Some(ri) = remove_pair_idx {
@@ -6095,6 +6320,234 @@ fn poe_rarity_palette(item_class: u8) -> (Color32, Color32, Color32) {
     }
 }
 
+/// First-frame estimate of a PoE tooltip's vertical height before `ScrollArea` measures exact pixels.
+fn estimate_tooltip_natural_height(goal: &TrackedGoal) -> f32 {
+    let has_sub = !goal.base_type.is_empty() && !goal.base_type.eq_ignore_ascii_case(&goal.name)
+        || !goal.variant.is_empty();
+    let header_h = if has_sub { 54.0 } else { 36.0 };
+    let icon_h = if goal.icon.is_empty() { 0.0 } else { 44.0 };
+    let meta_lines = goal.properties.len()
+        + usize::from(!goal.variant.is_empty() && !goal.variant.eq_ignore_ascii_case(&goal.base_type))
+        + usize::from(goal.level_required.is_some());
+    let mod_lines = goal.implicit_mods.len() + goal.explicit_mods.len();
+    let extra_lines = usize::from(!goal.flavour_text.is_empty()) * 2
+        + usize::from(!goal.description.is_empty()) * 3;
+    let sections = usize::from(meta_lines > 0)
+        + usize::from(!goal.implicit_mods.is_empty())
+        + usize::from(!goal.explicit_mods.is_empty())
+        + usize::from(!goal.flavour_text.is_empty())
+        + usize::from(!goal.description.is_empty());
+    let seps = sections.saturating_sub(1) as f32 * 18.0;
+    header_h + 18.0 + icon_h + (meta_lines + mod_lines + extra_lines) as f32 * 18.5 + seps
+}
+
+/// Renders a crisp 7-day trend mini-chart box inside the `GOAL TRACKING` card
+/// using Catmull-Rom curve smoothing, subtle translucent area fill, 0% reference hairline,
+/// and interactive hover readout.
+fn render_goal_7d_mini_chart(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    points: &[f32],
+    change_7d: Option<f64>,
+) {
+    let box_h = height.max(62.0);
+    egui::Frame::new()
+        .fill(BG_CARD_ALT)
+        .corner_radius(CornerRadius::same(5))
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            let inner_w = (width - 22.0).max(100.0);
+            let inner_h = (box_h - 16.0).max(46.0);
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
+            ui.spacing_mut().item_spacing.y = 0.0;
+
+            // Header strip: `7-DAY PRICE TREND` + right-aligned percentage delta
+            let pct_val = change_7d.or_else(|| points.last().map(|&v| v as f64));
+            let (pct_str, accent_col) = match pct_val {
+                Some(p) if p > 0.5 => (format!("+{p:.1}%"), ACCENT_GREEN),
+                Some(p) if p < -0.5 => (format!("{p:.1}%"), ACCENT_RED),
+                Some(_) => ("0.0%".to_string(), TEXT_MUTED),
+                None => ("--".to_string(), TEXT_MUTED),
+            };
+            ui.allocate_ui_with_layout(
+                Vec2::new(inner_w, 15.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.label(
+                        RichText::new("7-DAY PRICE TREND")
+                            .font(PoeWealthApp::font_semibold(9.0))
+                            .color(TEXT_MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(&pct_str)
+                                .font(PoeWealthApp::font_mono_bold(10.5))
+                                .color(accent_col),
+                        );
+                    });
+                },
+            );
+            ui.add_space(5.0);
+
+            let plot_h = (inner_h - 20.0).max(26.0);
+            let (rect, resp) =
+                ui.allocate_exact_size(Vec2::new(inner_w, plot_h), egui::Sense::hover());
+            let painter = ui.painter_at(rect);
+
+            let mut min_v = points.iter().copied().fold(f32::INFINITY, f32::min);
+            let mut max_v = points.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let span = max_v - min_v;
+            if span < 0.2 {
+                min_v -= 1.0;
+                max_v += 1.0;
+            } else {
+                let pad = span * 0.14;
+                min_v -= pad;
+                max_v += pad;
+            }
+            let y_span = (max_v - min_v).max(0.1);
+
+            // Subtle 0% baseline when 0 falls inside the visible band
+            if min_v < 0.0 && max_v > 0.0 {
+                let zf = ((0.0 - min_v) / y_span).clamp(0.0, 1.0);
+                let zy = egui::lerp(rect.bottom() - 3.0..=rect.top() + 3.0, zf);
+                painter.line_segment(
+                    [egui::pos2(rect.left(), zy), egui::pos2(rect.right(), zy)],
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(96, 107, 128, 70)),
+                );
+            }
+
+            let raw_pts: Vec<egui::Pos2> = points
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| {
+                    let xf = i as f32 / (points.len() - 1).max(1) as f32;
+                    let yf = ((v - min_v) / y_span).clamp(0.0, 1.0);
+                    egui::pos2(
+                        egui::lerp(rect.left() + 3.0..=rect.right() - 3.0, xf),
+                        egui::lerp(rect.bottom() - 3.0..=rect.top() + 3.0, yf),
+                    )
+                })
+                .collect();
+
+            // Smooth Catmull-Rom spline subdivision
+            let mut curve: Vec<egui::Pos2> = Vec::with_capacity(raw_pts.len() * 5);
+            let n = raw_pts.len();
+            for i in 0..n.saturating_sub(1) {
+                let p0 = raw_pts[i.saturating_sub(1)];
+                let p1 = raw_pts[i];
+                let p2 = raw_pts[i + 1];
+                let p3 = raw_pts[(i + 2).min(n - 1)];
+                let steps = 5;
+                for s in 0..steps {
+                    let t = s as f32 / steps as f32;
+                    let t2 = t * t;
+                    let t3 = t2 * t;
+                    let x = 0.5
+                        * ((2.0 * p1.x)
+                            + (-p0.x + p2.x) * t
+                            + (2.0 * p0.x - 5.0 * p1.x + 4.0 * p2.x - p3.x) * t2
+                            + (-p0.x + 3.0 * p1.x - 3.0 * p2.x + p3.x) * t3);
+                    let y = 0.5
+                        * ((2.0 * p1.y)
+                            + (-p0.y + p2.y) * t
+                            + (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * t2
+                            + (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * t3);
+                    curve.push(egui::pos2(
+                        x.clamp(rect.left() + 2.0, rect.right() - 2.0),
+                        y.clamp(rect.top() + 2.0, rect.bottom() - 2.0),
+                    ));
+                }
+            }
+            if let Some(&last) = raw_pts.last() {
+                curve.push(last);
+            }
+
+            let stroke_col = if pct_val.unwrap_or(0.0) < -0.5 {
+                ACCENT_RED
+            } else {
+                Color32::from_rgb(46, 196, 146)
+            };
+            let fill_top = Color32::from_rgba_unmultiplied(
+                stroke_col.r(),
+                stroke_col.g(),
+                stroke_col.b(),
+                44,
+            );
+            let fill_bot = Color32::from_rgba_unmultiplied(
+                stroke_col.r(),
+                stroke_col.g(),
+                stroke_col.b(),
+                4,
+            );
+            let base_y = rect.bottom() - 1.0;
+
+            let mut mesh = egui::Mesh::default();
+            for pair in curve.windows(2) {
+                let a = pair[0];
+                let b = pair[1];
+                let base = mesh.vertices.len() as u32;
+                mesh.colored_vertex(a, fill_top);
+                mesh.colored_vertex(b, fill_top);
+                mesh.colored_vertex(egui::pos2(b.x, base_y), fill_bot);
+                mesh.colored_vertex(egui::pos2(a.x, base_y), fill_bot);
+                mesh.add_triangle(base, base + 1, base + 2);
+                mesh.add_triangle(base, base + 2, base + 3);
+            }
+            painter.add(egui::Shape::mesh(mesh));
+            painter.add(egui::Shape::line(curve, Stroke::new(1.7_f32, stroke_col)));
+
+            if let Some(&end_pt) = raw_pts.last() {
+                painter.circle_filled(end_pt, 3.0, stroke_col);
+            }
+
+            // Crisp hover dot + relative delta readout
+            if let Some(hover) = resp.hover_pos() {
+                if rect.contains(hover) {
+                    if let Some((idx, &p)) = raw_pts.iter().enumerate().min_by(|(_, a), (_, b)| {
+                        (a.x - hover.x).abs().total_cmp(&(b.x - hover.x).abs())
+                    }) {
+                        painter.line_segment(
+                            [egui::pos2(p.x, rect.top()), egui::pos2(p.x, rect.bottom())],
+                            Stroke::new(1.0_f32, BORDER_STRONG),
+                        );
+                        painter.circle_filled(p, 4.0, stroke_col);
+                        painter.circle_filled(p, 1.6, TEXT_PRIMARY);
+                        let v = points[idx];
+                        let s = if v > 0.05 { "+" } else { "" };
+                        let days_ago = raw_pts.len().saturating_sub(1 + idx);
+                        let day_lbl = if days_ago == 0 {
+                            "Today".to_string()
+                        } else {
+                            format!("-{days_ago}d")
+                        };
+                        let pill_txt = format!("{day_lbl}: {s}{v:.1}%");
+                        let align = if p.x > rect.center().x {
+                            egui::Align2::RIGHT_TOP
+                        } else {
+                            egui::Align2::LEFT_TOP
+                        };
+                        let tx = if p.x > rect.center().x {
+                            p.x - 6.0
+                        } else {
+                            p.x + 6.0
+                        };
+                        painter.text(
+                            egui::pos2(tx, rect.top() + 2.0),
+                            align,
+                            pill_txt,
+                            PoeWealthApp::font_mono_bold(10.0),
+                            TEXT_PRIMARY,
+                        );
+                    }
+                }
+            }
+        });
+}
+
 fn render_goal_price_chart(
     ui: &mut egui::Ui,
     history: &[GoalHistoryPoint],
@@ -6103,7 +6556,7 @@ fn render_goal_price_chart(
     chart_h: f32,
 ) {
     let w = ui.available_width().max(160.0);
-    let h = chart_h.max(92.0);
+    let h = chart_h.max(80.0);
     let (outer, resp) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::hover());
     let painter = ui.painter_at(outer);
 
@@ -6365,26 +6818,49 @@ fn render_kpi_card(
     value_color: Color32,
     sub: &str,
 ) {
-    column_card(ui, width, 96.0, |ui| {
-        ui.label(
-            RichText::new(eyebrow)
-                .font(PoeWealthApp::font_semibold(10.0))
-                .color(TEXT_MUTED),
+    column_card(ui, width, 104.0, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let inner_w = ui.available_width();
+        ui.allocate_ui_with_layout(
+            Vec2::new(inner_w, 16.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.label(
+                    RichText::new(eyebrow)
+                        .font(PoeWealthApp::font_semibold(10.0))
+                        .color(TEXT_MUTED),
+                );
+            },
+        );
+        ui.add_space(8.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(inner_w, 28.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(value)
+                            .font(PoeWealthApp::font_mono_bold(21.0))
+                            .color(value_color),
+                    )
+                    .truncate(),
+                );
+            },
         );
         ui.add_space(6.0);
-        ui.label(
-            RichText::new(value)
-                .font(PoeWealthApp::font_mono_bold(21.0))
-                .color(value_color),
-        );
-        ui.add_space(4.0);
-        ui.add(
-            egui::Label::new(
-                RichText::new(sub)
-                    .font(FontId::proportional(11.0))
-                    .color(TEXT_SECONDARY),
-            )
-            .truncate(),
+        ui.allocate_ui_with_layout(
+            Vec2::new(inner_w, 16.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(sub)
+                            .font(FontId::proportional(11.0))
+                            .color(TEXT_SECONDARY),
+                    )
+                    .truncate(),
+                );
+            },
         );
     });
 }
@@ -6686,6 +7162,8 @@ fn apply_obsidian_theme(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
     style.spacing.button_padding = Vec2::new(10.0, 5.0);
+    // Disable accidental text highlighting/selection on static labels (inputs remain selectable)
+    style.interaction.selectable_labels = false;
     ctx.set_style(style);
 }
 
@@ -6710,6 +7188,8 @@ mod tests {
             selected_goal_id: None,
             pending_select_goal: None,
             goal_chart_unit: CurrencyUnit::Divine,
+            goal_tooltip_heights: HashMap::new(),
+            copied_goal_toast: None,
             char_picker_open: false,
             char_picker_anchor: egui::Pos2::ZERO,
             char_trigger_rect: egui::Rect::NOTHING,
@@ -6977,15 +7457,20 @@ mod tests {
                         tc
                     );
                     assert!(
-                        hc.height() < gc.height(),
-                        "Historic Price card should be compact and shorter than expanded Tooltip/Goal cards at {:?}: hc_h={} vs gc_h={}",
+                        (hc.max.y - central_max.max.y).abs() <= 4.0,
+                        "Goals Historic Price card should stretch cleanly to bottom with zero dead space at {:?}: hc.max.y={} vs panel_bottom={}",
                         size,
-                        hc.height(),
-                        gc.height()
+                        hc.max.y,
+                        central_max.max.y
+                    );
+                    assert!(
+                        text_rects.iter().any(|(s, _)| s == "Copy Name"),
+                        "Item Tooltip header should include Copy Name button at {:?}",
+                        size
                     );
                 }
 
-                // 5b. Verify Overview Currency Rates card replaces old Divine Rate clutter and matches KPI height
+                // 5b. Verify Overview Currency Rates card replaces old Divine Rate clutter and matches ALL 3 peer KPI cards' exact height!
                 if tab == NavTab::Overview && size.x >= 1180.0 {
                     assert!(
                         text_rects.iter().any(|(s, _)| s == "CURRENCY RATES"),
@@ -6997,6 +7482,42 @@ mod tests {
                         "Currency Rates card must not show old league/prices clutter at {:?}",
                         size
                     );
+                    let card_rects: Vec<egui::Rect> = last_shapes
+                        .iter()
+                        .filter_map(|cs| match &cs.shape {
+                            egui::Shape::Rect(r) if r.fill == BG_CARD => Some(r.rect),
+                            _ => None,
+                        })
+                        .collect();
+                    let kpi_heights: Vec<(&str, f32)> = [
+                        "NET WORTH",
+                        "SESSION PROFIT",
+                        "FARMING RATE",
+                        "CURRENCY RATES",
+                    ]
+                    .iter()
+                    .map(|&hdr| {
+                        let hr = text_rects
+                            .iter()
+                            .find(|(s, _)| s == hdr)
+                            .map(|(_, r)| *r)
+                            .expect("KPI header visible");
+                        let cr = card_rects
+                            .iter()
+                            .find(|r| r.contains(hr.center()))
+                            .expect("KPI card rect found");
+                        (hdr, cr.height())
+                    })
+                    .collect();
+                    let h0 = kpi_heights[0].1;
+                    for (hdr, h) in &kpi_heights {
+                        assert!(
+                            (h - h0).abs() <= 1.0,
+                            "Overview KPI card {hdr} height ({h}) does not match NET WORTH height ({h0}) at {:?}: {:?}",
+                            size,
+                            kpi_heights
+                        );
+                    }
                 }
 
                 // 6. Verify bracketed sync quota telemetry appears in top status bar
@@ -7117,5 +7638,92 @@ mod tests {
         // At >= 180s (3 minutes), readout refreshes automatically
         let (d_after, c_after) = app.overview_farming_rate(&state, t0 + Duration::from_secs(181));
         assert!((c_after - c0).abs() < 5.0 && (d_after - d0).abs() < 0.05);
+    }
+
+    #[test]
+    fn currency_rates_popup_aligns_dropdowns_and_disables_label_selection() {
+        let ctx = egui::Context::default();
+        install_crisp_fonts(&ctx);
+        apply_obsidian_theme(&ctx);
+        assert!(
+            !ctx.style().interaction.selectable_labels,
+            "Static labels must not be selectable/highlightable globally"
+        );
+
+        let mut app = make_test_app();
+        app.active_tab = NavTab::Overview;
+        app.rates_picker_open = true;
+        app.rates_picker_anchor = egui::pos2(600.0, 200.0);
+        let state = app.handle.state.lock().clone();
+
+        let mut last_shapes = Vec::new();
+        for _ in 0..2 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1180.0, 740.0),
+                )),
+                ..Default::default()
+            };
+            last_shapes = ctx
+                .run(raw, |ctx| {
+                    app.render_top_panels(ctx, &state);
+                })
+                .shapes;
+        }
+
+        // Collect rendered `<->` swap buttons in the 3 rows; all 3 must share the exact same X!
+        let mut swaps: Vec<egui::Rect> = Vec::new();
+        let mut base_labels: Vec<(String, egui::Rect)> = Vec::new();
+        let mut quote_labels: Vec<(String, egui::Rect)> = Vec::new();
+        fn visit(
+            shape: &egui::Shape,
+            swaps: &mut Vec<egui::Rect>,
+            bases: &mut Vec<(String, egui::Rect)>,
+            quotes: &mut Vec<(String, egui::Rect)>,
+        ) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let s = t.galley.text().trim();
+                    let r = shape.visual_bounding_rect();
+                    if s == "<->" {
+                        swaps.push(r);
+                    } else if matches!(s, "Mirror of Kalandra" | "Hinekora's Lock") {
+                        bases.push((s.to_string(), r));
+                    } else if s == "Chaos Orb" {
+                        quotes.push((s.to_string(), r));
+                    }
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        visit(s, swaps, bases, quotes);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &last_shapes {
+            visit(&cs.shape, &mut swaps, &mut base_labels, &mut quote_labels);
+        }
+        assert_eq!(swaps.len(), 3, "Expected 3 currency rate rows in popup");
+        for sw in &swaps {
+            assert!(
+                (sw.center().x - swaps[0].center().x).abs() <= 1.0,
+                "Swap buttons misaligned horizontally across rows: {:?}",
+                swaps
+            );
+        }
+        // Row 0 (`Divine Orb <-> Chaos Orb`): quote label center Y must match swap button center Y within 1.5px
+        let chaos_r = quote_labels
+            .iter()
+            .find(|(s, _)| s == "Chaos Orb")
+            .map(|(_, r)| *r)
+            .expect("Chaos Orb dropdown visible");
+        assert!(
+            (chaos_r.center().y - swaps[0].center().y).abs() <= 2.0,
+            "Right dropdown vertically misaligned with swap button: chaos_y={} vs swap_y={}",
+            chaos_r.center().y,
+            swaps[0].center().y
+        );
     }
 }
