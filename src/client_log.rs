@@ -12,28 +12,32 @@ pub struct ZoneEvent {
     pub zone_name: String,
     pub is_safe_zone: bool,
     pub is_live: bool,
+    pub instance_seed: Option<u64>,
 }
 
 #[derive(Default)]
 struct ZoneParserState {
-    pending_generated_area: Option<(u32, String)>,
+    pending_generated_area: Option<(u32, String, Option<u64>)>,
     in_delve_camp: bool,
 }
 
 impl ZoneParserState {
     fn parse_line(&mut self, line: &str, is_live: bool) -> Option<ZoneEvent> {
-        if let Some((lvl, area_id)) = parse_generating_area(line) {
-            self.pending_generated_area = Some((lvl, area_id));
+        if let Some(gen) = parse_generating_area(line) {
+            self.pending_generated_area = Some(gen);
             return None;
         }
         let raw_zone = parse_entered_zone(line)?;
+        let pending = self.pending_generated_area.take();
+        let instance_seed = pending.as_ref().and_then(|(_, _, seed)| *seed);
         let (zone_name, is_safe_zone, now_in_camp) =
-            resolve_zone_entry(&raw_zone, self.pending_generated_area.take(), self.in_delve_camp);
+            resolve_zone_entry(&raw_zone, pending, self.in_delve_camp);
         self.in_delve_camp = now_in_camp;
         Some(ZoneEvent {
             zone_name,
             is_safe_zone,
             is_live,
+            instance_seed,
         })
     }
 }
@@ -139,18 +143,21 @@ pub fn spawn_client_log_watcher(
     stop_tx
 }
 
-pub fn parse_generating_area(line: &str) -> Option<(u32, String)> {
+pub fn parse_generating_area(line: &str) -> Option<(u32, String, Option<u64>)> {
     let marker = "] Generating level ";
     let idx = line.find(marker)?;
     let rest = &line[idx + marker.len()..];
     let (lvl_str, after_lvl) = rest.split_once(" area \"")?;
     let level: u32 = lvl_str.trim().parse().ok()?;
-    let (area_id, _) = after_lvl.split_once('"')?;
+    let (area_id, tail) = after_lvl.split_once('"')?;
     if area_id.is_empty() {
-        None
-    } else {
-        Some((level, area_id.to_string()))
+        return None;
     }
+    let seed = tail
+        .split_once("with seed ")
+        .and_then(|(_, s)| s.split_whitespace().next())
+        .and_then(|digits| digits.parse::<u64>().ok());
+    Some((level, area_id.to_string(), seed))
 }
 
 pub fn parse_entered_zone(line: &str) -> Option<String> {
@@ -191,11 +198,11 @@ pub fn is_safe_zone_name(zone: &str) -> bool {
 
 pub fn resolve_zone_entry(
     raw_zone: &str,
-    pending_gen: Option<(u32, String)>,
+    pending_gen: Option<(u32, String, Option<u64>)>,
     was_in_delve_camp: bool,
 ) -> (String, bool, bool) {
     if raw_zone.eq_ignore_ascii_case("Azurite Mine") {
-        if let Some((lvl, area_id)) = pending_gen {
+        if let Some((lvl, area_id, _)) = pending_gen {
             if area_id.eq_ignore_ascii_case("Delve_Main") {
                 if lvl == MINE_ENCAMPMENT_AREA_LEVEL && !was_in_delve_camp {
                     return ("Azurite Mine (Camp)".to_string(), true, true);
@@ -243,6 +250,7 @@ mod tests {
             .unwrap();
         assert_eq!(ev3.zone_name, "Azurite Mine (Delve Lv 83)");
         assert!(!ev3.is_safe_zone);
+        assert_eq!(ev3.instance_seed, Some(456));
 
         let ev4 = p
             .parse_line(

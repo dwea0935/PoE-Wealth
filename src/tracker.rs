@@ -60,7 +60,8 @@ pub struct NetWorthPoint {
 pub struct RunLootDelta {
     pub name: String,
     pub category: String,
-    pub quantity: u32,
+    /// Positive = gained inside the map/Delve; negative = currency/consumables spent inside the map.
+    pub quantity: i32,
     pub unit_chaos: f64,
     pub total_chaos: f64,
     #[serde(default)]
@@ -69,6 +70,8 @@ pub struct RunLootDelta {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunRecord {
+    #[serde(default)]
+    pub id: Option<i64>,
     pub started_at: DateTime<Utc>,
     pub ended_at: DateTime<Utc>,
     pub duration_secs: u64,
@@ -81,8 +84,16 @@ pub struct RunRecord {
 #[derive(Debug, Clone)]
 pub struct ActiveRunTracker {
     pub zone: String,
+    pub seed: Option<u64>,
     pub started_at: DateTime<Utc>,
-    pub baseline_counts: HashMap<String, u32>,
+    pub portal_entered_at: DateTime<Utc>,
+    pub elapsed_secs: u64,
+    pub portals: u32,
+    pub in_map_now: bool,
+    pub saved_run_id: Option<i64>,
+    pub last_recorded_chaos: f64,
+    pub baseline_items: HashMap<String, (u32, NormalizedItem)>,
+    pub accumulated_loot: HashMap<String, RunLootDelta>,
 }
 
 #[derive(Debug, Clone)]
@@ -114,6 +125,7 @@ pub struct TrackerState {
     pub stash_chaos: f64,
     pub backpack_chaos: f64,
     pub total_chaos: f64,
+    pub character_item_count: usize,
     pub net_worth_history: Vec<NetWorthPoint>,
     pub runs: Vec<RunRecord>,
     pub goals: Vec<TrackedGoal>,
@@ -187,6 +199,7 @@ pub enum TrackerCommand {
     FinishManualRun,
     ResetSession,
     SaveSettings { config: AppConfig, new_poesessid: Option<String> },
+    SelectCharacter(String),
     UpdateStashViewTabs(Option<Vec<String>>),
     AddTrackedGoal { name: String, variant: String, raw_category: String },
     RemoveTrackedGoal(i64),
@@ -243,12 +256,20 @@ impl TrackerHandle {
             config: AppConfig::default(),
             poesessid_configured: false,
             available_leagues: vec!["Covens".to_string(), "Standard".to_string()],
-            characters: vec![CharacterSummary {
-                name: "DelveExile".to_string(),
-                league: "Covens".to_string(),
-                class: "Juggernaut".to_string(),
-                level: 100,
-            }],
+            characters: vec![
+                CharacterSummary {
+                    name: "DweatideBrand".to_string(),
+                    league: "Covens".to_string(),
+                    class: "Elementalist".to_string(),
+                    level: 97,
+                },
+                CharacterSummary {
+                    name: "DelveExile".to_string(),
+                    league: "Covens".to_string(),
+                    class: "Juggernaut".to_string(),
+                    level: 100,
+                },
+            ],
             stash_tabs: vec![
                 StashTabMeta {
                     id: "t1".to_string(),
@@ -304,8 +325,8 @@ impl TrackerHandle {
                     name: "Uzaza's Valley".to_string(),
                     base_type: "Sapphire Ring".to_string(),
                     category: "Unique".to_string(),
-                    source_tab: "Backpack".to_string(),
-                    tab_id: String::new(),
+                    source_tab: "Delve".to_string(),
+                    tab_id: "t2".to_string(),
                     quantity: 1,
                     unit_chaos: 15770.0,
                     total_chaos: 15770.0,
@@ -340,42 +361,54 @@ impl TrackerHandle {
                 ("Thread".to_string(), 830.0),
                 ("Div Card".to_string(), 695.0),
             ],
-            stash_chaos: 8550.0,
-            backpack_chaos: 15770.0,
+            stash_chaos: 24320.0,
+            backpack_chaos: 380.0,
             total_chaos: 24320.0,
+            character_item_count: 14,
             net_worth_history: vec![
                 NetWorthPoint {
                     timestamp: now - chrono::Duration::minutes(30),
                     total_chaos: 20000.0,
-                    stash_chaos: 8550.0,
-                    backpack_chaos: 11450.0,
+                    stash_chaos: 20000.0,
+                    backpack_chaos: 0.0,
                     divine_chaos: 190.0,
                     item_count: 2,
                 },
                 NetWorthPoint {
                     timestamp: now,
                     total_chaos: 24320.0,
-                    stash_chaos: 8550.0,
-                    backpack_chaos: 15770.0,
+                    stash_chaos: 24320.0,
+                    backpack_chaos: 380.0,
                     divine_chaos: 190.0,
                     item_count: 2,
                 },
             ],
             runs: vec![RunRecord {
+                id: Some(1),
                 started_at: now - chrono::Duration::minutes(5),
                 ended_at: now,
                 zone: "Azurite Mine (Depth 620)".to_string(),
                 duration_secs: 300,
-                total_chaos: 15770.0,
+                total_chaos: 15766.0,
                 divine_chaos: 190.0,
-                loot: vec![RunLootDelta {
-                    name: "Uzaza's Valley".to_string(),
-                    category: "Unique".to_string(),
-                    quantity: 1,
-                    unit_chaos: 15770.0,
-                    total_chaos: 15770.0,
-                    icon: String::new(),
-                }],
+                loot: vec![
+                    RunLootDelta {
+                        name: "Uzaza's Valley".to_string(),
+                        category: "Unique".to_string(),
+                        quantity: 1,
+                        unit_chaos: 15770.0,
+                        total_chaos: 15770.0,
+                        icon: String::new(),
+                    },
+                    RunLootDelta {
+                        name: "Vaal Orb".to_string(),
+                        category: "Currency".to_string(),
+                        quantity: -2,
+                        unit_chaos: 2.0,
+                        total_chaos: -4.0,
+                        icon: String::new(),
+                    },
+                ],
             }],
             goals: vec![TrackedGoal {
                 id: 1,
@@ -518,6 +551,7 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         stash_chaos: 0.0,
         backpack_chaos: 0.0,
         total_chaos: 0.0,
+        character_item_count: backpack_items.len(),
         net_worth_history,
         runs,
         goals,
@@ -837,10 +871,12 @@ async fn run_tracker_loop(
                         });
                     }
                     TrackerCommand::SnapshotBackpackNow => {
-                        snapshot_backpack_flow(&handle, &api, &db, &poesessid, false).await;
+                        snapshot_backpack_flow(&handle, &api, &db, &poesessid, false, false).await;
                     }
                     TrackerCommand::FinishManualRun => {
-                        snapshot_backpack_flow(&handle, &api, &db, &poesessid, true).await;
+                        snapshot_backpack_flow(&handle, &api, &db, &poesessid, true, false).await;
+                        handle.state.lock().active_run = None;
+                        handle.request_repaint();
                     }
                     TrackerCommand::ResetSession => {
                         let mut g = handle.state.lock();
@@ -903,6 +939,30 @@ async fn run_tracker_loop(
                             }
                         }
                         handle.request_repaint();
+                    }
+                    TrackerCommand::SelectCharacter(char_name) => {
+                        let trimmed = char_name.trim().to_string();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let should_sync_bag = {
+                            let mut g = handle.state.lock();
+                            g.config.character_name = trimmed.clone();
+                            let _ = save_config(&g.config);
+                            g.active_run = None;
+                            g.last_backpack_sync =
+                                db.last_backpack_sync_time(&g.config.league, &trimmed);
+                            reload_valuation_from_db(&mut g, &db);
+                            g.status_banner = format!(
+                                "Switched active character to {trimmed} — syncing backpack..."
+                            );
+                            !poesessid.is_empty() && !g.config.account_name.trim().is_empty()
+                        };
+                        handle.request_repaint();
+                        if should_sync_bag {
+                            snapshot_backpack_flow(&handle, &api, &db, &poesessid, false, false)
+                                .await;
+                        }
                     }
                     TrackerCommand::UpdateStashViewTabs(tab_ids) => {
                         let mut g = handle.state.lock();
@@ -1198,11 +1258,18 @@ async fn run_tracker_loop(
                 if zone_ev.is_live && auto_track && can_query {
                     if was_safe && !zone_ev.is_safe_zone {
                         tokio::time::sleep(Duration::from_millis(1200)).await;
-                        start_run_baseline(&handle, &api, &db, &poesessid, &zone_ev.zone_name)
-                            .await;
+                        start_run_baseline(
+                            &handle,
+                            &api,
+                            &db,
+                            &poesessid,
+                            &zone_ev.zone_name,
+                            zone_ev.instance_seed,
+                        )
+                        .await;
                     } else if !was_safe && zone_ev.is_safe_zone {
-                        tokio::time::sleep(Duration::from_millis(1500)).await;
-                        snapshot_backpack_flow(&handle, &api, &db, &poesessid, true).await;
+                        tokio::time::sleep(Duration::from_millis(2000)).await;
+                        snapshot_backpack_flow(&handle, &api, &db, &poesessid, true, true).await;
                     }
                 }
             }
@@ -1236,6 +1303,7 @@ async fn start_run_baseline(
     db: &WealthDb,
     poesessid: &str,
     zone_name: &str,
+    instance_seed: Option<u64>,
 ) {
     let cfg = handle.state.lock().config.clone();
     if !handle.is_stash_sync_running() {
@@ -1250,16 +1318,49 @@ async fn start_run_baseline(
     {
         Ok(items) => {
             let _ = db.replace_backpack_items(&cfg.league, &cfg.character_name, &items);
-            let baseline_counts = count_backpack_items(&items);
+            let baseline_items = snapshot_backpack_map(&items);
+            let now = Utc::now();
             let mut g = handle.state.lock();
             g.quota = api.limiter().snapshot();
-            g.last_backpack_sync = Some(Utc::now());
-            g.active_run = Some(ActiveRunTracker {
-                zone: zone_name.to_string(),
-                started_at: Utc::now(),
-                baseline_counts,
+            g.last_backpack_sync = Some(now);
+
+            // If re-entering the EXACT same map instance seed (mid-map portal back after dumping loot),
+            // keep accumulating into the same run with a fresh post-dump baseline!
+            let resuming_same_map = g.active_run.as_ref().is_some_and(|a| {
+                !a.in_map_now && instance_seed.is_some() && a.seed == instance_seed
             });
-            g.status_banner = format!("Tracking run in {zone_name} (baseline saved, 1 API call)");
+            if resuming_same_map {
+                if let Some(active) = g.active_run.as_mut() {
+                    active.portals += 1;
+                    active.in_map_now = true;
+                    active.portal_entered_at = now;
+                    active.baseline_items = baseline_items;
+                    let pnum = active.portals;
+                    let z = active.zone.clone();
+                    g.status_banner = format!(
+                        "Resumed {z} (portal #{pnum} on {}, baseline updated)",
+                        cfg.character_name
+                    );
+                }
+            } else {
+                g.active_run = Some(ActiveRunTracker {
+                    zone: zone_name.to_string(),
+                    seed: instance_seed,
+                    started_at: now,
+                    portal_entered_at: now,
+                    elapsed_secs: 0,
+                    portals: 1,
+                    in_map_now: true,
+                    saved_run_id: None,
+                    last_recorded_chaos: 0.0,
+                    baseline_items,
+                    accumulated_loot: HashMap::new(),
+                });
+                g.status_banner = format!(
+                    "Tracking run in {zone_name} on {} (baseline saved)",
+                    cfg.character_name
+                );
+            }
             g.last_error = None;
             reload_valuation_from_db(&mut g, db);
         }
@@ -1280,80 +1381,186 @@ async fn snapshot_backpack_flow(
     db: &WealthDb,
     poesessid: &str,
     complete_active_run: bool,
+    allow_flush_retry: bool,
 ) {
     let cfg = handle.state.lock().config.clone();
     if !handle.is_stash_sync_running() {
         set_busy(
             handle,
-            Some("Querying character backpack (1 API call)...".to_string()),
+            Some(format!(
+                "Querying {} backpack (1 API call)...",
+                cfg.character_name
+            )),
         );
     }
-    match api
+    let first_fetch = api
         .fetch_character_items(&cfg.account_name, &cfg.character_name, &cfg.realm, poesessid)
-        .await
-    {
-        Ok(items) => {
-            let _ = db.replace_backpack_items(&cfg.league, &cfg.character_name, &items);
-            let mut new_run: Option<RunRecord> = None;
-            {
-                let mut g = handle.state.lock();
-                g.quota = api.limiter().snapshot();
-                g.last_backpack_sync = Some(Utc::now());
-                g.last_error = None;
+        .await;
 
-                if complete_active_run {
-                    if let Some(active) = g.active_run.take() {
-                        let ended_at = Utc::now();
-                        let duration_secs = ended_at
-                            .signed_duration_since(active.started_at)
-                            .num_seconds()
-                            .max(1) as u64;
-                        let loot = diff_backpack_loot(
-                            &active.baseline_counts,
-                            &items,
-                            &g.prices,
-                            g.config.min_item_chaos,
-                        );
-                        let run_chaos: f64 = loot.iter().map(|l| l.total_chaos).sum();
-                        let rec = RunRecord {
-                            started_at: active.started_at,
-                            ended_at,
-                            duration_secs,
-                            zone: active.zone.clone(),
-                            total_chaos: run_chaos,
-                            divine_chaos: g.divine_chaos(),
-                            loot,
-                        };
-                        g.session_profit_chaos += run_chaos;
-                        g.status_banner = format!(
-                            "Run finished ({}): +{:.1}c in {}s",
-                            active.zone, run_chaos, duration_secs
-                        );
-                        g.runs.push(rec.clone());
-                        if g.runs.len() > 500 {
-                            g.runs.remove(0);
-                        }
-                        new_run = Some(rec);
-                    }
-                } else {
-                    g.status_banner = format!(
-                        "Backpack synced ({} items, saved to SQLite)",
-                        items.iter().filter(|i| i.is_backpack()).count()
-                    );
-                }
-
-                reload_valuation_from_db(&mut g, db);
-            }
-            if let Some(rec) = new_run {
-                let _ = db.insert_run(&cfg.league, &cfg.character_name, &rec);
-            }
-        }
+    let mut items = match first_fetch {
+        Ok(it) => it,
         Err(err) => {
             let mut g = handle.state.lock();
             g.quota = api.limiter().snapshot();
             g.last_error = Some(format!("{err:#}"));
+            drop(g);
+            if !handle.is_stash_sync_running() {
+                set_busy(handle, None);
+            }
+            return;
+        }
+    };
+
+    // Smart GGG API flush retry: if exiting a map and the backpack snapshot at +2.0s is still
+    // byte-for-byte identical to the map-entry baseline (no items looted, not even a portal scroll
+    // consumed), wait 3.5s and re-query once so delayed GGG zone-exit writes aren't missed.
+    let should_retry = complete_active_run && allow_flush_retry && {
+        let g = handle.state.lock();
+        g.active_run
+            .as_ref()
+            .is_some_and(|a| a.in_map_now && backpacks_identical(&a.baseline_items, &items))
+    };
+    if should_retry {
+        if !handle.is_stash_sync_running() {
+            set_busy(
+                handle,
+                Some("Waiting for GGG inventory flush (retrying in 3.5s)...".to_string()),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        if let Ok(retried) = api
+            .fetch_character_items(&cfg.account_name, &cfg.character_name, &cfg.realm, poesessid)
+            .await
+        {
+            items = retried;
         }
     }
+
+    let _ = db.replace_backpack_items(&cfg.league, &cfg.character_name, &items);
+
+    let mut db_action: Option<(Option<i64>, RunRecord)> = None;
+    {
+        let mut g = handle.state.lock();
+        g.quota = api.limiter().snapshot();
+        g.last_backpack_sync = Some(Utc::now());
+        g.last_error = None;
+
+        if complete_active_run {
+            let has_in_map_run = g.active_run.as_ref().is_some_and(|a| a.in_map_now);
+            if has_in_map_run {
+                let prices_ref = g.prices.clone();
+                let min_c = g.config.min_item_chaos;
+                let div_rate = g.divine_chaos();
+                if let Some(active) = g.active_run.as_mut() {
+                    let ended_at = Utc::now();
+                    let portal_secs = ended_at
+                        .signed_duration_since(active.portal_entered_at)
+                        .num_seconds()
+                        .max(1) as u64;
+                    active.elapsed_secs += portal_secs;
+                    active.in_map_now = false;
+
+                    let portal_deltas =
+                        diff_backpack_loot(&active.baseline_items, &items, &prices_ref, min_c);
+                    for d in portal_deltas {
+                        let key = format!("{}|{}", d.name, d.category);
+                        active
+                            .accumulated_loot
+                            .entry(key)
+                            .and_modify(|e| {
+                                e.quantity += d.quantity;
+                                e.total_chaos += d.total_chaos;
+                                if e.icon.is_empty() && !d.icon.is_empty() {
+                                    e.icon = d.icon.clone();
+                                }
+                            })
+                            .or_insert(d);
+                    }
+                    active.accumulated_loot.retain(|_, v| v.quantity != 0);
+
+                    let mut loot: Vec<RunLootDelta> =
+                        active.accumulated_loot.values().cloned().collect();
+                    // Gained loot descending first, then spent currency (largest cost first)
+                    loot.sort_by(|a, b| match (a.total_chaos >= 0.0, b.total_chaos >= 0.0) {
+                        (true, false) => std::cmp::Ordering::Less,
+                        (false, true) => std::cmp::Ordering::Greater,
+                        (true, true) => b.total_chaos.total_cmp(&a.total_chaos),
+                        (false, false) => a.total_chaos.total_cmp(&b.total_chaos),
+                    });
+
+                    let run_chaos: f64 = loot.iter().map(|l| l.total_chaos).sum();
+                    let zone_label = if active.portals > 1 {
+                        format!("{} ({} portals)", active.zone, active.portals)
+                    } else {
+                        active.zone.clone()
+                    };
+                    let rec = RunRecord {
+                        id: active.saved_run_id,
+                        started_at: active.started_at,
+                        ended_at,
+                        duration_secs: active.elapsed_secs.max(1),
+                        zone: zone_label.clone(),
+                        total_chaos: run_chaos,
+                        divine_chaos: div_rate,
+                        loot,
+                    };
+                    let incremental = run_chaos - active.last_recorded_chaos;
+                    active.last_recorded_chaos = run_chaos;
+                    let saved_id = active.saved_run_id;
+                    let dur_s = rec.duration_secs;
+                    db_action = Some((saved_id, rec));
+
+                    g.session_profit_chaos += incremental;
+                    let sign = if run_chaos >= 0.0 { "+" } else { "" };
+                    g.status_banner = format!(
+                        "Run updated ({zone_label}): {sign}{:.1}c net in {dur_s}s",
+                        run_chaos
+                    );
+                }
+            }
+        } else {
+            g.status_banner = format!(
+                "{} backpack synced ({} bag items, {} total)",
+                cfg.character_name,
+                items.iter().filter(|i| i.is_backpack()).count(),
+                items.len()
+            );
+        }
+
+        reload_valuation_from_db(&mut g, db);
+    }
+
+    if let Some((existing_id, mut rec)) = db_action {
+        match existing_id {
+            Some(rid) => {
+                let _ = db.update_run(rid, &rec);
+                let mut g = handle.state.lock();
+                if let Some(slot) = g.runs.iter_mut().rev().find(|r| r.id == Some(rid)) {
+                    *slot = rec;
+                } else {
+                    g.runs.push(rec);
+                }
+            }
+            None => {
+                if let Ok(new_id) = db.insert_run(&cfg.league, &cfg.character_name, &rec) {
+                    rec.id = Some(new_id);
+                    let mut g = handle.state.lock();
+                    if let Some(active) = g.active_run.as_mut() {
+                        active.saved_run_id = Some(new_id);
+                        if active.seed.is_none() {
+                            g.active_run = None;
+                        }
+                    }
+                    g.runs.push(rec);
+                    if g.runs.len() > 500 {
+                        g.runs.remove(0);
+                    }
+                }
+            }
+        }
+        handle.request_repaint();
+    }
+
     if !handle.is_stash_sync_running() {
         set_busy(handle, None);
     }
@@ -1601,6 +1808,7 @@ fn recompute_valuation(
 
     let mut grouped: HashMap<(String, String, String, String), PricedItemRow> = HashMap::new();
     let mut stash_chaos = 0.0f64;
+    let mut equipped_chaos = 0.0f64;
     let mut backpack_chaos = 0.0f64;
     let mut cat_totals: HashMap<String, f64> = HashMap::new();
 
@@ -1609,7 +1817,9 @@ fn recompute_valuation(
         .map(|i| (true, i))
         .chain(backpack_items.iter().map(|i| (false, i)))
     {
-        if !is_stash && !item.is_backpack() && !include_gear {
+        let is_bag = !is_stash && item.is_backpack();
+        let is_equipped = !is_stash && !item.is_backpack();
+        if is_equipped && !include_gear {
             continue;
         }
         let Some(m) = g.prices.price_item(item) else {
@@ -1621,10 +1831,15 @@ fn recompute_valuation(
         }
         if is_stash {
             stash_chaos += row_chaos;
-        } else {
+            *cat_totals.entry(m.category.clone()).or_insert(0.0) += row_chaos;
+        } else if is_equipped {
+            equipped_chaos += row_chaos;
+            *cat_totals.entry(m.category.clone()).or_insert(0.0) += row_chaos;
+        } else if is_bag {
+            // Track backpack value separately so withdrawing Alchs/Scours/Vaals/Divines from stash
+            // into MainInventory NEVER double-counts against stale stash_items!
             backpack_chaos += row_chaos;
         }
-        *cat_totals.entry(m.category.clone()).or_insert(0.0) += row_chaos;
 
         let key = (
             item.display_name.clone(),
@@ -1662,21 +1877,47 @@ fn recompute_valuation(
 
     g.stash_chaos = stash_chaos;
     g.backpack_chaos = backpack_chaos;
-    g.total_chaos = stash_chaos + backpack_chaos;
+    // Canonical Net Worth = synced Stash (+ equipped gear if enabled). Backpack is kept separate
+    // so moving currency stacks between stash and inventory never inflates total assets!
+    g.total_chaos = stash_chaos + equipped_chaos;
+    g.character_item_count = backpack_items.len();
     g.items = rows;
     g.category_totals = cats;
 }
 
-pub fn count_backpack_items(items: &[NormalizedItem]) -> HashMap<String, u32> {
-    let mut map = HashMap::new();
+pub fn snapshot_backpack_map(items: &[NormalizedItem]) -> HashMap<String, (u32, NormalizedItem)> {
+    let mut map: HashMap<String, (u32, NormalizedItem)> = HashMap::new();
     for item in items.iter().filter(|i| i.is_backpack()) {
-        *map.entry(item.diff_key()).or_insert(0) += item.stack_size;
+        let key = item.diff_key();
+        map.entry(key)
+            .and_modify(|(cnt, _)| *cnt += item.stack_size)
+            .or_insert_with(|| (item.stack_size, item.clone()));
     }
     map
 }
 
+fn backpacks_identical(
+    baseline: &HashMap<String, (u32, NormalizedItem)>,
+    after_items: &[NormalizedItem],
+) -> bool {
+    let mut after_counts: HashMap<String, u32> = HashMap::new();
+    for item in after_items.iter().filter(|i| i.is_backpack()) {
+        *after_counts.entry(item.diff_key()).or_insert(0) += item.stack_size;
+    }
+    if after_counts.len() != baseline.len() {
+        return false;
+    }
+    baseline
+        .iter()
+        .all(|(k, (qty, _))| after_counts.get(k).copied() == Some(*qty))
+}
+
+/// Computes signed per-run net profit deltas (`after - baseline`):
+/// - Positive deltas: priced loot gained during the run (`>= min_item_chaos`).
+/// - Negative deltas: currency/consumables spent inside the map (e.g. Alchs/Scours/Vaals used on
+///   strongboxes/essences, `abs >= min(min_item_chaos, 0.25c)`), ignoring trivial scrolls.
 pub fn diff_backpack_loot(
-    baseline: &HashMap<String, u32>,
+    baseline: &HashMap<String, (u32, NormalizedItem)>,
     after_items: &[NormalizedItem],
     prices: &PriceTable,
     min_item_chaos: f64,
@@ -1690,30 +1931,59 @@ pub fn diff_backpack_loot(
             .or_insert((item.stack_size, item));
     }
 
+    let mut all_keys: HashSet<&str> = HashSet::new();
+    for k in baseline.keys() {
+        all_keys.insert(k.as_str());
+    }
+    for k in after_counts.keys() {
+        all_keys.insert(k.as_str());
+    }
+
+    let spent_threshold = min_item_chaos.clamp(0.05, 0.25);
     let mut loot = Vec::new();
-    for (key, (after_qty, sample_item)) in after_counts {
-        let before_qty = baseline.get(&key).copied().unwrap_or(0);
-        if after_qty <= before_qty {
+    for key in all_keys {
+        let before = baseline.get(key);
+        let after = after_counts.get(key);
+        let before_qty = before.map(|(q, _)| *q).unwrap_or(0) as i64;
+        let after_qty = after.map(|(q, _)| *q).unwrap_or(0) as i64;
+        let delta = after_qty - before_qty;
+        if delta == 0 {
             continue;
         }
-        let delta_qty = after_qty - before_qty;
+        let sample_item: &NormalizedItem = match (after, before) {
+            (Some((_, it)), _) => it,
+            (None, Some((_, it))) => it,
+            (None, None) => continue,
+        };
+        let lower_name = sample_item.display_name.to_ascii_lowercase();
+        if delta < 0 && (lower_name == "portal scroll" || lower_name == "scroll of wisdom") {
+            continue;
+        }
         let Some(m) = prices.price_item(sample_item) else {
             continue;
         };
-        let total_chaos = m.unit_chaos * (delta_qty as f64);
-        if total_chaos < min_item_chaos {
+        let total_chaos = m.unit_chaos * (delta as f64);
+        if delta > 0 && total_chaos < min_item_chaos {
+            continue;
+        }
+        if delta < 0 && total_chaos.abs() < spent_threshold {
             continue;
         }
         loot.push(RunLootDelta {
             name: sample_item.display_name.clone(),
             category: m.category,
-            quantity: delta_qty,
+            quantity: delta.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
             unit_chaos: m.unit_chaos,
             total_chaos,
             icon: sample_item.icon.clone(),
         });
     }
-    loot.sort_by(|a, b| b.total_chaos.total_cmp(&a.total_chaos));
+    loot.sort_by(|a, b| match (a.total_chaos >= 0.0, b.total_chaos >= 0.0) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (true, true) => b.total_chaos.total_cmp(&a.total_chaos),
+        (false, false) => a.total_chaos.total_cmp(&b.total_chaos),
+    });
     loot
 }
 
@@ -1812,6 +2082,29 @@ mod tests {
             }],
         );
 
+        prices.by_name.insert(
+            "vaal orb".into(),
+            vec![PriceEntry {
+                name: "Vaal Orb".into(),
+                category: "Currency".into(),
+                variant: String::new(),
+                chaos: 2.0,
+                change_7d_pct: Some(0.0),
+                sparkline: vec![0.0; 7],
+            }],
+        );
+        prices.by_name.insert(
+            "orb of scouring".into(),
+            vec![PriceEntry {
+                name: "Orb of Scouring".into(),
+                category: "Currency".into(),
+                variant: String::new(),
+                chaos: 0.5,
+                change_7d_pct: Some(0.0),
+                sparkline: vec![0.0; 7],
+            }],
+        );
+
         let make_curr = |name: &str, qty: u32| NormalizedItem {
             id: format!("{name}-{qty}"),
             display_name: name.into(),
@@ -1832,23 +2125,52 @@ mod tests {
             icon: String::new(),
         };
 
-        let before = vec![make_curr("Chaos Orb", 10), make_curr("Divine Orb", 1)];
+        // Carried 20x Scouring & 20x Vaal into map; spent 3x Vaal, looted 1x Fossil, 1x Divine, 8x Chaos
+        let before = vec![
+            make_curr("Chaos Orb", 10),
+            make_curr("Divine Orb", 1),
+            make_curr("Orb of Scouring", 20),
+            make_curr("Vaal Orb", 20),
+        ];
         let after = vec![
             make_curr("Chaos Orb", 18),
             make_curr("Divine Orb", 2),
             make_curr("Faceted Fossil", 1),
+            make_curr("Orb of Scouring", 20),
+            make_curr("Vaal Orb", 17),
         ];
 
-        let baseline = count_backpack_items(&before);
+        let baseline = snapshot_backpack_map(&before);
+        assert!(!backpacks_identical(&baseline, &after));
+        assert!(backpacks_identical(&baseline, &before));
+
         let loot = diff_backpack_loot(&baseline, &after, &prices, 1.0);
-        assert_eq!(loot.len(), 3);
+        assert_eq!(loot.len(), 4);
         assert_eq!(loot[0].name, "Faceted Fossil");
         assert_eq!(loot[0].quantity, 1);
         assert_eq!(loot[1].name, "Divine Orb");
         assert_eq!(loot[1].quantity, 1);
         assert_eq!(loot[2].name, "Chaos Orb");
         assert_eq!(loot[2].quantity, 8);
-        let total: f64 = loot.iter().map(|l| l.total_chaos).sum();
-        assert!((total - (215.0 + 190.0 + 8.0)).abs() < 0.01);
+        assert_eq!(loot[3].name, "Vaal Orb");
+        assert_eq!(loot[3].quantity, -3);
+        assert!((loot[3].total_chaos - (-6.0)).abs() < 0.01);
+        let net_total: f64 = loot.iter().map(|l| l.total_chaos).sum();
+        assert!((net_total - (215.0 + 190.0 + 8.0 - 6.0)).abs() < 0.01);
+
+        // Verify withdrawing currency from stash into backpack never double-counts global net worth
+        let mut st = TrackerHandle::dummy_for_test().state.lock().clone();
+        st.prices = prices;
+        let stash = vec![NormalizedItem {
+            source_tab: "Currency".into(),
+            tab_id: "t1".into(),
+            inventory_id: String::new(),
+            ..make_curr("Divine Orb", 10)
+        }];
+        let bag = vec![make_curr("Divine Orb", 5), make_curr("Vaal Orb", 20)];
+        recompute_valuation(&mut st, &stash, &bag);
+        assert!((st.stash_chaos - 1900.0).abs() < 0.01);
+        assert!((st.backpack_chaos - 990.0).abs() < 0.01);
+        assert!((st.total_chaos - 1900.0).abs() < 0.01);
     }
 }

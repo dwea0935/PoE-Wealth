@@ -547,7 +547,7 @@ impl WealthDb {
         Ok(rows)
     }
 
-    pub fn insert_run(&self, league: &str, character_name: &str, run: &RunRecord) -> Result<()> {
+    pub fn insert_run(&self, league: &str, character_name: &str, run: &RunRecord) -> Result<i64> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         tx.execute(
@@ -566,6 +566,45 @@ impl WealthDb {
             ],
         )?;
         let run_id = tx.last_insert_rowid();
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO run_loot (run_id, name, category, quantity, unit_chaos, total_chaos, icon)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for item in &run.loot {
+                stmt.execute(params![
+                    run_id,
+                    item.name,
+                    item.category,
+                    item.quantity as i64,
+                    item.unit_chaos,
+                    item.total_chaos,
+                    item.icon,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(run_id)
+    }
+
+    /// Updates an existing SQLite run row in-place when multiple portals share the same map seed.
+    pub fn update_run(&self, run_id: i64, run: &RunRecord) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE runs
+             SET ended_at = ?2, duration_secs = ?3, zone = ?4, total_chaos = ?5, divine_chaos = ?6
+             WHERE id = ?1",
+            params![
+                run_id,
+                run.ended_at.to_rfc3339(),
+                run.duration_secs as i64,
+                run.zone,
+                run.total_chaos,
+                run.divine_chaos,
+            ],
+        )?;
+        tx.execute("DELETE FROM run_loot WHERE run_id = ?1", params![run_id])?;
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO run_loot (run_id, name, category, quantity, unit_chaos, total_chaos, icon)
@@ -622,7 +661,7 @@ impl WealthDb {
                     Ok(RunLootDelta {
                         name: lr.get(0)?,
                         category: lr.get(1)?,
-                        quantity: lr.get::<_, i64>(2)?.max(0) as u32,
+                        quantity: lr.get::<_, i64>(2)?.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
                         unit_chaos: lr.get(3)?,
                         total_chaos: lr.get(4)?,
                         icon: lr.get::<_, Option<String>>(5)?.unwrap_or_default(),
@@ -631,6 +670,7 @@ impl WealthDb {
                 .collect::<std::result::Result<Vec<_>, _>>()?;
 
             runs.push(RunRecord {
+                id: Some(run_id),
                 started_at,
                 ended_at,
                 duration_secs: r.get::<_, i64>(3)?.max(0) as u64,
@@ -983,26 +1023,43 @@ mod tests {
         assert!(db.last_stash_sync_time("Covens").is_some());
 
         let now = Utc::now();
-        let run = RunRecord {
+        let mut run = RunRecord {
+            id: None,
             started_at: now - chrono::Duration::minutes(3),
             ended_at: now,
             duration_secs: 180,
             zone: "Azurite Mine".into(),
-            total_chaos: 15770.0,
+            total_chaos: 15766.0,
             divine_chaos: 190.0,
-            loot: vec![RunLootDelta {
-                name: "Uzaza's Valley".into(),
-                category: "Unique".into(),
-                quantity: 1,
-                unit_chaos: 15770.0,
-                total_chaos: 15770.0,
-                icon: "https://web.poecdn.com/gen/image/test/Uzaza.png".into(),
-            }],
+            loot: vec![
+                RunLootDelta {
+                    name: "Uzaza's Valley".into(),
+                    category: "Unique".into(),
+                    quantity: 1,
+                    unit_chaos: 15770.0,
+                    total_chaos: 15770.0,
+                    icon: "https://web.poecdn.com/gen/image/test/Uzaza.png".into(),
+                },
+                RunLootDelta {
+                    name: "Vaal Orb".into(),
+                    category: "Currency".into(),
+                    quantity: -2,
+                    unit_chaos: 2.0,
+                    total_chaos: -4.0,
+                    icon: String::new(),
+                },
+            ],
         };
-        db.insert_run("Covens", "Dwea_Crackhead", &run).unwrap();
+        let run_id = db.insert_run("Covens", "Dwea_Crackhead", &run).unwrap();
+        run.id = Some(run_id);
+        run.total_chaos = 15956.0;
+        db.update_run(run_id, &run).unwrap();
         let loaded_runs = db.load_runs("Covens", 50).unwrap();
         assert_eq!(loaded_runs.len(), 1);
+        assert_eq!(loaded_runs[0].id, Some(run_id));
         assert_eq!(loaded_runs[0].loot[0].name, "Uzaza's Valley");
+        assert_eq!(loaded_runs[0].loot[1].quantity, -2);
+        assert!((loaded_runs[0].total_chaos - 15956.0).abs() < 0.01);
 
         // Tracked goals round-trip
         let g1 = db

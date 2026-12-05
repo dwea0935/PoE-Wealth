@@ -79,6 +79,11 @@ pub struct PoeWealthApp {
     pending_select_goal: Option<(String, String)>,
     goal_chart_unit: CurrencyUnit,
 
+    // Borderless character selector popup anchored under POE WEALTH
+    char_picker_open: bool,
+    char_picker_anchor: egui::Pos2,
+    char_trigger_rect: egui::Rect,
+
     // Settings form draft state
     draft_cfg: AppConfig,
     draft_poesessid: String,
@@ -284,6 +289,9 @@ impl PoeWealthApp {
             selected_goal_id: None,
             pending_select_goal: None,
             goal_chart_unit: CurrencyUnit::Divine,
+            char_picker_open: false,
+            char_picker_anchor: egui::Pos2::ZERO,
+            char_trigger_rect: egui::Rect::NOTHING,
             draft_cfg,
             draft_poesessid: String::new(),
             show_poesessid: false,
@@ -416,7 +424,7 @@ impl eframe::App for PoeWealthApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
         } else if state.quota.waiting_secs > 0.0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
-        } else if state.active_run.is_some() {
+        } else if state.active_run.as_ref().is_some_and(|r| r.in_map_now) {
             ctx.request_repaint_after(std::time::Duration::from_secs(2));
         }
 
@@ -465,14 +473,14 @@ impl PoeWealthApp {
     }
 
     fn render_top_panels(&mut self, ctx: &egui::Context, state: &TrackerState) {
-        // 1. Compact Command & Sync Progress Bar (no built-in panel separator line)
+        // 1. Compact Command & Sync Progress Bar (with underscored character selector under brand)
         egui::TopBottomPanel::top("top_command_bar")
-            .exact_height(56.0)
+            .exact_height(62.0)
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(BG_RAIL)
-                    .inner_margin(Margin::symmetric(20, 8)),
+                    .inner_margin(Margin::symmetric(20, 7)),
             )
             .show(ctx, |ui| {
                 self.render_top_bar(ui, state);
@@ -495,6 +503,233 @@ impl PoeWealthApp {
             .show(ctx, |ui| {
                 self.render_folder_tabs(ui, state);
             });
+
+        if self.char_picker_open {
+            self.render_char_picker_popup(ctx, state);
+        }
+    }
+
+    /// Neat borderless floating character picker anchored cleanly beneath the underscored
+    /// character name under POE WEALTH — no borders, no arrows/pointers, and a thin
+    /// semi-transparent scrollbar shown strictly when more than 5 characters exist.
+    fn render_char_picker_popup(&mut self, ctx: &egui::Context, state: &TrackerState) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.char_picker_open = false;
+            return;
+        }
+
+        let mut league_chars: Vec<&crate::poe_api::CharacterSummary> = state
+            .characters
+            .iter()
+            .filter(|c| c.league.eq_ignore_ascii_case(&state.config.league))
+            .collect();
+        league_chars.sort_by(|a, b| b.level.cmp(&a.level).then_with(|| a.name.cmp(&b.name)));
+
+        let popup_w = 232.0_f32;
+        const MAX_VISIBLE: usize = 5;
+        const ROW_H: f32 = 28.0;
+        let needs_scroll = league_chars.len() > MAX_VISIBLE;
+        let visible_rows = league_chars.len().clamp(1, MAX_VISIBLE);
+        let list_h = visible_rows as f32 * ROW_H;
+
+        let mut picked_char: Option<String> = None;
+        let mut request_fetch = false;
+
+        let area_resp = egui::Area::new(egui::Id::new("char_picker_floating_popup"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(self.char_picker_anchor)
+            .interactable(true)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(15, 19, 27, 248))
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(7))
+                    .shadow(egui::Shadow {
+                        offset: [0, 8],
+                        blur: 22,
+                        spread: 0,
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 165),
+                    })
+                    .inner_margin(Margin::symmetric(5, 5))
+                    .show(ui, |ui| {
+                        ui.set_min_width(popup_w);
+                        ui.set_max_width(popup_w);
+
+                        // Configure thin semi-transparent scrollbar (no track box, zero borders)
+                        {
+                            let sc = &mut ui.style_mut().spacing.scroll;
+                            sc.floating = true;
+                            sc.bar_width = 4.0;
+                            sc.floating_width = 4.0;
+                            sc.floating_allocated_width = 0.0;
+                            sc.bar_inner_margin = 2.0;
+                            sc.bar_outer_margin = 2.0;
+                            sc.foreground_color = true;
+
+                            let vis = ui.visuals_mut();
+                            vis.extreme_bg_color = Color32::TRANSPARENT;
+                            vis.widgets.inactive.bg_fill =
+                                Color32::from_rgba_unmultiplied(148, 160, 180, 72);
+                            vis.widgets.inactive.bg_stroke = Stroke::NONE;
+                            vis.widgets.hovered.bg_fill =
+                                Color32::from_rgba_unmultiplied(212, 169, 91, 140);
+                            vis.widgets.hovered.bg_stroke = Stroke::NONE;
+                            vis.widgets.active.bg_fill =
+                                Color32::from_rgba_unmultiplied(212, 169, 91, 195);
+                            vis.widgets.active.bg_stroke = Stroke::NONE;
+                        }
+
+                        if league_chars.is_empty() {
+                            let (row_r, resp) = ui.allocate_exact_size(
+                                Vec2::new(popup_w, ROW_H),
+                                egui::Sense::click(),
+                            );
+                            if resp.hovered() {
+                                ui.painter().rect_filled(
+                                    row_r,
+                                    CornerRadius::same(4),
+                                    Color32::from_rgba_unmultiplied(212, 169, 91, 20),
+                                );
+                            }
+                            let label = if state.characters.is_empty() {
+                                "Load characters from GGG"
+                            } else {
+                                "No characters in this league"
+                            };
+                            ui.painter().text(
+                                egui::pos2(row_r.left() + 8.0, row_r.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                label,
+                                FontId::proportional(11.5),
+                                if state.characters.is_empty() {
+                                    ACCENT_GOLD
+                                } else {
+                                    TEXT_MUTED
+                                },
+                            );
+                            if resp.clicked() && state.characters.is_empty() {
+                                request_fetch = true;
+                            }
+                        } else {
+                            let vis_mode = if needs_scroll {
+                                egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+                            } else {
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+                            };
+                            egui::ScrollArea::vertical()
+                                .id_salt("char_picker_list_scroll")
+                                .min_scrolled_height(list_h)
+                                .max_height(list_h)
+                                .auto_shrink([false, false])
+                                .scroll_bar_visibility(vis_mode)
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    for ch in &league_chars {
+                                        let is_cur = ch.name == state.config.character_name;
+                                        let (row_r, resp) = ui.allocate_exact_size(
+                                            Vec2::new(popup_w, ROW_H),
+                                            egui::Sense::click(),
+                                        );
+                                        if is_cur {
+                                            ui.painter().rect_filled(
+                                                row_r,
+                                                CornerRadius::same(4),
+                                                Color32::from_rgba_unmultiplied(212, 169, 91, 28),
+                                            );
+                                        } else if resp.hovered() {
+                                            ui.painter().rect_filled(
+                                                row_r,
+                                                CornerRadius::same(4),
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 13),
+                                            );
+                                        }
+
+                                        let meta = if ch.class.is_empty() {
+                                            format!("Lv {}", ch.level)
+                                        } else {
+                                            format!("Lv {} {}", ch.level, ch.class)
+                                        };
+                                        let meta_galley = ui.painter().layout_no_wrap(
+                                            meta,
+                                            FontId::proportional(10.5),
+                                            if is_cur { TEXT_SECONDARY } else { TEXT_MUTED },
+                                        );
+                                        let meta_x = row_r.right() - 8.0 - meta_galley.size().x;
+                                        let name_max_w = (meta_x - row_r.left() - 16.0).max(50.0);
+
+                                        let mut name_job = egui::text::LayoutJob::single_section(
+                                            ch.name.clone(),
+                                            egui::TextFormat {
+                                                font_id: if is_cur {
+                                                    Self::font_semibold(12.0)
+                                                } else {
+                                                    FontId::proportional(12.0)
+                                                },
+                                                color: if is_cur {
+                                                    ACCENT_GOLD
+                                                } else {
+                                                    TEXT_PRIMARY
+                                                },
+                                                ..Default::default()
+                                            },
+                                        );
+                                        name_job.wrap = egui::text::TextWrapping {
+                                            max_width: name_max_w,
+                                            max_rows: 1,
+                                            break_anywhere: true,
+                                            overflow_character: Some('.'),
+                                        };
+                                        let name_galley = ui.painter().layout_job(name_job);
+
+                                        let p = ui.painter_at(row_r);
+                                        p.galley(
+                                            egui::pos2(
+                                                row_r.left() + 8.0,
+                                                row_r.center().y - name_galley.size().y * 0.5,
+                                            ),
+                                            name_galley,
+                                            TEXT_PRIMARY,
+                                        );
+                                        p.galley(
+                                            egui::pos2(
+                                                meta_x,
+                                                row_r.center().y - meta_galley.size().y * 0.5,
+                                            ),
+                                            meta_galley,
+                                            TEXT_MUTED,
+                                        );
+
+                                        if resp.clicked() {
+                                            picked_char = Some(ch.name.clone());
+                                        }
+                                    }
+                                });
+                        }
+                    });
+            });
+
+        if let Some(chosen) = picked_char {
+            self.char_picker_open = false;
+            if chosen != state.config.character_name {
+                self.draft_cfg.character_name = chosen.clone();
+                self.handle.send(TrackerCommand::SelectCharacter(chosen));
+            }
+        } else if request_fetch {
+            self.char_picker_open = false;
+            self.handle.send(TrackerCommand::FetchCharacters);
+        } else {
+            // Dismiss cleanly if user clicks anywhere outside the popup and the trigger name
+            let clicked_outside = ctx.input(|i| {
+                i.pointer.primary_clicked()
+                    && i.pointer.interact_pos().is_some_and(|pos| {
+                        !area_resp.response.rect.contains(pos)
+                            && !self.char_trigger_rect.contains(pos)
+                    })
+            });
+            if clicked_outside {
+                self.char_picker_open = false;
+            }
+        }
     }
 
     fn render_folder_tabs(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
@@ -609,18 +844,20 @@ impl PoeWealthApp {
                 // Current Zone / Active Run compact pill (truncates gracefully on narrow windows)
                 let max_zone_w = (ui.available_width() - 16.0).clamp(60.0, 290.0);
                 if max_zone_w >= 85.0 {
-                    let dot_col = if state.active_run.is_some() {
+                    let active_in_map = state.active_run.as_ref().filter(|r| r.in_map_now);
+                    let dot_col = if active_in_map.is_some() {
                         ACCENT_AMBER
                     } else if state.in_safe_zone {
                         ACCENT_GREEN
                     } else {
                         ACCENT_GOLD
                     };
-                    let zone_text = if let Some(run) = &state.active_run {
-                        let secs = Utc::now()
-                            .signed_duration_since(run.started_at)
-                            .num_seconds()
-                            .max(0);
+                    let zone_text = if let Some(run) = active_in_map {
+                        let secs = run.elapsed_secs as i64
+                            + Utc::now()
+                                .signed_duration_since(run.portal_entered_at)
+                                .num_seconds()
+                                .max(0);
                         format!(
                             "RUN {:02}:{:02}  {}",
                             secs / 60,
@@ -712,31 +949,115 @@ impl PoeWealthApp {
 
     fn render_top_bar(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
         ui.horizontal_centered(|ui| {
-            // Brand wordmark + league tag
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(6.0, 18.0), egui::Sense::hover());
-            ui.painter().rect_filled(
-                egui::Rect::from_min_size(rect.min + Vec2::new(0.0, 2.0), Vec2::new(3.0, 14.0)),
-                CornerRadius::same(1),
-                ACCENT_GOLD,
-            );
-            ui.label(
-                RichText::new("POE WEALTH")
-                    .font(Self::font_poe_bold(15.5))
-                    .color(TEXT_PRIMARY),
-            );
-            ui.add_space(6.0);
-            egui::Frame::new()
-                .fill(BG_CARD)
-                .corner_radius(CornerRadius::same(4))
-                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                .inner_margin(Margin::symmetric(7, 2))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(state.config.league.to_uppercase())
-                            .font(Self::font_mono_bold(10.0))
-                            .color(ACCENT_GOLD),
+            // Left column: POE WEALTH + League tag, with underscored active character switcher cleanly beneath
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.add_space(1.0);
+                ui.horizontal(|ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(Vec2::new(6.0, 18.0), egui::Sense::hover());
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(
+                            rect.min + Vec2::new(0.0, 2.0),
+                            Vec2::new(3.0, 14.0),
+                        ),
+                        CornerRadius::same(1),
+                        ACCENT_GOLD,
                     );
+                    ui.label(
+                        RichText::new("POE WEALTH")
+                            .font(Self::font_poe_bold(15.5))
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(BG_CARD)
+                        .corner_radius(CornerRadius::same(4))
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .inner_margin(Margin::symmetric(7, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(state.config.league.to_uppercase())
+                                    .font(Self::font_mono_bold(10.0))
+                                    .color(ACCENT_GOLD),
+                            );
+                        });
                 });
+
+                // Underscored character name directly beneath POE WEALTH (no box, no arrow, no border)
+                ui.horizontal(|ui| {
+                    ui.add_space(14.0);
+                    let char_label = if !state.config.character_name.is_empty() {
+                        state.config.character_name.as_str()
+                    } else {
+                        "Select character"
+                    };
+                    let font = FontId::proportional(11.5);
+                    let galley =
+                        ui.painter()
+                            .layout_no_wrap(char_label.to_string(), font.clone(), TEXT_SECONDARY);
+                    let slot_sz = Vec2::new(galley.size().x.min(180.0) + 2.0, galley.size().y + 4.0);
+                    let (trig_rect, resp) = ui.allocate_exact_size(slot_sz, egui::Sense::click());
+                    let active_visual = self.char_picker_open || resp.hovered();
+                    let txt_col = if active_visual {
+                        ACCENT_GOLD
+                    } else if state.config.character_name.is_empty() {
+                        TEXT_MUTED
+                    } else {
+                        TEXT_SECONDARY
+                    };
+                    let line_col = if active_visual {
+                        ACCENT_GOLD
+                    } else {
+                        Color32::from_rgba_unmultiplied(148, 160, 180, 105)
+                    };
+
+                    let p = ui.painter_at(trig_rect);
+                    let mut job = egui::text::LayoutJob::single_section(
+                        char_label.to_string(),
+                        egui::TextFormat {
+                            font_id: font,
+                            color: txt_col,
+                            ..Default::default()
+                        },
+                    );
+                    job.wrap = egui::text::TextWrapping {
+                        max_width: trig_rect.width(),
+                        max_rows: 1,
+                        break_anywhere: true,
+                        overflow_character: Some('.'),
+                    };
+                    let clipped = p.layout_job(job);
+                    let text_w = clipped.size().x;
+                    p.galley(egui::pos2(trig_rect.left(), trig_rect.top()), clipped, txt_col);
+                    // Clean 1px underscore beneath character name
+                    let ul_y = trig_rect.bottom() - 1.5;
+                    p.line_segment(
+                        [
+                            egui::pos2(trig_rect.left(), ul_y),
+                            egui::pos2(trig_rect.left() + text_w, ul_y),
+                        ],
+                        Stroke::new(1.0_f32, line_col),
+                    );
+
+                    self.char_trigger_rect = trig_rect;
+                    self.char_picker_anchor =
+                        egui::pos2((trig_rect.left() - 8.0).max(12.0), trig_rect.bottom() + 4.0);
+
+                    if resp.clicked() {
+                        self.char_picker_open = !self.char_picker_open;
+                    }
+                    let tip = if state.character_item_count <= 3
+                        && !state.config.character_name.is_empty()
+                        && state.last_backpack_sync.is_some()
+                    {
+                        "Click to switch character (current character looks stripped/empty)"
+                    } else {
+                        "Click to switch active character for run & backpack tracking"
+                    };
+                    resp.on_hover_text(tip);
+                });
+            });
             ui.add_space(16.0);
 
             // Allocate right-side action buttons first so the status line & animated progress bar
@@ -1031,7 +1352,7 @@ impl PoeWealthApp {
                             &format!("{total_div:.2} div"),
                             ACCENT_GOLD,
                             &format!(
-                                "{:.0} c  |  Stash {:.1}  Bag {:.1}",
+                                "{:.0} c  |  Stash {:.1}d  (Bag {:.1}d)",
                                 state.total_chaos, stash_div, bag_div
                             ),
                         );
@@ -1082,7 +1403,7 @@ impl PoeWealthApp {
                             &format!("{total_div:.2} div"),
                             ACCENT_GOLD,
                             &format!(
-                                "{:.0} c  |  Stash {:.1}  Bag {:.1}",
+                                "{:.0} c  |  Stash {:.1}d  (Bag {:.1}d)",
                                 state.total_chaos, stash_div, bag_div
                             ),
                         );
@@ -1292,14 +1613,21 @@ impl PoeWealthApp {
 
                 ui.add_space(16.0);
 
-                // Top Holdings Card: dynamically stretches downward to fill remaining window height
-                // Completely independent of Stash & Bag tab checkboxes!
+                // Top Holdings Card: dynamically stretches downward to fill remaining window height.
+                // Completely independent of Stash & Bag tab checkboxes AND excludes live Backpack
+                // stacks so withdrawing currency from stash never duplicates rows here!
+                let stash_holdings: Vec<PricedItemRow> = state
+                    .items
+                    .iter()
+                    .filter(|r| r.source_tab != "Backpack")
+                    .cloned()
+                    .collect();
                 let used_above_h = (ui.cursor().top() - content_top_y).max(0.0);
                 let remaining_h = (outer_avail_h - used_above_h - 4.0).floor().max(240.0);
                 column_card(ui, avail_w, remaining_h, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!("TOP HOLDINGS ({})", state.items.len()))
+                            RichText::new(format!("TOP HOLDINGS ({})", stash_holdings.len()))
                                 .font(Self::font_semibold(10.5))
                                 .color(TEXT_MUTED),
                         );
@@ -1317,14 +1645,14 @@ impl PoeWealthApp {
                         });
                     });
                     ui.add_space(8.0);
-                    if state.items.is_empty() {
+                    if stash_holdings.is_empty() {
                         ui.label(
                             RichText::new("No priced items loaded yet.").color(TEXT_MUTED),
                         );
                     } else {
                         // Reserve card chrome (30px) + header row (~30px) + gap (8px)
                         let table_h = (remaining_h - 72.0).max(150.0);
-                        self.render_compact_top_table(ui, &state.items, div_rate, table_h);
+                        self.render_compact_top_table(ui, &stash_holdings, div_rate, table_h);
                     }
                 });
             });
@@ -1480,7 +1808,7 @@ impl PoeWealthApp {
         column_card(ui, avail_w, 0.0, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("AUTO RUN DIFFING (CLIENT.TXT)")
+                    RichText::new("AUTO RUN NET PROFIT (CLIENT.TXT)")
                         .font(Self::font_semibold(10.0))
                         .color(TEXT_MUTED),
                 );
@@ -1495,7 +1823,7 @@ impl PoeWealthApp {
                     {
                         self.handle.send(TrackerCommand::ResetSession);
                     }
-                    if state.active_run.is_some() {
+                    if state.active_run.as_ref().is_some_and(|r| r.in_map_now) {
                         ui.add_space(6.0);
                         if ui
                             .button(
@@ -1511,17 +1839,29 @@ impl PoeWealthApp {
                 });
             });
             ui.add_space(4.0);
-            let msg = if let Some(active) = &state.active_run {
+            let char_disp = if state.config.character_name.is_empty() {
+                "No character selected"
+            } else {
+                state.config.character_name.as_str()
+            };
+            let msg = if let Some(active) = state.active_run.as_ref().filter(|r| r.in_map_now) {
                 format!(
-                    "Active run in {}  |  returning to Hideout or Mine Camp diffs backpack (1 API call)",
-                    active.zone
+                    "Tracking {} (portal #{}) on {}  |  returning to Hideout diffs net loot minus currency spent",
+                    active.zone, active.portals, char_disp
                 )
             } else {
+                let sess_sign = if state.session_profit_chaos >= 0.0 {
+                    "+"
+                } else {
+                    ""
+                };
                 format!(
-                    "Runs: {}   |   Avg: {}   |   Best: {}   |   Session: +{:.2} div ({:.2} div/hr)",
+                    "Char: {}   |   Runs: {}   |   Avg: {}   |   Best: {}   |   Session: {}{:.2} div ({:.2} div/hr)",
+                    char_disp,
                     total_runs,
-                    format_chaos_or_div(avg_chaos, div_rate),
-                    format_chaos_or_div(best_chaos, div_rate),
+                    format_signed_chaos_or_div(avg_chaos, div_rate),
+                    format_signed_chaos_or_div(best_chaos, div_rate),
+                    sess_sign,
                     state.session_profit_chaos / div_rate,
                     state.session_div_per_hour()
                 )
@@ -1534,6 +1874,23 @@ impl PoeWealthApp {
                 )
                 .wrap(),
             );
+            if !state.config.character_name.is_empty()
+                && state.last_backpack_sync.is_some()
+                && state.character_item_count <= 3
+            {
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "Warning: {} currently has only {} items (may be stripped). Click the character name under POE WEALTH to switch.",
+                            state.config.character_name, state.character_item_count
+                        ))
+                        .font(FontId::proportional(11.0))
+                        .color(ACCENT_AMBER),
+                    )
+                    .wrap(),
+                );
+            }
         });
 
         ui.add_space(14.0);
@@ -1608,16 +1965,15 @@ impl PoeWealthApp {
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
                                                 ui.label(
-                                                    RichText::new(format!(
-                                                        "+{}",
-                                                        format_chaos_or_div(
-                                                            run.total_chaos,
-                                                            run.divine_chaos
-                                                        )
+                                                    RichText::new(format_signed_chaos_or_div(
+                                                        run.total_chaos,
+                                                        run.divine_chaos,
                                                     ))
                                                     .font(Self::font_mono_bold(12.5))
-                                                    .color(if run.total_chaos > 0.0 {
+                                                    .color(if run.total_chaos > 0.05 {
                                                         ACCENT_GREEN
+                                                    } else if run.total_chaos < -0.05 {
+                                                        ACCENT_RED
                                                     } else {
                                                         TEXT_MUTED
                                                     }),
@@ -1683,12 +2039,18 @@ impl PoeWealthApp {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.label(
-                                        RichText::new(format!(
-                                            "+{}",
-                                            format_chaos_or_div(run.total_chaos, run.divine_chaos)
+                                        RichText::new(format_signed_chaos_or_div(
+                                            run.total_chaos,
+                                            run.divine_chaos,
                                         ))
                                         .font(Self::font_mono_bold(13.0))
-                                        .color(ACCENT_GOLD),
+                                        .color(if run.total_chaos > 0.05 {
+                                            ACCENT_GOLD
+                                        } else if run.total_chaos < -0.05 {
+                                            ACCENT_RED
+                                        } else {
+                                            TEXT_MUTED
+                                        }),
                                     );
                                 },
                             );
@@ -1725,13 +2087,18 @@ impl PoeWealthApp {
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
+                                                    let is_spent = drop.quantity < 0;
                                                     ui.label(
-                                                        RichText::new(format_chaos_or_div(
+                                                        RichText::new(format_signed_chaos_or_div(
                                                             drop.total_chaos,
                                                             run.divine_chaos,
                                                         ))
                                                         .font(Self::font_mono_bold(12.0))
-                                                        .color(ACCENT_GOLD),
+                                                        .color(if is_spent {
+                                                            ACCENT_RED
+                                                        } else {
+                                                            ACCENT_GOLD
+                                                        }),
                                                     );
                                                     ui.add_space(8.0);
                                                     ui.with_layout(
@@ -1745,23 +2112,38 @@ impl PoeWealthApp {
                                                                 20.0,
                                                             );
                                                             ui.add_space(4.0);
+                                                            let qty_txt = if drop.quantity > 0 {
+                                                                format!("+{}x", drop.quantity)
+                                                            } else {
+                                                                format!("{}x", drop.quantity)
+                                                            };
                                                             ui.label(
-                                                                RichText::new(format!(
-                                                                    "{}x",
-                                                                    drop.quantity
-                                                                ))
-                                                                .font(Self::font_mono(11.5))
-                                                                .color(TEXT_MUTED),
+                                                                RichText::new(qty_txt)
+                                                                    .font(Self::font_mono(11.5))
+                                                                    .color(if is_spent {
+                                                                        ACCENT_RED
+                                                                    } else {
+                                                                        TEXT_MUTED
+                                                                    }),
                                                             );
+                                                            let item_lbl = if is_spent {
+                                                                format!("{} (spent)", drop.name)
+                                                            } else {
+                                                                drop.name.clone()
+                                                            };
                                                             ui.add(
                                                                 egui::Label::new(
-                                                                    RichText::new(&drop.name)
+                                                                    RichText::new(item_lbl)
                                                                         .font(
                                                                             FontId::proportional(
                                                                                 12.5,
                                                                             ),
                                                                         )
-                                                                        .color(TEXT_PRIMARY),
+                                                                        .color(if is_spent {
+                                                                            TEXT_SECONDARY
+                                                                        } else {
+                                                                            TEXT_PRIMARY
+                                                                        }),
                                                                 )
                                                                 .truncate(),
                                                             );
@@ -4667,6 +5049,16 @@ fn render_net_worth_chart(
     }
 }
 
+fn format_signed_chaos_or_div(chaos: f64, divine_chaos: f64) -> String {
+    if chaos > 0.05 {
+        format!("+{}", format_chaos_or_div(chaos, divine_chaos))
+    } else if chaos < -0.05 {
+        format!("-{}", format_chaos_or_div(-chaos, divine_chaos))
+    } else {
+        "0.0c".to_string()
+    }
+}
+
 /// Crisp vector notification bell toggle button (zero emoji):
 /// golden filled bell + sound arcs when armed; muted outline bell + mute slash when off.
 fn paint_bell_button(painter: &egui::Painter, rect: egui::Rect, active: bool, hovered: bool) {
@@ -5414,6 +5806,9 @@ mod tests {
             selected_goal_id: None,
             pending_select_goal: None,
             goal_chart_unit: CurrencyUnit::Divine,
+            char_picker_open: false,
+            char_picker_anchor: egui::Pos2::ZERO,
+            char_trigger_rect: egui::Rect::NOTHING,
             draft_cfg: AppConfig::default(),
             draft_poesessid: String::new(),
             show_poesessid: false,
@@ -5680,5 +6075,53 @@ mod tests {
                 );
             }
         }
+
+        // 7. Verify borderless character picker popup renders cleanly with <=5 chars and >5 chars
+        app.active_tab = NavTab::Overview;
+        app.char_picker_open = true;
+        let mut many_chars_state = state.clone();
+        for idx in 0..7 {
+            many_chars_state.characters.push(crate::poe_api::CharacterSummary {
+                name: format!("ExileRunner{idx}"),
+                league: "Covens".to_string(),
+                class: "Deadeye".to_string(),
+                level: 95 - idx,
+            });
+        }
+        let mut last_out = Vec::new();
+        for _ in 0..2 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1180.0, 740.0),
+                )),
+                ..Default::default()
+            };
+            last_out = ctx
+                .run(raw, |ctx| {
+                    app.render_top_panels(ctx, &many_chars_state);
+                })
+                .shapes;
+        }
+        fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect_texts(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut popup_texts = Vec::new();
+        for cs in &last_out {
+            collect_texts(&cs.shape, &mut popup_texts);
+        }
+        assert!(
+            popup_texts.iter().any(|s| s.contains("DweatideBrand")),
+            "Borderless character popup should list league characters cleanly; saw: {:?}",
+            popup_texts
+        );
     }
 }
