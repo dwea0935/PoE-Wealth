@@ -57,15 +57,36 @@ fn clean_tooltip_line(raw: &str) -> std::borrow::Cow<'_, str> {
 
 /// Fast pre-layout height estimate used on the first frame of hovering a new item so
 /// tooltips never jump vertically on frame 2.
-fn estimate_tooltip_height(item: &CharacterItem, scale: f32) -> f32 {
+fn estimate_tooltip_height(
+    item: &CharacterItem,
+    gem_bonuses: Option<&crate::poe_api::GemBonusBreakdown>,
+    scale: f32,
+) -> f32 {
     let tt = &item.tooltip;
-    let header_h = if item.subtitle_line().is_empty() {
-        42.0
-    } else {
-        60.0
-    };
-    let line_count = tt.properties.len()
-        + tt.requirements.len()
+    let has_sub = tt.display_title_override.is_empty() && !item.subtitle_line().is_empty();
+    let header_h = if has_sub { 60.0 } else { 42.0 };
+    let bonus_lines = gem_bonuses
+        .map(|b| {
+            let lv_extra = if b.total_level_bonus() != 0 {
+                1 + usize::from(b.item_levels != 0)
+                    + usize::from(b.support_levels != 0)
+                    + usize::from(b.global_levels != 0)
+            } else {
+                0
+            };
+            let q_extra = usize::from(b.item_quality != 0)
+                + usize::from(b.support_quality != 0)
+                + usize::from(b.global_quality != 0)
+                + usize::from(b.socket_colour_quality != 0);
+            lv_extra + q_extra
+        })
+        .unwrap_or(0);
+    let prop_len = tt.styled_properties.len().max(tt.properties.len());
+    let req_len = tt.styled_requirements.len().max(tt.requirements.len())
+        + usize::from(item.ilvl > 0 && !matches!(item.effective_item_class(), 4..=6));
+    let line_count = prop_len
+        + bonus_lines
+        + req_len
         + usize::from(!tt.sec_descr_text.is_empty()) * 2
         + tt.enchant_mods.len()
         + tt.implicit_mods.len()
@@ -74,14 +95,15 @@ fn estimate_tooltip_height(item: &CharacterItem, scale: f32) -> f32 {
         + tt.crafted_mods.len()
         + tt.veiled_mods.len()
         + tt.crucible_mods.len()
-        + usize::from(!tt.hybrid_title.is_empty()) * 2
-        + tt.hybrid_properties.len()
+        + usize::from(!tt.hybrid_title.is_empty()) * 3
+        + tt.styled_hybrid_properties.len().max(tt.hybrid_properties.len())
+        + usize::from(!tt.hybrid_sec_descr.is_empty()) * 2
         + tt.hybrid_explicit_mods.len()
         + tt.flavour_text.len()
         + usize::from(!tt.descr_text.is_empty()) * 2
         + usize::from(!item.sockets.is_empty())
-        + 3; // section separators & flags
-    (header_h + 24.0 + line_count as f32 * 21.5) * scale
+        + 4; // section separators & flags
+    (header_h + 26.0 + line_count as f32 * 21.5) * scale
 }
 
 fn slot_display_label(inventory_id: &str) -> &'static str {
@@ -943,9 +965,21 @@ impl PoeWealthApp {
         //    Character tab workspace bounds (`tab_bounds`) so it never covers the top tabs bar!
         if let Some((item_ref, anchor_rect)) = hovered_tooltip {
             if let Some((item, _slot_lbl)) = resolve_char_item(snap, &item_ref) {
+                let gem_bonuses = match &item_ref {
+                    CharItemRef::Socketed { slot, .. } => snap.item_in_slot(slot).map(|host| {
+                        crate::poe_api::compute_socketed_gem_bonuses(
+                            snap,
+                            host,
+                            item,
+                            self.char_ui.weapon_set_two,
+                        )
+                    }),
+                    _ => None,
+                };
                 self.render_character_floating_tooltip(
                     ui.ctx(),
                     item,
+                    gem_bonuses.as_ref(),
                     &item_ref,
                     anchor_rect,
                     tab_bounds,
@@ -1303,6 +1337,7 @@ impl PoeWealthApp {
         &mut self,
         ctx: &egui::Context,
         item: &CharacterItem,
+        gem_bonuses: Option<&crate::poe_api::GemBonusBreakdown>,
         item_ref: &CharItemRef,
         anchor_rect: egui::Rect,
         tab_bounds: egui::Rect,
@@ -1314,7 +1349,7 @@ impl PoeWealthApp {
         let plate_w = 436.0_f32.min((bounds.width() - 16.0).max(280.0));
 
         let same_item = self.char_ui.hover_tooltip_key.as_ref() == Some(item_ref);
-        let natural_est_h = estimate_tooltip_height(item, 1.0);
+        let natural_est_h = estimate_tooltip_height(item, gem_bonuses, 1.0);
         let measured_h = if same_item && self.char_ui.hover_tooltip_size.y > 40.0 {
             self.char_ui.hover_tooltip_size.y
         } else {
@@ -1323,14 +1358,14 @@ impl PoeWealthApp {
         // If an unusually long tooltip (e.g. Vaal Hybrid Gem on an 860px window) would exceed
         // the Character tab's available height, smoothly tighten font scale so it still fits 100% inside.
         let font_scale = if measured_h > max_h - 4.0 {
-            ((max_h - 8.0) / measured_h.max(1.0)).clamp(0.78, 0.96)
+            ((max_h - 8.0) / measured_h.max(1.0)).clamp(0.76, 0.96)
         } else {
             1.0
         };
         let est_h = (if same_item && self.char_ui.hover_tooltip_size.y > 40.0 {
             self.char_ui.hover_tooltip_size.y
         } else {
-            estimate_tooltip_height(item, font_scale)
+            estimate_tooltip_height(item, gem_bonuses, font_scale)
         })
         .clamp(120.0, max_h);
 
@@ -1359,7 +1394,13 @@ impl PoeWealthApp {
                 ui.set_min_width(plate_w);
                 ui.set_max_width(plate_w);
                 ui.set_max_height(max_h);
-                self.render_character_item_tooltip_plate(ui, item, plate_w, font_scale);
+                self.render_character_item_tooltip_plate(
+                    ui,
+                    item,
+                    gem_bonuses,
+                    plate_w,
+                    font_scale,
+                );
             });
         let measured = area_resp.response.rect.size();
         self.char_ui.hover_tooltip_key = Some(item_ref.clone());
@@ -1440,6 +1481,7 @@ impl PoeWealthApp {
         &mut self,
         ui: &mut egui::Ui,
         item: &CharacterItem,
+        gem_bonuses: Option<&crate::poe_api::GemBonusBreakdown>,
         plate_w: f32,
         font_scale: f32,
     ) {
@@ -1454,7 +1496,6 @@ impl PoeWealthApp {
         let poe_veiled_col = Color32::from_rgb(156, 196, 172);
         let poe_crucible_col = Color32::from_rgb(228, 142, 76);
         let poe_flavour_col = Color32::from_rgb(175, 96, 37);
-        let poe_prop_col = Color32::from_rgb(142, 142, 150);
         let poe_corrupt_col = Color32::from_rgb(210, 48, 48);
         let poe_mirror_col = Color32::from_rgb(154, 210, 236);
         let poe_bg = Color32::from_rgb(6, 7, 10);
@@ -1487,7 +1528,16 @@ impl PoeWealthApp {
                 ui.set_max_width(plate_w);
 
                 // Official 3-piece GGG rarity header
-                let sub_base = item.subtitle_line();
+                let header_title = if !item.tooltip.display_title_override.is_empty() {
+                    item.tooltip.display_title_override.as_str()
+                } else {
+                    item.name.as_str()
+                };
+                let sub_base = if !item.tooltip.display_title_override.is_empty() {
+                    ""
+                } else {
+                    item.subtitle_line()
+                };
                 let has_sub = !sub_base.is_empty();
                 let endcap_pad = (if has_sub { 50.0_f32 } else { 34.0_f32 }).min(plate_w * 0.24);
                 let title_max_w = (plate_w - endcap_pad * 2.0).max(80.0);
@@ -1508,7 +1558,7 @@ impl PoeWealthApp {
 
                 let name_g = layout_centered(
                     ui,
-                    &clean_tooltip_line(&item.name),
+                    &clean_tooltip_line(header_title),
                     Self::font_poe_smallcaps(fs(18.5)),
                     title_col,
                 );
@@ -1557,29 +1607,77 @@ impl PoeWealthApp {
                             let mut has_section = false;
                             let tt = &item.tooltip;
 
-                            // Properties & Requirements
-                            let mut props = tt.properties.clone();
-                            if props.is_empty() && item.ilvl > 0 && item_class != 4 {
-                                props.push(format!("Item Level: {}", item.ilvl));
+                            // Section 1: Properties (styled with authentic GGG white / augmented-blue / elemental highlights
+                            // and live gem Level/Quality bonus breakdowns for socketed gems!)
+                            let mut prop_lines: Vec<crate::poe_api::StyledTooltipLine> =
+                                if !tt.styled_properties.is_empty() {
+                                    tt.styled_properties.clone()
+                                } else {
+                                    tt.properties
+                                        .iter()
+                                        .map(|p| crate::poe_api::style_plain_property_line(p))
+                                        .filter(|l| !l.is_empty())
+                                        .collect()
+                                };
+                            let legacy_ilvl = extract_ilvl_from_styled_props(&mut prop_lines);
+                            if let Some(bonuses) = gem_bonuses {
+                                prop_lines = crate::poe_api::apply_gem_bonuses_to_styled_properties(
+                                    prop_lines, bonuses,
+                                );
                             }
-                            if !props.is_empty() || !tt.requirements.is_empty() {
-                                for prop in &props {
+                            if !prop_lines.is_empty() {
+                                for prop in &prop_lines {
                                     ui.add(
-                                        egui::Label::new(
-                                            RichText::new(clean_tooltip_line(prop).as_ref())
-                                                .font(Self::font_poe_smallcaps(fs(14.5)))
-                                                .color(poe_prop_col),
-                                        )
+                                        egui::Label::new(styled_tooltip_layout_job(
+                                            prop,
+                                            Self::font_poe_smallcaps(fs(14.5)),
+                                        ))
                                         .wrap(),
                                     );
                                 }
-                                for req in &tt.requirements {
+                                has_section = true;
+                            }
+
+                            // Section 2: Item Level & Requirements (strictly separated from Properties
+                            // by an ornate horizontal divider, matching in-game Path of Exile!)
+                            let ilvl_line: Option<crate::poe_api::StyledTooltipLine> =
+                                if item.ilvl > 0 && !matches!(item_class, 4..=6) {
+                                    Some(crate::poe_api::style_plain_property_line(&format!(
+                                        "Item Level: {}",
+                                        item.ilvl
+                                    )))
+                                } else {
+                                    legacy_ilvl
+                                };
+                            let req_lines: Vec<crate::poe_api::StyledTooltipLine> =
+                                if !tt.styled_requirements.is_empty() {
+                                    tt.styled_requirements.clone()
+                                } else {
+                                    tt.requirements
+                                        .iter()
+                                        .map(|r| crate::poe_api::style_plain_requirement_line(r))
+                                        .filter(|l| !l.is_empty())
+                                        .collect()
+                                };
+                            if ilvl_line.is_some() || !req_lines.is_empty() {
+                                if has_section {
+                                    paint_sep(ui, &mut self.icons);
+                                }
+                                if let Some(ref ilvl) = ilvl_line {
                                     ui.add(
-                                        egui::Label::new(
-                                            RichText::new(clean_tooltip_line(req).as_ref())
-                                                .font(Self::font_poe_smallcaps(fs(14.5)))
-                                                .color(poe_prop_col),
-                                        )
+                                        egui::Label::new(styled_tooltip_layout_job(
+                                            ilvl,
+                                            Self::font_poe_smallcaps(fs(14.5)),
+                                        ))
+                                        .wrap(),
+                                    );
+                                }
+                                for req in &req_lines {
+                                    ui.add(
+                                        egui::Label::new(styled_tooltip_layout_job(
+                                            req,
+                                            Self::font_poe_smallcaps(fs(14.5)),
+                                        ))
                                         .wrap(),
                                     );
                                 }
@@ -1698,7 +1796,8 @@ impl PoeWealthApp {
                             }
 
                             if !tt.hybrid_title.is_empty()
-                                && (!tt.hybrid_properties.is_empty()
+                                && (!tt.styled_hybrid_properties.is_empty()
+                                    || !tt.hybrid_properties.is_empty()
                                     || !tt.hybrid_sec_descr.is_empty()
                                     || !tt.hybrid_explicit_mods.is_empty())
                             {
@@ -1710,35 +1809,51 @@ impl PoeWealthApp {
                                         .font(Self::font_poe_smallcaps(fs(16.0)))
                                         .color(title_col),
                                 );
-                                for hp in &tt.hybrid_properties {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(clean_tooltip_line(hp).as_ref())
-                                                .font(Self::font_poe_smallcaps(fs(13.5)))
-                                                .color(poe_prop_col),
-                                        )
-                                        .wrap(),
-                                    );
+                                let h_props: Vec<crate::poe_api::StyledTooltipLine> =
+                                    if !tt.styled_hybrid_properties.is_empty() {
+                                        tt.styled_hybrid_properties.clone()
+                                    } else {
+                                        tt.hybrid_properties
+                                            .iter()
+                                            .map(|p| crate::poe_api::style_plain_property_line(p))
+                                            .filter(|l| !l.is_empty())
+                                            .collect()
+                                    };
+                                if !h_props.is_empty() {
+                                    paint_sep(ui, &mut self.icons);
+                                    for hp in &h_props {
+                                        ui.add(
+                                            egui::Label::new(styled_tooltip_layout_job(
+                                                hp,
+                                                Self::font_poe_smallcaps(fs(14.0)),
+                                            ))
+                                            .wrap(),
+                                        );
+                                    }
                                 }
                                 if !tt.hybrid_sec_descr.is_empty() {
+                                    paint_sep(ui, &mut self.icons);
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(clean_tooltip_line(&tt.hybrid_sec_descr).as_ref())
-                                                .font(Self::font_poe_smallcaps(fs(13.5)))
+                                                .font(Self::font_poe_smallcaps(fs(14.0)))
                                                 .color(poe_gem_desc_col),
                                         )
                                         .wrap(),
                                     );
                                 }
-                                for hm in &tt.hybrid_explicit_mods {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(clean_tooltip_line(hm).as_ref())
-                                                .font(Self::font_poe_smallcaps(fs(14.5)))
-                                                .color(poe_mod_blue),
-                                        )
-                                        .wrap(),
-                                    );
+                                if !tt.hybrid_explicit_mods.is_empty() {
+                                    paint_sep(ui, &mut self.icons);
+                                    for hm in &tt.hybrid_explicit_mods {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(clean_tooltip_line(hm).as_ref())
+                                                    .font(Self::font_poe_smallcaps(fs(15.0)))
+                                                    .color(poe_mod_blue),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
                                 }
                                 has_section = true;
                             }
@@ -1747,7 +1862,9 @@ impl PoeWealthApp {
                             if !item.identified {
                                 flag_lines.push(("Unidentified".to_string(), poe_corrupt_col));
                             }
-                            if item.corrupted {
+                            if item.twice_corrupted {
+                                flag_lines.push(("Twice Corrupted".to_string(), poe_corrupt_col));
+                            } else if item.corrupted {
                                 flag_lines.push(("Corrupted".to_string(), poe_corrupt_col));
                             }
                             if item.mirrored {
@@ -2122,10 +2239,91 @@ mod tests {
         }
         assert!(tip_txt.contains("Bramble Shroud"), "BodyArmour floating tooltip missing");
         assert!(tip_txt.contains("Vaal Regalia"), "BodyArmour base type missing in floating tooltip");
+        assert!(tip_txt.contains("Item Level: 86"), "Item Level missing in BodyArmour tooltip");
+        assert!(tip_txt.contains("Requires Level 68, 194 Int"), "Requirements missing in BodyArmour tooltip");
         assert!(tip_txt.contains("Sockets: 6 (6-Link)"), "Sockets summary missing");
         assert!(
             !tip_txt.contains("Unit ") && !tip_txt.contains("Total ("),
             "Floating tooltip must have zero pricing lines"
+        );
+        // Verify horizontal separator exists cleanly between `Energy Shield: 712` and `Item Level: 86`
+        // AND verify `Quality: +20%` highlights `+20%` in PoE Augmented Blue (`#8888FF`)!
+        let mut es_bottom = None;
+        let mut ilvl_top = None;
+        let mut has_blue_quality_span = false;
+        let mut sep_y_positions: Vec<f32> = Vec::new();
+        fn inspect_tooltip_shapes(
+            shape: &egui::Shape,
+            es_bottom: &mut Option<f32>,
+            ilvl_top: &mut Option<f32>,
+            has_blue_quality_span: &mut bool,
+            sep_y_positions: &mut Vec<f32>,
+        ) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let txt = t.galley.text();
+                    let r = shape.visual_bounding_rect();
+                    if txt.contains("Energy Shield: 712") {
+                        *es_bottom = Some(r.bottom());
+                    }
+                    if txt.contains("Item Level: 86") {
+                        *ilvl_top = Some(r.top());
+                    }
+                    if txt.contains("Quality: +20%") {
+                        for sec in &t.galley.job.sections {
+                            let seg = &t.galley.job.text[sec.byte_range.clone()];
+                            if seg.contains("+20%")
+                                && sec.format.color == Color32::from_rgb(136, 136, 255)
+                            {
+                                *has_blue_quality_span = true;
+                            }
+                        }
+                    }
+                }
+                egui::Shape::LineSegment { points, .. }
+                    if (points[0].y - points[1].y).abs() < 0.5
+                        && (points[1].x - points[0].x).abs() > 60.0 =>
+                {
+                    sep_y_positions.push(points[0].y);
+                }
+                egui::Shape::Mesh(m) => {
+                    let r = m.calc_bounds();
+                    if r.width() > 60.0 && r.height() <= 12.0 {
+                        sep_y_positions.push(r.center().y);
+                    }
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        inspect_tooltip_shapes(
+                            s,
+                            es_bottom,
+                            ilvl_top,
+                            has_blue_quality_span,
+                            sep_y_positions,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &last_tip_shapes {
+            inspect_tooltip_shapes(
+                &cs.shape,
+                &mut es_bottom,
+                &mut ilvl_top,
+                &mut has_blue_quality_span,
+                &mut sep_y_positions,
+            );
+        }
+        assert!(
+            has_blue_quality_span,
+            "Quality value `+20%` must render in PoE Augmented Blue (#8888FF)"
+        );
+        let es_b = es_bottom.expect("Energy Shield line found");
+        let il_t = ilvl_top.expect("Item Level line found");
+        assert!(
+            sep_y_positions.iter().any(|&y| y > es_b - 1.0 && y < il_t + 1.0),
+            "Expected horizontal separator between Energy Shield ({es_b}) and Item Level ({il_t}); seps={sep_y_positions:?}"
         );
         // Verify tooltip top/bottom stay strictly confined within the Character tab (`tip_tab_rect`)
         for needle in ["Vaal Regalia", "Sockets: 6 (6-Link)"] {
@@ -2148,7 +2346,7 @@ mod tests {
 
         let anchor = egui::Rect::from_min_size(egui::pos2(900.0, 260.0), Vec2::new(120.0, 180.0));
 
-        // Verify socketed gem floating tooltip
+        // Verify socketed gem floating tooltip (including Empower + Wand Global Modifiers + Socket Colour Quality!)
         app.char_ui.test_hover_override = Some((
             CharItemRef::Socketed {
                 slot: "BodyArmour".to_string(),
@@ -2180,6 +2378,14 @@ mod tests {
         assert!(
             gem_txt.contains("Penance Brand of Dissipation"),
             "Socketed gem floating tooltip missing"
+        );
+        assert!(
+            gem_txt.contains("Level: 26")
+                && gem_txt.contains("21 Levels from Gem (Max)")
+                && gem_txt.contains("+3 Levels from Support Gems")
+                && gem_txt.contains("+2 Levels from Global Modifiers")
+                && gem_txt.contains("+10% Quality from Socket Colour"),
+            "Expected live gem level & quality breakdown in tooltip; got:\n{gem_txt}"
         );
 
         // Verify passive jewel floating tooltip

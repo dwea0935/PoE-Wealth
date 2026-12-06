@@ -71,6 +71,7 @@ struct RawProperty {
     name: String,
     values: Vec<serde_json::Value>,
     display_mode: u8,
+    suffix: String,
 }
 
 #[derive(Debug, Clone)]
@@ -87,6 +88,7 @@ struct RawPoeItem {
     x: u16,
     y: u16,
     corrupted: bool,
+    twice_corrupted: bool,
     identified: bool,
     mirrored: bool,
     split: bool,
@@ -112,6 +114,7 @@ struct RawPoeItem {
     crafted_mods: Vec<String>,
     veiled_mods: Vec<String>,
     crucible_mods: Vec<String>,
+    hybrid_is_vaal: bool,
     hybrid_title: String,
     hybrid_properties: Vec<RawProperty>,
     hybrid_sec_descr: String,
@@ -125,13 +128,72 @@ struct RawPoeItem {
     socketed_items: Vec<RawPoeItem>,
 }
 
+/// Canonical Path of Exile inline value style matching GGG's `ItemProperty.values[i][1]` codes
+/// (`0` Default White, `1` Augmented Blue, `2` Unmet Red, `4` Fire, `5` Cold, `6` Lightning, `7` Chaos)
+/// plus muted gray property/requirement labels (`Label`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TooltipSpanStyle {
+    Label,
+    Default,
+    Augmented,
+    Unmet,
+    Fire,
+    Cold,
+    Lightning,
+    Chaos,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TooltipSpan {
+    pub text: String,
+    pub style: TooltipSpanStyle,
+}
+
+pub type StyledTooltipLine = Vec<TooltipSpan>;
+
+/// Computed in-game gem Level & Quality bonus breakdown from socket colour, host item local mods,
+/// linked support gems (Empower / Enhance / Awakened Supports), equipped items, passive jewels,
+/// and passive skill tree nodes/masteries/overrides.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GemBonusBreakdown {
+    pub base_level: u8,
+    pub is_max_level: bool,
+    pub item_levels: i32,
+    pub support_levels: i32,
+    pub global_levels: i32,
+    pub base_quality: u8,
+    pub item_quality: i32,
+    pub support_quality: i32,
+    pub global_quality: i32,
+    pub socket_colour_quality: i32,
+}
+
+impl GemBonusBreakdown {
+    pub fn total_level_bonus(&self) -> i32 {
+        self.item_levels + self.support_levels + self.global_levels
+    }
+
+    pub fn effective_level(&self) -> i32 {
+        (self.base_level as i32 + self.total_level_bonus()).max(1)
+    }
+
+    pub fn total_quality_bonus(&self) -> i32 {
+        self.item_quality + self.support_quality + self.global_quality + self.socket_colour_quality
+    }
+}
+
 /// Rich in-game Path of Exile item tooltip metadata parsed directly from GGG's stash/character APIs.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ItemTooltipData {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub properties: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub styled_properties: Vec<StyledTooltipLine>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requirements: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub styled_requirements: Vec<StyledTooltipLine>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sec_descr_text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -148,10 +210,17 @@ pub struct ItemTooltipData {
     pub veiled_mods: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub crucible_mods: Vec<String>,
+    /// Optional tooltip header override for Vaal Hybrid Skill Gems whose primary stats belong to
+    /// `hybrid.baseTypeName` (e.g. `Cold Snap of Power`) while the secondary Vaal block belongs
+    /// to `typeLine` (e.g. `Vaal Cold Snap`). Keeps `NormalizedItem.display_name` intact for pricing.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub display_title_override: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub hybrid_title: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hybrid_properties: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub styled_hybrid_properties: Vec<StyledTooltipLine>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub hybrid_sec_descr: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -166,12 +235,16 @@ pub struct ItemTooltipData {
     /// `<corrupted>{...}`) so authentic in-game reward colors render inside the card frame.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub card_reward_raw: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub twice_corrupted: bool,
 }
 
 impl ItemTooltipData {
     pub fn is_empty(&self) -> bool {
         self.properties.is_empty()
+            && self.styled_properties.is_empty()
             && self.requirements.is_empty()
+            && self.styled_requirements.is_empty()
             && self.sec_descr_text.is_empty()
             && self.enchant_mods.is_empty()
             && self.implicit_mods.is_empty()
@@ -180,6 +253,7 @@ impl ItemTooltipData {
             && self.crafted_mods.is_empty()
             && self.veiled_mods.is_empty()
             && self.crucible_mods.is_empty()
+            && self.display_title_override.is_empty()
             && self.hybrid_title.is_empty()
             && self.flavour_text.is_empty()
             && self.descr_text.is_empty()
@@ -204,6 +278,8 @@ pub struct CharacterItem {
     pub y: u16,
     pub inventory_id: String,
     pub corrupted: bool,
+    #[serde(default)]
+    pub twice_corrupted: bool,
     pub identified: bool,
     pub mirrored: bool,
     pub split: bool,
@@ -267,6 +343,11 @@ pub struct CharacterGearSnapshot {
     pub equipped: Vec<CharacterItem>,
     /// Jewels & Cluster Jewels socketed in the Passive Skill Tree (`get-passive-skills`).
     pub passive_jewels: Vec<CharacterItem>,
+    /// Global gem level / quality modifier lines resolved from allocated passive tree nodes,
+    /// masteries (`Cold Mastery`, `Chaos Mastery`, `Critical Mastery`), and `skill_overrides`
+    /// (such as Runegrafts & Tattoos).
+    #[serde(default)]
+    pub passive_global_mods: Vec<String>,
 }
 
 impl CharacterGearSnapshot {
@@ -486,6 +567,11 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
         .get("corrupted")
         .and_then(|x| x.as_bool())
         .unwrap_or(false);
+    let twice_corrupted = obj
+        .get("twiceCorrupted")
+        .or_else(|| obj.get("doubleCorrupted"))
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
     let identified = obj
         .get("identified")
         .and_then(|x| x.as_bool())
@@ -599,10 +685,16 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
                                 .and_then(|v| v.as_u64())
                                 .unwrap_or(0)
                                 .min(255) as u8;
+                            let suffix = po
+                                .get("suffix")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
                             Some(RawProperty {
                                 name: pname,
                                 values,
                                 display_mode,
+                                suffix,
                             })
                         })
                         .collect()
@@ -652,11 +744,22 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
         }
     }
     // Vaal / Hybrid Skill Gems carry secondary skill metadata under `hybrid`.
+    let mut hybrid_is_vaal = obj
+        .get("isVaalGem")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let mut hybrid_title = String::new();
     let mut hybrid_properties = Vec::new();
     let mut hybrid_sec_descr = String::new();
     let mut hybrid_explicit_mods = Vec::new();
     if let Some(hyb) = obj.get("hybrid").and_then(|h| h.as_object()) {
+        if hyb
+            .get("isVaalGem")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            hybrid_is_vaal = true;
+        }
         if let Some(bt) = hyb.get("baseTypeName").and_then(|x| x.as_str()) {
             hybrid_title = bt.to_string();
         }
@@ -741,6 +844,7 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
         x,
         y,
         corrupted,
+        twice_corrupted,
         identified,
         mirrored,
         split,
@@ -766,6 +870,7 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
         crafted_mods,
         veiled_mods,
         crucible_mods,
+        hybrid_is_vaal,
         hybrid_title,
         hybrid_properties,
         hybrid_sec_descr,
@@ -1069,9 +1174,10 @@ impl PoeApiClient {
             "{POE_BASE_URL}/character-window/get-passive-skills?accountName={enc_acct}&realm={enc_realm}&character={enc_char}"
         );
         let passive_warn = match self.get_text_with_cookie(&passive_url, poesessid, None).await {
-            Ok(body) => match parse_passive_jewels_response(&body) {
-                Ok(jewels) => {
+            Ok(body) => match parse_passive_skills_response(&body) {
+                Ok((jewels, global_mods)) => {
                     snap.passive_jewels = jewels;
+                    snap.passive_global_mods = global_mods;
                     None
                 }
                 Err(err) => Some(format!("Passive jewels parse skipped: {err}")),
@@ -1130,6 +1236,7 @@ fn raw_to_character_item(raw: RawPoeItem) -> CharacterItem {
         y: raw.y,
         inventory_id: raw.inventory_id,
         corrupted: raw.corrupted,
+        twice_corrupted: raw.twice_corrupted,
         identified: raw.identified,
         mirrored: raw.mirrored,
         split: raw.split,
@@ -1224,10 +1331,13 @@ pub fn parse_character_items_response(
         fetched_at: chrono::Utc::now(),
         equipped,
         passive_jewels: Vec::new(),
+        passive_global_mods: Vec::new(),
     })
 }
 
-pub fn parse_passive_jewels_response(body: &str) -> Result<Vec<CharacterItem>> {
+/// Parses GGG `character-window/get-passive-skills` JSON into both socketed passive-tree jewels
+/// and global gem-level/quality modifier lines from allocated nodes, masteries, and `skill_overrides`.
+pub fn parse_passive_skills_response(body: &str) -> Result<(Vec<CharacterItem>, Vec<String>)> {
     let root: serde_json::Value = serde_json::from_str(body).with_context(|| {
         format!(
             "Invalid get-passive-skills JSON: {}",
@@ -1266,7 +1376,92 @@ pub fn parse_passive_jewels_response(body: &str) -> Result<Vec<CharacterItem>> {
             .then_with(|| a.name.cmp(&b.name))
     });
 
-    Ok(jewels)
+    let mut allocated_hashes: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    for key in ["hashes", "hashes_ex"] {
+        if let Some(arr) = root.get(key).and_then(|v| v.as_array()) {
+            for h in arr {
+                if let Some(n) = h.as_u64() {
+                    allocated_hashes.insert(n);
+                }
+            }
+        }
+    }
+
+    let mut passive_global_mods: Vec<String> = Vec::new();
+    // Official GGG `grindinggear/skilltree-export` passive nodes granting global gem levels:
+    for &nid in &allocated_hashes {
+        match nid {
+            28034 => passive_global_mods.push("+2 to Level of all Link Skill Gems".to_string()),
+            34591 => passive_global_mods.push("+2 to Level of all Curse Skill Gems".to_string()),
+            6344 => passive_global_mods.push(
+                "+2 to Level of all Lightning Skill Gems if at least 4 Foulborn Unique Items are Equipped"
+                    .to_string(),
+            ),
+            48711 => passive_global_mods.push(
+                "+2 to Level of all Cold Skill Gems if at least 4 Foulborn Unique Items are Equipped"
+                    .to_string(),
+            ),
+            _ => {}
+        }
+    }
+
+    // Allocated Mastery Effects (`{"nodeHash": effectId}` or array of effect IDs):
+    let mut push_mastery_effect = |effect_id: u64| match effect_id {
+        38814 => passive_global_mods.push("+1 to Level of all Cold Skill Gems".to_string()),
+        59574 => passive_global_mods.push("+1 to Level of all Chaos Skill Gems".to_string()),
+        38070 => passive_global_mods.push("+3 to Level of all Critical Support Gems".to_string()),
+        _ => {}
+    };
+    if let Some(me) = root.get("mastery_effects") {
+        if let Some(map) = me.as_object() {
+            for val in map.values() {
+                if let Some(eff) = val.as_u64() {
+                    push_mastery_effect(eff);
+                }
+            }
+        } else if let Some(arr) = me.as_array() {
+            for entry in arr {
+                if let Some(eff) = entry.as_u64() {
+                    push_mastery_effect(eff);
+                } else if let Some(pair) = entry.as_array() {
+                    if let Some(eff) = pair.get(1).and_then(|v| v.as_u64()) {
+                        push_mastery_effect(eff);
+                    }
+                }
+            }
+        }
+    }
+
+    // Dynamic node overrides (`skill_overrides`, e.g., Runegraft of Gemcraft & Tattoos):
+    if let Some(overrides) = root.get("skill_overrides").and_then(|v| v.as_object()) {
+        for (node_key, ov) in overrides {
+            let is_active = allocated_hashes.is_empty()
+                || node_key
+                    .parse::<u64>()
+                    .map(|nid| allocated_hashes.contains(&nid))
+                    .unwrap_or(true);
+            if !is_active {
+                continue;
+            }
+            if let Some(stats) = ov.get("stats").and_then(|v| v.as_array()) {
+                for st in stats {
+                    if let Some(s) = st.as_str() {
+                        let clean = strip_poe_markup(s);
+                        if !clean.is_empty() {
+                            passive_global_mods.push(clean);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((jewels, passive_global_mods))
+}
+
+#[cfg(test)]
+pub fn parse_passive_jewels_response(body: &str) -> Result<Vec<CharacterItem>> {
+    parse_passive_skills_response(body).map(|(jewels, _)| jewels)
 }
 
 fn normalize_raw_item(raw: RawPoeItem, source_tab: String) -> NormalizedItem {
@@ -1351,8 +1546,15 @@ fn normalize_raw_item(raw: RawPoeItem, source_tab: String) -> NormalizedItem {
 ///     `[AspectOfTheSpider::30|Aspect of the Spider]`,
 ///     `[KeystoneColdPurist|Bitter Frost]`)
 ///   - `[Keyword]` -> `Keyword` (e.g. `[Unnerve]`, `[Cold Exposure]`)
-pub fn strip_poe_markup(input: &str) -> String {
-    let base = strip_loc_tags(input);
+fn strip_poe_markup_keep_edges(input: &str) -> String {
+    let mut base = input;
+    while let Some(rest) = base.strip_prefix("<<") {
+        if let Some(end) = rest.find(">>") {
+            base = &rest[end + 2..];
+        } else {
+            break;
+        }
+    }
     let mut no_angle = String::with_capacity(base.len());
     let mut chars = base.chars().peekable();
     while let Some(c) = chars.next() {
@@ -1396,75 +1598,394 @@ pub fn strip_poe_markup(input: &str) -> String {
         }
     }
     out.push_str(rest);
-    out.replace('\r', "").trim().to_string()
+    out.replace('\r', "")
 }
 
-fn format_raw_property(prop: &RawProperty) -> Option<String> {
-    let vals: Vec<String> = prop
+pub fn strip_poe_markup(input: &str) -> String {
+    strip_poe_markup_keep_edges(input).trim().to_string()
+}
+
+fn value_type_to_style(val_type: u64) -> TooltipSpanStyle {
+    match val_type {
+        1 => TooltipSpanStyle::Augmented,
+        2 => TooltipSpanStyle::Unmet,
+        4 => TooltipSpanStyle::Fire,
+        5 => TooltipSpanStyle::Cold,
+        6 => TooltipSpanStyle::Lightning,
+        7 => TooltipSpanStyle::Chaos,
+        _ => TooltipSpanStyle::Default,
+    }
+}
+
+pub fn styled_line_to_plain(spans: &[TooltipSpan]) -> String {
+    let mut s = String::new();
+    for sp in spans {
+        s.push_str(&sp.text);
+    }
+    s.trim().to_string()
+}
+
+fn push_span(spans: &mut Vec<TooltipSpan>, text: String, style: TooltipSpanStyle) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = spans.last_mut() {
+        if last.style == style {
+            last.text.push_str(&text);
+            return;
+        }
+    }
+    spans.push(TooltipSpan { text, style });
+}
+
+fn trim_styled_line_edges(spans: &mut Vec<TooltipSpan>) {
+    while let Some(first) = spans.first_mut() {
+        let trimmed = first.text.trim_start().to_string();
+        if trimmed.is_empty() {
+            spans.remove(0);
+        } else {
+            first.text = trimmed;
+            break;
+        }
+    }
+    while let Some(last) = spans.last_mut() {
+        let trimmed = last.text.trim_end().to_string();
+        if trimmed.is_empty() {
+            spans.pop();
+        } else {
+            last.text = trimmed;
+            break;
+        }
+    }
+}
+
+fn push_value_with_unit_split(
+    spans: &mut Vec<TooltipSpan>,
+    prop_name: &str,
+    val_text: String,
+    style: TooltipSpanStyle,
+) {
+    // In-game PoE renders `Weapon Range: 1.3 metres` with `1.3` white and ` metres` muted gray.
+    if prop_name.eq_ignore_ascii_case("Weapon Range") {
+        for unit in [" metres", " metre"] {
+            if let Some(num) = val_text.strip_suffix(unit) {
+                if !num.is_empty() {
+                    push_span(spans, num.to_string(), style);
+                    push_span(spans, unit.to_string(), TooltipSpanStyle::Label);
+                    return;
+                }
+            }
+        }
+    }
+    push_span(spans, val_text, style);
+}
+
+fn format_raw_property_styled(prop: &RawProperty) -> Option<StyledTooltipLine> {
+    let vals: Vec<(String, TooltipSpanStyle)> = prop
         .values
         .iter()
         .filter_map(|v| {
-            v.as_array()
-                .and_then(|a| a.first())
-                .and_then(|s| s.as_str())
-                .map(strip_poe_markup)
-                .filter(|s| !s.is_empty())
+            let arr = v.as_array()?;
+            let text = arr.first()?.as_str().map(strip_poe_markup)?;
+            if text.is_empty() {
+                return None;
+            }
+            let style = arr
+                .get(1)
+                .and_then(|x| x.as_u64())
+                .map(value_type_to_style)
+                .unwrap_or(TooltipSpanStyle::Default);
+            Some((text, style))
         })
         .collect();
     let raw_name = strip_loc_tags(&prop.name);
+    let clean_suffix = strip_poe_markup(&prop.suffix);
     if raw_name.trim().is_empty() && vals.is_empty() {
         return None;
     }
+
+    let mut spans: Vec<TooltipSpan> = Vec::new();
     if prop.display_mode == 3 || raw_name.contains("{0}") {
-        let mut rendered = raw_name;
-        for (i, val) in vals.iter().enumerate() {
-            rendered = rendered.replace(&format!("{{{i}}}"), val);
+        // Template substitution: preserve literal spaces around `{0}`, `{1}`, ...
+        let mut cursor = raw_name.as_str();
+        while let Some(open) = cursor.find('{') {
+            let before = &cursor[..open];
+            let after_open = &cursor[open + 1..];
+            if let Some(close) = after_open.find('}') {
+                let idx_str = &after_open[..close];
+                if let Ok(idx) = idx_str.parse::<usize>() {
+                    if let Some((vtxt, vstyle)) = vals.get(idx) {
+                        if !before.is_empty() {
+                            push_span(
+                                &mut spans,
+                                strip_poe_markup_keep_edges(before),
+                                TooltipSpanStyle::Label,
+                            );
+                        }
+                        push_span(&mut spans, vtxt.clone(), *vstyle);
+                        cursor = &after_open[close + 1..];
+                        continue;
+                    }
+                }
+            }
+            // Non-placeholder brace -> strip cleanly
+            if !before.is_empty() {
+                push_span(
+                    &mut spans,
+                    strip_poe_markup_keep_edges(before),
+                    TooltipSpanStyle::Label,
+                );
+            }
+            cursor = after_open;
         }
-        return Some(strip_poe_markup(&rendered));
+        if !cursor.is_empty() {
+            push_span(
+                &mut spans,
+                strip_poe_markup_keep_edges(cursor),
+                TooltipSpanStyle::Label,
+            );
+        }
+        if !clean_suffix.is_empty() {
+            push_span(
+                &mut spans,
+                format!(" {clean_suffix}"),
+                TooltipSpanStyle::Label,
+            );
+        }
+        trim_styled_line_edges(&mut spans);
+        return (!spans.is_empty()).then_some(spans);
     }
+
     let name = strip_poe_markup(&raw_name);
     if vals.is_empty() {
-        return Some(name);
+        push_span(&mut spans, name, TooltipSpanStyle::Label);
+        if !clean_suffix.is_empty() {
+            push_span(
+                &mut spans,
+                format!(" {clean_suffix}"),
+                TooltipSpanStyle::Label,
+            );
+        }
+        trim_styled_line_edges(&mut spans);
+        return (!spans.is_empty()).then_some(spans);
     }
+
     if prop.display_mode == 1 {
-        return Some(format!("{} {}", vals.join(", "), name));
+        for (i, (vtxt, vstyle)) in vals.into_iter().enumerate() {
+            if i > 0 {
+                push_span(&mut spans, ", ".to_string(), TooltipSpanStyle::Label);
+            }
+            push_span(&mut spans, vtxt, vstyle);
+        }
+        if !name.is_empty() {
+            push_span(&mut spans, format!(" {name}"), TooltipSpanStyle::Label);
+        }
+        if !clean_suffix.is_empty() {
+            push_span(
+                &mut spans,
+                format!(" {clean_suffix}"),
+                TooltipSpanStyle::Label,
+            );
+        }
+        trim_styled_line_edges(&mut spans);
+        return (!spans.is_empty()).then_some(spans);
     }
-    Some(format!("{name}: {}", vals.join(", ")))
+
+    if !name.is_empty() {
+        push_span(&mut spans, format!("{name}: "), TooltipSpanStyle::Label);
+    }
+    for (i, (vtxt, vstyle)) in vals.into_iter().enumerate() {
+        if i > 0 {
+            push_span(&mut spans, ", ".to_string(), TooltipSpanStyle::Label);
+        }
+        push_value_with_unit_split(&mut spans, &name, vtxt, vstyle);
+    }
+    if !clean_suffix.is_empty() {
+        push_span(
+            &mut spans,
+            format!(" {clean_suffix}"),
+            TooltipSpanStyle::Label,
+        );
+    }
+    trim_styled_line_edges(&mut spans);
+    (!spans.is_empty()).then_some(spans)
+}
+
+/// Converts a plain-text property line (for Goals or legacy cached SQLite stash rows lacking
+/// `styled_properties`) into authentic PoE multi-colour label/value spans.
+pub fn style_plain_property_line(raw: &str) -> StyledTooltipLine {
+    let line = strip_poe_markup(raw);
+    if line.is_empty() {
+        return Vec::new();
+    }
+    let lower = line.to_ascii_lowercase();
+    if line.starts_with('+') && lower.contains(" from ") {
+        return vec![TooltipSpan {
+            text: line,
+            style: TooltipSpanStyle::Augmented,
+        }];
+    }
+    if lower.contains(" levels from gem") || lower.contains(" level from gem") {
+        return vec![TooltipSpan {
+            text: line,
+            style: TooltipSpanStyle::Default,
+        }];
+    }
+    if let Some((lhs, rhs)) = line.split_once(':') {
+        let lhs_trim = lhs.trim();
+        let rhs_trim = rhs.trim();
+        if rhs_trim.is_empty() {
+            return vec![TooltipSpan {
+                text: line,
+                style: TooltipSpanStyle::Label,
+            }];
+        }
+        let lhs_l = lhs_trim.to_ascii_lowercase();
+        let val_style = if (lhs_l == "quality"
+            || lhs_l.starts_with("quality ")
+            || matches!(
+                lhs_l.as_str(),
+                "item quantity"
+                    | "item rarity"
+                    | "monster pack size"
+                    | "more maps"
+                    | "more scarabs"
+                    | "more currency"
+                    | "more divination cards"
+            ))
+            && rhs_trim.starts_with('+')
+        {
+            TooltipSpanStyle::Augmented
+        } else {
+            TooltipSpanStyle::Default
+        };
+        let mut spans = Vec::new();
+        push_span(&mut spans, format!("{lhs_trim}: "), TooltipSpanStyle::Label);
+        push_value_with_unit_split(&mut spans, lhs_trim, rhs_trim.to_string(), val_style);
+        return spans;
+    }
+    // Template-style lines such as `Lasts 6.00 Seconds` or `Can Store 2 Uses`
+    if lower.starts_with("lasts ")
+        || lower.starts_with("can store ")
+        || lower.starts_with("recovers ")
+        || lower.starts_with("consumes ")
+        || lower.starts_with("gem level ")
+    {
+        return style_numbers_in_label(&line, true);
+    }
+    vec![TooltipSpan {
+        text: line,
+        style: TooltipSpanStyle::Label,
+    }]
+}
+
+/// Converts a plain-text requirement line (e.g. `Requires Level 84, 114 Str (gem), 224 Int`)
+/// into muted gray labels with crisp white requirement numbers.
+pub fn style_plain_requirement_line(raw: &str) -> StyledTooltipLine {
+    let line = strip_poe_markup(raw);
+    if line.is_empty() {
+        return Vec::new();
+    }
+    style_numbers_in_label(&line, false)
+}
+
+fn style_numbers_in_label(line: &str, highlight_plus_pct: bool) -> StyledTooltipLine {
+    let mut spans: Vec<TooltipSpan> = Vec::new();
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let is_signed_num = (bytes[i] == b'+' || bytes[i] == b'-')
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_digit();
+        let is_num = bytes[i].is_ascii_digit() || is_signed_num;
+        if is_num {
+            let start = i;
+            if bytes[i] == b'+' || bytes[i] == b'-' {
+                i += 1;
+            }
+            while i < bytes.len()
+                && (bytes[i].is_ascii_digit() || bytes[i] == b'.' || bytes[i] == b'%')
+            {
+                i += 1;
+            }
+            let tok = &line[start..i];
+            let style = if highlight_plus_pct && tok.starts_with('+') && tok.ends_with('%') {
+                TooltipSpanStyle::Augmented
+            } else {
+                TooltipSpanStyle::Default
+            };
+            push_span(&mut spans, tok.to_string(), style);
+        } else {
+            let start = i;
+            i += line[i..].chars().next().map_or(1, char::len_utf8);
+            while i < bytes.len() {
+                let next_signed = (bytes[i] == b'+' || bytes[i] == b'-')
+                    && i + 1 < bytes.len()
+                    && bytes[i + 1].is_ascii_digit();
+                if bytes[i].is_ascii_digit() || next_signed {
+                    break;
+                }
+                i += line[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            push_span(&mut spans, line[start..i].to_string(), TooltipSpanStyle::Label);
+        }
+    }
+    spans
 }
 
 fn build_item_tooltip_data(raw: &RawPoeItem) -> ItemTooltipData {
-    let mut properties: Vec<String> = raw
+    let styled_properties: Vec<StyledTooltipLine> = raw
         .properties
         .iter()
-        .filter_map(format_raw_property)
+        .filter_map(format_raw_property_styled)
         .collect();
-    if raw.ilvl > 0 && !matches!(raw.frame_type, 4..=6) {
-        properties.push(format!("Item Level: {}", raw.ilvl));
-    }
-
-    let req_parts: Vec<String> = raw
-        .requirements
+    let properties: Vec<String> = styled_properties
         .iter()
-        .filter_map(|req| {
-            let val = req
-                .values
-                .first()
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.first())
-                .and_then(|s| s.as_str())
-                .map(strip_poe_markup)?;
-            let rname = strip_poe_markup(&req.name);
-            if rname.eq_ignore_ascii_case("Level") {
-                Some(format!("Level {val}"))
-            } else {
-                Some(format!("{val} {rname}"))
-            }
-        })
+        .map(|line| styled_line_to_plain(line))
         .collect();
-    let requirements = if req_parts.is_empty() {
-        Vec::new()
+
+    let mut req_spans: StyledTooltipLine = Vec::new();
+    for req in &raw.requirements {
+        let Some((val_txt, val_style)) = req.values.first().and_then(|v| {
+            let arr = v.as_array()?;
+            let text = arr.first()?.as_str().map(strip_poe_markup)?;
+            if text.is_empty() {
+                return None;
+            }
+            let style = arr
+                .get(1)
+                .and_then(|x| x.as_u64())
+                .map(value_type_to_style)
+                .unwrap_or(TooltipSpanStyle::Default);
+            Some((text, style))
+        }) else {
+            continue;
+        };
+        let rname = strip_poe_markup(&req.name);
+        let suffix = strip_poe_markup(&req.suffix);
+        if req_spans.is_empty() {
+            push_span(&mut req_spans, "Requires ".to_string(), TooltipSpanStyle::Label);
+        } else {
+            push_span(&mut req_spans, ", ".to_string(), TooltipSpanStyle::Label);
+        }
+        if rname.eq_ignore_ascii_case("Level") {
+            push_span(&mut req_spans, "Level ".to_string(), TooltipSpanStyle::Label);
+            push_span(&mut req_spans, val_txt, val_style);
+        } else {
+            push_span(&mut req_spans, val_txt, val_style);
+            if !rname.is_empty() {
+                push_span(&mut req_spans, format!(" {rname}"), TooltipSpanStyle::Label);
+            }
+        }
+        if !suffix.is_empty() {
+            push_span(&mut req_spans, format!(" {suffix}"), TooltipSpanStyle::Label);
+        }
+    }
+    let (requirements, styled_requirements) = if req_spans.is_empty() {
+        (Vec::new(), Vec::new())
     } else {
-        vec![format!("Requires {}", req_parts.join(", "))]
+        let plain = styled_line_to_plain(&req_spans);
+        (vec![plain], vec![req_spans])
     };
 
     let clean_vec = |v: &[String]| -> Vec<String> {
@@ -1510,15 +2031,41 @@ fn build_item_tooltip_data(raw: &RawPoeItem) -> ItemTooltipData {
         Vec::new()
     };
 
-    let hybrid_properties: Vec<String> = raw
+    let styled_hybrid_properties: Vec<StyledTooltipLine> = raw
         .hybrid_properties
         .iter()
-        .filter_map(format_raw_property)
+        .filter_map(format_raw_property_styled)
         .collect();
+    let hybrid_properties: Vec<String> = styled_hybrid_properties
+        .iter()
+        .map(|line| styled_line_to_plain(line))
+        .collect();
+
+    // GGG Vaal Hybrid Gems (e.g. `Cold Snap of Power` + `Vaal Cold Snap`):
+    // When `hybrid.isVaalGem` is true and `hybrid.properties` holds the Vaal skill (`Souls Per Use`),
+    // the top properties/mods belong to `hybrid.baseTypeName` and the secondary Vaal block belongs
+    // to `typeLine`, matching in-game tooltip headers.
+    let mut display_title_override = String::new();
+    let mut hybrid_title = strip_poe_markup(&raw.hybrid_title);
+    let clean_type_line = strip_poe_markup(&raw.type_line);
+    let hybrid_has_souls = hybrid_properties.iter().any(|p| {
+        let l = p.to_ascii_lowercase();
+        l.starts_with("souls per use") || l.starts_with("soul gain prevention")
+    });
+    if raw.hybrid_is_vaal
+        && hybrid_has_souls
+        && !hybrid_title.is_empty()
+        && !clean_type_line.is_empty()
+        && !hybrid_title.eq_ignore_ascii_case(&clean_type_line)
+    {
+        display_title_override = std::mem::replace(&mut hybrid_title, clean_type_line);
+    }
 
     ItemTooltipData {
         properties,
+        styled_properties,
         requirements,
+        styled_requirements,
         sec_descr_text,
         enchant_mods: clean_vec(&raw.enchant_mods),
         implicit_mods,
@@ -1527,15 +2074,859 @@ fn build_item_tooltip_data(raw: &RawPoeItem) -> ItemTooltipData {
         crafted_mods: clean_vec(&raw.crafted_mods),
         veiled_mods: clean_vec(&raw.veiled_mods),
         crucible_mods: clean_vec(&raw.crucible_mods),
-        hybrid_title: strip_poe_markup(&raw.hybrid_title),
+        display_title_override,
+        hybrid_title,
         hybrid_properties,
+        styled_hybrid_properties,
         hybrid_sec_descr: strip_poe_markup(&raw.hybrid_sec_descr),
         hybrid_explicit_mods: clean_vec(&raw.hybrid_explicit_mods),
         flavour_text: clean_vec(&raw.flavour_text),
         descr_text,
         card_art,
         card_reward_raw,
+        twice_corrupted: raw.twice_corrupted,
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GemModScope {
+    Socketed,
+    Global,
+    Supported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GemTargetKind {
+    Any,
+    ActiveSkill,
+    Support,
+}
+
+struct ParsedGemTargetSpec {
+    target: GemTargetKind,
+    tag_clauses: Vec<Vec<String>>,
+    exclude_exceptional: bool,
+    exclude_vaal: bool,
+    exclude_channelling: bool,
+    exclude_curse: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedGemMod {
+    scope: GemModScope,
+    target: GemTargetKind,
+    amount: i32,
+    is_quality: bool,
+    /// Disjunctive normal form: outer Vec is OR clauses, inner Vec is AND tag tokens.
+    tag_clauses: Vec<Vec<String>>,
+    required_socket_colour: Option<char>,
+    exclude_exceptional: bool,
+    exclude_vaal: bool,
+    exclude_channelling: bool,
+    exclude_curse: bool,
+    requires_4_foulborn_uniques: bool,
+}
+
+fn normalize_colour_char(raw: &str) -> Option<char> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "S" | "R" | "RED" | "STRENGTH" => Some('R'),
+        "D" | "G" | "GREEN" | "DEXTERITY" => Some('G'),
+        "I" | "B" | "BLUE" | "INTELLIGENCE" => Some('B'),
+        "W" | "WHITE" => Some('W'),
+        _ => None,
+    }
+}
+
+fn resolve_gem_colour_char(gem: &CharacterItem) -> Option<char> {
+    if let Some(c) = normalize_colour_char(&gem.gem_colour) {
+        return Some(c);
+    }
+    let req_str = gem.tooltip.requirements.join(" ");
+    let parse_attr = |tag: &str| -> u32 {
+        req_str
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .collect::<Vec<_>>()
+            .windows(2)
+            .find_map(|w| {
+                if w[1].eq_ignore_ascii_case(tag) {
+                    w[0].parse::<u32>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0)
+    };
+    let s = parse_attr("Str");
+    let d = parse_attr("Dex");
+    let i = parse_attr("Int");
+    if s > 0 || d > 0 || i > 0 {
+        if s >= d && s >= i {
+            return Some('R');
+        } else if d >= s && d >= i {
+            return Some('G');
+        } else {
+            return Some('B');
+        }
+    }
+    None
+}
+
+fn extract_gem_tags(gem: &CharacterItem) -> Vec<String> {
+    let mut tags = Vec::new();
+    if let Some(first) = gem.tooltip.properties.first() {
+        if !first.contains(':') {
+            for part in first.split(',') {
+                let t = part.trim().to_ascii_lowercase();
+                if !t.is_empty() && !tags.contains(&t) {
+                    tags.push(t);
+                }
+            }
+        }
+    }
+    if gem.is_support && !tags.iter().any(|t| t == "support") {
+        tags.push("support".to_string());
+    }
+    if (gem.name.starts_with("Vaal ")
+        || gem.type_line.starts_with("Vaal ")
+        || gem.tooltip.hybrid_title.starts_with("Vaal "))
+        && !tags.iter().any(|t| t == "vaal")
+    {
+        tags.push("vaal".to_string());
+    }
+    tags
+}
+
+fn is_exceptional_support_gem(gem: &CharacterItem, gem_tags: &[String]) -> bool {
+    if gem_tags.iter().any(|t| t == "exceptional") {
+        return true;
+    }
+    let l = if !gem.base_type.is_empty() {
+        gem.base_type.to_ascii_lowercase()
+    } else {
+        gem.name.to_ascii_lowercase()
+    };
+    l.contains("empower support")
+        || l.contains("enhance support")
+        || l.contains("enlighten support")
+}
+
+fn extract_gem_base_level_and_max(gem: &CharacterItem) -> (u8, bool) {
+    for prop in &gem.tooltip.properties {
+        let l = prop.to_ascii_lowercase();
+        if let Some(rhs) = l.strip_prefix("level:") {
+            let trimmed = rhs.trim();
+            let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(lv) = digits.parse::<u8>() {
+                return (lv, trimmed.contains("(max)"));
+            }
+        }
+    }
+    (gem.gem_level.unwrap_or(1), false)
+}
+
+fn parse_signed_int_prefix(s: &str) -> Option<(i32, &str)> {
+    let s = s.trim_start();
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut i = 0;
+    if bytes[0] == b'+' || bytes[0] == b'-' {
+        i = 1;
+    }
+    let start_digits = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == start_digits {
+        return None;
+    }
+    let val = s[..i].parse::<i32>().ok()?;
+    Some((val, &s[i..]))
+}
+
+fn parse_gem_target_spec(spec_raw: &str) -> Option<ParsedGemTargetSpec> {
+    let spec = spec_raw.trim().trim_end_matches('.');
+    let (mut target, tag_part) = if let Some(p) = spec
+        .strip_suffix(" active skill gems")
+        .or_else(|| spec.strip_suffix(" active skill gem"))
+        .or_else(|| spec.strip_suffix(" skill gems"))
+        .or_else(|| spec.strip_suffix(" skill gem"))
+    {
+        (GemTargetKind::ActiveSkill, p.trim())
+    } else if spec == "active skill gems" || spec == "skill gems" {
+        (GemTargetKind::ActiveSkill, "")
+    } else if let Some(p) = spec
+        .strip_suffix(" support gems")
+        .or_else(|| spec.strip_suffix(" support gem"))
+    {
+        (GemTargetKind::Support, p.trim())
+    } else if spec == "support gems" {
+        (GemTargetKind::Support, "")
+    } else if let Some(p) = spec
+        .strip_suffix(" gems")
+        .or_else(|| spec.strip_suffix(" gem"))
+    {
+        (GemTargetKind::Any, p.trim())
+    } else if spec == "gems" {
+        (GemTargetKind::Any, "")
+    } else {
+        return None;
+    };
+
+    let normalized = tag_part.replace("area of effect", "aoe");
+    let mut exclude_exceptional = false;
+    let mut exclude_vaal = false;
+    let mut exclude_channelling = false;
+    let mut exclude_curse = false;
+
+    let mut clauses: Vec<Vec<String>> = Vec::new();
+    if !normalized.trim().is_empty() {
+        for or_clause in normalized.split(" or ") {
+            let mut and_tags: Vec<String> = Vec::new();
+            for raw_tok in or_clause.split_whitespace() {
+                let tok = raw_tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+                match tok {
+                    "" | "all" => {}
+                    "non-exceptional" => exclude_exceptional = true,
+                    "non-vaal" => exclude_vaal = true,
+                    "non-channelling" | "non-channeling" => exclude_channelling = true,
+                    "non-curse" => exclude_curse = true,
+                    "active" => target = GemTargetKind::ActiveSkill,
+                    other => and_tags.push(other.to_string()),
+                }
+            }
+            if !and_tags.is_empty() {
+                clauses.push(and_tags);
+            }
+        }
+    }
+
+    Some(ParsedGemTargetSpec {
+        target,
+        tag_clauses: clauses,
+        exclude_exceptional,
+        exclude_vaal,
+        exclude_channelling,
+        exclude_curse,
+    })
+}
+
+fn parse_gem_mod_line(raw_line: &str) -> Option<ParsedGemMod> {
+    let clean = strip_poe_markup(raw_line);
+    let mut lower = clean.to_ascii_lowercase();
+    if lower.contains(" per ") {
+        return None;
+    }
+
+    let mut requires_4_foulborn_uniques = false;
+    if let Some(stripped) =
+        lower.strip_suffix(" if at least 4 foulborn unique items are equipped")
+    {
+        requires_4_foulborn_uniques = true;
+        lower = stripped.trim().to_string();
+    } else if lower.contains(" if ")
+        || lower.contains(" while ")
+        || lower.contains(" when ")
+        || lower.contains(" recently")
+    {
+        return None;
+    }
+
+    // Pattern 1: Dialla's Malefaction (`Gems Socketed in Red Sockets have +2 to Level` /
+    // `Gems Socketed in Green Sockets have +30% to Quality`)
+    if let Some(rest) = lower.strip_prefix("gems socketed in ") {
+        if let Some((col_word, after_sock)) = rest.split_once(" sockets have ") {
+            let sock_col = normalize_colour_char(col_word)?;
+            let (amount, after_num) = parse_signed_int_prefix(after_sock)?;
+            let after_num = after_num.trim();
+            if after_num == "to level" || after_num == "to level of gem" {
+                return Some(ParsedGemMod {
+                    scope: GemModScope::Socketed,
+                    target: GemTargetKind::Any,
+                    amount,
+                    is_quality: false,
+                    tag_clauses: Vec::new(),
+                    required_socket_colour: Some(sock_col),
+                    exclude_exceptional: false,
+                    exclude_vaal: false,
+                    exclude_channelling: false,
+                    exclude_curse: false,
+                    requires_4_foulborn_uniques,
+                });
+            }
+            if after_num == "% to quality" || after_num == "% to quality of gem" {
+                return Some(ParsedGemMod {
+                    scope: GemModScope::Socketed,
+                    target: GemTargetKind::Any,
+                    amount,
+                    is_quality: true,
+                    tag_clauses: Vec::new(),
+                    required_socket_colour: Some(sock_col),
+                    exclude_exceptional: false,
+                    exclude_vaal: false,
+                    exclude_channelling: false,
+                    exclude_curse: false,
+                    requires_4_foulborn_uniques,
+                });
+            }
+        }
+        return None;
+    }
+
+    // Pattern 2: `Socketed <Spec> have +N to Level` / `Socketed <Spec> have +N% to Quality`
+    if let Some(after_sock) = lower.strip_prefix("socketed ") {
+        if let Some((spec_part, after_have)) = after_sock.split_once(" have ") {
+            if let Some((amount, after_num)) = parse_signed_int_prefix(after_have) {
+                let after_num = after_num.trim();
+                let is_quality = if after_num == "to level" {
+                    Some(false)
+                } else if after_num == "% to quality" {
+                    Some(true)
+                } else {
+                    None
+                };
+                if let Some(is_quality) = is_quality {
+                    let parsed = parse_gem_target_spec(spec_part)?;
+                    return Some(ParsedGemMod {
+                        scope: GemModScope::Socketed,
+                        target: parsed.target,
+                        amount,
+                        is_quality,
+                        tag_clauses: parsed.tag_clauses,
+                        required_socket_colour: None,
+                        exclude_exceptional: parsed.exclude_exceptional,
+                        exclude_vaal: parsed.exclude_vaal,
+                        exclude_channelling: parsed.exclude_channelling,
+                        exclude_curse: parsed.exclude_curse,
+                        requires_4_foulborn_uniques,
+                    });
+                }
+            }
+        }
+    }
+
+    // Pattern 3: `+N to Level of <all|Socketed|Supported> <Spec>` or `+N% to Quality of <all|Socketed|Supported> <Spec>`
+    let (amount, after_num) = parse_signed_int_prefix(&lower)?;
+    let (is_quality, after_of) = if let Some(rest) = after_num.strip_prefix(" to level of ") {
+        (false, rest)
+    } else {
+        let rest = after_num.strip_prefix("% to quality of ")?;
+        (true, rest)
+    };
+
+    let (scope, spec_raw) = if let Some(rest) = after_of.strip_prefix("all ") {
+        (GemModScope::Global, rest)
+    } else if let Some(rest) = after_of.strip_prefix("socketed ") {
+        (GemModScope::Socketed, rest)
+    } else {
+        let rest = after_of.strip_prefix("supported ")?;
+        (GemModScope::Supported, rest)
+    };
+
+    let parsed = parse_gem_target_spec(spec_raw)?;
+    Some(ParsedGemMod {
+        scope,
+        target: parsed.target,
+        amount,
+        is_quality,
+        tag_clauses: parsed.tag_clauses,
+        required_socket_colour: None,
+        exclude_exceptional: parsed.exclude_exceptional,
+        exclude_vaal: parsed.exclude_vaal,
+        exclude_channelling: parsed.exclude_channelling,
+        exclude_curse: parsed.exclude_curse,
+        requires_4_foulborn_uniques,
+    })
+}
+
+fn gem_matches_tag(gem: &CharacterItem, gem_tags: &[String], gem_col: Option<char>, tag: &str) -> bool {
+    match tag {
+        "elemental" => gem_tags
+            .iter()
+            .any(|t| matches!(t.as_str(), "elemental" | "fire" | "cold" | "lightning")),
+        "strength" | "red" => gem_col == Some('R'),
+        "dexterity" | "green" => gem_col == Some('G'),
+        "intelligence" | "blue" => gem_col == Some('B'),
+        "curse" => gem_tags
+            .iter()
+            .any(|t| matches!(t.as_str(), "curse" | "hex" | "mark")),
+        "channelling" | "channeling" => gem_tags
+            .iter()
+            .any(|t| matches!(t.as_str(), "channelling" | "channeling")),
+        "area" | "aoe" => gem_tags.iter().any(|t| t == "aoe"),
+        "active" => !gem.is_support,
+        "support" => gem.is_support,
+        other => gem_tags.iter().any(|t| t == other),
+    }
+}
+
+fn gem_matches_parsed_mod(
+    m: &ParsedGemMod,
+    gem: &CharacterItem,
+    gem_tags: &[String],
+    gem_col: Option<char>,
+    is_exceptional: bool,
+    host_socket_colour: Option<char>,
+    foulborn_unique_count: usize,
+) -> bool {
+    if m.requires_4_foulborn_uniques && foulborn_unique_count < 4 {
+        return false;
+    }
+    if let Some(req_col) = m.required_socket_colour {
+        if host_socket_colour != Some(req_col) {
+            return false;
+        }
+    }
+    match m.target {
+        GemTargetKind::Any => {}
+        GemTargetKind::ActiveSkill => {
+            if gem.is_support {
+                return false;
+            }
+        }
+        GemTargetKind::Support => {
+            if !gem.is_support {
+                return false;
+            }
+        }
+    }
+    if m.exclude_exceptional && is_exceptional {
+        return false;
+    }
+    if m.exclude_vaal && gem_tags.iter().any(|t| t == "vaal") {
+        return false;
+    }
+    if m.exclude_channelling
+        && gem_tags
+            .iter()
+            .any(|t| matches!(t.as_str(), "channelling" | "channeling"))
+    {
+        return false;
+    }
+    if m.exclude_curse
+        && gem_tags
+            .iter()
+            .any(|t| matches!(t.as_str(), "curse" | "hex" | "mark"))
+    {
+        return false;
+    }
+    if m.tag_clauses.is_empty() {
+        return true;
+    }
+    m.tag_clauses.iter().any(|and_clause| {
+        and_clause
+            .iter()
+            .all(|tag| gem_matches_tag(gem, gem_tags, gem_col, tag))
+    })
+}
+
+fn iter_item_all_mods(item: &CharacterItem) -> impl Iterator<Item = &str> {
+    item.tooltip
+        .enchant_mods
+        .iter()
+        .chain(item.tooltip.implicit_mods.iter())
+        .chain(item.tooltip.fractured_mods.iter())
+        .chain(item.tooltip.explicit_mods.iter())
+        .chain(item.tooltip.crafted_mods.iter())
+        .chain(item.tooltip.veiled_mods.iter())
+        .chain(item.tooltip.crucible_mods.iter())
+        .map(String::as_str)
+}
+
+fn is_active_equipped_item(item: &CharacterItem, use_weapon_set_two: bool) -> bool {
+    let id = item.inventory_id.as_str();
+    if id.eq_ignore_ascii_case("Flask") {
+        return false;
+    }
+    if use_weapon_set_two {
+        !id.eq_ignore_ascii_case("Weapon") && !id.eq_ignore_ascii_case("Offhand")
+    } else {
+        !id.eq_ignore_ascii_case("Weapon2") && !id.eq_ignore_ascii_case("Offhand2")
+    }
+}
+
+fn count_foulborn_uniques(snap: &CharacterGearSnapshot, use_weapon_set_two: bool) -> usize {
+    snap.equipped
+        .iter()
+        .filter(|i| is_active_equipped_item(i, use_weapon_set_two))
+        .filter(|i| matches!(i.frame_type, 3 | 9 | 10))
+        .filter(|i| {
+            i.name.to_ascii_lowercase().contains("foulborn")
+                || i.type_line.to_ascii_lowercase().contains("foulborn")
+                || i.base_type.to_ascii_lowercase().contains("foulborn")
+                || iter_item_all_mods(i).any(|m| m.to_ascii_lowercase().contains("foulborn"))
+        })
+        .count()
+}
+
+fn collect_global_gem_mods(
+    snap: &CharacterGearSnapshot,
+    use_weapon_set_two: bool,
+) -> Vec<ParsedGemMod> {
+    let mut out = Vec::new();
+    let mut push_from_item = |item: &CharacterItem| {
+        for m in iter_item_all_mods(item) {
+            if let Some(pm) = parse_gem_mod_line(m) {
+                if pm.scope == GemModScope::Global {
+                    out.push(pm);
+                }
+            }
+        }
+    };
+
+    for item in &snap.equipped {
+        if !is_active_equipped_item(item, use_weapon_set_two) {
+            continue;
+        }
+        push_from_item(item);
+        // Handle Kalandra's Touch (`Reflects your other Ring`) cleanly
+        if item.inventory_id.eq_ignore_ascii_case("Ring")
+            && iter_item_all_mods(item)
+                .any(|m| m.to_ascii_lowercase().contains("reflects your other ring"))
+        {
+            if let Some(other) = snap.item_in_slot("Ring2") {
+                push_from_item(other);
+            }
+        } else if item.inventory_id.eq_ignore_ascii_case("Ring2")
+            && iter_item_all_mods(item)
+                .any(|m| m.to_ascii_lowercase().contains("reflects your other ring"))
+        {
+            if let Some(other) = snap.item_in_slot("Ring") {
+                push_from_item(other);
+            }
+        }
+    }
+
+    for jewel in &snap.passive_jewels {
+        push_from_item(jewel);
+    }
+
+    for pmod in &snap.passive_global_mods {
+        if let Some(pm) = parse_gem_mod_line(pmod) {
+            if pm.scope == GemModScope::Global {
+                out.push(pm);
+            }
+        }
+    }
+
+    out
+}
+
+/// Computes in-game Level and Quality bonus breakdowns for a gem socketed inside `host_item`
+/// across the host item's local modifiers, matching socket colour (+10% quality in PoE 3.29),
+/// linked support gems (Empower, Enhance, Awakened Supports), active equipped gear, passive jewels,
+/// and passive tree nodes/masteries/overrides.
+pub fn compute_socketed_gem_bonuses(
+    snap: &CharacterGearSnapshot,
+    host_item: &CharacterItem,
+    gem: &CharacterItem,
+    weapon_set_two: bool,
+) -> GemBonusBreakdown {
+    if gem.frame_type != 4 || gem.is_abyss_jewel {
+        return GemBonusBreakdown::default();
+    }
+
+    let use_set_two = if host_item.inventory_id.eq_ignore_ascii_case("Weapon2")
+        || host_item.inventory_id.eq_ignore_ascii_case("Offhand2")
+    {
+        true
+    } else if host_item.inventory_id.eq_ignore_ascii_case("Weapon")
+        || host_item.inventory_id.eq_ignore_ascii_case("Offhand")
+    {
+        false
+    } else {
+        weapon_set_two
+    };
+
+    let foulborn_count = count_foulborn_uniques(snap, use_set_two);
+    let global_mods = collect_global_gem_mods(snap, use_set_two);
+    let host_socketed_mods: Vec<ParsedGemMod> = iter_item_all_mods(host_item)
+        .filter_map(parse_gem_mod_line)
+        .filter(|m| m.scope == GemModScope::Socketed)
+        .collect();
+    let host_always_socket_colour_qual = iter_item_all_mods(host_item)
+        .any(|m| m.to_ascii_lowercase().contains("always have the quality bonus from socket colour"));
+
+    let compute_local_and_global = |target_gem: &CharacterItem| -> (i32, i32, i32, i32, i32) {
+        let tags = extract_gem_tags(target_gem);
+        let gem_col = resolve_gem_colour_char(target_gem);
+        let is_exc = is_exceptional_support_gem(target_gem, &tags);
+        let sock_col = target_gem
+            .socket_index
+            .and_then(|idx| host_item.sockets.get(idx as usize))
+            .and_then(|s| normalize_colour_char(&s.colour));
+
+        let mut item_lv = 0_i32;
+        let mut item_q = 0_i32;
+        for m in &host_socketed_mods {
+            if gem_matches_parsed_mod(m, target_gem, &tags, gem_col, is_exc, sock_col, foulborn_count)
+            {
+                if m.is_quality {
+                    item_q += m.amount;
+                } else {
+                    item_lv += m.amount;
+                }
+            }
+        }
+
+        let mut glob_lv = 0_i32;
+        let mut glob_q = 0_i32;
+        for m in &global_mods {
+            if gem_matches_parsed_mod(m, target_gem, &tags, gem_col, is_exc, sock_col, foulborn_count)
+            {
+                if m.is_quality {
+                    glob_q += m.amount;
+                } else {
+                    glob_lv += m.amount;
+                }
+            }
+        }
+
+        // PoE 3.29 Socket Colour Quality rule: matching R/G/B gem in matching R/G/B socket grants +10% Quality
+        let sock_q = if host_always_socket_colour_qual
+            || matches!(
+                (gem_col, sock_col),
+                (Some('R'), Some('R')) | (Some('G'), Some('G')) | (Some('B'), Some('B'))
+            ) {
+            10
+        } else {
+            0
+        };
+
+        (item_lv, item_q, glob_lv, glob_q, sock_q)
+    };
+
+    let (base_level, is_max_level) = extract_gem_base_level_and_max(gem);
+    let base_quality = gem.gem_quality.unwrap_or(0);
+    let (item_levels, item_quality, global_levels, global_quality, socket_colour_quality) =
+        compute_local_and_global(gem);
+
+    // Linked support gems in the SAME socket group (Empower / Enhance / Awakened Supports)
+    let mut support_levels = 0_i32;
+    let mut support_quality = 0_i32;
+    if !gem.is_support {
+        let target_group = gem
+            .socket_index
+            .and_then(|idx| host_item.sockets.get(idx as usize))
+            .map(|s| s.group);
+        if let Some(grp) = target_group {
+            let target_tags = extract_gem_tags(gem);
+            let target_col = resolve_gem_colour_char(gem);
+            let target_sock_col = gem
+                .socket_index
+                .and_then(|idx| host_item.sockets.get(idx as usize))
+                .and_then(|s| normalize_colour_char(&s.colour));
+
+            for other in &host_item.socketed_items {
+                if !other.is_support || other.is_abyss_jewel || other.socket_index == gem.socket_index
+                {
+                    continue;
+                }
+                let other_group = other
+                    .socket_index
+                    .and_then(|idx| host_item.sockets.get(idx as usize))
+                    .map(|s| s.group);
+                if other_group != Some(grp) {
+                    continue;
+                }
+
+                let sup_name_l = if !other.base_type.is_empty() {
+                    other.base_type.to_ascii_lowercase()
+                } else {
+                    other.name.to_ascii_lowercase()
+                };
+                if sup_name_l.contains("empower support") {
+                    let (sup_base_lv, _) = extract_gem_base_level_and_max(other);
+                    let (sup_item_lv, _, sup_glob_lv, _, _) = compute_local_and_global(other);
+                    let eff_lv = (sup_base_lv as i32 + sup_item_lv + sup_glob_lv).max(1);
+                    if eff_lv >= 2 {
+                        support_levels += eff_lv - 1;
+                    }
+                } else if sup_name_l.contains("enhance support") {
+                    let (sup_base_lv, _) = extract_gem_base_level_and_max(other);
+                    let (sup_item_lv, _, sup_glob_lv, _, _) = compute_local_and_global(other);
+                    let eff_lv = (sup_base_lv as i32 + sup_item_lv + sup_glob_lv).max(1);
+                    if eff_lv >= 2 {
+                        support_quality += (eff_lv - 1) * 8;
+                    }
+                } else {
+                    // Awakened Support Gems (`+1 to Level of Supported Cold Skill Gems`, etc.)
+                    for m in other.tooltip.explicit_mods.iter() {
+                        if let Some(pm) = parse_gem_mod_line(m) {
+                            if pm.scope == GemModScope::Supported
+                                && gem_matches_parsed_mod(
+                                    &pm,
+                                    gem,
+                                    &target_tags,
+                                    target_col,
+                                    false,
+                                    target_sock_col,
+                                    foulborn_count,
+                                )
+                            {
+                                if pm.is_quality {
+                                    support_quality += pm.amount;
+                                } else {
+                                    support_levels += pm.amount;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    GemBonusBreakdown {
+        base_level,
+        is_max_level,
+        item_levels,
+        support_levels,
+        global_levels,
+        base_quality,
+        item_quality,
+        support_quality,
+        global_quality,
+        socket_colour_quality,
+    }
+}
+
+fn format_signed_delta(n: i32) -> String {
+    if n >= 0 {
+        format!("+{n}")
+    } else {
+        n.to_string()
+    }
+}
+
+fn plural_level(n: i32) -> &'static str {
+    if n.abs() == 1 {
+        "Level"
+    } else {
+        "Levels"
+    }
+}
+
+/// Applies a computed `GemBonusBreakdown` onto a gem's styled property lines so `Level:` expands
+/// into the exact in-game augmented breakdown (`Level: 29` / `21 Levels from Gem (Max)` /
+/// `+2 Levels from Item` / `+6 Levels from Global Modifiers`) and quality bonus lines appear
+/// immediately below `Quality:` (`+29% Quality from Global Modifiers`, `+10% Quality from Socket Colour`).
+pub fn apply_gem_bonuses_to_styled_properties(
+    base_lines: Vec<StyledTooltipLine>,
+    bonuses: &GemBonusBreakdown,
+) -> Vec<StyledTooltipLine> {
+    if bonuses.total_level_bonus() == 0 && bonuses.total_quality_bonus() == 0 {
+        return base_lines;
+    }
+
+    let push_quality_bonus_lines = |out: &mut Vec<StyledTooltipLine>| {
+        if bonuses.item_quality != 0 {
+            out.push(vec![TooltipSpan {
+                text: format!("{}% Quality from Item", format_signed_delta(bonuses.item_quality)),
+                style: TooltipSpanStyle::Augmented,
+            }]);
+        }
+        if bonuses.support_quality != 0 {
+            out.push(vec![TooltipSpan {
+                text: format!(
+                    "{}% Quality from Support Gems",
+                    format_signed_delta(bonuses.support_quality)
+                ),
+                style: TooltipSpanStyle::Augmented,
+            }]);
+        }
+        if bonuses.global_quality != 0 {
+            out.push(vec![TooltipSpan {
+                text: format!(
+                    "{}% Quality from Global Modifiers",
+                    format_signed_delta(bonuses.global_quality)
+                ),
+                style: TooltipSpanStyle::Augmented,
+            }]);
+        }
+        if bonuses.socket_colour_quality != 0 {
+            out.push(vec![TooltipSpan {
+                text: format!(
+                    "{}% Quality from Socket Colour",
+                    format_signed_delta(bonuses.socket_colour_quality)
+                ),
+                style: TooltipSpanStyle::Augmented,
+            }]);
+        }
+    };
+
+    let mut out: Vec<StyledTooltipLine> = Vec::with_capacity(base_lines.len() + 8);
+    let mut inserted_quality_bonuses = false;
+
+    for line in base_lines {
+        let plain_l = styled_line_to_plain(&line).to_ascii_lowercase();
+        if plain_l.starts_with("level:") && bonuses.total_level_bonus() != 0 {
+            out.push(vec![
+                TooltipSpan {
+                    text: "Level: ".to_string(),
+                    style: TooltipSpanStyle::Label,
+                },
+                TooltipSpan {
+                    text: bonuses.effective_level().to_string(),
+                    style: TooltipSpanStyle::Augmented,
+                },
+            ]);
+            let max_suf = if bonuses.is_max_level { " (Max)" } else { "" };
+            out.push(vec![TooltipSpan {
+                text: format!(
+                    "{} {} from Gem{max_suf}",
+                    bonuses.base_level,
+                    plural_level(bonuses.base_level as i32)
+                ),
+                style: TooltipSpanStyle::Default,
+            }]);
+            if bonuses.item_levels != 0 {
+                out.push(vec![TooltipSpan {
+                    text: format!(
+                        "{} {} from Item",
+                        format_signed_delta(bonuses.item_levels),
+                        plural_level(bonuses.item_levels)
+                    ),
+                    style: TooltipSpanStyle::Augmented,
+                }]);
+            }
+            if bonuses.support_levels != 0 {
+                out.push(vec![TooltipSpan {
+                    text: format!(
+                        "{} {} from Support Gems",
+                        format_signed_delta(bonuses.support_levels),
+                        plural_level(bonuses.support_levels)
+                    ),
+                    style: TooltipSpanStyle::Augmented,
+                }]);
+            }
+            if bonuses.global_levels != 0 {
+                out.push(vec![TooltipSpan {
+                    text: format!(
+                        "{} {} from Global Modifiers",
+                        format_signed_delta(bonuses.global_levels),
+                        plural_level(bonuses.global_levels)
+                    ),
+                    style: TooltipSpanStyle::Augmented,
+                }]);
+            }
+        } else if plain_l.starts_with("quality:") {
+            out.push(line);
+            if bonuses.total_quality_bonus() != 0 {
+                push_quality_bonus_lines(&mut out);
+                inserted_quality_bonuses = true;
+            }
+        } else {
+            out.push(line);
+        }
+    }
+
+    if !inserted_quality_bonuses && bonuses.total_quality_bonus() != 0 {
+        push_quality_bonus_lines(&mut out);
+    }
+
+    out
 }
 
 fn extract_tier_from_name(s: &str) -> Option<u8> {
@@ -1946,11 +3337,38 @@ mod tests {
             items[0].tooltip.flavour_text,
             vec!["Some things are better left bottled."]
         );
+        assert_eq!(items[1].tooltip.properties, vec!["Lasts 6.00 Seconds"]);
         assert_eq!(
-            items[1].tooltip.properties,
-            vec!["Lasts 6.00 Seconds", "Item Level: 84"]
+            items[1].tooltip.styled_properties[0],
+            vec![
+                TooltipSpan {
+                    text: "Lasts ".to_string(),
+                    style: TooltipSpanStyle::Label,
+                },
+                TooltipSpan {
+                    text: "6.00".to_string(),
+                    style: TooltipSpanStyle::Default,
+                },
+                TooltipSpan {
+                    text: " Seconds".to_string(),
+                    style: TooltipSpanStyle::Label,
+                },
+            ]
         );
         assert_eq!(items[1].tooltip.requirements, vec!["Requires Level 4"]);
+        assert_eq!(
+            items[1].tooltip.styled_requirements[0],
+            vec![
+                TooltipSpan {
+                    text: "Requires Level ".to_string(),
+                    style: TooltipSpanStyle::Label,
+                },
+                TooltipSpan {
+                    text: "4".to_string(),
+                    style: TooltipSpanStyle::Default,
+                },
+            ]
+        );
         assert_eq!(items[1].tooltip.descr_text, "Right click to drink.");
     }
 
@@ -2277,5 +3695,332 @@ mod tests {
         assert_eq!(jewels[0].base_type, "Large Cluster Jewel");
         assert_eq!(jewels[1].name, "Watcher's Eye");
         assert_eq!(jewels[2].name, "Blight Glimmer");
+    }
+
+    #[test]
+    fn styled_properties_requirements_vaal_headers_and_gem_bonuses_match_in_game() {
+        let items_json = r#"{
+            "character": {"name": "DweatideBrand", "league": "Covens", "class": "Elementalist", "level": 97},
+            "items": [
+                {
+                    "id": "staff1",
+                    "name": "Taryn's Shiver",
+                    "typeLine": "Maelström Staff",
+                    "baseType": "Maelström Staff",
+                    "frameType": 3,
+                    "ilvl": 84,
+                    "w": 2,
+                    "h": 4,
+                    "inventoryId": "Weapon",
+                    "properties": [
+                        {"name": "Warstaff", "values": [], "displayMode": 0},
+                        {"name": "Quality", "values": [["+20%", 1]], "displayMode": 0},
+                        {"name": "Physical Damage", "values": [["71-147", 0]], "displayMode": 0},
+                        {"name": "Weapon Range", "values": [["1.3 metres", 0]], "displayMode": 0}
+                    ],
+                    "requirements": [
+                        {"name": "Level", "values": [["72", 0]], "displayMode": 0, "suffix": "(gem)"},
+                        {"name": "Str", "values": [["113", 0]], "displayMode": 1},
+                        {"name": "Dex", "values": [["100", 0]], "displayMode": 1, "suffix": "(gem)"},
+                        {"name": "Int", "values": [["113", 0]], "displayMode": 1}
+                    ],
+                    "explicitMods": [
+                        "+4 to Level of all Cold Spell Skill Gems"
+                    ]
+                },
+                {
+                    "id": "helm1",
+                    "name": "Grim Brow",
+                    "typeLine": "Lich's Circlet",
+                    "baseType": "Lich's Circlet",
+                    "frameType": 2,
+                    "ilvl": 86,
+                    "w": 2,
+                    "h": 2,
+                    "inventoryId": "Helm",
+                    "properties": [
+                        {"name": "Quality", "values": [["+20%", 1]], "displayMode": 0},
+                        {"name": "Energy Shield", "values": [["399", 1]], "displayMode": 0}
+                    ],
+                    "requirements": [
+                        {"name": "Level", "values": [["84", 0]], "displayMode": 0},
+                        {"name": "Str", "values": [["114", 0]], "displayMode": 1, "suffix": "(gem)"},
+                        {"name": "Dex", "values": [["100", 0]], "displayMode": 1, "suffix": "(gem)"},
+                        {"name": "Int", "values": [["224", 0]], "displayMode": 1}
+                    ]
+                },
+                {
+                    "id": "amulet1",
+                    "name": "Ashes of the Stars",
+                    "typeLine": "Onyx Amulet",
+                    "baseType": "Onyx Amulet",
+                    "frameType": 3,
+                    "ilvl": 85,
+                    "w": 1,
+                    "h": 1,
+                    "inventoryId": "Amulet",
+                    "explicitMods": [
+                        "+1 to Level of all Skill Gems",
+                        "+29% to Quality of all Skill Gems"
+                    ]
+                },
+                {
+                    "id": "body1",
+                    "name": "Dusk Coat",
+                    "typeLine": "Twilight Regalia",
+                    "baseType": "Twilight Regalia",
+                    "frameType": 2,
+                    "ilvl": 86,
+                    "w": 2,
+                    "h": 3,
+                    "inventoryId": "BodyArmour",
+                    "sockets": [
+                        {"group": 0, "attr": "I", "sColour": "B"},
+                        {"group": 0, "attr": "S", "sColour": "R"},
+                        {"group": 1, "attr": "I", "sColour": "B"},
+                        {"group": 1, "attr": "S", "sColour": "R"},
+                        {"group": 1, "attr": "D", "sColour": "G"}
+                    ],
+                    "implicitMods": [
+                        "+2 to Level of Socketed AoE Gems"
+                    ],
+                    "socketedItems": [
+                        {
+                            "id": "gem_cs",
+                            "socket": 0,
+                            "colour": "I",
+                            "support": false,
+                            "name": "",
+                            "typeLine": "Vaal Cold Snap",
+                            "baseType": "Vaal Cold Snap",
+                            "frameType": 4,
+                            "corrupted": true,
+                            "twiceCorrupted": true,
+                            "properties": [
+                                {"name": "Critical, Spell, AoE, Duration, Vaal, Cold", "values": [], "displayMode": 0},
+                                {"name": "Level", "values": [["21 (Max)", 0]], "displayMode": 0},
+                                {"name": "Cost", "values": [["21 Mana", 0]], "displayMode": 0},
+                                {"name": "Quality", "values": [["+20%", 1]], "displayMode": 0}
+                            ],
+                            "requirements": [
+                                {"name": "Level", "values": [["72", 0]], "displayMode": 0},
+                                {"name": "Dex", "values": [["70", 0]], "displayMode": 1},
+                                {"name": "Int", "values": [["100", 0]], "displayMode": 1}
+                            ],
+                            "secDescrText": "Creates a sudden burst of cold in a targeted area.",
+                            "explicitMods": ["Deals 1952 to 2927 Cold Damage"],
+                            "hybrid": {
+                                "isVaalGem": true,
+                                "baseTypeName": "Cold Snap of Power",
+                                "properties": [
+                                    {"name": "Souls Per Use", "values": [["25", 0]], "displayMode": 0},
+                                    {"name": "Can Store {0} Uses", "values": [["2", 0]], "displayMode": 3}
+                                ],
+                                "secDescrText": "Creates a sudden burst of cold around you.",
+                                "explicitMods": ["Deals 2111 to 3167 Cold Damage"]
+                            }
+                        },
+                        {
+                            "id": "gem_insp",
+                            "socket": 1,
+                            "colour": "S",
+                            "support": true,
+                            "name": "",
+                            "typeLine": "Inspiration Support",
+                            "baseType": "Inspiration Support",
+                            "frameType": 4,
+                            "corrupted": true,
+                            "properties": [
+                                {"name": "Critical, Support", "values": [], "displayMode": 0},
+                                {"name": "Level", "values": [["21 (Max)", 0]], "displayMode": 0},
+                                {"name": "Quality", "values": [["+20%", 1]], "displayMode": 0}
+                            ],
+                            "requirements": [
+                                {"name": "Level", "values": [["72", 0]], "displayMode": 0},
+                                {"name": "Str", "values": [["72", 0]], "displayMode": 1},
+                                {"name": "Int", "values": [["50", 0]], "displayMode": 1}
+                            ]
+                        },
+                        {
+                            "id": "gem_arc",
+                            "socket": 2,
+                            "colour": "I",
+                            "support": false,
+                            "name": "",
+                            "typeLine": "Frostblink",
+                            "baseType": "Frostblink",
+                            "frameType": 4,
+                            "properties": [
+                                {"name": "Spell, AoE, Cold, Travel, Blink", "values": [], "displayMode": 0},
+                                {"name": "Level", "values": [["20 (Max)", 0]], "displayMode": 0},
+                                {"name": "Quality", "values": [["+20%", 1]], "displayMode": 0}
+                            ]
+                        },
+                        {
+                            "id": "gem_emp",
+                            "socket": 3,
+                            "colour": "S",
+                            "support": true,
+                            "name": "",
+                            "typeLine": "Empower Support",
+                            "baseType": "Empower Support",
+                            "frameType": 4,
+                            "properties": [
+                                {"name": "Exceptional, Support", "values": [], "displayMode": 0},
+                                {"name": "Level", "values": [["4 (Max)", 0]], "displayMode": 0}
+                            ]
+                        },
+                        {
+                            "id": "gem_enh",
+                            "socket": 4,
+                            "colour": "D",
+                            "support": true,
+                            "name": "",
+                            "typeLine": "Enhance Support",
+                            "baseType": "Enhance Support",
+                            "frameType": 4,
+                            "properties": [
+                                {"name": "Exceptional, Support", "values": [], "displayMode": 0},
+                                {"name": "Level", "values": [["4 (Max)", 0]], "displayMode": 0}
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "id": "swap_wep",
+                    "name": "Swap Wand",
+                    "typeLine": "Profane Wand",
+                    "baseType": "Profane Wand",
+                    "frameType": 2,
+                    "inventoryId": "Weapon2",
+                    "explicitMods": [
+                        "+2 to Level of all Cold Skill Gems"
+                    ]
+                }
+            ]
+        }"#;
+        let passive_json = r#"{
+            "hashes": [17380, 99999],
+            "mastery_effects": {"17380": 38814},
+            "skill_overrides": {
+                "99999": {"stats": ["+1 to Level of all non-Exceptional Support Gems"]}
+            },
+            "items": []
+        }"#;
+
+        let mut snap = parse_character_items_response(items_json, "DweatideBrand").expect("parse");
+        let (jewels, passive_mods) = parse_passive_skills_response(passive_json).expect("passives");
+        snap.passive_jewels = jewels;
+        snap.passive_global_mods = passive_mods;
+
+        // 1. Taryn's Shiver: Quality augmented blue, Physical Damage default white, Weapon Range split, `(gem)` requirement suffix
+        let staff = snap.item_in_slot("Weapon").expect("staff");
+        assert_eq!(
+            staff.tooltip.styled_properties[1],
+            vec![
+                TooltipSpan { text: "Quality: ".into(), style: TooltipSpanStyle::Label },
+                TooltipSpan { text: "+20%".into(), style: TooltipSpanStyle::Augmented },
+            ]
+        );
+        assert_eq!(
+            staff.tooltip.styled_properties[2],
+            vec![
+                TooltipSpan { text: "Physical Damage: ".into(), style: TooltipSpanStyle::Label },
+                TooltipSpan { text: "71-147".into(), style: TooltipSpanStyle::Default },
+            ]
+        );
+        assert_eq!(
+            staff.tooltip.styled_properties[3],
+            vec![
+                TooltipSpan { text: "Weapon Range: ".into(), style: TooltipSpanStyle::Label },
+                TooltipSpan { text: "1.3".into(), style: TooltipSpanStyle::Default },
+                TooltipSpan { text: " metres".into(), style: TooltipSpanStyle::Label },
+            ]
+        );
+        assert_eq!(
+            staff.tooltip.requirements[0],
+            "Requires Level 72 (gem), 113 Str, 100 Dex (gem), 113 Int"
+        );
+        assert!(
+            !staff.tooltip.properties.iter().any(|p| p.starts_with("Item Level")),
+            "Item Level must stay cleanly separated from Properties"
+        );
+
+        // 2. Grim Brow: BOTH Quality and Energy Shield highlighted augmented blue!
+        let helm = snap.item_in_slot("Helm").expect("helm");
+        assert_eq!(
+            helm.tooltip.styled_properties[1],
+            vec![
+                TooltipSpan { text: "Energy Shield: ".into(), style: TooltipSpanStyle::Label },
+                TooltipSpan { text: "399".into(), style: TooltipSpanStyle::Augmented },
+            ]
+        );
+
+        // 3. Cold Snap of Power / Vaal Cold Snap: exact Vaal title swap, Twice Corrupted, and Level 29 + 59% Quality breakdown!
+        let body = snap.item_in_slot("BodyArmour").expect("body");
+        let cold_snap = &body.socketed_items[0];
+        assert_eq!(cold_snap.tooltip.display_title_override, "Cold Snap of Power");
+        assert_eq!(cold_snap.tooltip.hybrid_title, "Vaal Cold Snap");
+        assert!(cold_snap.twice_corrupted);
+        let cs_bonuses = compute_socketed_gem_bonuses(&snap, body, cold_snap, false);
+        assert_eq!(cs_bonuses.base_level, 21);
+        assert!(cs_bonuses.is_max_level);
+        assert_eq!(cs_bonuses.item_levels, 2, "+2 AoE from BodyArmour");
+        assert_eq!(cs_bonuses.support_levels, 0, "group 0 has no Empower");
+        assert_eq!(
+            cs_bonuses.global_levels, 6,
+            "+4 Taryn's Shiver + 1 Ashes + 1 Cold Mastery (and NOT Weapon2!)"
+        );
+        assert_eq!(cs_bonuses.effective_level(), 29);
+        assert_eq!(cs_bonuses.global_quality, 29, "+29% Ashes of the Stars");
+        assert_eq!(cs_bonuses.socket_colour_quality, 10, "Blue gem in Blue socket");
+        let expanded = apply_gem_bonuses_to_styled_properties(
+            cold_snap.tooltip.styled_properties.clone(),
+            &cs_bonuses,
+        );
+        let expanded_plain: Vec<String> = expanded.iter().map(|l| styled_line_to_plain(l)).collect();
+        assert_eq!(
+            expanded_plain,
+            vec![
+                "Critical, Spell, AoE, Duration, Vaal, Cold",
+                "Level: 29",
+                "21 Levels from Gem (Max)",
+                "+2 Levels from Item",
+                "+6 Levels from Global Modifiers",
+                "Cost: 21 Mana",
+                "Quality: +20%",
+                "+29% Quality from Global Modifiers",
+                "+10% Quality from Socket Colour",
+            ]
+        );
+        // Verify augmented blue on Level 29 & bonuses, white on `21 Levels from Gem (Max)`
+        assert_eq!(expanded[1][1].style, TooltipSpanStyle::Augmented);
+        assert_eq!(expanded[2][0].style, TooltipSpanStyle::Default);
+        assert_eq!(expanded[3][0].style, TooltipSpanStyle::Augmented);
+        assert_eq!(expanded[4][0].style, TooltipSpanStyle::Augmented);
+        assert_eq!(expanded[7][0].style, TooltipSpanStyle::Augmented);
+        assert_eq!(expanded[8][0].style, TooltipSpanStyle::Augmented);
+
+        // 4. Inspiration Support: gets +1 from Runegraft of Gemcraft (non-Exceptional Support) & +10% Socket Colour,
+        //    and ZERO levels/quality from Ashes/Taryn's/Cold Mastery/BodyArmour AoE!
+        let insp = &body.socketed_items[1];
+        let insp_bonuses = compute_socketed_gem_bonuses(&snap, body, insp, false);
+        assert_eq!(insp_bonuses.item_levels, 0);
+        assert_eq!(insp_bonuses.global_levels, 1, "Runegraft of Gemcraft applies to non-Exceptional support");
+        assert_eq!(insp_bonuses.global_quality, 0, "Ashes only affects active Skill Gems");
+        assert_eq!(insp_bonuses.socket_colour_quality, 10, "Red gem in Red socket");
+
+        // 5. Frostblink linked in group 1 with Empower Lv4 + Enhance Lv4:
+        //    Empower is Exceptional so Runegraft does NOT boost it (stays Lv4 -> +3 Levels from Support Gems),
+        //    Enhance stays Lv4 -> +24% Quality from Support Gems!
+        let fb = &body.socketed_items[2];
+        let fb_bonuses = compute_socketed_gem_bonuses(&snap, body, fb, false);
+        assert_eq!(fb_bonuses.support_levels, 3, "Empower Lv4 -> +3 Levels from Support Gems");
+        assert_eq!(fb_bonuses.support_quality, 24, "Enhance Lv4 -> +24% Quality from Support Gems");
+        assert_eq!(fb_bonuses.item_levels, 2, "+2 AoE from BodyArmour");
+        assert_eq!(fb_bonuses.global_levels, 6);
+        assert_eq!(fb_bonuses.effective_level(), 31);
+        assert_eq!(fb_bonuses.global_quality, 29);
+        assert_eq!(fb_bonuses.socket_colour_quality, 10);
     }
 }

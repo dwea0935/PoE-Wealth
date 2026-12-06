@@ -735,6 +735,7 @@ fn dummy_character_gear_for_test(now: DateTime<Utc>) -> CharacterGearSnapshot {
         y: 0,
         inventory_id: String::new(),
         corrupted: lv >= 21,
+        twice_corrupted: false,
         identified: true,
         mirrored: false,
         split: false,
@@ -754,10 +755,23 @@ fn dummy_character_gear_for_test(now: DateTime<Utc>) -> CharacterGearSnapshot {
         gem_quality: Some(qual),
         icon: String::new(),
         tooltip: ItemTooltipData {
-            properties: vec![
-                format!("Level: {lv}"),
-                format!("Quality: +{qual}%"),
-            ],
+            properties: if support {
+                vec![
+                    "Critical, Support".to_string(),
+                    format!("Level: {lv}"),
+                    format!("Quality: +{qual}%"),
+                ]
+            } else {
+                vec![
+                    "Spell, Brand, Lightning".to_string(),
+                    if lv >= 21 {
+                        format!("Level: {lv} (Max)")
+                    } else {
+                        format!("Level: {lv}")
+                    },
+                    format!("Quality: +{qual}%"),
+                ]
+            },
             requirements: vec!["Requires Level 70, 155 Int".to_string()],
             sec_descr_text: "Creates a magical brand which attaches to nearby enemies."
                 .to_string(),
@@ -786,6 +800,7 @@ fn dummy_character_gear_for_test(now: DateTime<Utc>) -> CharacterGearSnapshot {
             y: 0,
             inventory_id: "Weapon".to_string(),
             corrupted: false,
+            twice_corrupted: false,
             identified: true,
             mirrored: false,
             split: false,
@@ -834,6 +849,7 @@ fn dummy_character_gear_for_test(now: DateTime<Utc>) -> CharacterGearSnapshot {
             y: 0,
             inventory_id: "Offhand".to_string(),
             corrupted: false,
+            twice_corrupted: false,
             identified: true,
             mirrored: false,
             split: false,
@@ -880,6 +896,7 @@ fn dummy_character_gear_for_test(now: DateTime<Utc>) -> CharacterGearSnapshot {
             y: 0,
             inventory_id: "Weapon2".to_string(),
             corrupted: false,
+            twice_corrupted: false,
             identified: true,
             mirrored: false,
             split: false,
@@ -917,6 +934,7 @@ fn dummy_character_gear_for_test(now: DateTime<Utc>) -> CharacterGearSnapshot {
             y: 0,
             inventory_id: "Helm".to_string(),
             corrupted: true,
+            twice_corrupted: false,
             identified: true,
             mirrored: false,
             split: false,
@@ -966,6 +984,7 @@ fn dummy_character_gear_for_test(now: DateTime<Utc>) -> CharacterGearSnapshot {
             y: 0,
             inventory_id: "BodyArmour".to_string(),
             corrupted: false,
+            twice_corrupted: false,
             identified: true,
             mirrored: false,
             split: false,
@@ -1033,6 +1052,7 @@ fn dummy_character_gear_for_test(now: DateTime<Utc>) -> CharacterGearSnapshot {
             y: 0,
             inventory_id: "Belt".to_string(),
             corrupted: false,
+            twice_corrupted: false,
             identified: true,
             mirrored: false,
             split: false,
@@ -1077,6 +1097,7 @@ fn dummy_character_gear_for_test(now: DateTime<Utc>) -> CharacterGearSnapshot {
             y: 0,
             inventory_id: "Flask".to_string(),
             corrupted: false,
+            twice_corrupted: false,
             identified: true,
             mirrored: false,
             split: false,
@@ -1122,6 +1143,7 @@ fn dummy_character_gear_for_test(now: DateTime<Utc>) -> CharacterGearSnapshot {
             y: 0,
             inventory_id: "PassiveJewels".to_string(),
             corrupted: false,
+            twice_corrupted: false,
             identified: true,
             mirrored: false,
             split: false,
@@ -1163,6 +1185,7 @@ fn dummy_character_gear_for_test(now: DateTime<Utc>) -> CharacterGearSnapshot {
             y: 0,
             inventory_id: "PassiveJewels".to_string(),
             corrupted: false,
+            twice_corrupted: false,
             identified: true,
             mirrored: false,
             split: false,
@@ -1206,6 +1229,7 @@ fn dummy_character_gear_for_test(now: DateTime<Utc>) -> CharacterGearSnapshot {
         fetched_at: now,
         equipped,
         passive_jewels,
+        passive_global_mods: Vec::new(),
     }
 }
 

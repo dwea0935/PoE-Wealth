@@ -6922,7 +6922,6 @@ impl PoeWealthApp {
         let poe_fractured_col = Color32::from_rgb(162, 145, 98);
         let poe_crafted_col = Color32::from_rgb(184, 218, 242);
         let poe_flavour_col = Color32::from_rgb(175, 96, 37);
-        let poe_prop_col = Color32::from_rgb(142, 142, 150);
         let poe_corrupt_col = Color32::from_rgb(210, 48, 48);
         let poe_bg = Color32::from_rgb(6, 7, 10);
 
@@ -6937,59 +6936,107 @@ impl PoeWealthApp {
         })
         .flatten();
 
-        let mut properties: Vec<String> = if !row.tooltip.properties.is_empty() {
-            row.tooltip.properties.clone()
-        } else if let Some(g) = goal_fallback {
-            g.properties.clone()
-        } else {
-            Vec::new()
-        };
-        if properties.is_empty() {
+        let mut prop_lines: Vec<crate::poe_api::StyledTooltipLine> =
+            if !row.tooltip.styled_properties.is_empty() {
+                row.tooltip.styled_properties.clone()
+            } else if !row.tooltip.properties.is_empty() {
+                row.tooltip
+                    .properties
+                    .iter()
+                    .map(|p| crate::poe_api::style_plain_property_line(p))
+                    .filter(|l| !l.is_empty())
+                    .collect()
+            } else if let Some(g) = goal_fallback {
+                g.properties
+                    .iter()
+                    .map(|p| crate::poe_api::style_plain_property_line(p))
+                    .filter(|l| !l.is_empty())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        let legacy_ilvl_line = extract_ilvl_from_styled_props(&mut prop_lines);
+
+        if prop_lines.is_empty() {
             if item_class == 15 {
-                properties.push("Viscera".to_string());
+                prop_lines.push(crate::poe_api::style_plain_property_line("Viscera"));
             }
             if matches!(item_class, 5 | 6) || row.quantity > 1 {
-                properties.push(format!("Stack Size: {}", row.quantity));
+                prop_lines.push(crate::poe_api::style_plain_property_line(&format!(
+                    "Stack Size: {}",
+                    row.quantity
+                )));
             }
             if let Some(lv) = row.gem_level {
-                properties.push(format!("Level: {lv}"));
+                prop_lines.push(crate::poe_api::style_plain_property_line(&format!(
+                    "Level: {lv}"
+                )));
                 let q = row.gem_quality.unwrap_or(0);
                 if q > 0 {
-                    properties.push(format!("Quality: +{q}%"));
+                    prop_lines.push(crate::poe_api::style_plain_property_line(&format!(
+                        "Quality: +{q}%"
+                    )));
                 } else {
-                    properties.push("Quality: 0%".to_string());
+                    prop_lines.push(crate::poe_api::style_plain_property_line("Quality: 0%"));
                 }
             }
             if let Some(tier) = row.map_tier {
-                properties.push(format!("Map Tier: {tier}"));
+                prop_lines.push(crate::poe_api::style_plain_property_line(&format!(
+                    "Map Tier: {tier}"
+                )));
             }
             if let Some(ref hint) = row.map_hint {
-                properties.push(format!("Influence / Type: {hint}"));
+                prop_lines.push(crate::poe_api::style_plain_property_line(&format!(
+                    "Influence / Type: {hint}"
+                )));
             }
             if row.links >= 4 {
-                properties.push(format!("Sockets: {}-Link", row.links));
-            }
-            if row.ilvl > 0 && !matches!(item_class, 4..=6) {
-                properties.push(format!("Item Level: {}", row.ilvl));
+                prop_lines.push(crate::poe_api::style_plain_property_line(&format!(
+                    "Sockets: {}-Link",
+                    row.links
+                )));
             }
         } else if item_class == 4 {
             if let Some(q) = row.gem_quality.filter(|&q| q > 0) {
-                if !properties
-                    .iter()
-                    .any(|p| p.to_ascii_lowercase().starts_with("quality"))
-                {
-                    properties.push(format!("Quality: +{q}%"));
+                if !prop_lines.iter().any(|p| {
+                    crate::poe_api::styled_line_to_plain(p)
+                        .to_ascii_lowercase()
+                        .starts_with("quality")
+                }) {
+                    prop_lines.push(crate::poe_api::style_plain_property_line(&format!(
+                        "Quality: +{q}%"
+                    )));
                 }
             }
         }
 
-        let requirements: Vec<String> = if !row.tooltip.requirements.is_empty() {
-            row.tooltip.requirements.clone()
-        } else if let Some(lv) = goal_fallback.and_then(|g| g.level_required) {
-            vec![format!("Requires Level {lv}")]
-        } else {
-            Vec::new()
-        };
+        let ilvl_line: Option<crate::poe_api::StyledTooltipLine> =
+            if row.ilvl > 0 && !matches!(item_class, 4..=6) {
+                Some(crate::poe_api::style_plain_property_line(&format!(
+                    "Item Level: {}",
+                    row.ilvl
+                )))
+            } else {
+                legacy_ilvl_line
+            };
+
+        let req_lines: Vec<crate::poe_api::StyledTooltipLine> =
+            if !row.tooltip.styled_requirements.is_empty() {
+                row.tooltip.styled_requirements.clone()
+            } else if !row.tooltip.requirements.is_empty() {
+                row.tooltip
+                    .requirements
+                    .iter()
+                    .map(|r| crate::poe_api::style_plain_requirement_line(r))
+                    .filter(|l| !l.is_empty())
+                    .collect()
+            } else if let Some(lv) = goal_fallback.and_then(|g| g.level_required) {
+                vec![crate::poe_api::style_plain_requirement_line(&format!(
+                    "Requires Level {lv}"
+                ))]
+            } else {
+                Vec::new()
+            };
         let enchant_mods = &row.tooltip.enchant_mods;
         let implicit_mods: Vec<String> = if !row.tooltip.implicit_mods.is_empty() {
             row.tooltip.implicit_mods.clone()
@@ -7063,8 +7110,15 @@ impl PoeWealthApp {
                 ui.set_min_width(plate_w);
                 ui.set_max_width(plate_w);
 
-                let sub_base = if !row.base_type.is_empty()
-                    && !row.base_type.eq_ignore_ascii_case(&row.name)
+                let header_title = if !row.tooltip.display_title_override.is_empty() {
+                    row.tooltip.display_title_override.as_str()
+                } else {
+                    row.name.as_str()
+                };
+                let sub_base = if !row.tooltip.display_title_override.is_empty() {
+                    ""
+                } else if !row.base_type.is_empty()
+                    && !row.base_type.eq_ignore_ascii_case(header_title)
                 {
                     row.base_type.as_str()
                 } else {
@@ -7090,7 +7144,7 @@ impl PoeWealthApp {
 
                 let name_g = layout_centered(
                     ui,
-                    &row.name,
+                    header_title,
                     Self::font_poe_smallcaps(15.5),
                     title_col,
                 );
@@ -7140,24 +7194,38 @@ impl PoeWealthApp {
                             }
 
                             let mut has_section = false;
-                            if !properties.is_empty() || !requirements.is_empty() {
-                                for prop in &properties {
+                            if !prop_lines.is_empty() {
+                                for prop in &prop_lines {
                                     ui.add(
-                                        egui::Label::new(
-                                            RichText::new(prop)
-                                                .font(Self::font_poe_smallcaps(12.0))
-                                                .color(poe_prop_col),
-                                        )
+                                        egui::Label::new(styled_tooltip_layout_job(
+                                            prop,
+                                            Self::font_poe_smallcaps(12.0),
+                                        ))
                                         .wrap(),
                                     );
                                 }
-                                for req in &requirements {
+                                has_section = true;
+                            }
+
+                            if ilvl_line.is_some() || !req_lines.is_empty() {
+                                if has_section {
+                                    paint_sep(ui, &mut self.icons);
+                                }
+                                if let Some(ref ilvl) = ilvl_line {
                                     ui.add(
-                                        egui::Label::new(
-                                            RichText::new(req)
-                                                .font(Self::font_poe_smallcaps(12.0))
-                                                .color(poe_prop_col),
-                                        )
+                                        egui::Label::new(styled_tooltip_layout_job(
+                                            ilvl,
+                                            Self::font_poe_smallcaps(12.0),
+                                        ))
+                                        .wrap(),
+                                    );
+                                }
+                                for req in &req_lines {
+                                    ui.add(
+                                        egui::Label::new(styled_tooltip_layout_job(
+                                            req,
+                                            Self::font_poe_smallcaps(12.0),
+                                        ))
                                         .wrap(),
                                     );
                                 }
@@ -7186,7 +7254,7 @@ impl PoeWealthApp {
                                 for m in enchant_mods {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(m)
+                                            RichText::new(crate::poe_api::strip_poe_markup(m))
                                                 .font(Self::font_poe_smallcaps(12.5))
                                                 .color(poe_enchant_col),
                                         )
@@ -7203,7 +7271,7 @@ impl PoeWealthApp {
                                 for m in &implicit_mods {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(m)
+                                            RichText::new(crate::poe_api::strip_poe_markup(m))
                                                 .font(Self::font_poe_smallcaps(12.5))
                                                 .color(poe_mod_blue),
                                         )
@@ -7223,7 +7291,7 @@ impl PoeWealthApp {
                                 for m in fractured_mods {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(m)
+                                            RichText::new(crate::poe_api::strip_poe_markup(m))
                                                 .font(Self::font_poe_smallcaps(12.5))
                                                 .color(poe_fractured_col),
                                         )
@@ -7231,8 +7299,9 @@ impl PoeWealthApp {
                                     );
                                 }
                                 for m in explicit_mods {
+                                    let clean_m = crate::poe_api::strip_poe_markup(m);
                                     let line_col = if item_class == 6 {
-                                        if m.eq_ignore_ascii_case("Corrupted") {
+                                        if clean_m.eq_ignore_ascii_case("Corrupted") {
                                             poe_corrupt_col
                                         } else {
                                             Color32::from_rgb(199, 114, 52)
@@ -7242,7 +7311,7 @@ impl PoeWealthApp {
                                     };
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(m)
+                                            RichText::new(clean_m)
                                                 .font(Self::font_poe_smallcaps(12.5))
                                                 .color(line_col),
                                         )
@@ -7252,12 +7321,80 @@ impl PoeWealthApp {
                                 for m in crafted_mods {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(m)
+                                            RichText::new(crate::poe_api::strip_poe_markup(m))
                                                 .font(Self::font_poe_smallcaps(12.5))
                                                 .color(poe_crafted_col),
                                         )
                                         .wrap(),
                                     );
+                                }
+                                has_section = true;
+                            }
+
+                            if !row.tooltip.hybrid_title.is_empty()
+                                && (!row.tooltip.styled_hybrid_properties.is_empty()
+                                    || !row.tooltip.hybrid_properties.is_empty()
+                                    || !row.tooltip.hybrid_sec_descr.is_empty()
+                                    || !row.tooltip.hybrid_explicit_mods.is_empty())
+                            {
+                                if has_section {
+                                    paint_sep(ui, &mut self.icons);
+                                }
+                                ui.label(
+                                    RichText::new(crate::poe_api::strip_poe_markup(
+                                        &row.tooltip.hybrid_title,
+                                    ))
+                                    .font(Self::font_poe_smallcaps(13.5))
+                                    .color(title_col),
+                                );
+                                let h_props: Vec<crate::poe_api::StyledTooltipLine> =
+                                    if !row.tooltip.styled_hybrid_properties.is_empty() {
+                                        row.tooltip.styled_hybrid_properties.clone()
+                                    } else {
+                                        row.tooltip
+                                            .hybrid_properties
+                                            .iter()
+                                            .map(|p| crate::poe_api::style_plain_property_line(p))
+                                            .filter(|l| !l.is_empty())
+                                            .collect()
+                                    };
+                                if !h_props.is_empty() {
+                                    paint_sep(ui, &mut self.icons);
+                                    for hp in &h_props {
+                                        ui.add(
+                                            egui::Label::new(styled_tooltip_layout_job(
+                                                hp,
+                                                Self::font_poe_smallcaps(11.5),
+                                            ))
+                                            .wrap(),
+                                        );
+                                    }
+                                }
+                                if !row.tooltip.hybrid_sec_descr.is_empty() {
+                                    paint_sep(ui, &mut self.icons);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(crate::poe_api::strip_poe_markup(
+                                                &row.tooltip.hybrid_sec_descr,
+                                            ))
+                                            .font(Self::font_poe_smallcaps(11.5))
+                                            .color(poe_gem_desc_col),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                if !row.tooltip.hybrid_explicit_mods.is_empty() {
+                                    paint_sep(ui, &mut self.icons);
+                                    for hm in &row.tooltip.hybrid_explicit_mods {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(crate::poe_api::strip_poe_markup(hm))
+                                                    .font(Self::font_poe_smallcaps(12.5))
+                                                    .color(poe_mod_blue),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
                                 }
                                 has_section = true;
                             }
@@ -7273,7 +7410,13 @@ impl PoeWealthApp {
                                             .color(poe_corrupt_col),
                                     );
                                 }
-                                if row.corrupted {
+                                if row.tooltip.twice_corrupted {
+                                    ui.label(
+                                        RichText::new("Twice Corrupted")
+                                            .font(Self::font_poe_smallcaps(12.5))
+                                            .color(poe_corrupt_col),
+                                    );
+                                } else if row.corrupted {
                                     ui.label(
                                         RichText::new("Corrupted")
                                             .font(Self::font_poe_smallcaps(12.5))
@@ -8733,15 +8876,21 @@ impl PoeWealthApp {
                                 ui.add_space(4.0);
                             }
 
-                            // Properties + Variant + Requirements (Fontin SmallCaps)
+                            // Properties + Variant separated cleanly from Requirements (authentic in-game PoE layout)
                             let mut has_meta = false;
-                            for prop in &goal.properties {
+                            let mut goal_prop_lines: Vec<crate::poe_api::StyledTooltipLine> = goal
+                                .properties
+                                .iter()
+                                .map(|p| crate::poe_api::style_plain_property_line(p))
+                                .filter(|l| !l.is_empty())
+                                .collect();
+                            let goal_ilvl_line = extract_ilvl_from_styled_props(&mut goal_prop_lines);
+                            for prop in &goal_prop_lines {
                                 ui.add(
-                                    egui::Label::new(
-                                        RichText::new(prop)
-                                            .font(Self::font_poe_smallcaps(12.5))
-                                            .color(poe_prop_col),
-                                    )
+                                    egui::Label::new(styled_tooltip_layout_job(
+                                        prop,
+                                        Self::font_poe_smallcaps(12.5),
+                                    ))
                                     .wrap(),
                                 );
                                 has_meta = true;
@@ -8749,40 +8898,44 @@ impl PoeWealthApp {
                             if !goal.variant.is_empty()
                                 && !goal.variant.eq_ignore_ascii_case(&goal.base_type)
                             {
+                                let var_line = crate::poe_api::style_plain_property_line(&format!(
+                                    "Variant: {}",
+                                    goal.variant
+                                ));
                                 ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!("Variant: {}", goal.variant))
-                                            .font(Self::font_poe_smallcaps(12.5))
-                                            .color(poe_prop_col),
-                                    )
+                                    egui::Label::new(styled_tooltip_layout_job(
+                                        &var_line,
+                                        Self::font_poe_smallcaps(12.5),
+                                    ))
                                     .wrap(),
                                 );
                                 has_meta = true;
                             }
-                            if let Some(lv) = goal.level_required {
-                                let mut req_job = egui::text::LayoutJob {
-                                    halign: egui::Align::Center,
-                                    ..Default::default()
-                                };
-                                req_job.append(
-                                    "Requires Level ",
-                                    0.0,
-                                    egui::TextFormat {
-                                        font_id: Self::font_poe_smallcaps(13.0),
-                                        color: poe_prop_col,
-                                        ..Default::default()
-                                    },
-                                );
-                                req_job.append(
-                                    &lv.to_string(),
-                                    0.0,
-                                    egui::TextFormat {
-                                        font_id: Self::font_poe_smallcaps(13.0),
-                                        color: Color32::WHITE,
-                                        ..Default::default()
-                                    },
-                                );
-                                ui.label(req_job);
+                            if goal_ilvl_line.is_some() || goal.level_required.is_some() {
+                                if has_meta {
+                                    paint_sep(ui, &mut self.icons);
+                                }
+                                if let Some(ref ilvl) = goal_ilvl_line {
+                                    ui.add(
+                                        egui::Label::new(styled_tooltip_layout_job(
+                                            ilvl,
+                                            Self::font_poe_smallcaps(12.5),
+                                        ))
+                                        .wrap(),
+                                    );
+                                }
+                                if let Some(lv) = goal.level_required {
+                                    let req_line = crate::poe_api::style_plain_requirement_line(
+                                        &format!("Requires Level {lv}"),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(styled_tooltip_layout_job(
+                                            &req_line,
+                                            Self::font_poe_smallcaps(13.0),
+                                        ))
+                                        .wrap(),
+                                    );
+                                }
                                 has_meta = true;
                             }
 
@@ -8793,7 +8946,7 @@ impl PoeWealthApp {
                                 for m in &goal.implicit_mods {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(m)
+                                            RichText::new(crate::poe_api::strip_poe_markup(m))
                                                 .font(Self::font_poe_smallcaps(13.5))
                                                 .color(poe_mod_blue),
                                         )
@@ -8815,7 +8968,7 @@ impl PoeWealthApp {
                                 for m in &goal.explicit_mods {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(m)
+                                            RichText::new(crate::poe_api::strip_poe_markup(m))
                                                 .font(Self::font_poe_smallcaps(13.5))
                                                 .color(exp_col),
                                         )
@@ -12167,6 +12320,55 @@ fn paint_bell_button(painter: &egui::Painter, rect: egui::Rect, active: bool, ho
         Stroke::new(1.3_f32, fg),
     );
     painter.circle_filled(egui::pos2(c.x, c.y + 5.1), 1.3, fg);
+}
+
+pub(super) fn tooltip_span_color(style: crate::poe_api::TooltipSpanStyle) -> Color32 {
+    use crate::poe_api::TooltipSpanStyle;
+    match style {
+        TooltipSpanStyle::Label => Color32::from_rgb(138, 138, 146),
+        TooltipSpanStyle::Default => Color32::WHITE,
+        TooltipSpanStyle::Augmented => Color32::from_rgb(136, 136, 255),
+        TooltipSpanStyle::Unmet => Color32::from_rgb(210, 48, 48),
+        TooltipSpanStyle::Fire => Color32::from_rgb(210, 68, 52),
+        TooltipSpanStyle::Cold => Color32::from_rgb(84, 152, 224),
+        TooltipSpanStyle::Lightning => Color32::from_rgb(255, 215, 0),
+        TooltipSpanStyle::Chaos => Color32::from_rgb(208, 32, 144),
+    }
+}
+
+pub(super) fn styled_tooltip_layout_job(
+    spans: &[crate::poe_api::TooltipSpan],
+    font: FontId,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob {
+        halign: egui::Align::Center,
+        ..Default::default()
+    };
+    for sp in spans {
+        job.append(
+            &sp.text,
+            0.0,
+            egui::TextFormat {
+                font_id: font.clone(),
+                color: tooltip_span_color(sp.style),
+                ..Default::default()
+            },
+        );
+    }
+    job
+}
+
+/// Removes any legacy `"Item Level: ..."` line from a styled properties list so Item Level
+/// always renders cleanly below the horizontal separator right alongside Requirements.
+pub(super) fn extract_ilvl_from_styled_props(
+    lines: &mut Vec<crate::poe_api::StyledTooltipLine>,
+) -> Option<crate::poe_api::StyledTooltipLine> {
+    let idx = lines.iter().position(|line| {
+        crate::poe_api::styled_line_to_plain(line)
+            .to_ascii_lowercase()
+            .starts_with("item level:")
+    })?;
+    Some(lines.remove(idx))
 }
 
 fn poe_markup_tag_color(tag: &str) -> Option<Color32> {
