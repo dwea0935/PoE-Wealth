@@ -8724,6 +8724,35 @@ impl PoeWealthApp {
         });
     }
 
+    /// Configures a sleek 4px translucent floating scrollbar that occupies zero horizontal
+    /// layout space so modal cards stay pixel-aligned with the modal header and outer frame.
+    fn configure_slim_floating_scrollbar(ui: &mut egui::Ui) {
+        let sc = &mut ui.style_mut().spacing.scroll;
+        sc.floating = true;
+        sc.bar_width = 5.0;
+        sc.floating_width = 4.0;
+        sc.floating_allocated_width = 0.0;
+        sc.bar_inner_margin = 4.0;
+        sc.bar_outer_margin = 2.0;
+        sc.handle_min_length = 24.0;
+        sc.foreground_color = true;
+        sc.dormant_background_opacity = 0.0;
+        sc.active_background_opacity = 0.0;
+        sc.interact_background_opacity = 0.18;
+        sc.dormant_handle_opacity = 0.35;
+        sc.active_handle_opacity = 0.65;
+        sc.interact_handle_opacity = 0.92;
+
+        let vis = ui.visuals_mut();
+        vis.extreme_bg_color = Color32::TRANSPARENT;
+        vis.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(148, 160, 180, 72);
+        vis.widgets.inactive.bg_stroke = Stroke::NONE;
+        vis.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(212, 169, 91, 145);
+        vis.widgets.hovered.bg_stroke = Stroke::NONE;
+        vis.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(212, 169, 91, 200);
+        vis.widgets.active.bg_stroke = Stroke::NONE;
+    }
+
     fn render_changelog_modal(&mut self, ctx: &egui::Context) {
         let screen = ctx.screen_rect();
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -8748,8 +8777,8 @@ impl PoeWealthApp {
                 }
             });
 
-        let modal_w = (screen.width() - 64.0).clamp(360.0, 640.0);
-        let modal_max_h = (screen.height() - 64.0).clamp(260.0, 630.0);
+        let modal_w = (screen.width() - 64.0).clamp(520.0, 720.0);
+        let modal_max_h = (screen.height() - 48.0).clamp(320.0, 760.0);
 
         egui::Area::new(egui::Id::new("changelog_modal_window"))
             .order(egui::Order::Foreground)
@@ -8763,7 +8792,8 @@ impl PoeWealthApp {
                     .stroke(Stroke::new(1.0_f32, ACCENT_GOLD_DIM))
                     .inner_margin(Margin::same(18))
                     .show(ui, |ui| {
-                        ui.set_width(modal_w);
+                        ui.set_min_width(modal_w);
+                        ui.set_max_width(modal_w);
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("CHANGELOG")
@@ -8804,11 +8834,13 @@ impl PoeWealthApp {
                         ui.separator();
                         ui.add_space(10.0);
 
+                        Self::configure_slim_floating_scrollbar(ui);
                         egui::ScrollArea::vertical()
                             .id_salt("changelog_modal_scroll")
                             .max_height(modal_max_h - 86.0)
-                            .auto_shrink([false, false])
+                            .auto_shrink([false, true])
                             .show(ui, |ui| {
+                                let card_inner_w = (modal_w - 24.0).max(240.0);
                                 for (idx, rel) in crate::app_info::CHANGELOG.iter().enumerate() {
                                     if idx > 0 {
                                         ui.add_space(10.0);
@@ -8826,7 +8858,8 @@ impl PoeWealthApp {
                                         ))
                                         .inner_margin(Margin::same(11))
                                         .show(ui, |ui| {
-                                            ui.set_width((modal_w - 46.0).max(260.0));
+                                            ui.set_min_width(card_inner_w);
+                                            ui.set_max_width(card_inner_w);
                                             ui.horizontal(|ui| {
                                                 ui.label(
                                                     RichText::new(format!("v{}", rel.version))
@@ -8898,8 +8931,8 @@ impl PoeWealthApp {
                 }
             });
 
-        let modal_w = (screen.width() - 64.0).clamp(360.0, 640.0);
-        let modal_max_h = (screen.height() - 64.0).clamp(260.0, 630.0);
+        let modal_w = (screen.width() - 64.0).clamp(520.0, 720.0);
+        let modal_max_h = (screen.height() - 48.0).clamp(320.0, 760.0);
 
         egui::Area::new(egui::Id::new("credits_modal_window"))
             .order(egui::Order::Foreground)
@@ -8913,7 +8946,8 @@ impl PoeWealthApp {
                     .stroke(Stroke::new(1.0_f32, ACCENT_GOLD_DIM))
                     .inner_margin(Margin::same(18))
                     .show(ui, |ui| {
-                        ui.set_width(modal_w);
+                        ui.set_min_width(modal_w);
+                        ui.set_max_width(modal_w);
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("CREDITS & EXTERNAL SOURCES")
@@ -8945,12 +8979,14 @@ impl PoeWealthApp {
                         ui.separator();
                         ui.add_space(10.0);
 
+                        Self::configure_slim_floating_scrollbar(ui);
                         egui::ScrollArea::vertical()
                             .id_salt("credits_modal_scroll")
                             .max_height(modal_max_h - 86.0)
-                            .auto_shrink([false, false])
+                            .auto_shrink([false, true])
                             .show(ui, |ui| {
-                                let card_w = (modal_w - 46.0).max(260.0);
+                                let card_w_12 = (modal_w - 26.0).max(240.0);
+                                let card_w = (modal_w - 24.0).max(240.0);
 
                                 // Author & Repository card
                                 egui::Frame::new()
@@ -8959,7 +8995,8 @@ impl PoeWealthApp {
                                     .stroke(Stroke::new(1.0_f32, ACCENT_GOLD_DIM))
                                     .inner_margin(Margin::same(12))
                                     .show(ui, |ui| {
-                                        ui.set_width(card_w);
+                                        ui.set_min_width(card_w_12);
+                                        ui.set_max_width(card_w_12);
                                         ui.horizontal(|ui| {
                                             ui.label(
                                                 RichText::new(format!(
@@ -9106,8 +9143,8 @@ impl PoeWealthApp {
                 }
             });
 
-        let modal_w = (screen.width() - 64.0).clamp(520.0, 680.0);
-        let modal_max_h = (screen.height() - 64.0).clamp(320.0, 650.0);
+        let modal_w = (screen.width() - 64.0).clamp(560.0, 760.0);
+        let modal_max_h = (screen.height() - 48.0).clamp(320.0, 790.0);
 
         egui::Area::new(egui::Id::new("privacy_modal_window"))
             .order(egui::Order::Foreground)
@@ -9121,11 +9158,13 @@ impl PoeWealthApp {
                     .stroke(Stroke::new(1.0_f32, ACCENT_GOLD_DIM))
                     .inner_margin(Margin::ZERO)
                     .show(ui, |ui| {
-                        ui.set_width(modal_w);
+                        ui.set_min_width(modal_w);
+                        ui.set_max_width(modal_w);
                         ui.spacing_mut().item_spacing.y = 0.0;
 
-                        // Top Folder-Tab Header Strip (matching the main app folder tabs)
+                        // Top Folder-Tab Header Strip (exact full `modal_w`, matching main app tabs)
                         let mut clicked_tab: Option<PolicyTab> = None;
+                        let strip_inner_w = modal_w - 32.0;
                         egui::Frame::new()
                             .fill(BG_RAIL)
                             .corner_radius(CornerRadius {
@@ -9136,12 +9175,13 @@ impl PoeWealthApp {
                             })
                             .inner_margin(Margin {
                                 left: 16,
-                                right: 14,
+                                right: 16,
                                 top: 8,
                                 bottom: 0,
                             })
                             .show(ui, |ui| {
-                                ui.set_width(modal_w - 30.0);
+                                ui.set_min_width(strip_inner_w);
+                                ui.set_max_width(strip_inner_w);
                                 let strip_inner = ui.max_rect();
                                 let tab_h = 34.0;
                                 let gap = 4.0;
@@ -9317,7 +9357,7 @@ impl PoeWealthApp {
 
                                 // Shelf hairline strictly to the left & right of the active cutout
                                 let left_edge = strip_inner.left() - 16.0;
-                                let right_edge = strip_inner.right() + 14.0;
+                                let right_edge = left_edge + modal_w;
                                 let p = ui.painter();
                                 if let Some((al, ar, at)) = active_bounds {
                                     if al > left_edge {
@@ -9376,11 +9416,21 @@ impl PoeWealthApp {
                             }
                         }
 
-                        // Scrollable Tab Content Area
+                        // Tab Content Area (exact `modal_w`, symmetric 18px margins, slim floating scrollbar)
+                        let body_w = modal_w - 36.0;
                         egui::Frame::new()
                             .fill(BG_CANVAS)
+                            .corner_radius(CornerRadius {
+                                nw: 0,
+                                ne: 0,
+                                sw: 5,
+                                se: 5,
+                            })
                             .inner_margin(Margin::same(18))
                             .show(ui, |ui| {
+                                ui.set_min_width(body_w);
+                                ui.set_max_width(body_w);
+                                Self::configure_slim_floating_scrollbar(ui);
                                 let (scroll_id, sum_title, sum_badge, sum_body, sections) =
                                     match self.policy_tab {
                                         PolicyTab::Privacy => (
@@ -9404,10 +9454,11 @@ impl PoeWealthApp {
 
                                 egui::ScrollArea::vertical()
                                     .id_salt(scroll_id)
-                                    .max_height(modal_max_h - 86.0)
-                                    .auto_shrink([false, false])
+                                    .max_height(modal_max_h - 80.0)
+                                    .auto_shrink([false, true])
                                     .show(ui, |ui| {
-                                        let card_w = (modal_w - 50.0).max(260.0);
+                                        let sum_inner_w = (body_w - 26.0).max(240.0);
+                                        let sec_inner_w = (body_w - 24.0).max(240.0);
 
                                         egui::Frame::new()
                                             .fill(BG_CARD)
@@ -9415,7 +9466,8 @@ impl PoeWealthApp {
                                             .stroke(Stroke::new(1.0_f32, ACCENT_GOLD_DIM))
                                             .inner_margin(Margin::same(12))
                                             .show(ui, |ui| {
-                                                ui.set_width(card_w);
+                                                ui.set_min_width(sum_inner_w);
+                                                ui.set_max_width(sum_inner_w);
                                                 ui.horizontal(|ui| {
                                                     ui.label(
                                                         RichText::new(sum_title)
@@ -9454,7 +9506,8 @@ impl PoeWealthApp {
                                                 .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                                                 .inner_margin(Margin::same(11))
                                                 .show(ui, |ui| {
-                                                    ui.set_width(card_w);
+                                                    ui.set_min_width(sec_inner_w);
+                                                    ui.set_max_width(sec_inner_w);
                                                     ui.label(
                                                         RichText::new(sec.heading)
                                                             .font(Self::font_semibold(12.0))
@@ -15551,7 +15604,7 @@ mod tests {
         let out_cl = run_frame(&mut app, &ctx, 1.8, Vec::new());
         let tcl = collect_texts(&out_cl);
         assert!(tcl.iter().any(|s| s == "CHANGELOG"));
-        assert!(tcl.iter().any(|s| s == "v1.1.2"));
+        assert!(tcl.iter().any(|s| s == "v1.1.3"));
         assert!(tcl.iter().any(|s| s == "v1.1.0"));
 
         app.changelog_open = false;
@@ -15575,6 +15628,72 @@ mod tests {
         assert!(tpr.iter().any(|s| s == "CODE_SIGNING.md"));
         assert!(tpr.iter().any(|s| s == "LOCAL-FIRST & ZERO TELEMETRY"));
         assert!(tpr.iter().any(|s| s.contains("pathofexile.com")));
+        assert!(
+            tpr.iter().any(|s| s.contains("Disconnect Account")),
+            "All 4 Privacy Policy sections must fit cleanly inside the modal at MIN_WINDOW height without clipping"
+        );
+
+        // Verify pixel-exact alignment: top BG_RAIL tab strip right edge == outer modal golden border right edge,
+        // and the summary card has symmetric left/right margins inside the modal.
+        let modal_outer_rect = out_pr
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r)
+                    if r.fill == BG_CANVAS
+                        && r.stroke.color == ACCENT_GOLD_DIM
+                        && r.rect.width() >= 500.0 =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .max_by(|a, b| a.area().total_cmp(&b.area()))
+            .expect("Policy modal outer frame rect found");
+        let strip_rect = out_pr
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r)
+                    if r.fill == BG_RAIL
+                        && r.rect.width() >= 500.0
+                        && r.rect.left() >= modal_outer_rect.left() - 2.0
+                        && r.rect.top() >= modal_outer_rect.top() - 2.0
+                        && r.rect.height() < 60.0 =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .max_by(|a, b| a.area().total_cmp(&b.area()))
+            .expect("Policy modal top BG_RAIL tab strip rect found");
+        assert!(
+            (modal_outer_rect.right() - strip_rect.right()).abs() <= 1.5,
+            "Policy modal top tab strip misaligned on right edge: modal_right={} vs strip_right={}",
+            modal_outer_rect.right(),
+            strip_rect.right()
+        );
+        let sum_card_rect = out_pr
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r)
+                    if r.fill == BG_CARD
+                        && r.stroke.color == ACCENT_GOLD_DIM
+                        && r.rect.width() >= 450.0 =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .max_by(|a, b| a.area().total_cmp(&b.area()))
+            .expect("Policy modal summary card rect found");
+        let left_inset = sum_card_rect.left() - modal_outer_rect.left();
+        let right_inset = modal_outer_rect.right() - sum_card_rect.right();
+        assert!(
+            (left_inset - right_inset).abs() <= 2.0,
+            "Policy modal cards must have symmetric left/right margins: left={left_inset} vs right={right_inset}"
+        );
 
         // Click the Code Signing folder tab inside the modal to switch tabs live
         let cs_tab_rect = out_pr
