@@ -4336,7 +4336,12 @@ impl PoeWealthApp {
             });
 
             let selected_count = filtered.len();
-            let filtered_sum: f64 = filtered.iter().map(|r| r.total_chaos).sum();
+            let raw_filtered_sum: f64 = filtered.iter().map(|r| r.total_chaos).sum();
+            let filtered_sum = if raw_filtered_sum.abs() < 1e-6 {
+                0.0
+            } else {
+                raw_filtered_sum
+            };
 
             // Right panel: Aligned Filter Strip + full-height virtualized item table with transparent icons
             ui.allocate_ui_with_layout(
@@ -4485,6 +4490,166 @@ impl PoeWealthApp {
                         });
                         ui.add_space(8.0);
 
+                        if filtered.is_empty() {
+                            self.stash_hover_key = None;
+                            let es = next_shape_idx(ui.ctx(), ui.layer_id());
+                            let eclip = ui.clip_rect();
+                            let avail_w = ui.available_width().max(240.0);
+                            let avail_h = ui.available_height().max(160.0);
+                            let panel_w = (avail_w - 48.0).clamp(240.0, 580.0);
+                            let no_tabs_checked = state.config.tracked_tab_ids.is_empty();
+                            let has_active_filter = !self.search_query.trim().is_empty()
+                                || self.filter_category != "All"
+                                || self.filter_tab != "All";
+
+                            let est_h = if no_tabs_checked { 248.0 } else { 116.0 };
+                            let top_pad = ((avail_h - est_h) * 0.36).max(16.0);
+
+                            egui::ScrollArea::vertical()
+                                .id_salt("stash_empty_state_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.add_space(top_pad);
+                                    ui.horizontal(|ui| {
+                                        let side_pad = ((ui.available_width() - panel_w) * 0.5).max(8.0);
+                                        ui.add_space(side_pad);
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(panel_w, 0.0),
+                                            egui::Layout::top_down(egui::Align::LEFT),
+                                            |ui| {
+                                                ui.set_min_width(panel_w);
+                                                ui.set_max_width(panel_w);
+                                                if no_tabs_checked {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new("Select Stash Tabs to Query")
+                                                                .font(Self::font_semibold(18.0))
+                                                                .color(ACCENT_GOLD),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                    ui.add_space(8.0);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(
+                                                                "Please select the stash tabs you want to query and gather valuation information about from the Queried tabs list on the left.",
+                                                            )
+                                                            .font(FontId::proportional(14.0))
+                                                            .color(TEXT_PRIMARY),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                    ui.add_space(14.0);
+
+                                                    let adv_resp = egui::Frame::new()
+                                                        .fill(Color32::from_rgb(20, 22, 30))
+                                                        .corner_radius(CornerRadius::same(6))
+                                                        .stroke(Stroke::new(
+                                                            1.0_f32,
+                                                            Color32::from_rgba_unmultiplied(
+                                                                214, 166, 72, 95,
+                                                            ),
+                                                        ))
+                                                        .inner_margin(Margin {
+                                                            left: 18,
+                                                            right: 16,
+                                                            top: 13,
+                                                            bottom: 13,
+                                                        })
+                                                        .show(ui, |ui| {
+                                                            ui.set_width((panel_w - 34.0).max(180.0));
+                                                            ui.label(
+                                                                RichText::new("GGG API QUOTA ADVISORY")
+                                                                    .font(Self::font_semibold(11.0))
+                                                                    .color(ACCENT_GOLD),
+                                                            );
+                                                            ui.add_space(6.0);
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(
+                                                                        "Be advised that every checked tab consumes a separate request from your Path of Exile API rate-limit quota on every sync. Selecting empty tabs, unsupported sub-tabs (sub), or tabs holding virtually no priced value drains your querying quota drastically while adding little or nothing to data collection — please refrain from enabling tabs that do not hold tradeable wealth.",
+                                                                    )
+                                                                    .font(FontId::proportional(13.5))
+                                                                    .color(Color32::from_rgb(
+                                                                        216, 220, 232,
+                                                                    )),
+                                                                )
+                                                                .wrap(),
+                                                            );
+                                                        });
+                                                    // Crisp gold accent bar along the left edge of the advisory card
+                                                    let ar = adv_resp.response.rect;
+                                                    ui.painter().rect_filled(
+                                                        egui::Rect::from_min_max(
+                                                            egui::pos2(ar.left() + 1.0, ar.top() + 5.0),
+                                                            egui::pos2(
+                                                                ar.left() + 4.0,
+                                                                ar.bottom() - 5.0,
+                                                            ),
+                                                        ),
+                                                        CornerRadius::same(2),
+                                                        ACCENT_GOLD,
+                                                    );
+
+                                                    ui.add_space(12.0);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(
+                                                                "Tip: Enable only active wealth tabs (Currency, Fragments, Divination Cards, Essences, Gems, Delve, Blight, Viscera), or click Non-empty above the tab list.",
+                                                            )
+                                                            .font(FontId::proportional(12.5))
+                                                            .color(TEXT_MUTED),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                } else if has_active_filter {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new("No Matching Items")
+                                                                .font(Self::font_semibold(16.0))
+                                                                .color(TEXT_PRIMARY),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                    ui.add_space(6.0);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(
+                                                                "No priced items match your current search query, category, or focused tab filter.",
+                                                            )
+                                                            .font(FontId::proportional(13.5))
+                                                            .color(TEXT_SECONDARY),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                } else {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new("Ready to Sync Checked Tabs")
+                                                                .font(Self::font_semibold(16.0))
+                                                                .color(ACCENT_GOLD),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                    ui.add_space(6.0);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(
+                                                                "Click Sync Stash in the top bar to query your checked tabs and gather valuation data. Be advised to keep empty or low-value tabs unchecked to preserve your GGG API querying quota.",
+                                                            )
+                                                            .font(FontId::proportional(13.5))
+                                                            .color(TEXT_SECONDARY),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            let ee = next_shape_idx(ui.ctx(), ui.layer_id());
+                            inv_slots.push((es, ee, eclip));
+                        } else {
                         let fmt_val = |chaos: f64| -> String {
                             match self.table_unit {
                                 CurrencyUnit::Divine => format_chaos_or_div(chaos, div_rate),
@@ -4859,6 +5024,7 @@ impl PoeWealthApp {
                             hovered_stash_item,
                             div_rate,
                         );
+                        }
                     });
                     self.inv_dissolve
                         .apply(ui.ctx(), ui.layer_id(), &inv_slots);
@@ -10669,6 +10835,79 @@ mod tests {
                     min_rects[j].0,
                     min_rects[j].1
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn stash_empty_state_shows_quota_advisory_with_zero_overlap() {
+        let ctx = egui::Context::default();
+        install_crisp_fonts(&ctx);
+        apply_obsidian_theme(&ctx);
+        let mut app = make_test_app();
+        app.active_tab = NavTab::Inventory;
+
+        let mut state = app.handle.state.lock().clone();
+        state.config.tracked_tab_ids.clear();
+        state.items.clear();
+
+        for size in [Vec2::new(1440.0, 900.0), Vec2::new(1024.0, 640.0)] {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.render_inventory(ui, &state);
+                    });
+                },
+            );
+            let rects: Vec<(String, egui::Rect)> = out
+                .shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::Shape::Text(t) => {
+                        let txt = t.galley.text().trim().to_string();
+                        let r = cs.shape.visual_bounding_rect().intersect(cs.clip_rect);
+                        (!txt.is_empty() && r.width() > 1.0 && r.height() > 1.0)
+                            .then_some((txt, r))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                rects
+                    .iter()
+                    .any(|(s, _)| s.contains("Select Stash Tabs to Query")),
+                "Empty state title missing at {:?}",
+                size
+            );
+            assert!(
+                rects
+                    .iter()
+                    .any(|(s, _)| s.contains("Be advised that every checked tab")),
+                "Quota advisory copy missing at {:?}",
+                size
+            );
+            assert!(
+                !rects.iter().any(|(s, _)| s.contains("-0.0c")),
+                "Filtered Total must never show negative zero; saw {:?}",
+                rects
+            );
+            for i in 0..rects.len() {
+                for j in (i + 1)..rects.len() {
+                    let ov = rects[i].1.intersect(rects[j].1);
+                    assert!(
+                        ov.width() <= 2.0 || ov.height() <= 2.0,
+                        "Text overlap at {:?} between {:?} ({:?}) and {:?} ({:?})",
+                        size,
+                        rects[i].0,
+                        rects[i].1,
+                        rects[j].0,
+                        rects[j].1
+                    );
+                }
             }
         }
     }
