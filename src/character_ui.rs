@@ -426,7 +426,7 @@ pub(super) fn compute_poe_inventory_layout(
     // Weapon (far left, 2u x 4u, bottom strictly `g` above Gloves top; `I | II` tabs mounted flush on top!)
     let weapon_right = ring_l_rect.left() - g_weap;
     let weapon_x = weapon_right - 2.0 * u;
-    let tab_h = (u * 0.34).round().clamp(18.0, 24.0);
+    let tab_h = (u * 0.34).round().clamp(18.0, 38.0);
     let weapon_y = gloves_rect.top() - g - 4.0 * u;
     let weapon_rect =
         egui::Rect::from_min_size(egui::pos2(weapon_x, weapon_y), Vec2::new(2.0 * u, 4.0 * u));
@@ -437,7 +437,7 @@ pub(super) fn compute_poe_inventory_layout(
         egui::Rect::from_min_size(egui::pos2(offhand_x, weapon_y), Vec2::new(2.0 * u, 4.0 * u));
 
     // `I | II` swap tab pairs mounted flush on top of Weapon and Offhand slots
-    let pair_tab_w = (u * 0.44).round().clamp(22.0, 32.0);
+    let pair_tab_w = (u * 0.44).round().clamp(22.0, 52.0);
     let make_swap_pair = |slot_r: egui::Rect| {
         let pair_x = (slot_r.center().x - pair_tab_w).round();
         let pair_y = slot_r.top() - tab_h;
@@ -602,7 +602,7 @@ fn compute_socket_centers(rect: egui::Rect, item: &CharacterItem, u: f32) -> (Ve
     let max_step_w = (rect.width() - 4.0) / cols as f32;
     let max_step_h = (rect.height() - 4.0) / rows as f32;
     let cell_step = (u * 0.96).min(max_step_w).min(max_step_h).max(20.0);
-    let socket_size = (cell_step * (35.0 / 47.4645)).clamp(15.0, 52.0);
+    let socket_size = (cell_step * (35.0 / 47.4645)).clamp(15.0, 96.0);
 
     let step_x = if cols == 2 { cell_step } else { 0.0 };
     let step_y = if rows > 1 { cell_step } else { 0.0 };
@@ -735,23 +735,33 @@ impl PoeWealthApp {
         let jewel_rows = jewel_count.div_ceil(JEWELS_PER_ROW).max(1);
 
         let col_gap = 16.0_f32;
-        let max_inv_card_w = (avail_w * 0.58).clamp(580.0, 760.0).min(avail_w);
-        let title_h = 26.0_f32;
         let frame_pad_w = 32.0_f32;
         let frame_pad_h = 24.0_f32;
+        // Scale both cards cleanly up to fullscreen (1080p / 1440p / 4K / ultrawide) with zero bottom dead space:
+        // - Both GEAR ESTIMATES and INVENTORY cards always fill the full `body_h` vertical workspace.
+        // - INVENTORY scales `u` dynamically with screen size while keeping >= ~48% width for GEAR ESTIMATES.
+        let max_inv_card_w = (avail_w * 0.52)
+            .max(580.0)
+            .min((avail_w - col_gap - 360.0).max(500.0))
+            .min(avail_w);
+        let inv_card_h = body_h.round();
+        let inner_h = (inv_card_h - frame_pad_h).max(180.0).round();
         let max_canvas_w = (max_inv_card_w - frame_pad_w).max(460.0);
-        let max_canvas_h = (body_h - frame_pad_h - title_h - 6.0).max(220.0);
+
+        let show_ring3 = snap.has_third_ring_visible();
+        let show_trinket = snap.has_trinket_equipped();
 
         // Width units: `8u + 2*(0.36u) + 2*(0.40u) = 9.52u`
         // Height units: top swap tabs + 6u gear + 3.25g + 1.78u flasks + 0.32u jewel gap + jewel_rows * 0.95u
         let h_units = 8.65 + 0.32 + jewel_rows as f32 * 0.95;
-        let u_w = (max_canvas_w - 16.0) / 9.56;
-        let u_h = (max_canvas_h - 18.0) / h_units;
-        let u = u_w.min(u_h).clamp(36.0, 70.0).floor();
+        let u_w = (max_canvas_w - 20.0) / 9.56;
+        let u_h = (inner_h - 54.0) / h_units;
+        let mut u = u_w.min(u_h).clamp(36.0, 128.0).floor();
 
-        let show_ring3 = snap.has_third_ring_visible();
-        let show_trinket = snap.has_trinket_equipped();
-        let probe = compute_poe_inventory_layout(
+        let mut scale_k = (u / 64.0).clamp(1.0, 1.32);
+        let mut title_h = (26.0 * scale_k).round();
+        let mut canvas_h = (inner_h - title_h - 6.0).max(140.0).round();
+        let mut probe = compute_poe_inventory_layout(
             egui::Pos2::ZERO,
             u,
             self.char_ui.weapon_set_two,
@@ -759,20 +769,31 @@ impl PoeWealthApp {
             show_ring3,
             show_trinket,
         );
+        while u > 36.0
+            && (probe.total_bounds.width() + 20.0 > max_canvas_w
+                || probe.total_bounds.height() + 16.0 > canvas_h)
+        {
+            u -= 1.0;
+            scale_k = (u / 64.0).clamp(1.0, 1.32);
+            title_h = (26.0 * scale_k).round();
+            canvas_h = (inner_h - title_h - 6.0).max(140.0).round();
+            probe = compute_poe_inventory_layout(
+                egui::Pos2::ZERO,
+                u,
+                self.char_ui.weapon_set_two,
+                jewel_count,
+                show_ring3,
+                show_trinket,
+            );
+        }
 
-        // Resize the Inventory frame snugly around the live gear + flasks + dynamic 1/2/3 jewel rows
+        // Frame width wraps snugly around the scaled PoE inventory while height fills `body_h` cleanly
         let min_canvas_w = 480.0_f32.min(max_canvas_w);
         let inner_w = (probe.total_bounds.width() + 26.0)
             .clamp(min_canvas_w, max_canvas_w)
             .round();
-        let canvas_h = (probe.total_bounds.height() + 20.0)
-            .min(max_canvas_h)
-            .round();
-        let inner_h = (title_h + 6.0 + canvas_h).round();
         let inv_card_w = (inner_w + frame_pad_w).min(avail_w).round();
-        let inv_card_h = (inner_h + frame_pad_h).min(body_h).round();
         let left_space_w = (avail_w - inv_card_w - col_gap).max(0.0);
-        let top_offset = ((body_h - inv_card_h) * 0.25).clamp(0.0, 28.0).round();
 
         let mut hovered_tooltip: Option<(CharItemRef, egui::Rect)> = None;
 
@@ -788,9 +809,6 @@ impl PoeWealthApp {
                         Vec2::new(left_space_w, body_h),
                         egui::Layout::top_down(egui::Align::LEFT),
                         |ui| {
-                            if top_offset > 0.5 {
-                                ui.add_space(top_offset);
-                            }
                             self.render_unique_estimates_card(
                                 ui,
                                 state,
@@ -803,14 +821,11 @@ impl PoeWealthApp {
                     ui.allocate_exact_size(Vec2::new(left_space_w, body_h), egui::Sense::hover());
                 }
 
-                // --- RIGHT SIDE: Authentic Path of Exile Inventory Card (auto-resizes for 1/2/3 jewel rows) ---
+                // --- RIGHT SIDE: Authentic Path of Exile Inventory Card (auto-scales up to fullscreen) ---
                 ui.allocate_ui_with_layout(
                     Vec2::new(inv_card_w, body_h),
                     egui::Layout::top_down(egui::Align::LEFT),
                     |ui| {
-                        if top_offset > 0.5 {
-                            ui.add_space(top_offset);
-                        }
                         egui::Frame::new()
                             .fill(Color32::from_rgb(15, 18, 23))
                             .corner_radius(CornerRadius::same(6))
@@ -827,10 +842,11 @@ impl PoeWealthApp {
                                     egui::Sense::hover(),
                                 );
                                 let tp = ui.painter();
-                                let plaque_w = 188.0_f32.min(inner_w * 0.5);
+                                let plaque_w = (188.0 * scale_k).min(inner_w * 0.5);
+                                let plaque_h = (24.0 * scale_k).round();
                                 let plaque = egui::Rect::from_center_size(
                                     title_r.center(),
-                                    Vec2::new(plaque_w, 24.0),
+                                    Vec2::new(plaque_w, plaque_h),
                                 );
                                 tp.line_segment(
                                     [
@@ -867,7 +883,7 @@ impl PoeWealthApp {
                                     plaque.center(),
                                     egui::Align2::CENTER_CENTER,
                                     "INVENTORY",
-                                    Self::font_poe_smallcaps(14.0),
+                                    Self::font_poe_smallcaps((14.0 * scale_k).clamp(14.0, 18.0)),
                                     ACCENT_GOLD,
                                 );
 
@@ -966,7 +982,7 @@ impl PoeWealthApp {
                                             trect.center(),
                                             egui::Align2::CENTER_CENTER,
                                             label,
-                                            Self::font_poe_bold(12.0),
+                                            Self::font_poe_bold((trect.height() * 0.54).clamp(11.5, 16.0)),
                                             text_col,
                                         );
                                         if resp.clicked() && self.char_ui.weapon_set_two != is_two {
@@ -4538,6 +4554,7 @@ mod tests {
         }
         let state = app.handle.state.lock().clone();
 
+        let mut prev_right_card_w = 0.0_f32;
         for size in [
             Vec2::new(
                 crate::config::MIN_WINDOW_WIDTH,
@@ -4547,6 +4564,7 @@ mod tests {
                 crate::config::DEFAULT_WINDOW_WIDTH,
                 crate::config::DEFAULT_WINDOW_HEIGHT,
             ),
+            Vec2::new(1920.0, 1080.0),
             Vec2::new(2560.0, 1440.0),
         ] {
             let mut central_used = egui::Rect::NOTHING;
@@ -4669,6 +4687,23 @@ mod tests {
                 right_card,
                 size
             );
+            assert!(
+                (central_max.bottom() - left_card.bottom()).abs() <= 6.0
+                    && (left_card.top() - central_max.top()).abs() <= 6.0,
+                "Character cards must fill full vertical workspace with zero bottom/top dead space at {:?}: central={:?}, left={:?}, right={:?}",
+                size,
+                central_max,
+                left_card,
+                right_card
+            );
+            assert!(
+                right_card.width() > prev_right_card_w,
+                "INVENTORY card must scale up across larger fullscreen resolutions at {:?}: {} <= {}",
+                size,
+                right_card.width(),
+                prev_right_card_w
+            );
+            prev_right_card_w = right_card.width();
         }
 
         // Verify expanding a Rare item row + rendering a live `GEAR UPGRADE DETECTED` banner

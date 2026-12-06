@@ -3246,7 +3246,7 @@ dependencies = [
 
 [[package]]
 name = "poe-wealth"
-version = "1.2.5"
+version = "1.2.6"
 dependencies = [
  "anyhow",
  "chrono",
