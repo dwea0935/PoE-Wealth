@@ -25,6 +25,7 @@ const BG_CARD: Color32 = Color32::from_rgb(21, 25, 33);
 const BG_CARD_ALT: Color32 = Color32::from_rgb(17, 21, 28);
 const BG_INPUT: Color32 = Color32::from_rgb(12, 15, 20);
 const BG_HOVER: Color32 = Color32::from_rgb(29, 34, 46);
+const BG_HOVER_BLUE: Color32 = Color32::from_rgb(20, 27, 40);
 const BORDER_SUBTLE: Color32 = Color32::from_rgb(35, 41, 54);
 const BORDER_STRONG: Color32 = Color32::from_rgb(56, 65, 84);
 
@@ -34,6 +35,7 @@ const TEXT_MUTED: Color32 = Color32::from_rgb(96, 107, 128);
 
 const ACCENT_GOLD: Color32 = Color32::from_rgb(212, 169, 91);
 const ACCENT_GOLD_DIM: Color32 = Color32::from_rgb(94, 76, 44);
+const ACCENT_HOVER_BLUE: Color32 = Color32::from_rgb(86, 165, 255);
 const ACCENT_GREEN: Color32 = Color32::from_rgb(78, 184, 137);
 const ACCENT_RED: Color32 = Color32::from_rgb(217, 107, 107);
 const ACCENT_AMBER: Color32 = Color32::from_rgb(217, 155, 78);
@@ -134,8 +136,325 @@ pub struct PoeWealthApp {
     tab_lip_from: Option<(f32, f32)>,
     tab_last_bounds: Option<(f32, f32)>,
 
-    // Tight damped smooth scroll + Android-style 5% edge overscroll stretch per scrollable region
+    // Matching 140ms ease-out list/selection switch animations for Goals, Stash & Bag, and Snapshots
+    goal_switch_anim: ListSwitchAnim<i64>,
+    inv_tab_switch_anim: ListSwitchAnim<String>,
+    snap_switch_anim: ListSwitchAnim<i64>,
+
+    // Tight damped smooth scroll + rubber-band edge overscroll per scrollable region
     scroll_feels: HashMap<&'static str, ScrollFeel>,
+}
+
+/// Reusable 140ms cubic ease-out selection switch animation matching top folder tabs:
+/// smoothly glides a vertical gold accent indicator between the previous and newly selected row
+/// while settling the detail pane downward by 5px -> 0px.
+#[derive(Debug, Clone)]
+struct ListSwitchAnim<K: PartialEq> {
+    start: Instant,
+    last_key: Option<K>,
+    from_y: Option<(f32, f32)>,
+    last_y: Option<(f32, f32)>,
+}
+
+impl<K: PartialEq> Default for ListSwitchAnim<K> {
+    fn default() -> Self {
+        Self {
+            start: Instant::now() - Duration::from_secs(1),
+            last_key: None,
+            from_y: None,
+            last_y: None,
+        }
+    }
+}
+
+impl<K: PartialEq> ListSwitchAnim<K> {
+    const DURATION_SECS: f32 = 0.14;
+
+    /// Records the active key and starts the 140ms transition strictly when switching from a
+    /// previously observed selection to a different selection.
+    fn sync_key(&mut self, key: K) {
+        match &self.last_key {
+            Some(prev) if *prev == key => {}
+            Some(_) => {
+                self.from_y = self.last_y;
+                self.start = Instant::now();
+                self.last_key = Some(key);
+            }
+            None => {
+                self.last_key = Some(key);
+            }
+        }
+    }
+
+    fn ease(&self, ctx: &egui::Context) -> f32 {
+        let t = (self.start.elapsed().as_secs_f32() / Self::DURATION_SECS).clamp(0.0, 1.0);
+        if t < 1.0 {
+            ctx.request_repaint();
+        }
+        1.0 - (1.0 - t).powi(3)
+    }
+
+    /// Subtle 5px -> 0px ease-out vertical settle matching top folder tab switching.
+    fn settle_px(&self, ctx: &egui::Context) -> f32 {
+        let ease = self.ease(ctx);
+        if ease >= 1.0 {
+            0.0
+        } else {
+            (1.0 - ease) * 5.0
+        }
+    }
+
+    /// Paints the smoothly gliding 3px vertical gold selection indicator along the left inner edge
+    /// of the active row, clamped cleanly to `viewport` so off-screen jumps stay snappy.
+    fn paint_vertical_indicator(
+        &mut self,
+        ctx: &egui::Context,
+        painter: &egui::Painter,
+        active_rect: Option<egui::Rect>,
+        viewport: egui::Rect,
+        x_inset: f32,
+        y_inset: f32,
+    ) {
+        let Some(rect) = active_rect else {
+            self.last_y = None;
+            return;
+        };
+        let target_top = rect.top() + y_inset;
+        let target_bot = (rect.bottom() - y_inset).max(target_top + 4.0);
+        let ease = self.ease(ctx);
+        let (gl_top, gl_bot) = match self.from_y {
+            Some((ft, fb)) if ease < 1.0 => {
+                let h = (fb - ft).max(4.0);
+                let ct = ft.clamp(viewport.top() - h, viewport.bottom());
+                let cb = ct + h;
+                (
+                    egui::lerp(ct..=target_top, ease),
+                    egui::lerp(cb..=target_bot, ease),
+                )
+            }
+            _ => (target_top, target_bot),
+        };
+        let bar_r = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + x_inset, gl_top),
+            egui::pos2(rect.left() + x_inset + 3.0, gl_bot),
+        );
+        painter.rect_filled(bar_r, CornerRadius::same(2), ACCENT_GOLD);
+        self.last_y = Some((target_top, target_bot));
+    }
+}
+
+fn next_shape_idx(ctx: &egui::Context, layer_id: egui::LayerId) -> egui::layers::ShapeIdx {
+    ctx.graphics(|g| {
+        g.get(layer_id)
+            .map(|pl| pl.next_idx())
+            .unwrap_or(egui::layers::ShapeIdx(0))
+    })
+}
+
+/// Applies the matching 140ms 5px -> 0px settle offset to a newly painted detail pane,
+/// translating BOTH every shape and its clip_rect together so nested clipped widgets never tear.
+fn apply_panel_settle(
+    ctx: &egui::Context,
+    layer_id: egui::LayerId,
+    start_idx: egui::layers::ShapeIdx,
+    settle_px: f32,
+    outer_clip: egui::Rect,
+) {
+    if settle_px.abs() <= 0.05 {
+        return;
+    }
+    let delta = Vec2::new(0.0, settle_px);
+    ctx.graphics_mut(|g| {
+        if let Some(pl) = g.get_mut(layer_id) {
+            let end_idx = pl.next_idx().0;
+            for idx in start_idx.0..end_idx {
+                pl.mutate_shape(egui::layers::ShapeIdx(idx), |cs| {
+                    cs.shape.translate(delta);
+                    cs.clip_rect = cs.clip_rect.translate(delta).intersect(outer_clip);
+                });
+            }
+        }
+    });
+}
+
+/// Builds the whole-card background & ornate Path of Exile notched gold border shapes for an
+/// active Goal row (beveled corner L-brackets, 45-degree corner chamfer notches, and subtle
+/// top/bottom gilded crest pips).
+fn build_poe_goal_frame_shapes(
+    rect: egui::Rect,
+    is_selected: bool,
+    is_hovered: bool,
+) -> egui::Shape {
+    let mut shapes: Vec<egui::Shape> = Vec::with_capacity(22);
+
+    let fill = if is_selected {
+        Color32::from_rgb(31, 29, 24)
+    } else if is_hovered {
+        BG_HOVER_BLUE
+    } else {
+        Color32::from_rgb(23, 22, 20)
+    };
+    let border_col = if is_selected {
+        ACCENT_GOLD
+    } else if is_hovered {
+        ACCENT_HOVER_BLUE
+    } else {
+        Color32::from_rgb(156, 124, 66)
+    };
+    let notch_col = if is_selected {
+        Color32::from_rgb(246, 208, 128)
+    } else if is_hovered {
+        Color32::from_rgb(232, 192, 112)
+    } else {
+        ACCENT_GOLD
+    };
+
+    // Base card fill + main border
+    shapes.push(egui::Shape::rect_filled(rect, CornerRadius::same(3), fill));
+    shapes.push(egui::Shape::rect_stroke(
+        rect,
+        CornerRadius::same(3),
+        Stroke::new(if is_selected { 1.25_f32 } else { 1.0_f32 }, border_col),
+        egui::StrokeKind::Inside,
+    ));
+
+    // Stylized PoE corner L-brackets + 45-degree inner chamfer notches
+    let r = rect.shrink(0.75);
+    let arm = 7.5_f32;
+    let bevel = 3.5_f32;
+    let notch_stroke = Stroke::new(1.5_f32, notch_col);
+    let bevel_stroke = Stroke::new(1.1_f32, notch_col);
+
+    // Top-left corner bracket & chamfer notch
+    shapes.push(egui::Shape::line_segment(
+        [r.left_top(), egui::pos2(r.left() + arm, r.top())],
+        notch_stroke,
+    ));
+    shapes.push(egui::Shape::line_segment(
+        [r.left_top(), egui::pos2(r.left(), r.top() + arm)],
+        notch_stroke,
+    ));
+    shapes.push(egui::Shape::line_segment(
+        [
+            egui::pos2(r.left() + bevel, r.top() + 0.5),
+            egui::pos2(r.left() + 0.5, r.top() + bevel),
+        ],
+        bevel_stroke,
+    ));
+
+    // Top-right corner bracket & chamfer notch
+    shapes.push(egui::Shape::line_segment(
+        [r.right_top(), egui::pos2(r.right() - arm, r.top())],
+        notch_stroke,
+    ));
+    shapes.push(egui::Shape::line_segment(
+        [r.right_top(), egui::pos2(r.right(), r.top() + arm)],
+        notch_stroke,
+    ));
+    shapes.push(egui::Shape::line_segment(
+        [
+            egui::pos2(r.right() - bevel, r.top() + 0.5),
+            egui::pos2(r.right() - 0.5, r.top() + bevel),
+        ],
+        bevel_stroke,
+    ));
+
+    // Bottom-left corner bracket & chamfer notch
+    shapes.push(egui::Shape::line_segment(
+        [r.left_bottom(), egui::pos2(r.left() + arm, r.bottom())],
+        notch_stroke,
+    ));
+    shapes.push(egui::Shape::line_segment(
+        [r.left_bottom(), egui::pos2(r.left(), r.bottom() - arm)],
+        notch_stroke,
+    ));
+    shapes.push(egui::Shape::line_segment(
+        [
+            egui::pos2(r.left() + bevel, r.bottom() - 0.5),
+            egui::pos2(r.left() + 0.5, r.bottom() - bevel),
+        ],
+        bevel_stroke,
+    ));
+
+    // Bottom-right corner bracket & chamfer notch
+    shapes.push(egui::Shape::line_segment(
+        [r.right_bottom(), egui::pos2(r.right() - arm, r.bottom())],
+        notch_stroke,
+    ));
+    shapes.push(egui::Shape::line_segment(
+        [r.right_bottom(), egui::pos2(r.right(), r.bottom() - arm)],
+        notch_stroke,
+    ));
+    shapes.push(egui::Shape::line_segment(
+        [
+            egui::pos2(r.right() - bevel, r.bottom() - 0.5),
+            egui::pos2(r.right() - 0.5, r.bottom() - bevel),
+        ],
+        bevel_stroke,
+    ));
+
+    // Subtle PoE gilded top & bottom center crest diamonds + flanking ticks
+    let cx = r.center().x;
+    for (edge_y, inward) in [(r.top() + 0.5, 1.0_f32), (r.bottom() - 0.5, -1.0_f32)] {
+        shapes.push(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(cx, edge_y - 0.5 * inward),
+                egui::pos2(cx + 3.2, edge_y + 1.4 * inward),
+                egui::pos2(cx, edge_y + 3.2 * inward),
+                egui::pos2(cx - 3.2, edge_y + 1.4 * inward),
+            ],
+            notch_col,
+            Stroke::NONE,
+        ));
+        shapes.push(egui::Shape::line_segment(
+            [
+                egui::pos2(cx - 12.0, edge_y + 0.5 * inward),
+                egui::pos2(cx - 4.5, edge_y + 0.5 * inward),
+            ],
+            Stroke::new(1.0_f32, notch_col),
+        ));
+        shapes.push(egui::Shape::line_segment(
+            [
+                egui::pos2(cx + 4.5, edge_y + 0.5 * inward),
+                egui::pos2(cx + 12.0, edge_y + 0.5 * inward),
+            ],
+            Stroke::new(1.0_f32, notch_col),
+        ));
+    }
+
+    egui::Shape::Vec(shapes)
+}
+
+/// Builds a clean whole-card frame for regular list rows:
+/// sleek gold border when selected, crisp bright blue border on hover, subtle border at rest.
+fn build_list_card_frame_shapes(
+    rect: egui::Rect,
+    is_selected: bool,
+    is_hovered: bool,
+) -> egui::Shape {
+    let fill = if is_selected {
+        BG_HOVER
+    } else if is_hovered {
+        BG_HOVER_BLUE
+    } else {
+        BG_CARD_ALT
+    };
+    let (stroke_w, border) = if is_selected {
+        (1.25_f32, ACCENT_GOLD)
+    } else if is_hovered {
+        (1.25_f32, ACCENT_HOVER_BLUE)
+    } else {
+        (1.0_f32, BORDER_SUBTLE)
+    };
+    egui::Shape::Vec(vec![
+        egui::Shape::rect_filled(rect, CornerRadius::same(5), fill),
+        egui::Shape::rect_stroke(
+            rect,
+            CornerRadius::same(5),
+            Stroke::new(stroke_w, border),
+            egui::StrokeKind::Inside,
+        ),
+    ])
 }
 
 #[derive(Debug, Clone)]
@@ -170,26 +489,59 @@ impl Default for ScrollFeel {
     }
 }
 
-/// Pure post-paint elastic Y-displacement around `pivot_y` (`top` or `bottom` viewport edge).
-/// Translates each leaf shape vertically without changing layout, `content_size`, or font DPI sharpness.
-fn apply_elastic_y_stretch(shape: &mut egui::Shape, pivot_y: f32, scale_delta: f32) {
-    match shape {
-        egui::Shape::Noop => {}
-        egui::Shape::Vec(shapes) => {
-            for s in shapes {
-                apply_elastic_y_stretch(s, pivot_y, scale_delta);
-            }
-        }
-        other => {
-            let vr = other.visual_bounding_rect();
-            if vr.is_finite() && vr.width() > 0.0 && vr.height() > 0.0 {
-                let dy = (vr.center().y - pivot_y) * scale_delta;
-                if dy.abs() > 0.01 {
-                    other.translate(Vec2::new(0.0, dy));
-                }
-            }
-        }
+/// Rigid uniform post-paint rubber-band Y-translation (`dy` px) for scroll-body shapes.
+/// Moves EVERY shape inside the scroll body together with its own `clip_rect` by the EXACT same
+/// offset so row backgrounds, colored tab strips, icons, text, checkboxes, and 7d sparklines
+/// stay 100% pixel-locked with zero detachment, zero internal clipping, and zero header/scrollbar drift.
+fn apply_rigid_overscroll_y(
+    ctx: &egui::Context,
+    layer_id: egui::LayerId,
+    start_idx: egui::layers::ShapeIdx,
+    content_clip: egui::Rect,
+    dy: f32,
+) {
+    if dy.abs() <= 0.05 {
+        return;
     }
+    let clip_margin = ctx.style().visuals.clip_rect_margin + 1.5;
+    let delta = Vec2::new(0.0, dy);
+    ctx.graphics_mut(|g| {
+        if let Some(pl) = g.get_mut(layer_id) {
+            let end_idx = pl.next_idx().0;
+            for idx in start_idx.0..end_idx {
+                pl.mutate_shape(egui::layers::ShapeIdx(idx), |cs| {
+                    // Every scroll-body shape (including TableBuilder striped row backgrounds and
+                    // per-row painter_at strips) has its vertical clip_rect bounded within
+                    // `content_clip.y_range() +/- clip_rect_margin`, whereas table headers sit
+                    // above `content_clip.min.y` and ScrollArea's scrollbar uses the outer card's
+                    // taller clip_rect.
+                    let in_body_y = cs.clip_rect.min.y >= content_clip.min.y - clip_margin
+                        && cs.clip_rect.max.y <= content_clip.max.y + clip_margin
+                        && cs.clip_rect.max.y > content_clip.min.y + 0.5
+                        && cs.clip_rect.min.y < content_clip.max.y - 0.5;
+                    if !in_body_y {
+                        return;
+                    }
+                    // Defensive guard in case a scrollbar ever shares the exact vertical clip rect
+                    let vr = cs.shape.visual_bounding_rect();
+                    if matches!(cs.shape, egui::Shape::Rect(_))
+                        && vr.is_finite()
+                        && vr.min.x >= content_clip.max.x - 10.0
+                        && vr.width() <= 14.0
+                        && vr.height() >= 20.0
+                    {
+                        return;
+                    }
+                    let y_bounds = egui::Rect::from_min_max(
+                        egui::pos2(cs.clip_rect.min.x, content_clip.min.y),
+                        egui::pos2(cs.clip_rect.max.x, content_clip.max.y),
+                    );
+                    cs.shape.translate(delta);
+                    cs.clip_rect = cs.clip_rect.translate(delta).intersect(y_bounds);
+                });
+            }
+        }
+    });
 }
 
 impl ScrollFeel {
@@ -344,40 +696,15 @@ impl ScrollFeel {
             self.offset_y = self.offset_y.clamp(0.0, self.max_y);
         }
 
-        // Pure post-paint GPU elastic stretch + subtle translucent edge tension glow:
-        // Zero layout mutation, zero 1-frame content_size lag, zero scrollbar jitter!
+        // Pure post-paint rigid rubber-band overscroll + subtle translucent edge tension glow:
+        // Moves every row background, colored tab strip, icon, text, checkbox, and sparkline
+        // together with its clip_rect by the exact same dy (zero detachment, zero layout reflow!).
         let intensity = self.stretch.abs();
         if intensity > 0.002 && out.inner_rect.width() > 20.0 && out.inner_rect.height() > 20.0 {
             let layer_id = painter.layer_id();
             let content_clip = out.inner_rect;
-            let pivot_y = if self.stretch > 0.0 {
-                content_clip.top()
-            } else {
-                content_clip.bottom()
-            };
-            let scale_delta = 0.045 * intensity;
-
-            let start_idx = self.start_shape_idx.0;
-            ctx.graphics_mut(|g| {
-                if let Some(pl) = g.get_mut(layer_id) {
-                    let end_idx = pl.next_idx().0;
-                    for idx in start_idx..end_idx {
-                        pl.mutate_shape(egui::layers::ShapeIdx(idx), |cs| {
-                            // Restrict strictly to scroll body shapes (exclude table headers & scrollbar)
-                            if cs.clip_rect.min.y >= content_clip.min.y - 1.5
-                                && cs.clip_rect.max.y <= content_clip.max.y + 1.5
-                                && cs.clip_rect.max.x <= content_clip.max.x + 1.5
-                            {
-                                let vr = cs.shape.visual_bounding_rect();
-                                if vr.is_finite() && vr.center().x < content_clip.max.x - 1.5 {
-                                    apply_elastic_y_stretch(&mut cs.shape, pivot_y, scale_delta);
-                                    cs.clip_rect = cs.clip_rect.intersect(content_clip);
-                                }
-                            }
-                        });
-                    }
-                }
-            });
+            let dy = self.stretch * 14.0;
+            apply_rigid_overscroll_y(ctx, layer_id, self.start_shape_idx, content_clip, dy);
 
             let alpha = (intensity * 85.0).clamp(0.0, 85.0) as u8;
             let glow = Color32::from_rgba_unmultiplied(212, 169, 91, alpha);
@@ -461,6 +788,9 @@ impl PoeWealthApp {
             tab_anim_start: Instant::now() - Duration::from_secs(1),
             tab_lip_from: None,
             tab_last_bounds: None,
+            goal_switch_anim: ListSwitchAnim::default(),
+            inv_tab_switch_anim: ListSwitchAnim::default(),
+            snap_switch_anim: ListSwitchAnim::default(),
             scroll_feels: HashMap::new(),
         }
     }
@@ -3035,11 +3365,14 @@ impl PoeWealthApp {
         let right_w = (avail_w - split_gap - left_w).floor().max(200.0);
         let list_h = ui.available_height().max(240.0);
 
-        let selected_id = self
+        let mut selected_id = self
             .selected_snapshot_id
             .filter(|id| state.snapshots.iter().any(|s| s.id == *id))
             .or_else(|| state.snapshots.last().map(|s| s.id));
         self.selected_snapshot_id = selected_id;
+        if let Some(sid) = selected_id {
+            self.snap_switch_anim.sync_key(sid);
+        }
 
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = split_gap;
@@ -3077,9 +3410,10 @@ impl PoeWealthApp {
                 let mut delete_snap_id: Option<i64> = None;
                 let out = sa.show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 5.0;
+                    let mut active_row_rect: Option<egui::Rect> = None;
+                    let mut clicked_row_rect: Option<egui::Rect> = None;
                     for snap in state.snapshots.iter().rev() {
                         let selected = selected_id == Some(snap.id);
-                        let row_bg = if selected { BG_HOVER } else { BG_CARD_ALT };
                         let local_t = snap.timestamp.with_timezone(&Local);
                         // Uniform ISO 8601 date-time (`YYYY-MM-DD HH:MM`) across every snapshot
                         let time_str = local_t.format("%Y-%m-%d %H:%M").to_string();
@@ -3091,23 +3425,19 @@ impl PoeWealthApp {
                             format!("{:.1}h", snap.duration_secs as f64 / 3600.0)
                         };
 
-                        egui::Frame::new()
-                            .fill(row_bg)
+                        let bg_idx = ui.painter().add(egui::Shape::Noop);
+                        let frame_resp = egui::Frame::new()
+                            .fill(Color32::TRANSPARENT)
                             .corner_radius(CornerRadius::same(5))
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                if selected {
-                                    ACCENT_GOLD_DIM
-                                } else {
-                                    BORDER_SUBTLE
-                                },
-                            ))
+                            .stroke(Stroke::NONE)
                             .inner_margin(Margin::symmetric(8, 5))
                             .show(ui, |ui| {
                                 let inner_row_w = ui.available_width();
                                 let del_w = 22.0_f32;
                                 let click_w = (inner_row_w - del_w - 6.0).max(80.0);
                                 let row_h = 26.0_f32;
+                                let mut row_hovered = false;
+                                let mut row_clicked = false;
 
                                 // Non-overlapping sibling rects: left rect selects snapshot, right rect deletes it!
                                 ui.allocate_ui_with_layout(
@@ -3119,12 +3449,8 @@ impl PoeWealthApp {
                                             Vec2::new(click_w, row_h),
                                             egui::Sense::click(),
                                         );
-                                        if main_resp.hovered() && !selected {
-                                            ui.painter().rect_filled(
-                                                main_r,
-                                                CornerRadius::same(3),
-                                                Color32::from_rgba_unmultiplied(255, 255, 255, 8),
-                                            );
+                                        if main_resp.hovered() {
+                                            row_hovered = true;
                                         }
                                         let p = ui.painter_at(main_r);
                                         let cy = main_r.center().y;
@@ -3254,7 +3580,7 @@ impl PoeWealthApp {
                                         );
 
                                         if main_resp.clicked() {
-                                            self.selected_snapshot_id = Some(snap.id);
+                                            row_clicked = true;
                                         }
 
                                         // Independent non-overlapping `x` delete button (zero click interception!)
@@ -3263,6 +3589,7 @@ impl PoeWealthApp {
                                             egui::Sense::click(),
                                         );
                                         if del_resp.hovered() {
+                                            row_hovered = true;
                                             ui.painter().rect_filled(
                                                 del_r.shrink2(Vec2::new(1.0, 3.0)),
                                                 CornerRadius::same(3),
@@ -3290,8 +3617,34 @@ impl PoeWealthApp {
                                         );
                                     },
                                 );
+                                (row_hovered, row_clicked)
                             });
+
+                        let card_rect = frame_resp.response.rect;
+                        let (row_hovered, row_clicked) = frame_resp.inner;
+                        if row_clicked {
+                            self.selected_snapshot_id = Some(snap.id);
+                            selected_id = Some(snap.id);
+                            self.snap_switch_anim.sync_key(snap.id);
+                            clicked_row_rect = Some(card_rect);
+                        }
+                        if selected {
+                            active_row_rect = Some(card_rect);
+                        }
+                        let is_visual_sel = selected || row_clicked;
+                        ui.painter().set(
+                            bg_idx,
+                            build_list_card_frame_shapes(card_rect, is_visual_sel, row_hovered),
+                        );
                     }
+                    self.snap_switch_anim.paint_vertical_indicator(
+                        ui.ctx(),
+                        ui.painter(),
+                        clicked_row_rect.or(active_row_rect),
+                        ui.clip_rect(),
+                        2.0,
+                        5.0,
+                    );
                 });
                 self.scroll_feels
                     .entry("snapshots_list")
@@ -3302,7 +3655,9 @@ impl PoeWealthApp {
                 }
             });
 
-            // Right Card: Full-Economy Item Diff Breakdown for the selected snapshot
+            // Right Card: Full-Economy Item Diff Breakdown for the selected snapshot (140ms settle)
+            let snap_pane_start = next_shape_idx(ui.ctx(), ui.layer_id());
+            let snap_pane_clip = ui.clip_rect();
             column_card(ui, right_w, list_h, |ui| {
                 if let Some(snap) = selected_id
                     .and_then(|id| state.snapshots.iter().find(|s| s.id == id))
@@ -3508,6 +3863,13 @@ impl PoeWealthApp {
                     }
                 }
             });
+            apply_panel_settle(
+                ui.ctx(),
+                ui.layer_id(),
+                snap_pane_start,
+                self.snap_switch_anim.settle_px(ui.ctx()),
+                snap_pane_clip,
+            );
         });
     }
 
@@ -3620,6 +3982,7 @@ impl PoeWealthApp {
                         .wrap(),
                     );
                 } else {
+                    self.inv_tab_switch_anim.sync_key(self.filter_tab.clone());
                     let tabs_offset = self
                         .scroll_feels
                         .entry("tracked_tabs")
@@ -3638,6 +4001,8 @@ impl PoeWealthApp {
                         let row_w = (ui.available_width() - 6.0).max(120.0);
                         let strip_w = (row_w - 26.0).max(90.0);
                         let strip_h = 25.0;
+                        let mut active_tab_rect: Option<egui::Rect> = None;
+                        let mut clicked_tab_rect: Option<egui::Rect> = None;
 
                         for tab in &playable_tabs {
                             let is_checked = checked_set.contains(tab.id.as_str());
@@ -3673,10 +4038,18 @@ impl PoeWealthApp {
                                 let painter = ui.painter_at(bar_rect);
                                 painter.rect_filled(bar_rect, CornerRadius::same(2), bg);
                                 if is_focused {
+                                    active_tab_rect = Some(bar_rect);
                                     painter.rect_stroke(
                                         bar_rect,
                                         CornerRadius::same(2),
                                         Stroke::new(1.5_f32, ACCENT_GOLD),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                } else if bar_resp.hovered() {
+                                    painter.rect_stroke(
+                                        bar_rect,
+                                        CornerRadius::same(2),
+                                        Stroke::new(1.25_f32, ACCENT_HOVER_BLUE),
                                         egui::StrokeKind::Inside,
                                     );
                                 } else {
@@ -3758,9 +4131,12 @@ impl PoeWealthApp {
                                 if bar_resp.clicked() {
                                     if self.filter_tab == tab.name {
                                         self.filter_tab = "All".to_string();
+                                        active_tab_rect = None;
                                     } else {
                                         self.filter_tab = tab.name.clone();
+                                        clicked_tab_rect = Some(bar_rect);
                                     }
+                                    self.inv_tab_switch_anim.sync_key(self.filter_tab.clone());
                                 }
                                 if is_substash_tab {
                                     bar_resp.on_hover_text(
@@ -3786,6 +4162,14 @@ impl PoeWealthApp {
                                 }
                             });
                         }
+                        self.inv_tab_switch_anim.paint_vertical_indicator(
+                            ui.ctx(),
+                            ui.painter(),
+                            clicked_tab_rect.or(active_tab_rect),
+                            ui.clip_rect(),
+                            1.0,
+                            3.0,
+                        );
                     });
                     self.scroll_feels
                         .entry("tracked_tabs")
@@ -3809,22 +4193,32 @@ impl PoeWealthApp {
                             TEXT_SECONDARY
                         }),
                     )
-                    .fill(BG_CARD_ALT)
+                    .fill(if bag_focused { BG_HOVER } else { BG_CARD_ALT })
                     .stroke(Stroke::new(
-                        1.0_f32,
+                        if bag_focused { 1.25_f32 } else { 1.0_f32 },
                         if bag_focused {
-                            ACCENT_GOLD_DIM
+                            ACCENT_GOLD
                         } else {
                             BORDER_SUBTLE
                         },
                     ))
                     .min_size(Vec2::new(ui.available_width(), 24.0));
-                    if ui.add(bag_btn).clicked() {
+                    let bag_resp = ui.add(bag_btn);
+                    if bag_resp.hovered() && !bag_focused {
+                        ui.painter().rect_stroke(
+                            bag_resp.rect,
+                            CornerRadius::same(5),
+                            Stroke::new(1.25_f32, ACCENT_HOVER_BLUE),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    if bag_resp.clicked() {
                         self.filter_tab = if bag_focused {
                             "All".to_string()
                         } else {
                             "Backpack".to_string()
                         };
+                        self.inv_tab_switch_anim.sync_key(self.filter_tab.clone());
                     }
                 }
             });
@@ -3939,6 +4333,7 @@ impl PoeWealthApp {
                                         .clicked()
                                     {
                                         self.filter_tab = "All".to_string();
+                                        self.inv_tab_switch_anim.sync_key(self.filter_tab.clone());
                                     }
                                 }
 
@@ -3984,6 +4379,8 @@ impl PoeWealthApp {
                     ui.add_space(12.0);
 
                     let table_card_h = ui.available_height().max(220.0);
+                    let inv_pane_start = next_shape_idx(ui.ctx(), ui.layer_id());
+                    let inv_pane_clip = ui.clip_rect();
 
                     column_card(ui, right_w, table_card_h, |ui| {
                         ui.horizontal(|ui| {
@@ -4171,6 +4568,13 @@ impl PoeWealthApp {
                                 .end(ui.ctx(), &out, ui.painter());
                         }
                     });
+                    apply_panel_settle(
+                        ui.ctx(),
+                        ui.layer_id(),
+                        inv_pane_start,
+                        self.inv_tab_switch_anim.settle_px(ui.ctx()),
+                        inv_pane_clip,
+                    );
                 },
             );
         });
@@ -4187,6 +4591,7 @@ impl PoeWealthApp {
                 g.name.eq_ignore_ascii_case(pname) && g.variant.eq_ignore_ascii_case(pvar)
             }) {
                 self.selected_goal_id = Some(found.id);
+                self.goal_switch_anim.sync_key(found.id);
                 self.pending_select_goal = None;
             }
         }
@@ -4343,10 +4748,15 @@ impl PoeWealthApp {
                                         .or_else(|| state.goals.first())
                                         .map(|g| g.id)
                                 });
+                            if let Some(eff_id) = selected_effective {
+                                self.goal_switch_anim.sync_key(eff_id);
+                            }
 
                             let mut delete_goal_id: Option<i64> = None;
                             let out = sa.show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.y = 5.0;
+                                let mut active_row_rect: Option<egui::Rect> = None;
+                                let mut clicked_row_rect: Option<egui::Rect> = None;
                                 for goal in &state.goals {
                                     let is_sel = selected_effective == Some(goal.id);
                                     let live_unit = state
@@ -4360,25 +4770,19 @@ impl PoeWealthApp {
                                     let (rarity_col, _, _) =
                                         poe_rarity_palette(goal.effective_item_class());
 
-                                    let bg = if is_sel { BG_HOVER } else { BG_CARD_ALT };
-                                    let border = if goal.is_active_goal {
-                                        ACCENT_GOLD_DIM
-                                    } else if is_sel {
-                                        BORDER_STRONG
-                                    } else {
-                                        BORDER_SUBTLE
-                                    };
-
-                                    egui::Frame::new()
-                                        .fill(bg)
+                                    let bg_idx = ui.painter().add(egui::Shape::Noop);
+                                    let frame_resp = egui::Frame::new()
+                                        .fill(Color32::TRANSPARENT)
                                         .corner_radius(CornerRadius::same(5))
-                                        .stroke(Stroke::new(1.0_f32, border))
+                                        .stroke(Stroke::NONE)
                                         .inner_margin(Margin::symmetric(8, 6))
                                         .show(ui, |ui| {
                                             let inner_row_w = ui.available_width();
                                             let del_w = 20.0_f32;
                                             let click_w = (inner_row_w - del_w - 4.0).max(80.0);
                                             let row_h = 34.0_f32;
+                                            let mut row_hovered = false;
+                                            let mut row_clicked = false;
 
                                             // Non-overlapping sibling rects: left rect selects goal, right rect deletes it!
                                             ui.allocate_ui_with_layout(
@@ -4391,14 +4795,8 @@ impl PoeWealthApp {
                                                             Vec2::new(click_w, row_h),
                                                             egui::Sense::click(),
                                                         );
-                                                    if main_resp.hovered() && !is_sel {
-                                                        ui.painter().rect_filled(
-                                                            main_r,
-                                                            CornerRadius::same(3),
-                                                            Color32::from_rgba_unmultiplied(
-                                                                255, 255, 255, 8,
-                                                            ),
-                                                        );
+                                                    if main_resp.hovered() {
+                                                        row_hovered = true;
                                                     }
 
                                                     // Left icon centered vertically
@@ -4551,7 +4949,7 @@ impl PoeWealthApp {
                                                     }
 
                                                     if main_resp.clicked() {
-                                                        self.selected_goal_id = Some(goal.id);
+                                                        row_clicked = true;
                                                     }
 
                                                     // Independent non-overlapping `x` delete button (zero click interception!)
@@ -4560,6 +4958,7 @@ impl PoeWealthApp {
                                                         egui::Sense::click(),
                                                     );
                                                     if del_resp.hovered() {
+                                                        row_hovered = true;
                                                         ui.painter().rect_filled(
                                                             del_r.shrink2(Vec2::new(1.0, 7.0)),
                                                             CornerRadius::same(3),
@@ -4586,8 +4985,43 @@ impl PoeWealthApp {
                                                         .on_hover_text("Remove from tracked list");
                                                 },
                                             );
+                                            (row_hovered, row_clicked)
                                         });
+
+                                    let card_rect = frame_resp.response.rect;
+                                    let (row_hovered, row_clicked) = frame_resp.inner;
+                                    if row_clicked {
+                                        self.selected_goal_id = Some(goal.id);
+                                        self.goal_switch_anim.sync_key(goal.id);
+                                        clicked_row_rect = Some(card_rect);
+                                    }
+                                    if is_sel {
+                                        active_row_rect = Some(card_rect);
+                                    }
+                                    let is_visual_sel = is_sel || row_clicked;
+                                    let frame_shape = if goal.is_active_goal {
+                                        build_poe_goal_frame_shapes(
+                                            card_rect,
+                                            is_visual_sel,
+                                            row_hovered,
+                                        )
+                                    } else {
+                                        build_list_card_frame_shapes(
+                                            card_rect,
+                                            is_visual_sel,
+                                            row_hovered,
+                                        )
+                                    };
+                                    ui.painter().set(bg_idx, frame_shape);
                                 }
+                                self.goal_switch_anim.paint_vertical_indicator(
+                                    ui.ctx(),
+                                    ui.painter(),
+                                    clicked_row_rect.or(active_row_rect),
+                                    ui.clip_rect(),
+                                    2.5,
+                                    8.0,
+                                );
                             });
                             if let Some(gid) = delete_goal_id {
                                 if self.selected_goal_id == Some(gid) {
@@ -4605,7 +5039,9 @@ impl PoeWealthApp {
             );
 
             // Right column: 3-card layout — [Goal Tracking | Item Tooltip] equal-size on top,
-            // compact Historic Price card stretching underneath both.
+            // compact Historic Price card stretching underneath both (with matching 140ms settle).
+            let goal_pane_start = next_shape_idx(ui.ctx(), ui.layer_id());
+            let goal_pane_clip = ui.clip_rect();
             ui.allocate_ui_with_layout(
                 Vec2::new(right_w, col_h),
                 egui::Layout::top_down(egui::Align::LEFT),
@@ -5378,6 +5814,13 @@ impl PoeWealthApp {
                         }
                     });
                 },
+            );
+            apply_panel_settle(
+                ui.ctx(),
+                ui.layer_id(),
+                goal_pane_start,
+                self.goal_switch_anim.settle_px(ui.ctx()),
+                goal_pane_clip,
             );
         });
     }
@@ -7803,6 +8246,9 @@ mod tests {
             tab_anim_start: Instant::now() - Duration::from_secs(1),
             tab_lip_from: None,
             tab_last_bounds: None,
+            goal_switch_anim: ListSwitchAnim::default(),
+            inv_tab_switch_anim: ListSwitchAnim::default(),
+            snap_switch_anim: ListSwitchAnim::default(),
             scroll_feels: HashMap::new(),
         }
     }
@@ -8656,5 +9102,325 @@ mod tests {
             TrackerCommand::RemoveTrackedGoal(id) => assert_eq!(id, state.goals[0].id),
             other => panic!("Expected RemoveTrackedGoal, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn overscroll_stretch_translates_row_bg_content_and_clip_together() {
+        let ctx = egui::Context::default();
+        install_crisp_fonts(&ctx);
+        apply_obsidian_theme(&ctx);
+
+        let mut app = make_test_app();
+        app.active_tab = NavTab::Inventory;
+        let mut state = app.handle.state.lock().clone();
+
+        // Populate enough stash tabs and valuation rows so both scroll areas actually scroll
+        state.stash_tabs.clear();
+        for i in 0..24 {
+            state.stash_tabs.push(crate::poe_api::StashTabMeta {
+                id: format!("tab_{i}"),
+                name: format!("TabRow{i:02}"),
+                index: i,
+                tab_type: "PremiumStash".to_string(),
+                hidden: false,
+                colour: Some(crate::poe_api::TabColour {
+                    r: 180,
+                    g: 120,
+                    b: 40,
+                }),
+            });
+        }
+        state.items.clear();
+        for i in 0..28 {
+            state.items.push(PricedItemRow {
+                name: format!("TestItem{i:02}"),
+                base_type: format!("TestItem{i:02}"),
+                category: "Currency".to_string(),
+                source_tab: "TabRow00".to_string(),
+                tab_id: "tab_0".to_string(),
+                quantity: 5,
+                unit_chaos: 10.0,
+                total_chaos: 50.0,
+                change_7d_pct: Some(12.0),
+                sparkline: vec![0.0, 4.0, 8.0, 12.0],
+                frame_type: 5,
+                links: 0,
+                icon: String::new(),
+            });
+        }
+
+        let size = Vec2::new(1180.0, 620.0);
+        let run_frame = |app: &mut PoeWealthApp| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.render_inventory(ui, &state);
+                    });
+                },
+            )
+            .shapes
+        };
+
+        // Pass 1 & 2: initialize scroll_feels and record baseline shapes with stretch = 0
+        let _ = run_frame(&mut app);
+        let base_shapes = run_frame(&mut app);
+
+        fn find_text_with_clip(
+            shapes: &[egui::epaint::ClippedShape],
+            needle: &str,
+        ) -> Option<(egui::Rect, egui::Rect)> {
+            for cs in shapes {
+                if let egui::Shape::Text(t) = &cs.shape {
+                    if t.galley.text().trim() == needle {
+                        return Some((cs.shape.visual_bounding_rect(), cs.clip_rect));
+                    }
+                }
+            }
+            None
+        }
+
+        fn find_fill_containing(
+            shapes: &[egui::epaint::ClippedShape],
+            pt: egui::Pos2,
+            fill: Color32,
+        ) -> Option<(egui::Rect, egui::Rect)> {
+            shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::Shape::Rect(r) if r.fill == fill && r.rect.contains(pt) => {
+                        Some((r.rect, cs.clip_rect))
+                    }
+                    _ => None,
+                })
+                .min_by(|a, b| a.0.area().total_cmp(&b.0.area()))
+        }
+
+        let tab_fill = toned_tab_fill(180, 120, 40);
+        let (base_tab_txt, base_tab_clip) =
+            find_text_with_clip(&base_shapes, "TabRow04").expect("TabRow04 visible");
+        let (base_tab_bg, base_tab_bg_clip) =
+            find_fill_containing(&base_shapes, base_tab_txt.center(), tab_fill)
+                .expect("TabRow04 colored bar rect found");
+
+        // Even row index 2 is striped (`row_index % 2 == 0` in egui_extras) -> BG_CARD_ALT fill
+        let (base_item_txt, _) =
+            find_text_with_clip(&base_shapes, "TestItem02").expect("TestItem02 visible");
+        let (base_stripe_bg, _) =
+            find_fill_containing(&base_shapes, base_item_txt.center(), BG_CARD_ALT)
+                .expect("TestItem02 striped background rect found");
+        let base_trend_y = base_shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.text().trim() == "+12%" => {
+                    let r = cs.shape.visual_bounding_rect();
+                    ((r.center().y - base_item_txt.center().y).abs() <= 4.0)
+                        .then_some(r.center().y)
+                }
+                _ => None,
+            })
+            .next()
+            .expect("TestItem02 +12% 7d trend label visible");
+        let (base_hdr_txt, _) =
+            find_text_with_clip(&base_shapes, "ITEM").expect("ITEM header visible");
+
+        // Pass 3: inject active bottom overscroll (`stretch = -0.8`) into BOTH scroll regions
+        for key in ["tracked_tabs", "inventory_table"] {
+            let sf = app.scroll_feels.get_mut(key).expect("scroll_feel initialized");
+            assert!(sf.max_y > 50.0, "{key} must be scrollable");
+            sf.stretch_target = -0.8;
+            sf.stretch = -0.8;
+        }
+        let stretched_shapes = run_frame(&mut app);
+
+        let (st_tab_txt, st_tab_clip) =
+            find_text_with_clip(&stretched_shapes, "TabRow04").expect("TabRow04 visible stretched");
+        let (st_tab_bg, st_tab_bg_clip) =
+            find_fill_containing(&stretched_shapes, st_tab_txt.center(), tab_fill)
+                .expect("TabRow04 colored bar rect still surrounds TabRow04 text");
+
+        let tab_txt_dy = st_tab_txt.center().y - base_tab_txt.center().y;
+        let tab_bg_dy = st_tab_bg.center().y - base_tab_bg.center().y;
+        let tab_clip_dy = st_tab_clip.min.y - base_tab_clip.min.y;
+        let tab_bg_clip_dy = st_tab_bg_clip.min.y - base_tab_bg_clip.min.y;
+        assert!(
+            tab_txt_dy < -6.0,
+            "Bottom overscroll should shift tab row upward; got dy={tab_txt_dy}"
+        );
+        assert!(
+            (tab_txt_dy - tab_bg_dy).abs() <= 0.1
+                && (tab_txt_dy - tab_clip_dy).abs() <= 0.1
+                && (tab_bg_dy - tab_bg_clip_dy).abs() <= 0.1,
+            "Tab bar background, text, and clip_rect must move identically: txt={tab_txt_dy}, bg={tab_bg_dy}, clip={tab_clip_dy}, bg_clip={tab_bg_clip_dy}"
+        );
+
+        let (st_item_txt, st_item_clip) = find_text_with_clip(&stretched_shapes, "TestItem02")
+            .expect("TestItem02 visible stretched");
+        let (st_stripe_bg, _) =
+            find_fill_containing(&stretched_shapes, st_item_txt.center(), BG_CARD_ALT)
+                .expect("TestItem02 striped background must move WITH its text");
+        let st_trend_y = stretched_shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.text().trim() == "+12%" => {
+                    let r = cs.shape.visual_bounding_rect();
+                    ((r.center().y - st_item_txt.center().y).abs() <= 4.0)
+                        .then_some(r.center().y)
+                }
+                _ => None,
+            })
+            .next()
+            .expect("TestItem02 +12% 7d trend label must stay aligned with its row");
+        let (st_hdr_txt, _) =
+            find_text_with_clip(&stretched_shapes, "ITEM").expect("ITEM header visible stretched");
+
+        let item_txt_dy = st_item_txt.center().y - base_item_txt.center().y;
+        let stripe_bg_dy = st_stripe_bg.center().y - base_stripe_bg.center().y;
+        let trend_dy = st_trend_y - base_trend_y;
+        let hdr_dy = st_hdr_txt.center().y - base_hdr_txt.center().y;
+        assert!(
+            item_txt_dy < -6.0,
+            "Bottom overscroll should shift table rows upward; got dy={item_txt_dy}"
+        );
+        assert!(
+            (item_txt_dy - stripe_bg_dy).abs() <= 0.1 && (item_txt_dy - trend_dy).abs() <= 0.1,
+            "Table striped background, item text, and 7d trend must stay pixel-locked: txt={item_txt_dy}, stripe={stripe_bg_dy}, trend={trend_dy}"
+        );
+        assert!(
+            st_item_clip.min.y <= st_item_txt.min.y && st_item_clip.max.y >= st_item_txt.max.y,
+            "Stretched row text must not be clipped by stale clip_rect: txt={st_item_txt:?}, clip={st_item_clip:?}"
+        );
+        assert!(
+            hdr_dy.abs() <= 0.05,
+            "Table header must remain stationary during body overscroll; got dy={hdr_dy}"
+        );
+    }
+
+    #[test]
+    fn goal_card_frames_and_list_switch_animations_behave_cleanly() {
+        let ctx = egui::Context::default();
+        install_crisp_fonts(&ctx);
+        apply_obsidian_theme(&ctx);
+
+        let mut app = make_test_app();
+        app.active_tab = NavTab::Goals;
+        let mut state = app.handle.state.lock().clone();
+        // Ensure at least two tracked items: index 0 is active Goal, index 1 is regular tracked item
+        let mut second = state.goals[0].clone();
+        second.id = 2;
+        second.name = "Headhunter".to_string();
+        second.base_type = "Leather Belt".to_string();
+        second.is_active_goal = false;
+        state.goals.push(second);
+
+        let size = Vec2::new(1180.0, 740.0);
+        let pass1 = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_goals(ui, &state);
+                });
+            },
+        );
+
+        // Locate the second row ("Headhunter") and hover over it
+        let mut hh_rect: Option<egui::Rect> = None;
+        fn find_label(shape: &egui::Shape, needle: &str, out: &mut Option<egui::Rect>) {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text().trim() == needle => {
+                    *out = Some(shape.visual_bounding_rect());
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        find_label(s, needle, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &pass1.shapes {
+            find_label(&cs.shape, "Headhunter", &mut hh_rect);
+        }
+        let hh_pos = hh_rect.expect("Headhunter row visible").center();
+
+        // Hover over non-selected Headhunter row -> must paint bright blue whole-card border, NOT white alpha fill
+        let hover_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events: vec![egui::Event::PointerMoved(hh_pos)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_goals(ui, &state);
+                });
+            },
+        );
+
+        let mut saw_hover_blue = false;
+        let mut saw_poe_crest_diamond = false;
+        let mut saw_old_white_box = false;
+        fn inspect_shapes(
+            shape: &egui::Shape,
+            saw_blue: &mut bool,
+            saw_diamond: &mut bool,
+            saw_white: &mut bool,
+        ) {
+            match shape {
+                egui::Shape::Rect(r) => {
+                    if r.stroke.color == ACCENT_HOVER_BLUE {
+                        *saw_blue = true;
+                    }
+                    if r.fill == Color32::from_rgba_unmultiplied(255, 255, 255, 8) {
+                        *saw_white = true;
+                    }
+                }
+                egui::Shape::Path(p) if p.points.len() == 4 && p.closed => {
+                    *saw_diamond = true;
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        inspect_shapes(s, saw_blue, saw_diamond, saw_white);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &hover_out.shapes {
+            inspect_shapes(
+                &cs.shape,
+                &mut saw_hover_blue,
+                &mut saw_poe_crest_diamond,
+                &mut saw_old_white_box,
+            );
+        }
+        assert!(
+            saw_hover_blue,
+            "Hovered non-selected tracked item must render ACCENT_HOVER_BLUE frame"
+        );
+        assert!(
+            saw_poe_crest_diamond,
+            "Active Goal card must render stylized PoE notched crest frame"
+        );
+        assert!(
+            !saw_old_white_box,
+            "Legacy translucent white inner hover box must be completely removed"
+        );
+
+        // Verify ListSwitchAnim triggers 140ms settle cleanly on selection switch
+        let mut anim: ListSwitchAnim<i64> = ListSwitchAnim::default();
+        anim.sync_key(1);
+        assert_eq!(anim.settle_px(&ctx), 0.0, "Initial key must not animate");
+        anim.sync_key(2);
+        assert!(
+            anim.settle_px(&ctx) > 0.5,
+            "Switching selection must trigger smooth 140ms settle animation"
+        );
     }
 }
