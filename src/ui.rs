@@ -8484,59 +8484,61 @@ impl PoeWealthApp {
                         })
                         .show(ui, |ui| {
                             let inner_banner_w = (avail_w - 38.0).max(240.0);
+                            let btn_w = 178.0_f32;
+                            let gap_x = 14.0_f32;
+                            let text_w = (inner_banner_w - btn_w - gap_x).max(160.0);
                             ui.set_width(inner_banner_w);
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let cta_btn = egui::Button::new(
-                                        RichText::new("Sign in with Path of Exile")
-                                            .font(Self::font_semibold(12.0))
-                                            .color(if busy {
-                                                TEXT_MUTED
-                                            } else {
-                                                Color32::from_rgb(16, 18, 24)
-                                            }),
-                                    )
-                                    .fill(if busy { BG_CARD_ALT } else { ACCENT_GOLD })
-                                    .stroke(Stroke::new(
-                                        1.0_f32,
-                                        if busy {
-                                            BORDER_SUBTLE
-                                        } else {
-                                            Color32::from_rgb(252, 224, 148)
-                                        },
-                                    ))
-                                    .corner_radius(CornerRadius::same(3))
-                                    .min_size(Vec2::new(178.0, 34.0));
-                                    if ui.add_enabled(!busy, cta_btn).clicked() {
-                                        self.handle.send(TrackerCommand::LaunchWebLogin);
-                                    }
-                                    ui.add_space(12.0);
-                                    ui.with_layout(
-                                        egui::Layout::top_down(egui::Align::LEFT),
-                                        |ui| {
-                                            ui.label(
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap_x;
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(text_w, 0.0),
+                                    egui::Layout::top_down(egui::Align::LEFT),
+                                    |ui| {
+                                        ui.set_width(text_w);
+                                        ui.label(
+                                            RichText::new(
+                                                "GET STARTED — BIND YOUR PATH OF EXILE ACCOUNT",
+                                            )
+                                            .font(Self::font_semibold(11.5))
+                                            .color(ACCENT_GOLD),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            egui::Label::new(
                                                 RichText::new(
-                                                    "GET STARTED — BIND YOUR PATH OF EXILE ACCOUNT",
+                                                    "Sign in with Path of Exile to bind your account. Once connected, PoE Wealth will take you straight to the Stash tab to select which tabs to track and run your first snapshot.",
                                                 )
-                                                .font(Self::font_semibold(11.5))
-                                                .color(ACCENT_GOLD),
-                                            );
-                                            ui.add_space(4.0);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(
-                                                        "Sign in with Path of Exile to bind your account. Once connected, PoE Wealth will take you straight to the Stash tab to select which tabs to track and run your first snapshot.",
-                                                    )
-                                                    .font(FontId::proportional(12.5))
-                                                    .color(TEXT_PRIMARY),
-                                                )
-                                                .wrap(),
-                                            );
-                                        },
-                                    );
-                                },
-                            );
+                                                .font(FontId::proportional(12.5))
+                                                .color(TEXT_PRIMARY),
+                                            )
+                                            .wrap(),
+                                        );
+                                    },
+                                );
+                                let cta_btn = egui::Button::new(
+                                    RichText::new("Sign in with Path of Exile")
+                                        .font(Self::font_semibold(12.0))
+                                        .color(if busy {
+                                            TEXT_MUTED
+                                        } else {
+                                            Color32::from_rgb(16, 18, 24)
+                                        }),
+                                )
+                                .fill(if busy { BG_CARD_ALT } else { ACCENT_GOLD })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if busy {
+                                        BORDER_SUBTLE
+                                    } else {
+                                        Color32::from_rgb(252, 224, 148)
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(3))
+                                .min_size(Vec2::new(btn_w, 34.0));
+                                if ui.add_enabled(!busy, cta_btn).clicked() {
+                                    self.handle.send(TrackerCommand::LaunchWebLogin);
+                                }
+                            });
                         });
                     let br = banner.response.rect;
                     ui.painter().rect_filled(
@@ -8575,53 +8577,55 @@ impl PoeWealthApp {
     }
 
     fn render_about_footer_bar(&mut self, ui: &mut egui::Ui) {
-        let render_highlight_pill = |ui: &mut egui::Ui, label: &str, tip: &str| -> bool {
-            let font = Self::font_mono_bold(10.5);
+        let render_footer_link = |ui: &mut egui::Ui, label: &str, tip: &str| -> bool {
+            let font = Self::font_mono(10.5);
+            let measured = ui
+                .painter()
+                .layout_no_wrap(label.to_string(), font.clone(), TEXT_PRIMARY)
+                .size();
+            let (rect, resp) = ui.allocate_exact_size(
+                Vec2::new(measured.x + 2.0, measured.y + 4.0),
+                egui::Sense::click(),
+            );
+            let hovered = resp.hovered();
+            let link_col = if hovered {
+                ACCENT_GOLD
+            } else {
+                Color32::from_rgb(196, 206, 222)
+            };
             let galley = ui
                 .painter()
-                .layout_no_wrap(label.to_string(), font, ACCENT_GOLD);
-            let sz = Vec2::new(galley.size().x + 14.0, galley.size().y + 6.0);
-            let (rect, resp) = ui.allocate_exact_size(sz, egui::Sense::click());
-            let hovered = resp.hovered();
-            let fill = if hovered {
-                Color32::from_rgba_unmultiplied(214, 166, 72, 34)
-            } else {
-                Color32::from_rgba_unmultiplied(214, 166, 72, 16)
-            };
-            let stroke = if hovered {
-                ACCENT_GOLD
-            } else {
-                ACCENT_GOLD_DIM
-            };
-            let text_col = if hovered {
-                Color32::from_rgb(248, 214, 134)
-            } else {
-                ACCENT_GOLD
-            };
-            ui.painter().rect(
-                rect,
-                CornerRadius::same(3),
-                fill,
-                Stroke::new(1.0_f32, stroke),
-                egui::StrokeKind::Inside,
+                .layout_no_wrap(label.to_string(), font, link_col);
+            ui.painter().galley(
+                egui::pos2(rect.left() + 1.0, rect.center().y - galley.size().y * 0.5),
+                galley,
+                link_col,
             );
-            ui.painter()
-                .galley(rect.center() - galley.size() * 0.5, galley, text_col);
+            if hovered {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(rect.left() + 1.0, rect.bottom() - 1.5),
+                        egui::pos2(rect.right() - 1.0, rect.bottom() - 1.5),
+                    ],
+                    Stroke::new(1.0_f32, ACCENT_GOLD),
+                );
+            }
             let clicked = resp.clicked();
             resp.on_hover_text(tip);
             clicked
         };
 
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(7.0, 6.0);
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
             ui.label(
                 RichText::new(crate::app_info::APP_NAME)
-                    .font(Self::font_semibold(11.0))
-                    .color(TEXT_SECONDARY),
+                    .font(Self::font_mono(10.5))
+                    .color(TEXT_MUTED),
             );
 
             let ver_label = format!("v{}", crate::app_info::APP_VERSION);
-            if render_highlight_pill(ui, &ver_label, "Click to open version changelog") {
+            if render_footer_link(ui, &ver_label, "View version changelog") {
                 self.changelog_open = true;
                 self.credits_open = false;
             }
@@ -8632,10 +8636,10 @@ impl PoeWealthApp {
                     .color(TEXT_MUTED),
             );
 
-            if render_highlight_pill(
+            if render_footer_link(
                 ui,
                 "Credits",
-                "Click to view external data sources, creators, and fair-use attribution",
+                "View external data sources, creators, and fair-use attribution",
             ) {
                 self.credits_open = true;
                 self.changelog_open = false;
@@ -8647,39 +8651,14 @@ impl PoeWealthApp {
                     .color(TEXT_MUTED),
             );
 
-            // Clickable GitHub repository link
-            let gh_font = Self::font_mono(10.5);
-            let gh_galley = ui
-                .painter()
-                .layout_no_wrap("GitHub".to_string(), gh_font, TEXT_SECONDARY);
-            let (gh_rect, gh_resp) = ui.allocate_exact_size(
-                Vec2::new(gh_galley.size().x + 4.0, gh_galley.size().y + 4.0),
-                egui::Sense::click(),
-            );
-            let gh_col = if gh_resp.hovered() {
-                ACCENT_GOLD
-            } else {
-                Color32::from_rgb(138, 178, 224)
-            };
-            ui.painter().galley(
-                egui::pos2(gh_rect.left() + 2.0, gh_rect.center().y - gh_galley.size().y * 0.5),
-                gh_galley,
-                gh_col,
-            );
-            if gh_resp.hovered() {
-                ui.painter().line_segment(
-                    [
-                        egui::pos2(gh_rect.left() + 2.0, gh_rect.bottom() - 1.5),
-                        egui::pos2(gh_rect.right() - 2.0, gh_rect.bottom() - 1.5),
-                    ],
-                    Stroke::new(1.0_f32, ACCENT_GOLD),
-                );
-            }
-            if gh_resp.clicked() {
+            if render_footer_link(
+                ui,
+                "GitHub",
+                &format!("Open {}", crate::app_info::APP_REPO_URL),
+            ) {
                 ui.ctx()
                     .open_url(egui::OpenUrl::new_tab(crate::app_info::APP_REPO_URL));
             }
-            gh_resp.on_hover_text(format!("Open {}", crate::app_info::APP_REPO_URL));
 
             ui.label(
                 RichText::new(format!(
@@ -14487,10 +14466,24 @@ mod tests {
             )
         };
 
-        // 1. Unbound Settings view shows onboarding banner, aligned SSF COVENS badge, v1.1.0, Credits, GitHub
+        // 1. Unbound Settings view shows compact onboarding banner (never bloated!), aligned SSF COVENS badge, v1.1.0, Credits, GitHub
         let out1 = run_frame(&mut app, &ctx, 1.0, Vec::new());
         let t1 = collect_texts(&out1);
         assert!(t1.iter().any(|s| s.contains("GET STARTED")));
+        let auth_hdr_y = out1
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "ACCOUNT & AUTHENTICATION" => {
+                    Some(t.pos.y)
+                }
+                _ => None,
+            })
+            .expect("ACCOUNT & AUTHENTICATION card must be immediately visible below compact banner");
+        assert!(
+            auth_hdr_y < 260.0,
+            "Onboarding banner must stay compact (ACCOUNT & AUTHENTICATION rendered at y={auth_hdr_y})"
+        );
         assert!(t1.iter().any(|s| s == "SSF COVENS"));
         assert!(t1.iter().any(|s| *s == format!("v{}", crate::app_info::APP_VERSION)));
         assert!(t1.iter().any(|s| s == "Credits"));
