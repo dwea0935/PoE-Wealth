@@ -632,10 +632,11 @@ impl PoeWealthApp {
         };
         let snap = snap_arc.as_ref();
 
-        // 2. Main 2-Column Split: Left = Paper-Doll + Flasks + Jewels, Right = Live PoE Tooltip Inspector + Gems
+        // 2. Main 2-Column Split (authentic Path of Exile orientation):
+        //    Left = Character Item Inspector + Socketed Gems, Right = Paper-Doll Equipment + Flasks + Jewels
         let col_gap = 14.0_f32;
-        let right_w = (avail_w * 0.365).clamp(396.0, 468.0).min(avail_w * 0.48);
-        let left_w = (avail_w - right_w - col_gap).max(460.0);
+        let info_w = (avail_w * 0.365).clamp(396.0, 468.0).min(avail_w * 0.48);
+        let doll_panel_w = (avail_w - info_w - col_gap).max(460.0);
 
         ui.allocate_ui_with_layout(
             Vec2::new(avail_w, body_h),
@@ -643,672 +644,747 @@ impl PoeWealthApp {
             |ui| {
                 ui.spacing_mut().item_spacing.x = col_gap;
 
-                // --- LEFT PANEL: Paper-Doll Equipment Grid + Flasks + Passive Tree Jewels ---
+                // --- LEFT PANEL: Live Authentic PoE Tooltip Inspector + Socketed Gems ---
                 ui.allocate_ui_with_layout(
-                    Vec2::new(left_w, body_h),
+                    Vec2::new(info_w, body_h),
                     egui::Layout::top_down(egui::Align::LEFT),
                     |ui| {
-                    egui::Frame::new()
-                        .fill(BG_CARD)
-                        .corner_radius(CornerRadius::same(6))
-                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                        .inner_margin(Margin::symmetric(14, 12))
-                        .show(ui, |ui| {
-                            let inner_w = (left_w - 30.0).max(420.0);
-                            let inner_h = (body_h - 26.0).max(240.0);
-                            ui.set_min_size(Vec2::new(inner_w, inner_h));
-                            ui.set_max_size(Vec2::new(inner_w, inner_h));
+                        ui.vertical(|ui| {
+                            ui.set_min_width(info_w);
+                            ui.set_max_width(info_w);
+                            ui.spacing_mut().item_spacing.y = 10.0;
 
-                    // Compute responsive unit cell `u` so all 3 sections fit inside `inner_h` with 0 overflow
-                    let g = if inner_h >= 690.0 { 10.0_f32 } else { 8.0_f32 };
-                    // Reserve exact vertical space for headers, dividers, and the jewels shelf
-                    let jewels_shelf_h = 62.0_f32;
-                    let chrome_h = 20.0 + 10.0 + 22.0 + 10.0 + 22.0 + jewels_shelf_h + 12.0;
-                    let u_from_h = ((inner_h - chrome_h - 2.0 * g) / 7.85).clamp(38.0, 56.0);
-                    let u_from_w = ((inner_w - 4.0 * g - 12.0) / 8.0).clamp(38.0, 56.0);
-                    let u = u_from_h.min(u_from_w).floor();
+                            // Determine active item to inspect:
+                            // 1) Hovering a gem row in the bottom card always previews that gem live
+                            // 2) Otherwise pinned item (if user clicked a slot to lock it)
+                            // 3) Otherwise hovered item from the right paper-doll / flasks / jewels
+                            // 4) Otherwise default Body/Weapon slot
+                            let active_ref = self
+                                .char_ui
+                                .hovered_gem
+                                .clone()
+                                .or_else(|| self.char_ui.pinned_item.clone())
+                                .or_else(|| self.char_ui.hovered_item.clone())
+                                .or_else(|| default_selected_item(snap, self.char_ui.weapon_set_two));
 
-                    // Section A Header: Equipped Gear
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("EQUIPPED GEAR")
-                                .font(Self::font_mono(10.5))
-                                .color(ACCENT_GOLD),
-                        );
-                        if let Some(ref warn) = state.character_gear_error {
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(warn)
-                                    .font(FontId::proportional(10.5))
-                                    .color(ACCENT_AMBER),
-                            );
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new("Hover to inspect · Click to pin")
-                                    .font(Self::font_mono(10.0))
-                                    .color(TEXT_MUTED),
-                            );
-                        });
-                    });
-                    ui.add_space(6.0);
+                            let gems_card_h = (body_h * 0.34).clamp(190.0, 260.0);
+                            let inspector_card_h = (body_h - gems_card_h - 10.0).max(240.0);
 
-                    // Paper-Doll Container (exact `8u + 4g` x `6u + 2g`, centered cleanly inside `inner_w`)
-                    let doll_w = 8.0 * u + 4.0 * g;
-                    let doll_h = 6.0 * u + 2.0 * g;
-                    let (doll_area, _) =
-                        ui.allocate_exact_size(Vec2::new(inner_w, doll_h), egui::Sense::hover());
-                    let doll_origin = egui::pos2(
-                        (doll_area.center().x - doll_w * 0.5).round(),
-                        doll_area.top().round(),
-                    );
+                            // Top Left Card: Authentic PoE Item Tooltip Inspector
+                            ui.allocate_ui(Vec2::new(info_w, inspector_card_h), |ui| {
+                                egui::Frame::new()
+                                    .fill(BG_CARD)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                    .inner_margin(Margin::symmetric(12, 10))
+                                    .show(ui, |ui| {
+                                        let inner_w = (info_w - 26.0).max(260.0);
+                                        let inner_h = (inspector_card_h - 22.0).max(180.0);
+                                        ui.set_min_size(Vec2::new(inner_w, inner_h));
+                                        ui.set_max_size(Vec2::new(inner_w, inner_h));
 
-                    // Subtle central silhouette backing behind the paper-doll
-                    let backdrop_rect = egui::Rect::from_min_size(
-                        doll_origin - Vec2::new(10.0, 6.0),
-                        Vec2::new(doll_w + 20.0, doll_h + 12.0),
-                    );
-                    ui.painter().rect_filled(
-                        backdrop_rect,
-                        CornerRadius::same(6),
-                        Color32::from_rgba_unmultiplied(12, 15, 20, 140),
-                    );
+                                        let resolved = active_ref
+                                            .as_ref()
+                                            .and_then(|r| resolve_char_item(snap, r));
+                                        let slot_badge = resolved
+                                            .as_ref()
+                                            .map(|(_, lbl)| lbl.as_str())
+                                            .unwrap_or("No Item");
 
-                    let slot_rects =
-                        paper_doll_slot_rects(doll_origin, u, g, self.char_ui.weapon_set_two);
-                    for (slot_id, rect) in slot_rects {
-                        let item = snap.item_in_slot(slot_id);
-                        let item_ref = CharItemRef::Slot(slot_id.to_string());
-                        let is_pinned = self.char_ui.pinned_item.as_ref() == Some(&item_ref);
-                        let (hovered, clicked) = self.paint_equipment_slot_tile(
-                            ui,
-                            rect,
-                            slot_id,
-                            slot_display_label(slot_id),
-                            item,
-                            is_pinned,
-                            true,
-                        );
-                        if hovered && item.is_some() {
-                            frame_hovered = Some(item_ref.clone());
-                        }
-                        if clicked && item.is_some() {
-                            if is_pinned {
-                                self.char_ui.pinned_item = None;
-                            } else {
-                                self.char_ui.pinned_item = Some(item_ref);
-                            }
-                        }
-                    }
-
-                    ui.add_space(10.0);
-
-                    // Section B: Flasks Row (5 authentic vertical slots)
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("FLASKS")
-                                .font(Self::font_mono(10.5))
-                                .color(ACCENT_GOLD),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!("{}/5 Equipped", snap.flask_count()))
-                                    .font(Self::font_mono(10.0))
-                                    .color(TEXT_MUTED),
-                            );
-                        });
-                    });
-                    ui.add_space(4.0);
-
-                    let flask_w = (u * 1.18).round();
-                    let flask_h = (u * 1.85).round();
-                    let flask_gap = 10.0_f32;
-                    let flasks_total_w = 5.0 * flask_w + 4.0 * flask_gap;
-                    let (flasks_area, _) =
-                        ui.allocate_exact_size(Vec2::new(inner_w, flask_h), egui::Sense::hover());
-                    let flask_x0 = (flasks_area.center().x - flasks_total_w * 0.5).round();
-                    for idx in 0..5_u16 {
-                        let fx = flask_x0 + idx as f32 * (flask_w + flask_gap);
-                        let frect = egui::Rect::from_min_size(
-                            egui::pos2(fx, flasks_area.top()),
-                            Vec2::new(flask_w, flask_h),
-                        );
-                        let flask = snap.flask_in_slot(idx);
-                        let fref = CharItemRef::Flask(idx);
-                        let is_pinned = self.char_ui.pinned_item.as_ref() == Some(&fref);
-                        let slot_lbl = format!("{}", idx + 1);
-                        let (hovered, clicked) = self.paint_equipment_slot_tile(
-                            ui,
-                            frect,
-                            &format!("flask_{idx}"),
-                            &slot_lbl,
-                            flask,
-                            is_pinned,
-                            false,
-                        );
-                        // Subtle slot number pip in top-left corner of flask tile
-                        ui.painter().text(
-                            egui::pos2(frect.left() + 5.0, frect.top() + 3.0),
-                            egui::Align2::LEFT_TOP,
-                            format!("{}", idx + 1),
-                            Self::font_mono(9.5),
-                            TEXT_MUTED,
-                        );
-                        if hovered && flask.is_some() {
-                            frame_hovered = Some(fref.clone());
-                        }
-                        if clicked && flask.is_some() {
-                            if is_pinned {
-                                self.char_ui.pinned_item = None;
-                            } else {
-                                self.char_ui.pinned_item = Some(fref);
-                            }
-                        }
-                    }
-
-                    ui.add_space(10.0);
-
-                    // Section C: Passive Tree & Abyssal Jewels Shelf
-                    let mut shelf_jewels: Vec<(CharItemRef, &CharacterItem, Option<&str>)> = snap
-                        .passive_jewels
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, j)| (CharItemRef::PassiveJewel(idx), j, None))
-                        .collect();
-                    for gear in &snap.equipped {
-                        for (sidx, sub) in gear.socketed_items.iter().enumerate() {
-                            if sub.is_abyss_jewel {
-                                shelf_jewels.push((
-                                    CharItemRef::Socketed {
-                                        slot: gear.inventory_id.clone(),
-                                        index: sidx,
-                                    },
-                                    sub,
-                                    Some(slot_display_label(&gear.inventory_id)),
-                                ));
-                            }
-                        }
-                    }
-
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "PASSIVE TREE & SOCKETED JEWELS ({})",
-                                shelf_jewels.len()
-                            ))
-                            .font(Self::font_mono(10.5))
-                            .color(ACCENT_GOLD),
-                        );
-                    });
-                    ui.add_space(4.0);
-
-                    let jewel_box = (jewels_shelf_h - 8.0).clamp(44.0, 54.0);
-                    if shelf_jewels.is_empty() {
-                        egui::Frame::new()
-                            .fill(BG_INPUT)
-                            .corner_radius(CornerRadius::same(4))
-                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                            .inner_margin(Margin::symmetric(12, 10))
-                            .show(ui, |ui| {
-                                ui.set_min_width((inner_w - 26.0).max(160.0));
-                                ui.label(
-                                    RichText::new("No passive-tree or abyssal jewels socketed.")
-                                        .font(FontId::proportional(11.5))
-                                        .color(TEXT_MUTED),
-                                );
-                            });
-                    } else {
-                        egui::ScrollArea::horizontal()
-                            .id_salt("char_jewels_shelf")
-                            .max_width(inner_w)
-                            .max_height(jewels_shelf_h)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                    for (jidx, (jref, jewel, parent_tag)) in
-                                        shelf_jewels.iter().enumerate()
-                                    {
-                                        let is_pinned =
-                                            self.char_ui.pinned_item.as_ref() == Some(jref);
-                                        let (jrect, _) = ui.allocate_exact_size(
-                                            Vec2::new(jewel_box, jewel_box),
-                                            egui::Sense::hover(),
-                                        );
-                                        let (hovered, clicked) = self.paint_equipment_slot_tile(
-                                            ui,
-                                            jrect,
-                                            &format!("jewel_{jidx}"),
-                                            "Jewel",
-                                            Some(jewel),
-                                            is_pinned,
-                                            false,
-                                        );
-                                        if let Some(tag) = parent_tag {
-                                            ui.painter().text(
-                                                egui::pos2(jrect.center().x, jrect.bottom() - 2.0),
-                                                egui::Align2::CENTER_BOTTOM,
-                                                *tag,
-                                                Self::font_mono(8.0),
-                                                ACCENT_GOLD,
-                                            );
-                                        }
-                                        if hovered {
-                                            frame_hovered = Some(jref.clone());
-                                        }
-                                        if clicked {
-                                            if is_pinned {
-                                                self.char_ui.pinned_item = None;
-                                            } else {
-                                                self.char_ui.pinned_item = Some(jref.clone());
-                                            }
-                                        }
-                                    }
-                                });
-                            });
-                    }
-                        });
-                });
-
-                // --- RIGHT PANEL: Live Authentic PoE Tooltip Inspector + Socketed Gems ---
-                ui.allocate_ui_with_layout(
-                    Vec2::new(right_w, body_h),
-                    egui::Layout::top_down(egui::Align::LEFT),
-                    |ui| {
-                    ui.vertical(|ui| {
-                        ui.set_min_width(right_w);
-                        ui.set_max_width(right_w);
-                        ui.spacing_mut().item_spacing.y = 10.0;
-
-                // Determine active item to inspect:
-                // 1) Hovering a gem row in the bottom card always previews that gem live
-                // 2) Otherwise pinned item (if user clicked a slot to lock it)
-                // 3) Otherwise live hover from the left paper-doll / flasks / jewels (0-frame lag)
-                // 4) Otherwise last hovered item or default Body/Weapon slot
-                let active_ref = self
-                    .char_ui
-                    .hovered_gem
-                    .clone()
-                    .or_else(|| self.char_ui.pinned_item.clone())
-                    .or_else(|| frame_hovered.clone())
-                    .or_else(|| self.char_ui.hovered_item.clone())
-                    .or_else(|| default_selected_item(snap, self.char_ui.weapon_set_two));
-
-                let gems_card_h = (body_h * 0.34).clamp(190.0, 260.0);
-                let inspector_card_h = (body_h - gems_card_h - 10.0).max(240.0);
-
-                // Top Right Card: Authentic PoE Item Tooltip Inspector
-                ui.allocate_ui(Vec2::new(right_w, inspector_card_h), |ui| {
-                egui::Frame::new()
-                    .fill(BG_CARD)
-                    .corner_radius(CornerRadius::same(6))
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .inner_margin(Margin::symmetric(12, 10))
-                    .show(ui, |ui| {
-                        let inner_w = (right_w - 26.0).max(260.0);
-                        let inner_h = (inspector_card_h - 22.0).max(180.0);
-                        ui.set_min_size(Vec2::new(inner_w, inner_h));
-                        ui.set_max_size(Vec2::new(inner_w, inner_h));
-
-                        let resolved = active_ref
-                            .as_ref()
-                            .and_then(|r| resolve_char_item(snap, r));
-                        let slot_badge = resolved
-                            .as_ref()
-                            .map(|(_, lbl)| lbl.as_str())
-                            .unwrap_or("No Item");
-
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("ITEM INSPECTOR")
-                                    .font(Self::font_mono(10.5))
-                                    .color(ACCENT_GOLD),
-                            );
-                            ui.label(
-                                RichText::new(format!("·  {slot_badge}"))
-                                    .font(Self::font_mono(10.0))
-                                    .color(TEXT_SECONDARY),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if self.char_ui.pinned_item.is_some() {
-                                        let unpin = ui.add(
-                                            egui::Button::new(
-                                                RichText::new("Pinned ×")
-                                                    .font(Self::font_mono(9.5))
-                                                    .color(ACCENT_GOLD),
-                                            )
-                                            .fill(BG_HOVER)
-                                            .stroke(Stroke::new(1.0_f32, ACCENT_GOLD_DIM))
-                                            .corner_radius(CornerRadius::same(3))
-                                            .min_size(Vec2::new(62.0, 20.0)),
-                                        );
-                                        if unpin.clicked() {
-                                            self.char_ui.pinned_item = None;
-                                        }
-                                    }
-                                },
-                            );
-                        });
-                        ui.add_space(6.0);
-
-                        let scroll_max_h = (inner_h - 28.0).max(140.0);
-                        let plate_w = (inner_w - 14.0).max(240.0);
-                        let override_off = self
-                            .scroll_feels
-                            .entry("char_item_inspector")
-                            .or_default()
-                            .begin(ui.ctx(), ui.layer_id());
-                        let mut sa = egui::ScrollArea::vertical()
-                            .id_salt("char_item_inspector_scroll")
-                            .max_height(scroll_max_h)
-                            .auto_shrink([false, false]);
-                        if let Some(off) = override_off {
-                            sa = sa.vertical_scroll_offset(off);
-                        }
-                        let out = sa.show(ui, |ui| {
-                            if let Some((item, _)) = resolved {
-                                self.render_character_item_tooltip_plate(ui, item, plate_w);
-                            } else {
-                                ui.add_space(24.0);
-                                ui.vertical_centered(|ui| {
-                                    ui.label(
-                                        RichText::new(
-                                            "Hover or click any gear slot, flask, jewel, or gem to inspect its tooltip.",
-                                        )
-                                        .font(FontId::proportional(11.5))
-                                        .color(TEXT_MUTED),
-                                    );
-                                });
-                            }
-                        });
-                        self.scroll_feels
-                            .entry("char_item_inspector")
-                            .or_default()
-                            .end(ui.ctx(), &out, ui.painter());
-                    });
-                });
-
-                // Bottom Right Card: Socketed Gems & Links (for pinned/focused gear or all equipped gems)
-                ui.allocate_ui(Vec2::new(right_w, gems_card_h), |ui| {
-                egui::Frame::new()
-                    .fill(BG_CARD)
-                    .corner_radius(CornerRadius::same(6))
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .inner_margin(Margin::symmetric(12, 10))
-                    .show(ui, |ui| {
-                        let inner_w = (right_w - 26.0).max(260.0);
-                        let inner_h = (gems_card_h - 22.0).max(140.0);
-                        ui.set_min_size(Vec2::new(inner_w, inner_h));
-                        ui.set_max_size(Vec2::new(inner_w, inner_h));
-
-                        // Resolve focused parent slot if pinned/selected slot has socketed items
-                        let focused_slot_name: Option<String> = if self.char_ui.show_all_gems {
-                            None
-                        } else {
-                            match &self.char_ui.pinned_item {
-                                Some(CharItemRef::Slot(s))
-                                | Some(CharItemRef::Socketed { slot: s, .. }) => snap
-                                    .item_in_slot(s)
-                                    .filter(|i| !i.socketed_items.is_empty())
-                                    .map(|_| s.clone()),
-                                _ => None,
-                            }
-                        };
-
-                        ui.horizontal(|ui| {
-                            let heading = if let Some(ref s) = focused_slot_name {
-                                format!(
-                                    "SOCKETED IN {}",
-                                    slot_display_label(s).to_ascii_uppercase()
-                                )
-                            } else {
-                                format!("EQUIPPED SKILL GEMS ({})", snap.total_socketed_gems())
-                            };
-                            ui.label(
-                                RichText::new(heading)
-                                    .font(Self::font_mono(10.5))
-                                    .color(ACCENT_GOLD),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if self.char_ui.pinned_item.is_some() {
-                                        let lbl = if self.char_ui.show_all_gems {
-                                            "Selected Slot"
-                                        } else {
-                                            "All Gems"
-                                        };
-                                        let toggle = ui.add(
-                                            egui::Button::new(
-                                                RichText::new(lbl)
-                                                    .font(Self::font_mono(9.5))
-                                                    .color(TEXT_SECONDARY),
-                                            )
-                                            .fill(BG_CARD_ALT)
-                                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                            .corner_radius(CornerRadius::same(3))
-                                            .min_size(Vec2::new(66.0, 20.0)),
-                                        );
-                                        if toggle.clicked() {
-                                            self.char_ui.show_all_gems =
-                                                !self.char_ui.show_all_gems;
-                                        }
-                                    }
-                                },
-                            );
-                        });
-                        ui.add_space(6.0);
-
-                        // Build ordered list of gear pieces with socketed items
-                        let slot_order = [
-                            "BodyArmour",
-                            if self.char_ui.weapon_set_two {
-                                "Weapon2"
-                            } else {
-                                "Weapon"
-                            },
-                            if self.char_ui.weapon_set_two {
-                                "Offhand2"
-                            } else {
-                                "Offhand"
-                            },
-                            "Helm",
-                            "Gloves",
-                            "Boots",
-                            "Belt",
-                            "Amulet",
-                            "Ring",
-                            "Ring2",
-                        ];
-                        let parent_items: Vec<&CharacterItem> = if let Some(ref s) =
-                            focused_slot_name
-                        {
-                            snap.item_in_slot(s).into_iter().collect()
-                        } else {
-                            slot_order
-                                .iter()
-                                .filter_map(|s| snap.item_in_slot(s))
-                                .filter(|i| !i.socketed_items.is_empty())
-                                .collect()
-                        };
-
-                        let gems_scroll_h = (inner_h - 28.0).max(100.0);
-                        let row_w = (inner_w - 14.0).max(220.0);
-                        let override_off = self
-                            .scroll_feels
-                            .entry("char_gems_list")
-                            .or_default()
-                            .begin(ui.ctx(), ui.layer_id());
-                        let mut sa = egui::ScrollArea::vertical()
-                            .id_salt("char_gems_list_scroll")
-                            .max_height(gems_scroll_h)
-                            .auto_shrink([false, false]);
-                        if let Some(off) = override_off {
-                            sa = sa.vertical_scroll_offset(off);
-                        }
-                        let out = sa.show(ui, |ui| {
-                            if parent_items.is_empty() {
-                                ui.add_space(12.0);
-                                ui.label(
-                                    RichText::new("No socketed gems in active gear set.")
-                                        .font(FontId::proportional(11.5))
-                                        .color(TEXT_MUTED),
-                                );
-                                return;
-                            }
-
-                            for parent in parent_items {
-                                if focused_slot_name.is_none() {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(slot_display_label(&parent.inventory_id))
-                                                .font(Self::font_mono(10.0))
-                                                .color(TEXT_SECONDARY),
-                                        );
-                                        if parent.links >= 2 {
+                                        ui.horizontal(|ui| {
                                             ui.label(
-                                                RichText::new(format!("{}L", parent.links))
-                                                    .font(Self::font_mono(9.5))
+                                                RichText::new("ITEM INSPECTOR")
+                                                    .font(Self::font_mono(10.5))
                                                     .color(ACCENT_GOLD),
                                             );
+                                            ui.label(
+                                                RichText::new(format!("·  {slot_badge}"))
+                                                    .font(Self::font_mono(10.0))
+                                                    .color(TEXT_SECONDARY),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if self.char_ui.pinned_item.is_some() {
+                                                        let unpin = ui.add(
+                                                            egui::Button::new(
+                                                                RichText::new("Pinned ×")
+                                                                    .font(Self::font_mono(9.5))
+                                                                    .color(ACCENT_GOLD),
+                                                            )
+                                                            .fill(BG_HOVER)
+                                                            .stroke(Stroke::new(
+                                                                1.0_f32,
+                                                                ACCENT_GOLD_DIM,
+                                                            ))
+                                                            .corner_radius(CornerRadius::same(3))
+                                                            .min_size(Vec2::new(62.0, 20.0)),
+                                                        );
+                                                        if unpin.clicked() {
+                                                            self.char_ui.pinned_item = None;
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(6.0);
+
+                                        let scroll_max_h = (inner_h - 28.0).max(140.0);
+                                        let plate_w = (inner_w - 14.0).max(240.0);
+                                        let override_off = self
+                                            .scroll_feels
+                                            .entry("char_item_inspector")
+                                            .or_default()
+                                            .begin(ui.ctx(), ui.layer_id());
+                                        let mut sa = egui::ScrollArea::vertical()
+                                            .id_salt("char_item_inspector_scroll")
+                                            .max_height(scroll_max_h)
+                                            .auto_shrink([false, false]);
+                                        if let Some(off) = override_off {
+                                            sa = sa.vertical_scroll_offset(off);
                                         }
-                                    });
-                                }
-
-                                for (sidx, gem) in parent.socketed_items.iter().enumerate() {
-                                    let gref = CharItemRef::Socketed {
-                                        slot: parent.inventory_id.clone(),
-                                        index: sidx,
-                                    };
-                                    let is_active =
-                                        self.char_ui.pinned_item.as_ref() == Some(&gref);
-                                    let sock_col = gem
-                                        .socket_index
-                                        .and_then(|si| parent.sockets.get(si as usize))
-                                        .map(|s| socket_color_rgb(&s.colour))
-                                        .unwrap_or(Color32::from_rgb(36, 178, 168));
-
-                                    let (r, resp) = ui.allocate_exact_size(
-                                        Vec2::new(row_w, 24.0),
-                                        egui::Sense::click(),
-                                    );
-                                    let hovered = resp.hovered();
-                                    if hovered || is_active {
-                                        ui.painter().rect_filled(
-                                            r,
-                                            CornerRadius::same(3),
-                                            if is_active { BG_HOVER } else { BG_CARD_ALT },
-                                        );
-                                    }
-                                    if is_active {
-                                        ui.painter().rect_stroke(
-                                            r,
-                                            CornerRadius::same(3),
-                                            Stroke::new(1.0_f32, ACCENT_GOLD_DIM),
-                                            egui::StrokeKind::Inside,
-                                        );
-                                    }
-
-                                    // Socket colour dot
-                                    let dot_c = egui::pos2(r.left() + 10.0, r.center().y);
-                                    ui.painter().circle_filled(dot_c, 4.0, sock_col);
-
-                                    // Gem icon
-                                    let icon_r = egui::Rect::from_center_size(
-                                        egui::pos2(r.left() + 26.0, r.center().y),
-                                        Vec2::new(16.0, 16.0),
-                                    );
-                                    if !gem.icon.is_empty() {
-                                        self.icons.paint_icon_in_rect(
-                                            ui.painter(),
-                                            icon_r,
-                                            &gem.icon,
-                                        );
-                                    }
-
-                                    // Right-aligned gem level / quality / corrupted badge
-                                    let badge = if gem.is_abyss_jewel {
-                                        "Abyss".to_string()
-                                    } else {
-                                        let lv = gem.gem_level.unwrap_or(0);
-                                        let q = gem.gem_quality.unwrap_or(0);
-                                        let c_tag = if gem.corrupted { "c" } else { "" };
-                                        if lv > 0 && q > 0 {
-                                            format!("{lv}/{q}{c_tag}")
-                                        } else if lv > 0 {
-                                            format!("Lv{lv}{c_tag}")
-                                        } else {
-                                            String::new()
-                                        }
-                                    };
-                                    let badge_w = if badge.is_empty() { 0.0 } else { 52.0 };
-                                    if !badge.is_empty() {
-                                        ui.painter().text(
-                                            egui::pos2(r.right() - 6.0, r.center().y),
-                                            egui::Align2::RIGHT_CENTER,
-                                            &badge,
-                                            Self::font_mono(10.0),
-                                            if gem.corrupted {
-                                                ACCENT_RED
+                                        let out = sa.show(ui, |ui| {
+                                            if let Some((item, _)) = resolved {
+                                                self.render_character_item_tooltip_plate(
+                                                    ui, item, plate_w,
+                                                );
                                             } else {
-                                                TEXT_MUTED
+                                                ui.add_space(24.0);
+                                                ui.vertical_centered(|ui| {
+                                                    ui.label(
+                                                        RichText::new(
+                                                            "Hover or click any gear slot, flask, jewel, or gem to inspect its tooltip.",
+                                                        )
+                                                        .font(FontId::proportional(11.5))
+                                                        .color(TEXT_MUTED),
+                                                    );
+                                                });
+                                            }
+                                        });
+                                        self.scroll_feels
+                                            .entry("char_item_inspector")
+                                            .or_default()
+                                            .end(ui.ctx(), &out, ui.painter());
+                                    });
+                            });
+
+                            // Bottom Left Card: Socketed Gems & Links (for pinned/focused gear or all equipped gems)
+                            ui.allocate_ui(Vec2::new(info_w, gems_card_h), |ui| {
+                                egui::Frame::new()
+                                    .fill(BG_CARD)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                    .inner_margin(Margin::symmetric(12, 10))
+                                    .show(ui, |ui| {
+                                        let inner_w = (info_w - 26.0).max(260.0);
+                                        let inner_h = (gems_card_h - 22.0).max(140.0);
+                                        ui.set_min_size(Vec2::new(inner_w, inner_h));
+                                        ui.set_max_size(Vec2::new(inner_w, inner_h));
+
+                                        // Resolve focused parent slot if pinned/selected slot has socketed items
+                                        let focused_slot_name: Option<String> =
+                                            if self.char_ui.show_all_gems {
+                                                None
+                                            } else {
+                                                match &self.char_ui.pinned_item {
+                                                    Some(CharItemRef::Slot(s))
+                                                    | Some(CharItemRef::Socketed {
+                                                        slot: s,
+                                                        ..
+                                                    }) => snap
+                                                        .item_in_slot(s)
+                                                        .filter(|i| !i.socketed_items.is_empty())
+                                                        .map(|_| s.clone()),
+                                                    _ => None,
+                                                }
+                                            };
+
+                                        ui.horizontal(|ui| {
+                                            let heading = if let Some(ref s) = focused_slot_name {
+                                                format!(
+                                                    "SOCKETED IN {}",
+                                                    slot_display_label(s).to_ascii_uppercase()
+                                                )
+                                            } else {
+                                                format!(
+                                                    "EQUIPPED SKILL GEMS ({})",
+                                                    snap.total_socketed_gems()
+                                                )
+                                            };
+                                            ui.label(
+                                                RichText::new(heading)
+                                                    .font(Self::font_mono(10.5))
+                                                    .color(ACCENT_GOLD),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if self.char_ui.pinned_item.is_some() {
+                                                        let lbl = if self.char_ui.show_all_gems {
+                                                            "Selected Slot"
+                                                        } else {
+                                                            "All Gems"
+                                                        };
+                                                        let toggle = ui.add(
+                                                            egui::Button::new(
+                                                                RichText::new(lbl)
+                                                                    .font(Self::font_mono(9.5))
+                                                                    .color(TEXT_SECONDARY),
+                                                            )
+                                                            .fill(BG_CARD_ALT)
+                                                            .stroke(Stroke::new(
+                                                                1.0_f32,
+                                                                BORDER_SUBTLE,
+                                                            ))
+                                                            .corner_radius(CornerRadius::same(3))
+                                                            .min_size(Vec2::new(66.0, 20.0)),
+                                                        );
+                                                        if toggle.clicked() {
+                                                            self.char_ui.show_all_gems =
+                                                                !self.char_ui.show_all_gems;
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(6.0);
+
+                                        // Build ordered list of gear pieces with socketed items
+                                        let slot_order = [
+                                            "BodyArmour",
+                                            if self.char_ui.weapon_set_two {
+                                                "Weapon2"
+                                            } else {
+                                                "Weapon"
                                             },
+                                            if self.char_ui.weapon_set_two {
+                                                "Offhand2"
+                                            } else {
+                                                "Offhand"
+                                            },
+                                            "Helm",
+                                            "Gloves",
+                                            "Boots",
+                                            "Belt",
+                                            "Amulet",
+                                            "Ring",
+                                            "Ring2",
+                                        ];
+                                        let parent_items: Vec<&CharacterItem> =
+                                            if let Some(ref s) = focused_slot_name {
+                                                snap.item_in_slot(s).into_iter().collect()
+                                            } else {
+                                                slot_order
+                                                    .iter()
+                                                    .filter_map(|s| snap.item_in_slot(s))
+                                                    .filter(|i| !i.socketed_items.is_empty())
+                                                    .collect()
+                                            };
+
+                                        let gems_scroll_h = (inner_h - 28.0).max(100.0);
+                                        let row_w = (inner_w - 14.0).max(220.0);
+                                        let override_off = self
+                                            .scroll_feels
+                                            .entry("char_gems_list")
+                                            .or_default()
+                                            .begin(ui.ctx(), ui.layer_id());
+                                        let mut sa = egui::ScrollArea::vertical()
+                                            .id_salt("char_gems_list_scroll")
+                                            .max_height(gems_scroll_h)
+                                            .auto_shrink([false, false]);
+                                        if let Some(off) = override_off {
+                                            sa = sa.vertical_scroll_offset(off);
+                                        }
+                                        let out = sa.show(ui, |ui| {
+                                            if parent_items.is_empty() {
+                                                ui.add_space(12.0);
+                                                ui.label(
+                                                    RichText::new(
+                                                        "No socketed gems in active gear set.",
+                                                    )
+                                                    .font(FontId::proportional(11.5))
+                                                    .color(TEXT_MUTED),
+                                                );
+                                                return;
+                                            }
+
+                                            for parent in parent_items {
+                                                if focused_slot_name.is_none() {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            RichText::new(slot_display_label(
+                                                                &parent.inventory_id,
+                                                            ))
+                                                            .font(Self::font_mono(10.0))
+                                                            .color(TEXT_SECONDARY),
+                                                        );
+                                                        if parent.links >= 2 {
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "{}L",
+                                                                    parent.links
+                                                                ))
+                                                                .font(Self::font_mono(9.5))
+                                                                .color(ACCENT_GOLD),
+                                                            );
+                                                        }
+                                                    });
+                                                }
+
+                                                for (sidx, gem) in
+                                                    parent.socketed_items.iter().enumerate()
+                                                {
+                                                    let gref = CharItemRef::Socketed {
+                                                        slot: parent.inventory_id.clone(),
+                                                        index: sidx,
+                                                    };
+                                                    let is_active =
+                                                        self.char_ui.pinned_item.as_ref()
+                                                            == Some(&gref);
+                                                    let sock_col = gem
+                                                        .socket_index
+                                                        .and_then(|si| {
+                                                            parent.sockets.get(si as usize)
+                                                        })
+                                                        .map(|s| socket_color_rgb(&s.colour))
+                                                        .unwrap_or(Color32::from_rgb(36, 178, 168));
+
+                                                    let (r, resp) = ui.allocate_exact_size(
+                                                        Vec2::new(row_w, 24.0),
+                                                        egui::Sense::click(),
+                                                    );
+                                                    let hovered = resp.hovered();
+                                                    if hovered || is_active {
+                                                        ui.painter().rect_filled(
+                                                            r,
+                                                            CornerRadius::same(3),
+                                                            if is_active {
+                                                                BG_HOVER
+                                                            } else {
+                                                                BG_CARD_ALT
+                                                            },
+                                                        );
+                                                    }
+                                                    if is_active {
+                                                        ui.painter().rect_stroke(
+                                                            r,
+                                                            CornerRadius::same(3),
+                                                            Stroke::new(1.0_f32, ACCENT_GOLD_DIM),
+                                                            egui::StrokeKind::Inside,
+                                                        );
+                                                    }
+
+                                                    // Socket colour dot
+                                                    let dot_c =
+                                                        egui::pos2(r.left() + 10.0, r.center().y);
+                                                    ui.painter().circle_filled(dot_c, 4.0, sock_col);
+
+                                                    // Gem icon
+                                                    let icon_r = egui::Rect::from_center_size(
+                                                        egui::pos2(r.left() + 26.0, r.center().y),
+                                                        Vec2::new(16.0, 16.0),
+                                                    );
+                                                    if !gem.icon.is_empty() {
+                                                        self.icons.paint_icon_in_rect(
+                                                            ui.painter(),
+                                                            icon_r,
+                                                            &gem.icon,
+                                                        );
+                                                    }
+
+                                                    // Right-aligned gem level / quality / corrupted badge
+                                                    let badge = if gem.is_abyss_jewel {
+                                                        "Abyss".to_string()
+                                                    } else {
+                                                        let lv = gem.gem_level.unwrap_or(0);
+                                                        let q = gem.gem_quality.unwrap_or(0);
+                                                        let c_tag =
+                                                            if gem.corrupted { "c" } else { "" };
+                                                        if lv > 0 && q > 0 {
+                                                            format!("{lv}/{q}{c_tag}")
+                                                        } else if lv > 0 {
+                                                            format!("Lv{lv}{c_tag}")
+                                                        } else {
+                                                            String::new()
+                                                        }
+                                                    };
+                                                    let badge_w =
+                                                        if badge.is_empty() { 0.0 } else { 52.0 };
+                                                    if !badge.is_empty() {
+                                                        ui.painter().text(
+                                                            egui::pos2(
+                                                                r.right() - 6.0,
+                                                                r.center().y,
+                                                            ),
+                                                            egui::Align2::RIGHT_CENTER,
+                                                            &badge,
+                                                            Self::font_mono(10.0),
+                                                            if gem.corrupted {
+                                                                ACCENT_RED
+                                                            } else {
+                                                                TEXT_MUTED
+                                                            },
+                                                        );
+                                                    }
+
+                                                    // Gem name clipped cleanly before badge
+                                                    let name_col = if gem.is_abyss_jewel {
+                                                        poe_rarity_palette(
+                                                            gem.effective_item_class(),
+                                                        )
+                                                        .0
+                                                    } else if gem.is_support {
+                                                        Color32::from_rgb(122, 186, 188)
+                                                    } else {
+                                                        Color32::from_rgb(64, 210, 198)
+                                                    };
+                                                    let name_clip = egui::Rect::from_min_max(
+                                                        egui::pos2(r.left() + 38.0, r.top()),
+                                                        egui::pos2(
+                                                            (r.right() - badge_w - 8.0)
+                                                                .max(r.left() + 50.0),
+                                                            r.bottom(),
+                                                        ),
+                                                    );
+                                                    ui.painter().with_clip_rect(name_clip).text(
+                                                        egui::pos2(name_clip.left(), r.center().y),
+                                                        egui::Align2::LEFT_CENTER,
+                                                        &gem.name,
+                                                        FontId::proportional(11.5),
+                                                        name_col,
+                                                    );
+
+                                                    if hovered {
+                                                        frame_hovered_gem = Some(gref.clone());
+                                                    }
+                                                    if resp.clicked() {
+                                                        if is_active {
+                                                            self.char_ui.pinned_item = None;
+                                                        } else {
+                                                            self.char_ui.pinned_item = Some(gref);
+                                                        }
+                                                    }
+                                                }
+                                                ui.add_space(4.0);
+                                            }
+                                        });
+                                        self.scroll_feels
+                                            .entry("char_gems_list")
+                                            .or_default()
+                                            .end(ui.ctx(), &out, ui.painter());
+                                    });
+                            });
+                        });
+                    },
+                );
+
+                // --- RIGHT PANEL: Paper-Doll Equipment Grid + Flasks + Passive Tree Jewels ---
+                ui.allocate_ui_with_layout(
+                    Vec2::new(doll_panel_w, body_h),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        egui::Frame::new()
+                            .fill(BG_CARD)
+                            .corner_radius(CornerRadius::same(6))
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .inner_margin(Margin::symmetric(14, 12))
+                            .show(ui, |ui| {
+                                let inner_w = (doll_panel_w - 30.0).max(420.0);
+                                let inner_h = (body_h - 26.0).max(240.0);
+                                ui.set_min_size(Vec2::new(inner_w, inner_h));
+                                ui.set_max_size(Vec2::new(inner_w, inner_h));
+
+                                // Compute responsive unit cell `u` so all 3 sections fit inside `inner_h` with 0 overflow
+                                let g = if inner_h >= 690.0 { 10.0_f32 } else { 8.0_f32 };
+                                let jewels_shelf_h = 62.0_f32;
+                                let chrome_h =
+                                    20.0 + 10.0 + 22.0 + 10.0 + 22.0 + jewels_shelf_h + 12.0;
+                                let u_from_h =
+                                    ((inner_h - chrome_h - 2.0 * g) / 7.85).clamp(38.0, 56.0);
+                                let u_from_w =
+                                    ((inner_w - 4.0 * g - 12.0) / 8.0).clamp(38.0, 56.0);
+                                let u = u_from_h.min(u_from_w).floor();
+
+                                // Section A Header: Equipped Gear
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("EQUIPPED GEAR")
+                                            .font(Self::font_mono(10.5))
+                                            .color(ACCENT_GOLD),
+                                    );
+                                    if let Some(ref warn) = state.character_gear_error {
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new(warn)
+                                                .font(FontId::proportional(10.5))
+                                                .color(ACCENT_AMBER),
                                         );
                                     }
-
-                                    // Gem name clipped cleanly before badge
-                                    let name_col = if gem.is_abyss_jewel {
-                                        poe_rarity_palette(gem.effective_item_class()).0
-                                    } else if gem.is_support {
-                                        Color32::from_rgb(122, 186, 188)
-                                    } else {
-                                        Color32::from_rgb(64, 210, 198)
-                                    };
-                                    let name_clip = egui::Rect::from_min_max(
-                                        egui::pos2(r.left() + 38.0, r.top()),
-                                        egui::pos2(
-                                            (r.right() - badge_w - 8.0).max(r.left() + 50.0),
-                                            r.bottom(),
-                                        ),
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new("Hover to inspect · Click to pin")
+                                                    .font(Self::font_mono(10.0))
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        },
                                     );
-                                    ui.painter().with_clip_rect(name_clip).text(
-                                        egui::pos2(name_clip.left(), r.center().y),
-                                        egui::Align2::LEFT_CENTER,
-                                        &gem.name,
-                                        FontId::proportional(11.5),
-                                        name_col,
-                                    );
+                                });
+                                ui.add_space(6.0);
 
-                                    if hovered {
-                                        frame_hovered_gem = Some(gref.clone());
+                                // Paper-Doll Container (exact `8u + 4g` x `6u + 2g`, centered cleanly inside `inner_w`)
+                                let doll_w = 8.0 * u + 4.0 * g;
+                                let doll_h = 6.0 * u + 2.0 * g;
+                                let (doll_area, _) = ui.allocate_exact_size(
+                                    Vec2::new(inner_w, doll_h),
+                                    egui::Sense::hover(),
+                                );
+                                let doll_origin = egui::pos2(
+                                    (doll_area.center().x - doll_w * 0.5).round(),
+                                    doll_area.top().round(),
+                                );
+
+                                // Subtle central silhouette backing behind the paper-doll
+                                let backdrop_rect = egui::Rect::from_min_size(
+                                    doll_origin - Vec2::new(10.0, 6.0),
+                                    Vec2::new(doll_w + 20.0, doll_h + 12.0),
+                                );
+                                ui.painter().rect_filled(
+                                    backdrop_rect,
+                                    CornerRadius::same(6),
+                                    Color32::from_rgba_unmultiplied(12, 15, 20, 140),
+                                );
+
+                                let slot_rects = paper_doll_slot_rects(
+                                    doll_origin,
+                                    u,
+                                    g,
+                                    self.char_ui.weapon_set_two,
+                                );
+                                for (slot_id, rect) in slot_rects {
+                                    let item = snap.item_in_slot(slot_id);
+                                    let item_ref = CharItemRef::Slot(slot_id.to_string());
+                                    let is_pinned =
+                                        self.char_ui.pinned_item.as_ref() == Some(&item_ref);
+                                    let (hovered, clicked) = self.paint_equipment_slot_tile(
+                                        ui,
+                                        rect,
+                                        slot_id,
+                                        slot_display_label(slot_id),
+                                        item,
+                                        is_pinned,
+                                        true,
+                                    );
+                                    if hovered && item.is_some() {
+                                        frame_hovered = Some(item_ref.clone());
                                     }
-                                    if resp.clicked() {
-                                        if is_active {
+                                    if clicked && item.is_some() {
+                                        if is_pinned {
                                             self.char_ui.pinned_item = None;
                                         } else {
-                                            self.char_ui.pinned_item = Some(gref);
+                                            self.char_ui.pinned_item = Some(item_ref);
                                         }
                                     }
                                 }
+
+                                ui.add_space(10.0);
+
+                                // Section B: Flasks Row (5 authentic vertical slots)
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("FLASKS")
+                                            .font(Self::font_mono(10.5))
+                                            .color(ACCENT_GOLD),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{}/5 Equipped",
+                                                    snap.flask_count()
+                                                ))
+                                                .font(Self::font_mono(10.0))
+                                                .color(TEXT_MUTED),
+                                            );
+                                        },
+                                    );
+                                });
                                 ui.add_space(4.0);
-                            }
-                        });
-                        self.scroll_feels
-                            .entry("char_gems_list")
-                            .or_default()
-                            .end(ui.ctx(), &out, ui.painter());
-                    });
-                });
-                    });
-                });
+
+                                let flask_w = (u * 1.18).round();
+                                let flask_h = (u * 1.85).round();
+                                let flask_gap = 10.0_f32;
+                                let flasks_total_w = 5.0 * flask_w + 4.0 * flask_gap;
+                                let (flasks_area, _) = ui.allocate_exact_size(
+                                    Vec2::new(inner_w, flask_h),
+                                    egui::Sense::hover(),
+                                );
+                                let flask_x0 =
+                                    (flasks_area.center().x - flasks_total_w * 0.5).round();
+                                for idx in 0..5_u16 {
+                                    let fx = flask_x0 + idx as f32 * (flask_w + flask_gap);
+                                    let frect = egui::Rect::from_min_size(
+                                        egui::pos2(fx, flasks_area.top()),
+                                        Vec2::new(flask_w, flask_h),
+                                    );
+                                    let flask = snap.flask_in_slot(idx);
+                                    let fref = CharItemRef::Flask(idx);
+                                    let is_pinned =
+                                        self.char_ui.pinned_item.as_ref() == Some(&fref);
+                                    let slot_lbl = format!("{}", idx + 1);
+                                    let (hovered, clicked) = self.paint_equipment_slot_tile(
+                                        ui,
+                                        frect,
+                                        &format!("flask_{idx}"),
+                                        &slot_lbl,
+                                        flask,
+                                        is_pinned,
+                                        false,
+                                    );
+                                    ui.painter().text(
+                                        egui::pos2(frect.left() + 5.0, frect.top() + 3.0),
+                                        egui::Align2::LEFT_TOP,
+                                        format!("{}", idx + 1),
+                                        Self::font_mono(9.5),
+                                        TEXT_MUTED,
+                                    );
+                                    if hovered && flask.is_some() {
+                                        frame_hovered = Some(fref.clone());
+                                    }
+                                    if clicked && flask.is_some() {
+                                        if is_pinned {
+                                            self.char_ui.pinned_item = None;
+                                        } else {
+                                            self.char_ui.pinned_item = Some(fref);
+                                        }
+                                    }
+                                }
+
+                                ui.add_space(10.0);
+
+                                // Section C: Passive Tree & Abyssal Jewels Shelf
+                                let mut shelf_jewels: Vec<(
+                                    CharItemRef,
+                                    &CharacterItem,
+                                    Option<&str>,
+                                )> = snap
+                                    .passive_jewels
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(idx, j)| (CharItemRef::PassiveJewel(idx), j, None))
+                                    .collect();
+                                for gear in &snap.equipped {
+                                    for (sidx, sub) in gear.socketed_items.iter().enumerate() {
+                                        if sub.is_abyss_jewel {
+                                            shelf_jewels.push((
+                                                CharItemRef::Socketed {
+                                                    slot: gear.inventory_id.clone(),
+                                                    index: sidx,
+                                                },
+                                                sub,
+                                                Some(slot_display_label(&gear.inventory_id)),
+                                            ));
+                                        }
+                                    }
+                                }
+
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "PASSIVE TREE & SOCKETED JEWELS ({})",
+                                            shelf_jewels.len()
+                                        ))
+                                        .font(Self::font_mono(10.5))
+                                        .color(ACCENT_GOLD),
+                                    );
+                                });
+                                ui.add_space(4.0);
+
+                                let jewel_box = (jewels_shelf_h - 8.0).clamp(44.0, 54.0);
+                                if shelf_jewels.is_empty() {
+                                    egui::Frame::new()
+                                        .fill(BG_INPUT)
+                                        .corner_radius(CornerRadius::same(4))
+                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                        .inner_margin(Margin::symmetric(12, 10))
+                                        .show(ui, |ui| {
+                                            ui.set_min_width((inner_w - 26.0).max(160.0));
+                                            ui.label(
+                                                RichText::new(
+                                                    "No passive-tree or abyssal jewels socketed.",
+                                                )
+                                                .font(FontId::proportional(11.5))
+                                                .color(TEXT_MUTED),
+                                            );
+                                        });
+                                } else {
+                                    egui::ScrollArea::horizontal()
+                                        .id_salt("char_jewels_shelf")
+                                        .max_width(inner_w)
+                                        .max_height(jewels_shelf_h)
+                                        .auto_shrink([false, true])
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                for (jidx, (jref, jewel, parent_tag)) in
+                                                    shelf_jewels.iter().enumerate()
+                                                {
+                                                    let is_pinned =
+                                                        self.char_ui.pinned_item.as_ref()
+                                                            == Some(jref);
+                                                    let (jrect, _) = ui.allocate_exact_size(
+                                                        Vec2::new(jewel_box, jewel_box),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    let (hovered, clicked) =
+                                                        self.paint_equipment_slot_tile(
+                                                            ui,
+                                                            jrect,
+                                                            &format!("jewel_{jidx}"),
+                                                            "Jewel",
+                                                            Some(jewel),
+                                                            is_pinned,
+                                                            false,
+                                                        );
+                                                    if let Some(tag) = parent_tag {
+                                                        ui.painter().text(
+                                                            egui::pos2(
+                                                                jrect.center().x,
+                                                                jrect.bottom() - 2.0,
+                                                            ),
+                                                            egui::Align2::CENTER_BOTTOM,
+                                                            *tag,
+                                                            Self::font_mono(8.0),
+                                                            ACCENT_GOLD,
+                                                        );
+                                                    }
+                                                    if hovered {
+                                                        frame_hovered = Some(jref.clone());
+                                                    }
+                                                    if clicked {
+                                                        if is_pinned {
+                                                            self.char_ui.pinned_item = None;
+                                                        } else {
+                                                            self.char_ui.pinned_item =
+                                                                Some(jref.clone());
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                        });
+                                }
+                            });
+                    },
+                );
             },
         );
 
-        // Persist hover state & trigger immediate repaint if gem hover transitioned
-        if frame_hovered.is_some() {
+        // Persist hover state & trigger immediate repaint if hover transitioned
+        if frame_hovered.is_some() && self.char_ui.hovered_item != frame_hovered {
             self.char_ui.hovered_item = frame_hovered;
+            ui.ctx().request_repaint();
         }
         if self.char_ui.hovered_gem != frame_hovered_gem {
             self.char_ui.hovered_gem = frame_hovered_gem;
