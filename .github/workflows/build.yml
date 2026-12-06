@@ -37,7 +37,7 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-msvc-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-msvc-${{ hashFiles('**/Cargo.lock', '.cargo/config.toml') }}
           restore-keys: |
             ${{ runner.os }}-msvc-
 
@@ -49,6 +49,17 @@ jobs:
 
       - name: Build Windows MSVC release binary
         run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Verify zero VCRUNTIME140.dll / MSVCP140.dll dynamic dependencies
+        shell: pwsh
+        run: |
+          $bytes = [System.IO.File]::ReadAllBytes("target/x86_64-pc-windows-msvc/release/poe-wealth.exe")
+          $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+          if ($ascii -match "VCRUNTIME140\.dll|MSVCP140\.dll") {
+            Write-Error "Binary still dynamically references VCRUNTIME140.dll or MSVCP140.dll!"
+            exit 1
+          }
+          Write-Host "Verified: static CRT linked cleanly (zero VCRUNTIME140.dll / MSVCP140.dll dependency)."
 
       - name: Package Windows release artifact
         shell: pwsh
