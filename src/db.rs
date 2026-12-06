@@ -6,11 +6,131 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::goals::{GoalDetailsPayload, GoalHistoryPoint, TrackedGoal};
-use crate::poe_api::{CharacterSummary, ItemTooltipData, NormalizedItem, StashTabMeta, TabColour};
+use crate::poe_api::{
+    CharacterGearSnapshot, CharacterSummary, ItemTooltipData, NormalizedItem, StashTabMeta,
+    TabColour,
+};
 use crate::tracker::{
     BaselineStack, DbMaintenanceStats, EconomySnapshot, NetWorthPoint, SnapshotItemDelta,
     SnapshotPriceDelta,
 };
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+
+/// Persisted user query selections for a single gear item (saved across restarts in SQLite).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GearModPref {
+    pub id: String,
+    pub selected: bool,
+    pub exact_roll: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GearQueryPrefs {
+    pub include_non_corrupted: bool,
+    pub match_base_type: bool,
+    pub mods: Vec<GearModPref>,
+}
+
+/// Persistent cost-basis, query-preference, and Trade-estimate record for an equipped character item or gem.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GearCostRecord {
+    pub item_id: String,
+    /// `"gear"` or `"gem"`
+    #[serde(default = "default_item_kind")]
+    pub item_kind: String,
+    pub slot_id: String,
+    pub name: String,
+    pub base_type: String,
+    pub frame_type: u8,
+    pub icon: String,
+    pub paid_amount: Option<f64>,
+    /// `None` = pending user prompt, `"baseline"` = seeded on initial sync, `"divine"` / `"chaos"` = recorded purchase,
+    /// `"self_found"` = self-found/crafted, `"dismissed"` = skipped.
+    pub paid_currency: Option<String>,
+    pub paid_chaos: Option<f64>,
+    pub replaced_name: Option<String>,
+    pub trade_chaos: Option<f64>,
+    pub trade_listing_count: u32,
+    pub trade_query_url: Option<String>,
+    pub trade_note: Option<String>,
+    pub ninja_chaos: Option<f64>,
+    pub query_prefs: Option<GearQueryPrefs>,
+}
+
+fn default_item_kind() -> String {
+    "gear".to_string()
+}
+
+/// Newly equipped item or gem ID detected on `Sync Char` awaiting a cost-basis answer from the user.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingGearUpgrade {
+    pub item_id: String,
+    /// `"gear"` or `"gem"`
+    #[serde(default = "default_item_kind")]
+    pub item_kind: String,
+    pub slot_id: String,
+    pub slot_label: String,
+    pub name: String,
+    pub base_type: String,
+    pub frame_type: u8,
+    pub icon: String,
+    pub replaced_name: Option<String>,
+}
+
+/// Append-only build upgrade event (equipment or socketed skill gem) detected on `Sync Char`,
+/// queued (`snapshot_id = None`) until bound to the next global `economy_snapshots` record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CharacterGearEvent {
+    pub id: i64,
+    pub league: String,
+    pub character_name: String,
+    pub timestamp: DateTime<Utc>,
+    /// `"upgraded"` | `"equipped"` | `"unequipped"`
+    pub event_kind: String,
+    /// `"gear"` | `"gem"`
+    pub item_kind: String,
+    pub slot_id: String,
+    pub slot_label: String,
+    pub new_item_id: String,
+    pub new_name: String,
+    pub new_base_type: String,
+    pub new_frame_type: u8,
+    pub new_icon: String,
+    pub old_item_id: String,
+    pub old_name: String,
+    pub old_est_chaos: f64,
+    pub new_est_chaos: f64,
+    pub paid_chaos: Option<f64>,
+    pub paid_currency: Option<String>,
+    pub divine_chaos: f64,
+    pub snapshot_id: Option<i64>,
+}
+
+/// Breakdown of equipped character build value across primary gear and active socketed gems.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct BuildApproxBreakdown {
+    pub gear_chaos: f64,
+    pub gear_priced: usize,
+    pub gear_total: usize,
+    pub gems_chaos: f64,
+    pub gems_priced: usize,
+    pub gems_total: usize,
+}
+
+impl BuildApproxBreakdown {
+    pub fn total_chaos(self) -> f64 {
+        self.gear_chaos + self.gems_chaos
+    }
+
+    pub fn total_priced(self) -> usize {
+        self.gear_priced + self.gems_priced
+    }
+
+    pub fn total_items(self) -> usize {
+        self.gear_total + self.gems_total
+    }
+}
 
 /// Persistent SQLite storage (`~/.config/poe-wealth/poe-wealth.db`, WAL mode)
 /// holding synced stash items, backpack items, stash tab metadata, characters,
@@ -161,17 +281,21 @@ impl WealthDb {
             CREATE INDEX IF NOT EXISTS idx_run_loot_run ON run_loot (run_id);
 
             CREATE TABLE IF NOT EXISTS economy_snapshots (
-                id              INTEGER PRIMARY KEY AUTOINCREMENT,
-                league          TEXT NOT NULL,
-                timestamp       TEXT NOT NULL,
-                duration_secs   INTEGER NOT NULL DEFAULT 0,
-                total_chaos     REAL NOT NULL,
-                delta_chaos     REAL NOT NULL DEFAULT 0.0,
-                divine_chaos    REAL NOT NULL,
-                stash_chaos     REAL NOT NULL,
-                backpack_chaos  REAL NOT NULL,
-                item_count      INTEGER NOT NULL,
-                trigger_kind    TEXT NOT NULL DEFAULT 'manual'
+                id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                league            TEXT NOT NULL,
+                timestamp         TEXT NOT NULL,
+                duration_secs     INTEGER NOT NULL DEFAULT 0,
+                total_chaos       REAL NOT NULL,
+                delta_chaos       REAL NOT NULL DEFAULT 0.0,
+                divine_chaos      REAL NOT NULL,
+                stash_chaos       REAL NOT NULL,
+                backpack_chaos    REAL NOT NULL,
+                item_count        INTEGER NOT NULL,
+                trigger_kind      TEXT NOT NULL DEFAULT 'manual',
+                build_chaos       REAL NOT NULL DEFAULT 0.0,
+                build_delta_chaos REAL NOT NULL DEFAULT 0.0,
+                gear_chaos        REAL NOT NULL DEFAULT 0.0,
+                gems_chaos        REAL NOT NULL DEFAULT 0.0
             );
             CREATE INDEX IF NOT EXISTS idx_econ_snap_league_ts ON economy_snapshots (league, timestamp);
 
@@ -226,6 +350,62 @@ impl WealthDb {
                 UNIQUE (league, name, variant)
             );
             CREATE INDEX IF NOT EXISTS idx_goals_league ON tracked_goals (league);
+
+            CREATE TABLE IF NOT EXISTS character_gear_items (
+                league              TEXT NOT NULL,
+                character_name      TEXT NOT NULL,
+                item_id             TEXT NOT NULL,
+                item_kind           TEXT NOT NULL DEFAULT 'gear',
+                slot_id             TEXT NOT NULL,
+                name                TEXT NOT NULL,
+                base_type           TEXT NOT NULL,
+                frame_type          INTEGER NOT NULL DEFAULT 0,
+                icon                TEXT NOT NULL DEFAULT '',
+                currently_equipped  INTEGER NOT NULL DEFAULT 1,
+                first_seen_at       TEXT NOT NULL,
+                last_seen_at        TEXT NOT NULL,
+                paid_amount         REAL,
+                paid_currency       TEXT,
+                paid_chaos          REAL,
+                replaced_name       TEXT,
+                trade_chaos         REAL,
+                trade_listing_count INTEGER NOT NULL DEFAULT 0,
+                trade_query_url     TEXT,
+                trade_note          TEXT,
+                trade_checked_at    TEXT,
+                ninja_chaos         REAL,
+                query_prefs_json    TEXT,
+                PRIMARY KEY (league, character_name, item_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_char_gear_lookup
+                ON character_gear_items (league, character_name, currently_equipped);
+
+            CREATE TABLE IF NOT EXISTS character_gear_events (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                league          TEXT NOT NULL,
+                character_name  TEXT NOT NULL,
+                timestamp       TEXT NOT NULL,
+                event_kind      TEXT NOT NULL,
+                item_kind       TEXT NOT NULL DEFAULT 'gear',
+                slot_id         TEXT NOT NULL,
+                new_item_id     TEXT NOT NULL DEFAULT '',
+                new_name        TEXT NOT NULL DEFAULT '',
+                new_base_type   TEXT NOT NULL DEFAULT '',
+                new_frame_type  INTEGER NOT NULL DEFAULT 0,
+                new_icon        TEXT NOT NULL DEFAULT '',
+                old_item_id     TEXT NOT NULL DEFAULT '',
+                old_name        TEXT NOT NULL DEFAULT '',
+                old_est_chaos   REAL NOT NULL DEFAULT 0.0,
+                new_est_chaos   REAL NOT NULL DEFAULT 0.0,
+                paid_chaos      REAL,
+                paid_currency   TEXT,
+                divine_chaos    REAL NOT NULL DEFAULT 190.0,
+                snapshot_id     INTEGER REFERENCES economy_snapshots(id) ON DELETE SET NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_char_gear_events_lookup
+                ON character_gear_events (league, character_name, timestamp DESC);
+            CREATE INDEX IF NOT EXISTS idx_char_gear_events_snap
+                ON character_gear_events (snapshot_id);
             ",
         )
         .context("Failed initializing SQLite schema")?;
@@ -243,6 +423,18 @@ impl WealthDb {
             "ALTER TABLE backpack_items ADD COLUMN map_hint TEXT",
             "ALTER TABLE snapshot_deltas ADD COLUMN delta_kind TEXT NOT NULL DEFAULT 'flow'",
             "ALTER TABLE snapshot_deltas ADD COLUMN prev_unit_chaos REAL NOT NULL DEFAULT 0.0",
+            "ALTER TABLE character_gear_items ADD COLUMN item_kind TEXT NOT NULL DEFAULT 'gear'",
+            "ALTER TABLE character_gear_items ADD COLUMN trade_chaos REAL",
+            "ALTER TABLE character_gear_items ADD COLUMN trade_listing_count INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE character_gear_items ADD COLUMN trade_query_url TEXT",
+            "ALTER TABLE character_gear_items ADD COLUMN trade_note TEXT",
+            "ALTER TABLE character_gear_items ADD COLUMN trade_checked_at TEXT",
+            "ALTER TABLE character_gear_items ADD COLUMN ninja_chaos REAL",
+            "ALTER TABLE character_gear_items ADD COLUMN query_prefs_json TEXT",
+            "ALTER TABLE economy_snapshots ADD COLUMN build_chaos REAL NOT NULL DEFAULT 0.0",
+            "ALTER TABLE economy_snapshots ADD COLUMN build_delta_chaos REAL NOT NULL DEFAULT 0.0",
+            "ALTER TABLE economy_snapshots ADD COLUMN gear_chaos REAL NOT NULL DEFAULT 0.0",
+            "ALTER TABLE economy_snapshots ADD COLUMN gems_chaos REAL NOT NULL DEFAULT 0.0",
         ] {
             let _ = conn.execute(ddl, []);
         }
@@ -642,7 +834,9 @@ impl WealthDb {
         Ok(())
     }
 
-    /// Persists one economy snapshot together with ONLY its changed item deltas (capped to top 120).
+    /// Persists one economy snapshot together with its changed item deltas (capped to top 120),
+    /// current character build valuation (`gear_chaos + gems_chaos`), and atomically binds any
+    /// queued `character_gear_events` (`snapshot_id IS NULL`) in this league to the new snapshot.
     pub fn insert_economy_snapshot(
         &self,
         league: &str,
@@ -653,8 +847,9 @@ impl WealthDb {
         tx.execute(
             "INSERT INTO economy_snapshots
              (league, timestamp, duration_secs, total_chaos, delta_chaos, divine_chaos,
-              stash_chaos, backpack_chaos, item_count, trigger_kind)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+              stash_chaos, backpack_chaos, item_count, trigger_kind,
+              build_chaos, build_delta_chaos, gear_chaos, gems_chaos)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 league,
                 snap.timestamp.to_rfc3339(),
@@ -666,6 +861,10 @@ impl WealthDb {
                 snap.backpack_chaos,
                 snap.item_count as i64,
                 snap.trigger_kind,
+                snap.build_chaos,
+                snap.build_delta_chaos,
+                snap.gear_chaos,
+                snap.gems_chaos,
             ],
         )?;
         let snap_id = tx.last_insert_rowid();
@@ -702,13 +901,20 @@ impl WealthDb {
                 ])?;
             }
         }
+        // Attach all queued gear/gem upgrade events in this league to this global snapshot
+        tx.execute(
+            "UPDATE character_gear_events
+                SET snapshot_id = ?1
+              WHERE league = ?2 AND snapshot_id IS NULL",
+            params![snap_id, league],
+        )?;
         tx.commit()?;
         Ok(snap_id)
     }
 
-    /// Deletes a snapshot (cascading its deltas) and re-links consecutive `delta_chaos`
-    /// and `duration_secs` across surviving snapshots in that league so `Best Gain` and
-    /// timeline deltas remain mathematically consistent immediately.
+    /// Deletes a snapshot (cascading its deltas; gear upgrade events remain preserved with
+    /// `snapshot_id = NULL` in `All History`) and re-links consecutive `delta_chaos`,
+    /// `build_delta_chaos`, and `duration_secs` across surviving snapshots in that league.
     pub fn delete_economy_snapshot(&self, snapshot_id: i64) -> Result<()> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
@@ -724,35 +930,47 @@ impl WealthDb {
             params![snapshot_id],
         )?;
         if let Some(lg) = league {
-            let surviving: Vec<(i64, String, f64)> = {
+            let surviving: Vec<(i64, String, f64, f64)> = {
                 let mut st = tx.prepare(
-                    "SELECT id, timestamp, total_chaos FROM economy_snapshots
+                    "SELECT id, timestamp, total_chaos, build_chaos FROM economy_snapshots
                      WHERE league = ?1 ORDER BY timestamp ASC, id ASC",
                 )?;
                 let mut rows = st.query(params![lg])?;
                 let mut acc = Vec::new();
                 while let Some(r) = rows.next()? {
-                    acc.push((r.get(0)?, r.get(1)?, r.get(2)?));
+                    acc.push((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get::<_, Option<f64>>(3)?.unwrap_or(0.0),
+                    ));
                 }
                 acc
             };
             let mut upd = tx.prepare(
-                "UPDATE economy_snapshots SET duration_secs = ?2, delta_chaos = ?3 WHERE id = ?1",
+                "UPDATE economy_snapshots
+                    SET duration_secs = ?2, delta_chaos = ?3, build_delta_chaos = ?4
+                  WHERE id = ?1",
             )?;
-            let mut prev: Option<(DateTime<Utc>, f64)> = None;
-            for (id, ts_s, total_c) in surviving {
+            let mut prev: Option<(DateTime<Utc>, f64, f64)> = None;
+            for (id, ts_s, total_c, build_c) in surviving {
                 let ts = DateTime::parse_from_rfc3339(&ts_s)
                     .map(|d| d.with_timezone(&Utc))
                     .unwrap_or_else(|_| Utc::now());
-                let (dur, delta) = match prev {
-                    Some((pts, pc)) => (
+                let (dur, delta, b_delta) = match prev {
+                    Some((pts, pc, pb)) => (
                         ts.signed_duration_since(pts).num_seconds().max(0),
                         total_c - pc,
+                        if pb > 0.0 && build_c > 0.0 {
+                            build_c - pb
+                        } else {
+                            0.0
+                        },
                     ),
-                    None => (0, 0.0),
+                    None => (0, 0.0, 0.0),
                 };
-                upd.execute(params![id, dur, delta])?;
-                prev = Some((ts, total_c));
+                upd.execute(params![id, dur, delta, b_delta])?;
+                prev = Some((ts, total_c, build_c));
             }
         }
         tx.commit()?;
@@ -767,10 +985,12 @@ impl WealthDb {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT id, timestamp, duration_secs, total_chaos, delta_chaos, divine_chaos,
-                    stash_chaos, backpack_chaos, item_count, trigger_kind
+                    stash_chaos, backpack_chaos, item_count, trigger_kind,
+                    build_chaos, build_delta_chaos, gear_chaos, gems_chaos
              FROM (
                 SELECT id, timestamp, duration_secs, total_chaos, delta_chaos, divine_chaos,
-                       stash_chaos, backpack_chaos, item_count, trigger_kind
+                       stash_chaos, backpack_chaos, item_count, trigger_kind,
+                       build_chaos, build_delta_chaos, gear_chaos, gems_chaos
                 FROM economy_snapshots
                 WHERE league = ?1
                 ORDER BY timestamp DESC, id DESC
@@ -783,6 +1003,15 @@ impl WealthDb {
              FROM snapshot_deltas
              WHERE snapshot_id = ?1
              ORDER BY (total_chaos >= 0) DESC, ABS(total_chaos) DESC",
+        )?;
+        let mut gear_ev_stmt = conn.prepare(
+            "SELECT id, league, character_name, timestamp, event_kind, item_kind, slot_id,
+                    new_item_id, new_name, new_base_type, new_frame_type, new_icon,
+                    old_item_id, old_name, old_est_chaos, new_est_chaos,
+                    paid_chaos, paid_currency, divine_chaos, snapshot_id
+               FROM character_gear_events
+              WHERE snapshot_id = ?1
+              ORDER BY timestamp DESC, id DESC",
         )?;
 
         let mut out = Vec::new();
@@ -829,6 +1058,12 @@ impl WealthDb {
                 }
             }
 
+            let mut gear_events = Vec::new();
+            let mut erows = gear_ev_stmt.query(params![id])?;
+            while let Some(er) = erows.next()? {
+                gear_events.push(row_to_gear_event(er)?);
+            }
+
             out.push(EconomySnapshot {
                 id,
                 timestamp,
@@ -842,8 +1077,13 @@ impl WealthDb {
                 trigger_kind: r
                     .get::<_, Option<String>>(9)?
                     .unwrap_or_else(|| "manual".to_string()),
+                build_chaos: r.get::<_, Option<f64>>(10)?.unwrap_or(0.0),
+                build_delta_chaos: r.get::<_, Option<f64>>(11)?.unwrap_or(0.0),
+                gear_chaos: r.get::<_, Option<f64>>(12)?.unwrap_or(0.0),
+                gems_chaos: r.get::<_, Option<f64>>(13)?.unwrap_or(0.0),
                 deltas,
                 price_deltas,
+                gear_events,
             });
         }
         Ok(out)
@@ -986,6 +1226,8 @@ impl WealthDb {
             "stash_tabs",
             "characters",
             "tracked_goals",
+            "character_gear_events",
+            "character_gear_items",
         ] {
             tx.execute(&format!("DELETE FROM {table}"), [])?;
         }
@@ -1235,6 +1477,627 @@ impl WealthDb {
         Ok(rows)
     }
 
+    /// Syncs a character's equipped gear + socketed skill gems against persistent SQLite
+    /// `character_gear_items` AND records append-only build upgrade events in
+    /// `character_gear_events` (`snapshot_id = NULL`, queued for the next global snapshot):
+    /// - First sync of `'gear'` and first sync of `'gem'` are seeded silently as `"baseline"`
+    ///   independently (so upgrading an existing gear-only DB to track gems never floods false prompts!).
+    /// - Subsequent syncs detect brand-new item/gem IDs (including in-place upgrades like a better
+    ///   `Ashes of the Stars` or swapping a 20/20 gem for a 21/20 gem), queue `PendingGearUpgrade`
+    ///   cost prompts, and append queued `character_gear_events`.
+    /// - Moving the same item/gem ID between slots/sockets never creates a fake upgrade event.
+    pub fn sync_character_gear_ledger(
+        &self,
+        league: &str,
+        character_name: &str,
+        snap: &CharacterGearSnapshot,
+        divine_chaos: f64,
+    ) -> Result<(HashMap<String, GearCostRecord>, Vec<PendingGearUpgrade>, usize)> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let now = Utc::now().to_rfc3339();
+        let div_rate = divine_chaos.max(20.0);
+
+        struct ExistingRow {
+            item_kind: String,
+            slot_id: String,
+            name: String,
+            currently_equipped: bool,
+            est_chaos: f64,
+        }
+        let mut existing: HashMap<String, ExistingRow> = HashMap::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT item_id, item_kind, slot_id, name, currently_equipped,
+                        trade_chaos, ninja_chaos, paid_chaos
+                   FROM character_gear_items
+                  WHERE league = ?1 AND character_name = ?2",
+            )?;
+            let rows = stmt.query_map(params![league, character_name], |r| {
+                let tc: Option<f64> = r.get(5)?;
+                let nc: Option<f64> = r.get(6)?;
+                let pc: Option<f64> = r.get(7)?;
+                let est = tc
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .or_else(|| nc.filter(|v| v.is_finite() && *v > 0.0))
+                    .or_else(|| pc.filter(|v| v.is_finite() && *v > 0.0))
+                    .unwrap_or(0.0);
+                Ok((
+                    r.get::<_, String>(0)?,
+                    ExistingRow {
+                        item_kind: r
+                            .get::<_, Option<String>>(1)?
+                            .unwrap_or_else(|| "gear".to_string()),
+                        slot_id: r.get(2)?,
+                        name: r.get(3)?,
+                        currently_equipped: r.get::<_, i64>(4)? != 0,
+                        est_chaos: est,
+                    },
+                ))
+            })?;
+            for row in rows {
+                let (id, info) = row?;
+                existing.insert(id, info);
+            }
+        }
+
+        let is_first_gear_sync = !existing.values().any(|r| r.item_kind == "gear");
+        let is_first_gem_sync = !existing.values().any(|r| r.item_kind == "gem");
+
+        // Collect all trackable equipped items + passive jewels + socketed skill gems (`frame_type == 4`)
+        struct TrackedEntry<'a> {
+            item_kind: &'static str,
+            slot_id: String,
+            item: &'a crate::poe_api::CharacterItem,
+        }
+        let mut current_entries: Vec<TrackedEntry<'_>> = Vec::new();
+        for it in &snap.equipped {
+            if !it.id.trim().is_empty()
+                && (matches!(it.frame_type, 2 | 3 | 9 | 10)
+                    || (it.frame_type == 1 && it.inventory_id.eq_ignore_ascii_case("Flask")))
+            {
+                current_entries.push(TrackedEntry {
+                    item_kind: "gear",
+                    slot_id: it.inventory_id.clone(),
+                    item: it,
+                });
+            }
+            for sock in &it.socketed_items {
+                if sock.frame_type == 4 && !sock.is_abyss_jewel && !sock.id.trim().is_empty() {
+                    current_entries.push(TrackedEntry {
+                        item_kind: "gem",
+                        slot_id: it.inventory_id.clone(),
+                        item: sock,
+                    });
+                }
+            }
+        }
+        for j in &snap.passive_jewels {
+            if !j.id.trim().is_empty() && matches!(j.frame_type, 1 | 2 | 3 | 9 | 10) {
+                current_entries.push(TrackedEntry {
+                    item_kind: "gear",
+                    slot_id: "PassiveJewels".to_string(),
+                    item: j,
+                });
+            }
+        }
+
+        let current_ids: HashSet<&str> = current_entries
+            .iter()
+            .map(|e| e.item.id.as_str())
+            .collect();
+
+        // Track previously-equipped items/gems per `(item_kind, slot_id)` no longer equipped
+        type RemovedSlotItems = Vec<(String, String, f64)>;
+        let mut removed_by_slot: HashMap<(&str, String), RemovedSlotItems> = HashMap::new();
+        for (old_id, old_row) in &existing {
+            if old_row.currently_equipped && !current_ids.contains(old_id.as_str()) {
+                let k: &str = if old_row.item_kind == "gem" {
+                    "gem"
+                } else {
+                    "gear"
+                };
+                removed_by_slot
+                    .entry((k, old_row.slot_id.clone()))
+                    .or_default()
+                    .push((old_id.clone(), old_row.name.clone(), old_row.est_chaos));
+            }
+        }
+
+        tx.execute(
+            "UPDATE character_gear_items
+                SET currently_equipped = 0
+              WHERE league = ?1 AND character_name = ?2",
+            params![league, character_name],
+        )?;
+
+        let mut queued_events = 0usize;
+
+        for entry in &current_entries {
+            let item = entry.item;
+            let is_first_for_kind = if entry.item_kind == "gem" {
+                is_first_gem_sync
+            } else {
+                is_first_gear_sync
+            };
+            if let Some(old_meta) = existing.get(&item.id) {
+                tx.execute(
+                    "UPDATE character_gear_items
+                        SET item_kind = ?1, slot_id = ?2, name = ?3, base_type = ?4, frame_type = ?5,
+                            icon = ?6, currently_equipped = 1, last_seen_at = ?7
+                      WHERE league = ?8 AND character_name = ?9 AND item_id = ?10",
+                    params![
+                        entry.item_kind,
+                        entry.slot_id,
+                        item.name,
+                        item.base_type,
+                        item.frame_type as i64,
+                        item.icon,
+                        now,
+                        league,
+                        character_name,
+                        item.id
+                    ],
+                )?;
+                // If an existing previously-unequipped item was re-equipped in place of another item
+                if !is_first_for_kind && !old_meta.currently_equipped {
+                    let replaced = removed_by_slot
+                        .get_mut(&(entry.item_kind, entry.slot_id.clone()))
+                        .and_then(|v| (!v.is_empty()).then(|| v.remove(0)));
+                    let (ev_kind, old_id, old_name, old_est) = match replaced {
+                        Some((oid, oname, oest)) => ("upgraded", oid, oname, oest),
+                        None => ("equipped", String::new(), String::new(), 0.0),
+                    };
+                    tx.execute(
+                        "INSERT INTO character_gear_events (
+                            league, character_name, timestamp, event_kind, item_kind, slot_id,
+                            new_item_id, new_name, new_base_type, new_frame_type, new_icon,
+                            old_item_id, old_name, old_est_chaos, new_est_chaos,
+                            paid_chaos, paid_currency, divine_chaos, snapshot_id
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, NULL, NULL, ?16, NULL)",
+                        params![
+                            league,
+                            character_name,
+                            now,
+                            ev_kind,
+                            entry.item_kind,
+                            entry.slot_id,
+                            item.id,
+                            item.name,
+                            item.base_type,
+                            item.frame_type as i64,
+                            item.icon,
+                            old_id,
+                            old_name,
+                            old_est,
+                            old_meta.est_chaos,
+                            div_rate,
+                        ],
+                    )?;
+                    queued_events += 1;
+                }
+            } else {
+                let replaced = if is_first_for_kind {
+                    None
+                } else {
+                    removed_by_slot
+                        .get_mut(&(entry.item_kind, entry.slot_id.clone()))
+                        .and_then(|v| (!v.is_empty()).then(|| v.remove(0)))
+                };
+                let replaced_name = replaced.as_ref().map(|(_, n, _)| n.clone());
+                let initial_currency: Option<&str> = if is_first_for_kind {
+                    Some("baseline")
+                } else {
+                    None
+                };
+                tx.execute(
+                    "INSERT INTO character_gear_items (
+                        league, character_name, item_id, item_kind, slot_id, name, base_type, frame_type, icon,
+                        currently_equipped, first_seen_at, last_seen_at,
+                        paid_amount, paid_currency, paid_chaos, replaced_name
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?10, NULL, ?11, NULL, ?12)",
+                    params![
+                        league,
+                        character_name,
+                        item.id,
+                        entry.item_kind,
+                        entry.slot_id,
+                        item.name,
+                        item.base_type,
+                        item.frame_type as i64,
+                        item.icon,
+                        now,
+                        initial_currency,
+                        replaced_name
+                    ],
+                )?;
+
+                if !is_first_for_kind {
+                    let (ev_kind, old_id, old_name, old_est) = match replaced {
+                        Some((oid, oname, oest)) => ("upgraded", oid, oname, oest),
+                        None => ("equipped", String::new(), String::new(), 0.0),
+                    };
+                    tx.execute(
+                        "INSERT INTO character_gear_events (
+                            league, character_name, timestamp, event_kind, item_kind, slot_id,
+                            new_item_id, new_name, new_base_type, new_frame_type, new_icon,
+                            old_item_id, old_name, old_est_chaos, new_est_chaos,
+                            paid_chaos, paid_currency, divine_chaos, snapshot_id
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0.0, NULL, NULL, ?15, NULL)",
+                        params![
+                            league,
+                            character_name,
+                            now,
+                            ev_kind,
+                            entry.item_kind,
+                            entry.slot_id,
+                            item.id,
+                            item.name,
+                            item.base_type,
+                            item.frame_type as i64,
+                            item.icon,
+                            old_id,
+                            old_name,
+                            old_est,
+                            div_rate,
+                        ],
+                    )?;
+                    queued_events += 1;
+                }
+            }
+        }
+
+        // Any remaining removed items/gems that weren't paired as replacements -> log as `"unequipped"`
+        for ((item_kind, slot_id), leftovers) in removed_by_slot {
+            let is_first_for_kind = if item_kind == "gem" {
+                is_first_gem_sync
+            } else {
+                is_first_gear_sync
+            };
+            if is_first_for_kind {
+                continue;
+            }
+            for (old_id, old_name, old_est) in leftovers {
+                tx.execute(
+                    "INSERT INTO character_gear_events (
+                        league, character_name, timestamp, event_kind, item_kind, slot_id,
+                        new_item_id, new_name, new_base_type, new_frame_type, new_icon,
+                        old_item_id, old_name, old_est_chaos, new_est_chaos,
+                        paid_chaos, paid_currency, divine_chaos, snapshot_id
+                     ) VALUES (?1, ?2, ?3, 'unequipped', ?4, ?5, '', '', '', 0, '', ?6, ?7, ?8, 0.0, NULL, NULL, ?9, NULL)",
+                    params![
+                        league,
+                        character_name,
+                        now,
+                        item_kind,
+                        slot_id,
+                        old_id,
+                        old_name,
+                        old_est,
+                        div_rate,
+                    ],
+                )?;
+                queued_events += 1;
+            }
+        }
+
+        tx.commit()?;
+        drop(conn);
+
+        let (costs, pending) = self.load_character_gear_costs(league, character_name)?;
+        Ok((costs, pending, queued_events))
+    }
+
+    pub fn load_character_gear_costs(
+        &self,
+        league: &str,
+        character_name: &str,
+    ) -> Result<(HashMap<String, GearCostRecord>, Vec<PendingGearUpgrade>)> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT item_id, item_kind, slot_id, name, base_type, frame_type, icon,
+                    paid_amount, paid_currency, paid_chaos, replaced_name, currently_equipped,
+                    trade_chaos, trade_listing_count, trade_query_url, trade_note, ninja_chaos,
+                    query_prefs_json
+               FROM character_gear_items
+              WHERE league = ?1 AND character_name = ?2
+              ORDER BY first_seen_at ASC",
+        )?;
+        let mut costs: HashMap<String, GearCostRecord> = HashMap::new();
+        let mut pending: Vec<PendingGearUpgrade> = Vec::new();
+        let rows = stmt.query_map(params![league, character_name], |r| {
+            let prefs_raw: Option<String> = r.get(17)?;
+            let query_prefs = prefs_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<GearQueryPrefs>(s).ok());
+            let item_kind = r
+                .get::<_, Option<String>>(1)?
+                .unwrap_or_else(|| "gear".to_string());
+            let rec = GearCostRecord {
+                item_id: r.get(0)?,
+                item_kind,
+                slot_id: r.get(2)?,
+                name: r.get(3)?,
+                base_type: r.get(4)?,
+                frame_type: r.get::<_, i64>(5)?.clamp(0, 255) as u8,
+                icon: r.get(6)?,
+                paid_amount: r.get(7)?,
+                paid_currency: r.get(8)?,
+                paid_chaos: r.get(9)?,
+                replaced_name: r.get(10)?,
+                trade_chaos: r.get(12)?,
+                trade_listing_count: r.get::<_, i64>(13)?.max(0) as u32,
+                trade_query_url: r.get(14)?,
+                trade_note: r.get(15)?,
+                ninja_chaos: r.get(16)?,
+                query_prefs,
+            };
+            let equipped = r.get::<_, i64>(11)? != 0;
+            Ok((rec, equipped))
+        })?;
+        for row in rows {
+            let (rec, equipped) = row?;
+            if equipped && rec.paid_currency.is_none() {
+                pending.push(PendingGearUpgrade {
+                    item_id: rec.item_id.clone(),
+                    item_kind: rec.item_kind.clone(),
+                    slot_label: if rec.item_kind == "gem" {
+                        format!("{} · Gem", crate::trade_pricing::friendly_slot_label(&rec.slot_id))
+                    } else {
+                        crate::trade_pricing::friendly_slot_label(&rec.slot_id).to_string()
+                    },
+                    slot_id: rec.slot_id.clone(),
+                    name: rec.name.clone(),
+                    base_type: rec.base_type.clone(),
+                    frame_type: rec.frame_type,
+                    icon: rec.icon.clone(),
+                    replaced_name: rec.replaced_name.clone(),
+                });
+            }
+            costs.insert(rec.item_id.clone(), rec);
+        }
+        Ok((costs, pending))
+    }
+
+    pub fn set_character_gear_cost(
+        &self,
+        league: &str,
+        character_name: &str,
+        item_id: &str,
+        paid_amount: Option<f64>,
+        paid_currency: &str,
+        paid_chaos: Option<f64>,
+    ) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE character_gear_items
+                SET paid_amount = ?1, paid_currency = ?2, paid_chaos = ?3
+              WHERE league = ?4 AND character_name = ?5 AND item_id = ?6",
+            params![
+                paid_amount,
+                paid_currency,
+                paid_chaos,
+                league,
+                character_name,
+                item_id
+            ],
+        )?;
+        // Retroactively sync recorded cost onto any upgrade event for this item/gem
+        conn.execute(
+            "UPDATE character_gear_events
+                SET paid_chaos = ?1, paid_currency = ?2
+              WHERE league = ?3 AND character_name = ?4 AND new_item_id = ?5",
+            params![paid_chaos, paid_currency, league, character_name, item_id],
+        )?;
+        Ok(())
+    }
+
+    /// Persists a manual or batch Trade API price check into `character_gear_items` so it survives
+    /// app restarts. When a query returns a positive `trade_chaos`, it updates the saved estimate
+    /// (and retroactively updates any matching `character_gear_events` row); when a strict test
+    /// query returns `None` (0 listings), any existing valid `trade_chaos` is preserved.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_character_gear_trade_estimate(
+        &self,
+        league: &str,
+        character_name: &str,
+        item_id: &str,
+        trade_chaos: Option<f64>,
+        listing_count: u32,
+        query_url: Option<&str>,
+        note: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock();
+        let now = Utc::now().to_rfc3339();
+        if let Some(tc) = trade_chaos.filter(|v| v.is_finite() && *v > 0.0) {
+            conn.execute(
+                "UPDATE character_gear_items
+                    SET trade_chaos = ?1,
+                        trade_listing_count = ?2,
+                        trade_query_url = ?3,
+                        trade_note = ?4,
+                        trade_checked_at = ?5
+                  WHERE league = ?6 AND character_name = ?7 AND item_id = ?8",
+                params![
+                    tc,
+                    listing_count as i64,
+                    query_url,
+                    note,
+                    now,
+                    league,
+                    character_name,
+                    item_id
+                ],
+            )?;
+            conn.execute(
+                "UPDATE character_gear_events
+                    SET new_est_chaos = ?1
+                  WHERE league = ?2 AND character_name = ?3 AND new_item_id = ?4",
+                params![tc, league, character_name, item_id],
+            )?;
+        } else {
+            // Preserve any previously saved positive estimate when a strict query finds 0 listings
+            conn.execute(
+                "UPDATE character_gear_items
+                    SET trade_query_url = COALESCE(?1, trade_query_url),
+                        trade_note = CASE WHEN trade_chaos IS NULL THEN ?2 ELSE trade_note END,
+                        trade_checked_at = ?3
+                  WHERE league = ?4 AND character_name = ?5 AND item_id = ?6",
+                params![query_url, note, now, league, character_name, item_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Persists user-selected Trade query checkboxes & options (`Non-corrupted`, `Exact base`,
+    /// per-mod `selected` + `exact_roll`) so `Estimate Gear` / `Estimate Gems` retain exact memory
+    /// across sessions and app restarts.
+    pub fn save_character_gear_query_prefs(
+        &self,
+        league: &str,
+        character_name: &str,
+        item_id: &str,
+        prefs: &GearQueryPrefs,
+    ) -> Result<()> {
+        let json = serde_json::to_string(prefs)?;
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE character_gear_items
+                SET query_prefs_json = ?1
+              WHERE league = ?2 AND character_name = ?3 AND item_id = ?4",
+            params![json, league, character_name, item_id],
+        )?;
+        Ok(())
+    }
+
+    /// Saves instant `poe.ninja` baseline prices for currently equipped gear & gems so the Overview
+    /// `BUILD PRICE APPROX` card and queued upgrade events have accurate baselines immediately.
+    pub fn update_character_gear_ninja_baselines(
+        &self,
+        league: &str,
+        character_name: &str,
+        baselines: &[(String, Option<f64>)],
+    ) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE character_gear_items
+                    SET ninja_chaos = ?1
+                  WHERE league = ?2 AND character_name = ?3 AND item_id = ?4",
+            )?;
+            let mut ev_stmt = tx.prepare(
+                "UPDATE character_gear_events
+                    SET new_est_chaos = ?1
+                  WHERE league = ?2 AND character_name = ?3
+                    AND new_item_id = ?4 AND new_est_chaos <= 0.0",
+            )?;
+            for (item_id, nc) in baselines {
+                stmt.execute(params![nc, league, character_name, item_id])?;
+                if let Some(v) = nc.filter(|x| x.is_finite() && *x > 0.0) {
+                    ev_stmt.execute(params![v, league, character_name, item_id])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Computes separated primary Gear + active Gem build valuation from persisted SQLite estimates
+    /// (`trade_chaos -> ninja_chaos -> paid_chaos`), excluding inactive weapon swap (`Weapon2`/`Offhand2`).
+    pub fn compute_character_build_breakdown(
+        &self,
+        league: &str,
+        character_name: &str,
+    ) -> BuildApproxBreakdown {
+        if league.trim().is_empty() || character_name.trim().is_empty() {
+            return BuildApproxBreakdown::default();
+        }
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT item_kind, trade_chaos, ninja_chaos, paid_chaos
+               FROM character_gear_items
+              WHERE league = ?1
+                AND character_name = ?2
+                AND currently_equipped = 1
+                AND slot_id NOT IN ('Weapon2', 'Offhand2')",
+        ) else {
+            return BuildApproxBreakdown::default();
+        };
+        let Ok(rows) = stmt.query_map(params![league, character_name], |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?
+                    .unwrap_or_else(|| "gear".to_string()),
+                r.get::<_, Option<f64>>(1)?,
+                r.get::<_, Option<f64>>(2)?,
+                r.get::<_, Option<f64>>(3)?,
+            ))
+        }) else {
+            return BuildApproxBreakdown::default();
+        };
+        let mut out = BuildApproxBreakdown::default();
+        for row in rows.flatten() {
+            let eff = row
+                .1
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .or_else(|| row.2.filter(|v| v.is_finite() && *v > 0.0))
+                .or_else(|| row.3.filter(|v| v.is_finite() && *v > 0.0));
+            if row.0 == "gem" {
+                out.gems_total += 1;
+                if let Some(v) = eff {
+                    out.gems_chaos += v;
+                    out.gems_priced += 1;
+                }
+            } else {
+                out.gear_total += 1;
+                if let Some(v) = eff {
+                    out.gear_chaos += v;
+                    out.gear_priced += 1;
+                }
+            }
+        }
+        out
+    }
+
+    /// Loads chronological build upgrade history across the league (both queued and snapshot-bound,
+    /// newest first) for the Snapshots `Gear Upgrades -> All History` view.
+    pub fn load_all_character_gear_events(
+        &self,
+        league: &str,
+        limit: usize,
+    ) -> Result<Vec<CharacterGearEvent>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, league, character_name, timestamp, event_kind, item_kind, slot_id,
+                    new_item_id, new_name, new_base_type, new_frame_type, new_icon,
+                    old_item_id, old_name, old_est_chaos, new_est_chaos,
+                    paid_chaos, paid_currency, divine_chaos, snapshot_id
+               FROM character_gear_events
+              WHERE league = ?1
+              ORDER BY timestamp DESC, id DESC
+              LIMIT ?2",
+        )?;
+        let mut out = Vec::new();
+        let mut rows = stmt.query(params![league, limit as i64])?;
+        while let Some(r) = rows.next()? {
+            out.push(row_to_gear_event(r)?);
+        }
+        Ok(out)
+    }
+
+    /// Returns how many character gear/gem upgrade events are currently queued (`snapshot_id IS NULL`)
+    /// waiting to attach to the next global economy snapshot in this league.
+    pub fn count_queued_character_gear_events(&self, league: &str) -> usize {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT COUNT(*) FROM character_gear_events WHERE league = ?1 AND snapshot_id IS NULL",
+            params![league],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as usize
+    }
+
     /// One-time migration from earlier JSONL history logs into `economy_snapshots` if empty.
     pub fn migrate_legacy_jsonl(&self, league: &str, nw_jsonl: &Path) {
         let existing = self
@@ -1264,8 +2127,13 @@ impl WealthDb {
                             backpack_chaos: pt.backpack_chaos,
                             item_count: pt.item_count,
                             trigger_kind: "manual".to_string(),
+                            build_chaos: 0.0,
+                            build_delta_chaos: 0.0,
+                            gear_chaos: 0.0,
+                            gems_chaos: 0.0,
                             deltas: Vec::new(),
                             price_deltas: Vec::new(),
+                            gear_events: Vec::new(),
                         };
                         let _ = self.insert_economy_snapshot(league, &snap);
                         prev = Some((pt.timestamp, pt.total_chaos));
@@ -1274,6 +2142,45 @@ impl WealthDb {
             }
         }
     }
+}
+
+fn row_to_gear_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<CharacterGearEvent> {
+    let ts_s: String = r.get(3)?;
+    let timestamp = DateTime::parse_from_rfc3339(&ts_s)
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now());
+    let item_kind: String = r
+        .get::<_, Option<String>>(5)?
+        .unwrap_or_else(|| "gear".to_string());
+    let slot_id: String = r.get(6)?;
+    let slot_label = if item_kind == "gem" {
+        format!("{} · Gem", crate::trade_pricing::friendly_slot_label(&slot_id))
+    } else {
+        crate::trade_pricing::friendly_slot_label(&slot_id).to_string()
+    };
+    Ok(CharacterGearEvent {
+        id: r.get(0)?,
+        league: r.get(1)?,
+        character_name: r.get(2)?,
+        timestamp,
+        event_kind: r.get(4)?,
+        item_kind,
+        slot_id,
+        slot_label,
+        new_item_id: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+        new_name: r.get::<_, Option<String>>(8)?.unwrap_or_default(),
+        new_base_type: r.get::<_, Option<String>>(9)?.unwrap_or_default(),
+        new_frame_type: r.get::<_, Option<i64>>(10)?.unwrap_or(0).clamp(0, 255) as u8,
+        new_icon: r.get::<_, Option<String>>(11)?.unwrap_or_default(),
+        old_item_id: r.get::<_, Option<String>>(12)?.unwrap_or_default(),
+        old_name: r.get::<_, Option<String>>(13)?.unwrap_or_default(),
+        old_est_chaos: r.get::<_, Option<f64>>(14)?.unwrap_or(0.0),
+        new_est_chaos: r.get::<_, Option<f64>>(15)?.unwrap_or(0.0),
+        paid_chaos: r.get(16)?,
+        paid_currency: r.get(17)?,
+        divine_chaos: r.get::<_, Option<f64>>(18)?.unwrap_or(190.0),
+        snapshot_id: r.get(19)?,
+    })
 }
 
 #[cfg(test)]
@@ -1344,6 +2251,10 @@ mod tests {
             backpack_chaos: 0.0,
             item_count: 18,
             trigger_kind: "auto".into(),
+            build_chaos: 0.0,
+            build_delta_chaos: 0.0,
+            gear_chaos: 0.0,
+            gems_chaos: 0.0,
             deltas: vec![
                 SnapshotItemDelta {
                     name: "Uzaza's Valley".into(),
@@ -1371,6 +2282,7 @@ mod tests {
                 total_chaos: -36.0,
                 icon: String::new(),
             }],
+            gear_events: Vec::new(),
         };
         let sid = db.insert_economy_snapshot("Covens", &snap1).unwrap();
         let loaded_snaps = db.load_economy_snapshots("Covens", 50).unwrap();
@@ -1418,8 +2330,13 @@ mod tests {
                     backpack_chaos: 0.0,
                     item_count: 5,
                     trigger_kind: "manual".into(),
+                    build_chaos: 0.0,
+                    build_delta_chaos: 0.0,
+                    gear_chaos: 0.0,
+                    gems_chaos: 0.0,
                     deltas: Vec::new(),
                     price_deltas: Vec::new(),
+                    gear_events: Vec::new(),
                 },
             )
             .unwrap();
@@ -1437,8 +2354,13 @@ mod tests {
                     backpack_chaos: 0.0,
                     item_count: 6,
                     trigger_kind: "auto".into(),
+                    build_chaos: 0.0,
+                    build_delta_chaos: 0.0,
+                    gear_chaos: 0.0,
+                    gems_chaos: 0.0,
                     deltas: Vec::new(),
                     price_deltas: Vec::new(),
+                    gear_events: Vec::new(),
                 },
             )
             .unwrap();
@@ -1456,8 +2378,13 @@ mod tests {
                     backpack_chaos: 0.0,
                     item_count: 7,
                     trigger_kind: "auto".into(),
+                    build_chaos: 0.0,
+                    build_delta_chaos: 0.0,
+                    gear_chaos: 0.0,
+                    gems_chaos: 0.0,
                     deltas: Vec::new(),
                     price_deltas: Vec::new(),
+                    gear_events: Vec::new(),
                 },
             )
             .unwrap();
@@ -1483,6 +2410,10 @@ mod tests {
             backpack_chaos: 0.0,
             item_count: 10,
             trigger_kind: "auto".into(),
+            build_chaos: 0.0,
+            build_delta_chaos: 0.0,
+            gear_chaos: 0.0,
+            gems_chaos: 0.0,
             deltas: vec![SnapshotItemDelta {
                 name: "Chaos Orb".into(),
                 category: "Currency".into(),
@@ -1492,6 +2423,7 @@ mod tests {
                 icon: String::new(),
             }],
             price_deltas: Vec::new(),
+            gear_events: Vec::new(),
         };
         // 3 recent (<48h) -> keep all 3 + deltas
         for m in [30, 20, 10] {
@@ -1586,5 +2518,248 @@ mod tests {
         assert!(db.load_stash_items_for_tabs("Covens", None).unwrap().is_empty());
         assert!(db.load_economy_snapshots("Covens", 100).unwrap().is_empty());
         assert!(db.load_goals("Covens").unwrap().is_empty());
+    }
+
+    #[test]
+    fn character_gear_ledger_detects_new_item_ids_and_persists_paid_costs() {
+        use crate::poe_api::CharacterItem;
+
+        let db = WealthDb::open_in_memory().expect("open memory db");
+        let mk = |id: &str, slot: &str, name: &str, base: &str, frame: u8| CharacterItem {
+            id: id.into(),
+            name: name.into(),
+            type_line: base.into(),
+            base_type: base.into(),
+            frame_type: frame,
+            ilvl: 85,
+            w: 1,
+            h: 1,
+            x: 0,
+            y: 0,
+            inventory_id: slot.into(),
+            corrupted: false,
+            twice_corrupted: false,
+            identified: true,
+            mirrored: false,
+            split: false,
+            fractured: false,
+            synthesised: false,
+            is_relic: false,
+            searing: false,
+            tangled: false,
+            influences: Vec::new(),
+            sockets: Vec::new(),
+            links: 0,
+            socket_index: None,
+            gem_colour: String::new(),
+            is_support: false,
+            is_abyss_jewel: false,
+            gem_level: None,
+            gem_quality: None,
+            icon: String::new(),
+            tooltip: ItemTooltipData::default(),
+            socketed_items: Vec::new(),
+        };
+
+        // 1. First sync seeds baseline with ZERO upgrade prompts
+        let snap1 = CharacterGearSnapshot {
+            character_name: "ExileOne".into(),
+            league: "Covens".into(),
+            class: "Elementalist".into(),
+            level: 98,
+            fetched_at: Utc::now(),
+            equipped: vec![
+                mk("amu_old", "Amulet", "Ashes of the Stars", "Onyx Amulet", 3),
+                mk("ring_a", "Ring", "Storm Band", "Moonstone Ring", 2),
+                mk("ring_b", "Ring2", "Kalandra's Touch", "Ring", 3),
+            ],
+            passive_jewels: Vec::new(),
+            passive_global_mods: Vec::new(),
+            has_third_ring_slot: false,
+        };
+        let (costs1, pend1, q1) = db
+            .sync_character_gear_ledger("Covens", "ExileOne", &snap1, 190.0)
+            .unwrap();
+        assert_eq!(costs1.len(), 3);
+        assert!(pend1.is_empty(), "First sync must seed baseline with 0 prompts");
+        assert_eq!(q1, 0, "First sync must seed baseline with 0 upgrade events");
+
+        // 2. Swapping existing rings between Ring <-> Ring2 must NOT prompt or emit events
+        let mut snap2 = snap1.clone();
+        snap2.equipped[1].inventory_id = "Ring2".into();
+        snap2.equipped[2].inventory_id = "Ring".into();
+        let (_, pend2, q2) = db
+            .sync_character_gear_ledger("Covens", "ExileOne", &snap2, 190.0)
+            .unwrap();
+        assert!(pend2.is_empty(), "Moving existing item IDs between slots must not prompt");
+        assert_eq!(q2, 0);
+
+        // 3. Replacing `Ashes of the Stars` (`amu_old`) with a newly bought `Ashes of the Stars` (`amu_new`)
+        //    must detect the brand-new item ID, identify the replaced item, AND queue a gear event!
+        let mut snap3 = snap2.clone();
+        snap3.equipped[0] = mk("amu_new", "Amulet", "Ashes of the Stars", "Onyx Amulet", 3);
+        let (_, pend3, q3) = db
+            .sync_character_gear_ledger("Covens", "ExileOne", &snap3, 190.0)
+            .unwrap();
+        assert_eq!(pend3.len(), 1);
+        assert_eq!(pend3[0].item_id, "amu_new");
+        assert_eq!(pend3[0].name, "Ashes of the Stars");
+        assert_eq!(pend3[0].replaced_name.as_deref(), Some("Ashes of the Stars"));
+        assert_eq!(q3, 1, "Upgrading Ashes must queue 1 upgrade event for the next global snapshot");
+        assert_eq!(db.count_queued_character_gear_events("Covens"), 1);
+
+        // 3b. First time gems appear on an existing gear-only character: MUST seed gems silently!
+        let mut snap_gems = snap3.clone();
+        let mut chest = mk("chest1", "BodyArmour", "Viper Shell", "Necrotic Armour", 2);
+        let mut gem_old = mk("gem_old", "", "Cold Snap of Power", "Cold Snap of Power", 4);
+        gem_old.gem_level = Some(20);
+        gem_old.gem_quality = Some(20);
+        chest.socketed_items.push(gem_old);
+        snap_gems.equipped.push(chest);
+        let (_, pend_g1, _) = db
+            .sync_character_gear_ledger("Covens", "ExileOne", &snap_gems, 190.0)
+            .unwrap();
+        assert!(
+            !pend_g1.iter().any(|p| p.item_kind == "gem"),
+            "First gem sync on existing character must seed gems silently without false prompts"
+        );
+
+        // 3c. Upgrading that gem (`gem_old` -> `gem_new` 21/20) MUST detect gem upgrade & queue event!
+        let mut snap_gems2 = snap_gems.clone();
+        let mut gem_new = mk("gem_new", "", "Cold Snap of Power", "Cold Snap of Power", 4);
+        gem_new.gem_level = Some(21);
+        gem_new.gem_quality = Some(20);
+        gem_new.corrupted = true;
+        snap_gems2.equipped.last_mut().unwrap().socketed_items[0] = gem_new;
+        let (_, pend_g2, q_gem) = db
+            .sync_character_gear_ledger("Covens", "ExileOne", &snap_gems2, 190.0)
+            .unwrap();
+        assert_eq!(q_gem, 1);
+        assert!(pend_g2.iter().any(|p| p.item_id == "gem_new" && p.item_kind == "gem"));
+
+        // 4. Persisting user-entered cost (`18 div` = 3420c) clears the prompt, survives reloads,
+        //    and retroactively updates the queued upgrade event!
+        db.set_character_gear_cost("Covens", "ExileOne", "amu_new", Some(18.0), "divine", Some(3420.0))
+            .unwrap();
+        db.set_character_gear_cost("Covens", "ExileOne", "chest1", None, "self_found", None)
+            .unwrap();
+        db.set_character_gear_cost("Covens", "ExileOne", "gem_new", Some(6.0), "divine", Some(1140.0))
+            .unwrap();
+        let (costs4, pend4) = db
+            .load_character_gear_costs("Covens", "ExileOne")
+            .unwrap();
+        assert!(pend4.is_empty(), "Recording paid costs must clear pending prompts");
+        assert_eq!(costs4["amu_new"].paid_amount, Some(18.0));
+        assert_eq!(costs4["amu_new"].paid_currency.as_deref(), Some("divine"));
+        assert_eq!(costs4["amu_new"].paid_chaos, Some(3420.0));
+
+        // 5. Persisting manual Trade price checks survives reloads, never gets wiped by a 0-listing check,
+        //    retroactively updates event est, and feeds `compute_character_build_breakdown`!
+        db.save_character_gear_trade_estimate(
+            "Covens",
+            "ExileOne",
+            "amu_new",
+            Some(3800.0),
+            12,
+            Some("https://www.pathofexile.com/trade/search/Covens/abc123"),
+            "12 listed",
+        )
+        .unwrap();
+        db.update_character_gear_ninja_baselines(
+            "Covens",
+            "ExileOne",
+            &[
+                ("ring_b".to_string(), Some(12000.0)),
+                ("gem_new".to_string(), Some(1200.0)),
+            ],
+        )
+        .unwrap();
+        // Subsequent overly-strict check returning 0 listings preserves saved 3800.0!
+        db.save_character_gear_trade_estimate(
+            "Covens",
+            "ExileOne",
+            "amu_new",
+            None,
+            0,
+            Some("https://www.pathofexile.com/trade/search/Covens/strict0"),
+            "0 live Trade listings",
+        )
+        .unwrap();
+        let (costs5, _) = db.load_character_gear_costs("Covens", "ExileOne").unwrap();
+        assert_eq!(costs5["amu_new"].trade_chaos, Some(3800.0));
+        assert_eq!(costs5["amu_new"].trade_listing_count, 12);
+        let bd = db.compute_character_build_breakdown("Covens", "ExileOne");
+        assert!((bd.gear_chaos - 15800.0).abs() < 0.01);
+        assert!((bd.gems_chaos - 1200.0).abs() < 0.01);
+        assert!((bd.total_chaos() - 17000.0).abs() < 0.01);
+
+        // 5b. Recording a global economy snapshot atomically binds all queued gear/gem upgrade events!
+        let snap_id = db
+            .insert_economy_snapshot(
+                "Covens",
+                &EconomySnapshot {
+                    id: 0,
+                    timestamp: Utc::now(),
+                    duration_secs: 600,
+                    total_chaos: 50000.0,
+                    delta_chaos: -3420.0,
+                    divine_chaos: 190.0,
+                    stash_chaos: 50000.0,
+                    backpack_chaos: 0.0,
+                    item_count: 100,
+                    trigger_kind: "auto".into(),
+                    build_chaos: bd.total_chaos(),
+                    build_delta_chaos: 3800.0,
+                    gear_chaos: bd.gear_chaos,
+                    gems_chaos: bd.gems_chaos,
+                    deltas: Vec::new(),
+                    price_deltas: Vec::new(),
+                    gear_events: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            db.count_queued_character_gear_events("Covens"),
+            0,
+            "Global snapshot must bind all queued events"
+        );
+        let snaps = db.load_economy_snapshots("Covens", 10).unwrap();
+        assert_eq!(snaps.len(), 1);
+        assert!((snaps[0].build_chaos - 17000.0).abs() < 0.01);
+        assert!(snaps[0].gear_events.len() >= 2);
+        let ashes_ev = snaps[0]
+            .gear_events
+            .iter()
+            .find(|e| e.new_item_id == "amu_new")
+            .expect("Ashes upgrade event bound to snapshot");
+        assert_eq!(ashes_ev.paid_chaos, Some(3420.0));
+        assert!((ashes_ev.new_est_chaos - 3800.0).abs() < 0.01);
+        // Deleting snapshot preserves permanent upgrade events in `All History` (`ON DELETE SET NULL`)
+        db.delete_economy_snapshot(snap_id).unwrap();
+        let hist = db.load_all_character_gear_events("Covens", 50).unwrap();
+        assert!(hist.iter().any(|e| e.new_item_id == "amu_new" && e.snapshot_id.is_none()));
+        assert!(hist.iter().any(|e| e.new_item_id == "gem_new" && e.item_kind == "gem"));
+
+        // 6. Persisting user-selected query checkboxes & exact-roll flags survives reloads
+        let prefs = GearQueryPrefs {
+            include_non_corrupted: false,
+            match_base_type: true,
+            mods: vec![GearModPref {
+                id: "amu_new:m0".into(),
+                selected: true,
+                exact_roll: true,
+            }],
+        };
+        db.save_character_gear_query_prefs("Covens", "ExileOne", "amu_new", &prefs)
+            .unwrap();
+        let (costs6, _) = db.load_character_gear_costs("Covens", "ExileOne").unwrap();
+        let saved_p = costs6["amu_new"]
+            .query_prefs
+            .as_ref()
+            .expect("query_prefs persisted");
+        assert!(!saved_p.include_non_corrupted);
+        assert!(saved_p.match_base_type);
+        assert_eq!(saved_p.mods.len(), 1);
+        assert!(saved_p.mods[0].selected && saved_p.mods[0].exact_roll);
     }
 }

@@ -163,6 +163,18 @@ pub fn icons_cache_dir() -> PathBuf {
     app_data_dir().join("icons")
 }
 
+pub fn trade_stats_cache_path() -> PathBuf {
+    app_data_dir().join("trade-stats-cache.json")
+}
+
+pub fn trade_items_cache_path() -> PathBuf {
+    app_data_dir().join("trade-items-cache.json")
+}
+
+pub fn unique_rolls_cache_path() -> PathBuf {
+    app_data_dir().join("unique-rolls-cache.json")
+}
+
 pub const CANONICAL_TAB_KEYS: [&str; 6] = [
     "overview",
     "stash",

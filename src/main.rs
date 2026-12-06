@@ -11,6 +11,7 @@ mod poe_api;
 mod pricing;
 mod rate_limit;
 mod tracker;
+mod trade_pricing;
 mod ui;
 
 use anyhow::Result;

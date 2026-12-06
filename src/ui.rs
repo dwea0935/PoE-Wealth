@@ -119,6 +119,7 @@ enum CurrencyUnit {
 enum SnapshotDiffTab {
     ItemFlow,
     PriceChanges,
+    GearUpgrades,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +171,7 @@ pub struct PoeWealthApp {
     sort_desc: bool,
     selected_snapshot_id: Option<i64>,
     snapshot_diff_tab: SnapshotDiffTab,
+    gear_upgrades_all_history: bool,
 
     // Goals tab UI state (pre-indexed O(1)-alloc per-keystroke search + animated borderless dropdown)
     goal_search_query: String,
@@ -958,6 +960,7 @@ impl PoeWealthApp {
             sort_desc: true,
             selected_snapshot_id: None,
             snapshot_diff_tab: SnapshotDiffTab::ItemFlow,
+            gear_upgrades_all_history: false,
             goal_search_query: String::new(),
             goal_search_index: Vec::new(),
             goal_search_index_stamp: None,
@@ -1134,6 +1137,13 @@ impl eframe::App for PoeWealthApp {
         let state = {
             let mut g = self.handle.state.lock();
             g.quota = self.handle.limiter.snapshot();
+            let ts = self.handle.trade_search_limiter.snapshot();
+            let tf = self.handle.trade_fetch_limiter.snapshot();
+            g.trade_quota = if tf.waiting_secs > ts.waiting_secs {
+                tf
+            } else {
+                ts
+            };
             g.clone()
         };
 
@@ -1174,11 +1184,17 @@ impl eframe::App for PoeWealthApp {
             self.draft_cfg.account_name = state.config.account_name.clone();
         }
 
-        // Repaint strictly on demand: native VSync while sync progress bar is active,
-        // 0% CPU/GPU when idle on a second monitor.
-        if state.busy_message.is_some() || state.sync_progress.is_some() {
+        // Repaint strictly on demand: native VSync while sync or Trade queries are active,
+        // 250ms tick while counting down a rate-limit cooldown, 0% CPU/GPU when idle.
+        let trade_active = state.character_unique_estimating
+            || state.character_unique_estimates.iter().any(|e| e.checking);
+        if state.busy_message.is_some()
+            || state.sync_progress.is_some()
+            || state.character_gear_loading
+            || trade_active
+        {
             ctx.request_repaint();
-        } else if state.quota.waiting_secs > 0.0 {
+        } else if state.quota.waiting_secs > 0.0 || state.trade_quota.waiting_secs > 0.0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
 
@@ -3773,14 +3789,20 @@ impl PoeWealthApp {
 
                             ui.add_space(ROW_GAP);
 
-                            // --- Row 2 (`17px`): Status text + progress counter + [Quota] on EXACT same baseline (`row2_cy`) ---
-                            let is_pacing = state.quota.waiting_secs >= 0.8;
+                            // --- Row 2 (`17px`): Status text + progress counter + [Quota]/[Trade] on EXACT same baseline (`row2_cy`) ---
+                            let stash_pacing = state.quota.waiting_secs >= 0.8;
+                            let trade_pacing = state.trade_quota.waiting_secs >= 0.8;
+                            let trade_active = state.character_unique_estimating
+                                || state.character_unique_estimates.iter().any(|e| e.checking);
+                            let is_pacing = stash_pacing || trade_pacing;
                             let show_bar = state.busy_message.is_some()
                                 || state.sync_progress.is_some()
-                                || state.character_gear_loading;
+                                || state.character_gear_loading
+                                || trade_active
+                                || trade_pacing;
 
                             let (msg, col) = if let Some(busy_s) = &state.busy_message {
-                                if is_pacing {
+                                if stash_pacing {
                                     let reason = state
                                         .quota
                                         .pacing_reason
@@ -3796,6 +3818,29 @@ impl PoeWealthApp {
                                 } else {
                                     (busy_s.clone(), ACCENT_GOLD)
                                 }
+                            } else if trade_pacing {
+                                let reason = state
+                                    .trade_quota
+                                    .pacing_reason
+                                    .as_deref()
+                                    .unwrap_or("GGG Trade rate window");
+                                let prefix = state
+                                    .trade_busy_message
+                                    .as_deref()
+                                    .unwrap_or("GGG Trade API throttled");
+                                (
+                                    format!(
+                                        "{prefix}  |  waiting {:.0}s for {reason}",
+                                        state.trade_quota.waiting_secs.ceil()
+                                    ),
+                                    ACCENT_AMBER,
+                                )
+                            } else if trade_active {
+                                let label = state
+                                    .trade_busy_message
+                                    .clone()
+                                    .unwrap_or_else(|| "Querying GGG Trade API...".to_string());
+                                (label, ACCENT_GOLD)
                             } else if state.character_gear_loading {
                                 (
                                     format!(
@@ -3810,7 +3855,11 @@ impl PoeWealthApp {
                                 (state.status_banner.clone(), TEXT_SECONDARY)
                             };
 
-                            let (quota_bracket, quota_col) = if state.quota.waiting_secs >= 0.8 {
+                            let show_trade_quota = trade_pacing
+                                || trade_active
+                                || (self.active_tab == NavTab::Character
+                                    && state.trade_quota.total_requests_sent > 0);
+                            let (quota_bracket, quota_col) = if stash_pacing {
                                 (
                                     format!(
                                         "[Quota wait {:.0}s]",
@@ -3818,6 +3867,41 @@ impl PoeWealthApp {
                                     ),
                                     ACCENT_AMBER,
                                 )
+                            } else if trade_pacing {
+                                (
+                                    format!(
+                                        "[Trade wait {:.0}s]",
+                                        state.trade_quota.waiting_secs.ceil()
+                                    ),
+                                    ACCENT_AMBER,
+                                )
+                            } else if show_trade_quota {
+                                // Show the highest-utilization GGG Trade rolling window (10s / 60s / 300s)
+                                let busiest = state
+                                    .trade_quota
+                                    .rules
+                                    .iter()
+                                    .max_by(|a, b| {
+                                        let ra = a.0 as f32 / a.1.max(1) as f32;
+                                        let rb = b.0 as f32 / b.1.max(1) as f32;
+                                        ra.total_cmp(&rb)
+                                    })
+                                    .copied();
+                                if let Some((used, max, _)) = busiest {
+                                    let near_cap = used + 1 >= max;
+                                    (
+                                        format!("[Trade {used}/{max}]"),
+                                        if near_cap {
+                                            ACCENT_AMBER
+                                        } else if trade_active {
+                                            ACCENT_GREEN
+                                        } else {
+                                            TEXT_MUTED
+                                        },
+                                    )
+                                } else {
+                                    ("[Trade safe]".to_string(), TEXT_MUTED)
+                                }
                             } else if let Some(&(used, max, _)) = state.quota.rules.first() {
                                 (
                                     format!("[Quota {used}/{max}]"),
@@ -3855,7 +3939,7 @@ impl PoeWealthApp {
                             )
                             .on_hover_ui(|ui| {
                                 ui.label(
-                                    RichText::new("GGG API Rate-Limit Windows")
+                                    RichText::new("GGG Stash API Rate-Limit Windows")
                                         .font(Self::font_semibold(11.0))
                                         .color(TEXT_PRIMARY),
                                 );
@@ -3877,18 +3961,75 @@ impl PoeWealthApp {
                                     .font(Self::font_mono(10.0))
                                     .color(TEXT_MUTED),
                                 );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new("GGG Trade API Rate-Limit Windows")
+                                        .font(Self::font_semibold(11.0))
+                                        .color(ACCENT_GOLD),
+                                );
+                                for &(used, max, period) in &state.trade_quota.rules {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{period}s window: {used}/{max}"
+                                        ))
+                                        .font(Self::font_mono(10.5))
+                                        .color(TEXT_SECONDARY),
+                                    );
+                                }
+                                if state.trade_quota.waiting_secs >= 0.8 {
+                                    let why = state
+                                        .trade_quota
+                                        .pacing_reason
+                                        .as_deref()
+                                        .unwrap_or("GGG Trade cooldown");
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Cooldown: {:.0}s ({why})",
+                                            state.trade_quota.waiting_secs.ceil()
+                                        ))
+                                        .font(Self::font_mono(10.5))
+                                        .color(ACCENT_AMBER),
+                                    );
+                                }
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Sent: {}   429s: {}",
+                                        state.trade_quota.total_requests_sent,
+                                        state.trade_quota.total_429s
+                                    ))
+                                    .font(Self::font_mono(10.0))
+                                    .color(TEXT_MUTED),
+                                );
                             });
 
+                            let active_prog: Option<(usize, usize, f32)> =
+                                if let Some(prog) = &state.sync_progress {
+                                    Some((prog.completed, prog.total, prog.fraction()))
+                                } else if let Some((done, total)) = state.character_unique_progress
+                                {
+                                    if total > 0 {
+                                        Some((
+                                            done,
+                                            total,
+                                            (done as f32 / total as f32).clamp(0.0, 1.0),
+                                        ))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+
                             let mut right_limit_x = quota_x - BTN_GAP;
-                            if let Some(prog) = &state.sync_progress {
-                                let pct = (prog.fraction() * 100.0).round() as u32;
+                            if let Some((completed, total, frac)) = active_prog {
+                                let pct = (frac * 100.0).round() as u32;
                                 let prog_col = if is_pacing {
                                     ACCENT_AMBER
                                 } else {
                                     TEXT_SECONDARY
                                 };
                                 let prog_galley = ui.painter().layout_no_wrap(
-                                    format!("{}/{}  {}%", prog.completed, prog.total, pct),
+                                    format!("{completed}/{total}  {pct}%"),
                                     mono_status_font.clone(),
                                     prog_col,
                                 );
@@ -3962,8 +4103,8 @@ impl PoeWealthApp {
                                     Color32::from_rgb(245, 224, 174)
                                 };
 
-                                if let Some(prog) = &state.sync_progress {
-                                    let target = prog.fraction().clamp(0.02, 1.0);
+                                if let Some((_, _, prog_frac)) = active_prog {
+                                    let target = prog_frac.clamp(0.02, 1.0);
                                     if !self.sync_bar_active || target < self.sync_bar_frac - 0.15
                                     {
                                         self.sync_bar_frac = target.min(0.04);
@@ -4126,22 +4267,34 @@ impl PoeWealthApp {
             let gap = 12.0;
 
                 // 4 KPI Cards: 4-across on normal/wide screens, 2x2 grid when narrow
+                let net_worth_sub = format!(
+                    "{:.0} c  |  {} valued stacks",
+                    state.total_chaos,
+                    state.items.len()
+                );
+                let build_approx = (state.build_approx_chaos > 0.0).then_some(BuildApproxCardInfo {
+                    total_chaos: state.build_approx_chaos,
+                    div_rate,
+                    priced: state.build_approx_priced,
+                    total: state.build_approx_total,
+                    gear_chaos: state.build_gear_chaos,
+                    gear_priced: state.build_gear_priced,
+                    gear_total: state.build_gear_total,
+                    gems_chaos: state.build_gems_chaos,
+                    gems_priced: state.build_gems_priced,
+                    gems_total: state.build_gems_total,
+                });
                 if avail_w >= 720.0 {
                     let card_w = ((avail_w - gap * 3.0) / 4.0).floor();
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
 
-                        render_kpi_card(
+                        render_net_worth_kpi_card(
                             ui,
                             card_w,
-                            "NET WORTH",
                             &format!("{total_div:.2} div"),
-                            ACCENT_GOLD,
-                            &format!(
-                                "{:.0} c  |  {} valued stacks",
-                                state.total_chaos,
-                                state.items.len()
-                            ),
+                            &net_worth_sub,
+                            build_approx,
                         );
                         render_kpi_card_ext(
                             ui,
@@ -4167,17 +4320,12 @@ impl PoeWealthApp {
                     let card_w = ((avail_w - gap) / 2.0).floor();
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
-                        render_kpi_card(
+                        render_net_worth_kpi_card(
                             ui,
                             card_w,
-                            "NET WORTH",
                             &format!("{total_div:.2} div"),
-                            ACCENT_GOLD,
-                            &format!(
-                                "{:.0} c  |  {} valued stacks",
-                                state.total_chaos,
-                                state.items.len()
-                            ),
+                            &net_worth_sub,
+                            build_approx,
                         );
                         render_kpi_card_ext(
                             ui,
@@ -4962,10 +5110,12 @@ impl PoeWealthApp {
                             self.selected_snapshot_id = Some(snap.id);
                             selected_id = Some(snap.id);
                             self.snap_dissolve.sync_key(snap.id);
-                            if snap.deltas.is_empty() && !snap.price_deltas.is_empty() {
-                                self.snapshot_diff_tab = SnapshotDiffTab::PriceChanges;
-                            } else if !snap.deltas.is_empty() && snap.price_deltas.is_empty() {
-                                self.snapshot_diff_tab = SnapshotDiffTab::ItemFlow;
+                            if self.snapshot_diff_tab != SnapshotDiffTab::GearUpgrades {
+                                if snap.deltas.is_empty() && !snap.price_deltas.is_empty() {
+                                    self.snapshot_diff_tab = SnapshotDiffTab::PriceChanges;
+                                } else if !snap.deltas.is_empty() && snap.price_deltas.is_empty() {
+                                    self.snapshot_diff_tab = SnapshotDiffTab::ItemFlow;
+                                }
                             }
                         }
                         let is_visual_sel = selected || row_clicked;
@@ -5056,10 +5206,26 @@ impl PoeWealthApp {
                     } else {
                         format!("{:.1}h span", snap.duration_secs as f64 / 3600.0)
                     };
+                    let build_meta = if snap.build_chaos > 0.0 {
+                        let b_val = format_chaos_or_div(snap.build_chaos, snap.divine_chaos);
+                        if snap.build_delta_chaos.abs() >= 1.0 {
+                            format!(
+                                "  |  Build: ~{b_val} ({})",
+                                format_signed_chaos_or_div(
+                                    snap.build_delta_chaos,
+                                    snap.divine_chaos
+                                )
+                            )
+                        } else {
+                            format!("  |  Build: ~{b_val}")
+                        }
+                    } else {
+                        String::new()
+                    };
                     ui.add(
                         egui::Label::new(
                             RichText::new(format!(
-                                "{}  |  Net Worth: {}  |  {} item changes ({})",
+                                "{}  |  Net Worth: {}  |  {} item changes ({}){build_meta}",
                                 local_t.format("%Y-%m-%d %H:%M"),
                                 format_chaos_or_div(snap.total_chaos, snap.divine_chaos),
                                 snap.deltas.len(),
@@ -5135,27 +5301,76 @@ impl PoeWealthApp {
                         ) {
                             self.snapshot_diff_tab = SnapshotDiffTab::PriceChanges;
                         }
+                        if render_sub_tab(
+                            ui,
+                            self.snapshot_diff_tab == SnapshotDiffTab::GearUpgrades,
+                            format!("Gear Upgrades ({})", snap.gear_events.len()),
+                        ) {
+                            self.snapshot_diff_tab = SnapshotDiffTab::GearUpgrades;
+                        }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let (active_val, active_lbl) = match self.snapshot_diff_tab {
-                                SnapshotDiffTab::ItemFlow => (item_flow_chaos, "Flow"),
-                                SnapshotDiffTab::PriceChanges => (shown_price_shift, "Shift"),
-                            };
-                            let col = if active_val > 0.05 {
-                                ACCENT_GREEN
-                            } else if active_val < -0.05 {
-                                ACCENT_RED
-                            } else {
-                                TEXT_MUTED
-                            };
-                            ui.label(
-                                RichText::new(format!(
-                                    "{active_lbl}: {}",
-                                    format_signed_chaos_or_div(active_val, snap.divine_chaos)
-                                ))
-                                .font(Self::font_mono(10.5))
-                                .color(col),
-                            );
+                            match self.snapshot_diff_tab {
+                                SnapshotDiffTab::ItemFlow | SnapshotDiffTab::PriceChanges => {
+                                    let (active_val, active_lbl) = match self.snapshot_diff_tab {
+                                        SnapshotDiffTab::ItemFlow => (item_flow_chaos, "Flow"),
+                                        SnapshotDiffTab::PriceChanges => {
+                                            (shown_price_shift, "Shift")
+                                        }
+                                        SnapshotDiffTab::GearUpgrades => unreachable!(),
+                                    };
+                                    let col = if active_val > 0.05 {
+                                        ACCENT_GREEN
+                                    } else if active_val < -0.05 {
+                                        ACCENT_RED
+                                    } else {
+                                        TEXT_MUTED
+                                    };
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{active_lbl}: {}",
+                                            format_signed_chaos_or_div(
+                                                active_val,
+                                                snap.divine_chaos
+                                            )
+                                        ))
+                                        .font(Self::font_mono(10.5))
+                                        .color(col),
+                                    );
+                                }
+                                SnapshotDiffTab::GearUpgrades => {
+                                    if snap.build_delta_chaos.abs() >= 1.0 {
+                                        let col = if snap.build_delta_chaos > 0.0 {
+                                            ACCENT_GREEN
+                                        } else {
+                                            ACCENT_RED
+                                        };
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Build Δ: {}",
+                                                format_signed_chaos_or_div(
+                                                    snap.build_delta_chaos,
+                                                    snap.divine_chaos
+                                                )
+                                            ))
+                                            .font(Self::font_mono(10.5))
+                                            .color(col),
+                                        );
+                                    } else if snap.build_chaos > 0.0 {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Build: ~{}",
+                                                format_chaos_or_div(
+                                                    snap.build_chaos,
+                                                    snap.divine_chaos
+                                                )
+                                            ))
+                                            .font(Self::font_mono(10.5))
+                                            .color(ACCENT_GOLD),
+                                        );
+                                    }
+                                }
+                            }
                         });
                     });
                     ui.add_space(8.0);
@@ -5397,6 +5612,418 @@ impl PoeWealthApp {
                                     .entry("snapshot_price_diff")
                                     .or_default()
                                     .end(ui.ctx(), &p_out, ui.painter());
+                            }
+                        }
+                        SnapshotDiffTab::GearUpgrades => {
+                            let all_events = state.gear_upgrade_history.as_ref();
+                            let snap_events = &snap.gear_events;
+                            // Scope toggle bar: `This Snapshot (N)` | `All History (M)` + queued pill
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let render_scope_pill =
+                                    |ui: &mut egui::Ui, active: bool, label: String| -> bool {
+                                        let btn = egui::Button::new(
+                                            RichText::new(label)
+                                                .font(if active {
+                                                    Self::font_semibold(10.5)
+                                                } else {
+                                                    FontId::proportional(10.5)
+                                                })
+                                                .color(if active {
+                                                    TEXT_PRIMARY
+                                                } else {
+                                                    TEXT_MUTED
+                                                }),
+                                        )
+                                        .fill(if active {
+                                            Color32::from_rgb(30, 35, 46)
+                                        } else {
+                                            Color32::from_rgb(17, 20, 27)
+                                        })
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            if active {
+                                                ACCENT_GOLD_DIM
+                                            } else {
+                                                BORDER_SUBTLE
+                                            },
+                                        ))
+                                        .corner_radius(CornerRadius::same(3))
+                                        .min_size(Vec2::new(0.0, 22.0));
+                                        ui.add(btn).clicked()
+                                    };
+                                if render_scope_pill(
+                                    ui,
+                                    !self.gear_upgrades_all_history,
+                                    format!("This Snapshot ({})", snap_events.len()),
+                                ) {
+                                    self.gear_upgrades_all_history = false;
+                                }
+                                if render_scope_pill(
+                                    ui,
+                                    self.gear_upgrades_all_history,
+                                    format!("All History ({})", all_events.len()),
+                                ) {
+                                    self.gear_upgrades_all_history = true;
+                                }
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if state.char_snapshot_queued {
+                                            let q_txt = if state.queued_gear_snapshot_events > 0 {
+                                                format!(
+                                                    "{} queued -> next snapshot",
+                                                    state.queued_gear_snapshot_events
+                                                )
+                                            } else {
+                                                "Char sync queued -> next snapshot".to_string()
+                                            };
+                                            ui.label(
+                                                RichText::new(q_txt)
+                                                    .font(Self::font_mono(10.0))
+                                                    .color(Color32::from_rgb(138, 206, 178)),
+                                            );
+                                        } else if snap.gear_chaos > 0.0 || snap.gems_chaos > 0.0 {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Gear ~{} · Gems ~{}",
+                                                    format_chaos_or_div(
+                                                        snap.gear_chaos,
+                                                        snap.divine_chaos
+                                                    ),
+                                                    format_chaos_or_div(
+                                                        snap.gems_chaos,
+                                                        snap.divine_chaos
+                                                    )
+                                                ))
+                                                .font(Self::font_mono(10.0))
+                                                .color(TEXT_MUTED),
+                                            );
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(6.0);
+
+                            let active_events: &[crate::db::CharacterGearEvent] =
+                                if self.gear_upgrades_all_history {
+                                    all_events.as_slice()
+                                } else {
+                                    snap_events.as_slice()
+                                };
+                            let gear_diff_h = (diff_h - 30.0).max(100.0);
+
+                            if active_events.is_empty() {
+                                let empty_msg = if self.gear_upgrades_all_history {
+                                    "No build upgrades recorded in this league yet. Run Sync Char on the Character tab after swapping gear or skill gems — detected upgrades queue automatically into the next global snapshot."
+                                        .to_string()
+                                } else if !all_events.is_empty() {
+                                    format!(
+                                        "No gear or gem upgrades were committed in this snapshot ({} total event{} recorded across league history — switch to All History to inspect).",
+                                        all_events.len(),
+                                        if all_events.len() == 1 { "" } else { "s" }
+                                    )
+                                } else {
+                                    "No gear or gem upgrades recorded for this snapshot. Run Sync Char after upgrading gear or gems to queue changes into the next global snapshot."
+                                        .to_string()
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(empty_msg)
+                                            .font(FontId::proportional(11.5))
+                                            .color(TEXT_MUTED),
+                                    )
+                                    .wrap(),
+                                );
+                            } else {
+                                let g_offset = self
+                                    .scroll_feels
+                                    .entry("snapshot_gear_upgrades")
+                                    .or_default()
+                                    .begin(ui.ctx(), ui.layer_id());
+                                let mut sa = egui::ScrollArea::vertical()
+                                    .id_salt("snapshot_gear_upgrades_scroll")
+                                    .auto_shrink([false, false])
+                                    .max_height(gear_diff_h);
+                                if let Some(off) = g_offset {
+                                    sa = sa.vertical_scroll_offset(off);
+                                }
+                                let show_all = self.gear_upgrades_all_history;
+                                let g_out = sa.show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    let row_w = (ui.available_width() - 8.0).max(200.0);
+                                    for (idx, ev) in active_events.iter().enumerate() {
+                                        let row_h = 46.0_f32;
+                                        let (row_r, resp) = ui.allocate_exact_size(
+                                            Vec2::new(row_w, row_h),
+                                            egui::Sense::hover(),
+                                        );
+                                        let (title_col, border_col, _) =
+                                            poe_rarity_palette(ev.new_frame_type);
+                                        let is_gem = ev.item_kind == "gem";
+                                        let rp = ui.painter();
+                                        let bg = if resp.hovered() {
+                                            Color32::from_rgb(23, 27, 36)
+                                        } else if idx % 2 == 1 {
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 5)
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        };
+                                        if bg != Color32::TRANSPARENT {
+                                            rp.rect_filled(row_r, CornerRadius::same(4), bg);
+                                        }
+                                        rp.line_segment(
+                                            [
+                                                egui::pos2(row_r.left() + 4.0, row_r.bottom()),
+                                                egui::pos2(row_r.right() - 4.0, row_r.bottom()),
+                                            ],
+                                            Stroke::new(
+                                                1.0_f32,
+                                                Color32::from_rgba_unmultiplied(54, 62, 78, 90),
+                                            ),
+                                        );
+
+                                        // Icon box
+                                        let icon_r = egui::Rect::from_min_size(
+                                            egui::pos2(row_r.left() + 6.0, row_r.center().y - 12.0),
+                                            Vec2::splat(24.0),
+                                        );
+                                        rp.rect_filled(
+                                            icon_r,
+                                            CornerRadius::same(3),
+                                            Color32::from_rgb(10, 12, 16),
+                                        );
+                                        rp.rect_stroke(
+                                            icon_r,
+                                            CornerRadius::same(3),
+                                            Stroke::new(1.0_f32, border_col),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        if !ev.new_icon.is_empty() {
+                                            self.icons.paint_icon_in_rect(
+                                                rp,
+                                                icon_r.shrink(2.0),
+                                                &ev.new_icon,
+                                            );
+                                        } else {
+                                            let initial = if is_gem { "G" } else { "I" };
+                                            rp.text(
+                                                icon_r.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                initial,
+                                                Self::font_poe_bold(10.0),
+                                                title_col,
+                                            );
+                                        }
+
+                                        // Right value + paid column (strictly clipped)
+                                        let right_w = 156.0_f32.min(row_w * 0.34);
+                                        let right_clip = egui::Rect::from_min_max(
+                                            egui::pos2(row_r.right() - right_w, row_r.top()),
+                                            row_r.max,
+                                        );
+                                        let ev_div = ev.divine_chaos.max(20.0);
+                                        let (top_val_txt, top_val_col) = match ev.event_kind.as_str()
+                                        {
+                                            "unequipped" => {
+                                                if ev.old_est_chaos > 0.0 {
+                                                    (
+                                                        format_signed_chaos_or_div(
+                                                            -ev.old_est_chaos,
+                                                            ev_div,
+                                                        ),
+                                                        ACCENT_RED,
+                                                    )
+                                                } else {
+                                                    ("Unequipped".to_string(), TEXT_MUTED)
+                                                }
+                                            }
+                                            "equipped" => {
+                                                if ev.new_est_chaos > 0.0 {
+                                                    (
+                                                        format_signed_chaos_or_div(
+                                                            ev.new_est_chaos,
+                                                            ev_div,
+                                                        ),
+                                                        ACCENT_GREEN,
+                                                    )
+                                                } else if let Some(pc) = ev.paid_chaos {
+                                                    (
+                                                        format_chaos_or_div(pc, ev_div),
+                                                        Color32::from_rgb(138, 200, 178),
+                                                    )
+                                                } else {
+                                                    ("Equipped".to_string(), TEXT_MUTED)
+                                                }
+                                            }
+                                            _ => {
+                                                if ev.new_est_chaos > 0.0 && ev.old_est_chaos > 0.0
+                                                {
+                                                    let d = ev.new_est_chaos - ev.old_est_chaos;
+                                                    (
+                                                        format_signed_chaos_or_div(d, ev_div),
+                                                        if d >= 0.0 {
+                                                            ACCENT_GREEN
+                                                        } else {
+                                                            ACCENT_RED
+                                                        },
+                                                    )
+                                                } else if ev.new_est_chaos > 0.0 {
+                                                    (
+                                                        format_chaos_or_div(
+                                                            ev.new_est_chaos,
+                                                            ev_div,
+                                                        ),
+                                                        ACCENT_GOLD,
+                                                    )
+                                                } else if let Some(pc) = ev.paid_chaos {
+                                                    (
+                                                        format_chaos_or_div(pc, ev_div),
+                                                        Color32::from_rgb(138, 200, 178),
+                                                    )
+                                                } else {
+                                                    ("--".to_string(), TEXT_MUTED)
+                                                }
+                                            }
+                                        };
+                                        rp.with_clip_rect(right_clip).text(
+                                            egui::pos2(row_r.right() - 6.0, row_r.top() + 14.0),
+                                            egui::Align2::RIGHT_CENTER,
+                                            top_val_txt,
+                                            Self::font_mono_bold(11.5),
+                                            top_val_col,
+                                        );
+
+                                        let (bot_val_txt, bot_val_col) = if let Some(pc) =
+                                            ev.paid_chaos.filter(|v| *v > 0.0)
+                                        {
+                                            (
+                                                format!("Paid {}", format_chaos_or_div(pc, ev_div)),
+                                                Color32::from_rgb(138, 200, 178),
+                                            )
+                                        } else if ev.paid_currency.as_deref() == Some("self_found")
+                                        {
+                                            ("Self-Found".to_string(), TEXT_MUTED)
+                                        } else if ev.new_est_chaos > 0.0 && ev.old_est_chaos > 0.0 {
+                                            (
+                                                format!(
+                                                    "{} -> {}",
+                                                    format_chaos_or_div(ev.old_est_chaos, ev_div),
+                                                    format_chaos_or_div(ev.new_est_chaos, ev_div)
+                                                ),
+                                                TEXT_MUTED,
+                                            )
+                                        } else {
+                                            (String::new(), TEXT_MUTED)
+                                        };
+                                        if !bot_val_txt.is_empty() {
+                                            rp.with_clip_rect(right_clip).text(
+                                                egui::pos2(row_r.right() - 6.0, row_r.top() + 33.0),
+                                                egui::Align2::RIGHT_CENTER,
+                                                bot_val_txt,
+                                                Self::font_mono(10.0),
+                                                bot_val_col,
+                                            );
+                                        }
+
+                                        // Middle section: kind pill + title on top, action + time on bottom
+                                        let mid_left = icon_r.right() + 8.0;
+                                        let mid_right =
+                                            (right_clip.left() - 8.0).max(mid_left + 40.0);
+                                        let pill_w = 34.0_f32;
+                                        let pill_r = egui::Rect::from_min_size(
+                                            egui::pos2(mid_left, row_r.top() + 6.5),
+                                            Vec2::new(pill_w, 15.0),
+                                        );
+                                        let (pill_bg, pill_stroke, pill_col, pill_lbl) = if is_gem {
+                                            (
+                                                Color32::from_rgb(16, 36, 38),
+                                                Color32::from_rgb(44, 146, 140),
+                                                Color32::from_rgb(86, 206, 200),
+                                                "GEM",
+                                            )
+                                        } else {
+                                            (
+                                                Color32::from_rgb(38, 30, 18),
+                                                ACCENT_GOLD_DIM,
+                                                ACCENT_GOLD,
+                                                "GEAR",
+                                            )
+                                        };
+                                        rp.rect_filled(pill_r, CornerRadius::same(2), pill_bg);
+                                        rp.rect_stroke(
+                                            pill_r,
+                                            CornerRadius::same(2),
+                                            Stroke::new(0.8_f32, pill_stroke),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        rp.with_clip_rect(pill_r).text(
+                                            pill_r.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            pill_lbl,
+                                            Self::font_mono(8.5),
+                                            pill_col,
+                                        );
+
+                                        let title_left = pill_r.right() + 6.0;
+                                        let top_clip = egui::Rect::from_min_max(
+                                            egui::pos2(title_left, row_r.top()),
+                                            egui::pos2(mid_right, row_r.top() + 24.0),
+                                        );
+                                        let mut title_txt =
+                                            format!("{} · {}", ev.new_name, ev.slot_label);
+                                        if ev.snapshot_id.is_none() {
+                                            title_txt.push_str(" · Queued");
+                                        }
+                                        rp.with_clip_rect(top_clip).text(
+                                            egui::pos2(title_left, row_r.top() + 14.0),
+                                            egui::Align2::LEFT_CENTER,
+                                            title_txt,
+                                            Self::font_poe_smallcaps(12.5),
+                                            title_col,
+                                        );
+
+                                        let bot_clip = egui::Rect::from_min_max(
+                                            egui::pos2(mid_left, row_r.top() + 24.0),
+                                            egui::pos2(mid_right, row_r.bottom()),
+                                        );
+                                        let action_desc = match ev.event_kind.as_str() {
+                                            "upgraded" if !ev.old_name.is_empty() => {
+                                                if ev.old_name.eq_ignore_ascii_case(&ev.new_name) {
+                                                    "Upgraded roll".to_string()
+                                                } else {
+                                                    format!("Replaced {}", ev.old_name)
+                                                }
+                                            }
+                                            "equipped" => "Equipped".to_string(),
+                                            "unequipped" => "Unequipped".to_string(),
+                                            _ => "Updated".to_string(),
+                                        };
+                                        let sub_txt = if show_all {
+                                            let ts_local = ev.timestamp.with_timezone(&Local);
+                                            format!(
+                                                "{} · {} · {}",
+                                                ts_local.format("%m-%d %H:%M"),
+                                                ev.character_name,
+                                                action_desc
+                                            )
+                                        } else {
+                                            action_desc
+                                        };
+                                        rp.with_clip_rect(bot_clip).text(
+                                            egui::pos2(mid_left, row_r.top() + 33.0),
+                                            egui::Align2::LEFT_CENTER,
+                                            sub_txt,
+                                            FontId::proportional(10.5),
+                                            TEXT_SECONDARY,
+                                        );
+                                    }
+                                });
+                                self.scroll_feels
+                                    .entry("snapshot_gear_upgrades")
+                                    .or_default()
+                                    .end(ui.ctx(), &g_out, ui.painter());
                             }
                         }
                     }
@@ -9718,78 +10345,97 @@ impl PoeWealthApp {
                         );
                         ui.add_space(6.0);
 
-                        for entry in crate::app_info::CREDITS {
-                            egui::Frame::new()
-                                .fill(BG_CARD)
-                                .corner_radius(CornerRadius::same(4))
-                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                .inner_margin(Margin::same(11))
-                                .show(ui, |ui| {
-                                    ui.set_min_width(card_w);
-                                    ui.set_max_width(card_w);
-                                    ui.horizontal(|ui| {
-                                        let open_tip = format!("Open {}", entry.url);
-                                        if Self::render_styled_hyperlink(
-                                            ui,
-                                            entry.project,
-                                            Self::font_semibold(12.0),
-                                            ACCENT_GOLD,
-                                            Color32::from_rgb(245, 208, 128),
-                                            &open_tip,
-                                        ) {
-                                            ui.ctx().open_url(egui::OpenUrl::new_tab(entry.url));
-                                        }
-                                        ui.label(
-                                            RichText::new(format!("by {}", entry.author))
-                                                .font(FontId::proportional(12.0))
-                                                .color(TEXT_PRIMARY),
-                                        );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                let host = entry
-                                                    .url
-                                                    .trim_start_matches("https://")
-                                                    .trim_start_matches("http://")
-                                                    .trim_start_matches("www.")
-                                                    .split('/')
-                                                    .next()
-                                                    .unwrap_or(entry.url);
-                                                if Self::render_hyperlink_text(ui, host, &open_tip)
-                                                {
+                        egui::ScrollArea::vertical()
+                            .id_salt("credits_modal_scroll")
+                            .max_height((screen.height() - 255.0).max(240.0))
+                            .show(ui, |ui| {
+                                for entry in crate::app_info::CREDITS {
+                                    egui::Frame::new()
+                                        .fill(BG_CARD)
+                                        .corner_radius(CornerRadius::same(4))
+                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                        .inner_margin(Margin::symmetric(11, 8))
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(card_w);
+                                            ui.set_max_width(card_w);
+                                            ui.horizontal(|ui| {
+                                                let open_tip = format!("Open {}", entry.url);
+                                                if Self::render_styled_hyperlink(
+                                                    ui,
+                                                    entry.project,
+                                                    Self::font_semibold(12.0),
+                                                    ACCENT_GOLD,
+                                                    Color32::from_rgb(245, 208, 128),
+                                                    &open_tip,
+                                                ) {
                                                     ui.ctx().open_url(egui::OpenUrl::new_tab(
                                                         entry.url,
                                                     ));
                                                 }
-                                            },
-                                        );
-                                    });
-                                    ui.add_space(3.0);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(entry.role)
-                                                .font(FontId::proportional(11.5))
-                                                .color(TEXT_SECONDARY),
-                                        )
-                                        .wrap(),
-                                    );
-                                });
-                            ui.add_space(6.0);
-                        }
+                                                ui.label(
+                                                    RichText::new(format!("by {}", entry.author))
+                                                        .font(FontId::proportional(11.5))
+                                                        .color(TEXT_PRIMARY),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        let host = entry
+                                                            .url
+                                                            .trim_start_matches("https://")
+                                                            .trim_start_matches("http://")
+                                                            .trim_start_matches("www.")
+                                                            .split('/')
+                                                            .next()
+                                                            .unwrap_or(entry.url);
+                                                        if Self::render_hyperlink_text(
+                                                            ui, host, &open_tip,
+                                                        ) {
+                                                            ui.ctx().open_url(
+                                                                egui::OpenUrl::new_tab(entry.url),
+                                                            );
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                            ui.add_space(2.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(entry.role)
+                                                        .font(FontId::proportional(11.0))
+                                                        .color(TEXT_SECONDARY),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                    ui.add_space(5.0);
+                                }
+                            });
 
                         ui.add_space(4.0);
                         egui::Frame::new()
                             .fill(Color32::from_rgb(17, 20, 28))
                             .corner_radius(CornerRadius::same(4))
                             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                            .inner_margin(Margin::same(11))
+                            .inner_margin(Margin::symmetric(11, 9))
                             .show(ui, |ui| {
                                 ui.set_min_width(card_w);
                                 ui.set_max_width(card_w);
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(crate::app_info::FAIR_USE_DISCLAIMER)
+                                        RichText::new(crate::app_info::AUTHOR_ATTRIBUTION_NOTE)
                                             .font(FontId::proportional(11.0))
+                                            .color(TEXT_SECONDARY),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(5.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(crate::app_info::FAIR_USE_DISCLAIMER)
+                                            .font(FontId::proportional(10.5))
                                             .color(TEXT_MUTED),
                                     )
                                     .wrap(),
@@ -13036,6 +13682,253 @@ fn render_goal_price_chart(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct BuildApproxCardInfo {
+    total_chaos: f64,
+    div_rate: f64,
+    priced: usize,
+    total: usize,
+    gear_chaos: f64,
+    gear_priced: usize,
+    gear_total: usize,
+    gems_chaos: f64,
+    gems_priced: usize,
+    gems_total: usize,
+}
+
+fn render_net_worth_kpi_card(
+    ui: &mut egui::Ui,
+    width: f32,
+    value: &str,
+    sub: &str,
+    build_approx: Option<BuildApproxCardInfo>,
+) {
+    column_card(ui, width, 104.0, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let inner_w = ui.available_width();
+        let col_gap = 10.0_f32;
+
+        let build_info = build_approx.map(|b| {
+            let mid_c = b.total_chaos;
+            let dr = b.div_rate.max(20.0);
+            let hi_div = mid_c / dr;
+            let lo_div = (mid_c * 0.85) / dr;
+            let approx_str = if hi_div >= 10.0 {
+                format!("~{:.0} div", hi_div.round())
+            } else if hi_div >= 1.0 {
+                format!("~{hi_div:.1} div")
+            } else {
+                format!("~{:.0}c", mid_c.round())
+            };
+            let range_txt = if hi_div >= 2.0 {
+                format!("{:.0}–{:.0} div (-15%)", lo_div.round(), hi_div.round())
+            } else {
+                format!(
+                    "{:.0}–{:.0}c (-15%)",
+                    (mid_c * 0.85).round(),
+                    mid_c.round()
+                )
+            };
+            let breakdown_lines = if b.gems_total > 0 {
+                format!(
+                    "Equipped Gear: ~{} ({}/{} priced)\nEquipped Gems: ~{} ({}/{} priced)\n",
+                    format_chaos_or_div(b.gear_chaos, dr),
+                    b.gear_priced,
+                    b.gear_total,
+                    format_chaos_or_div(b.gems_chaos, dr),
+                    b.gems_priced,
+                    b.gems_total,
+                )
+            } else {
+                String::new()
+            };
+            let tip = format!(
+                "Approximate equipped build value ({}/{} items priced from saved Trade checks, poe.ninja & Paid costs)\n\
+                 {breakdown_lines}\
+                 Total Estimate: ~{hi_div:.1} div ({:.0}c)\n\
+                 Conservative resale range (-15% to 0%): {:.0}–{:.0} div\n\
+                 Tracked separately so equipped gear & gems never inflate liquid Stash Net Worth.",
+                b.priced, b.total, mid_c, lo_div, hi_div
+            );
+            (approx_str, range_txt, tip)
+        });
+
+        // Row 1 (`16px`): identical font, size, Y position, and color on both sides
+        let (r1, _) = ui.allocate_exact_size(Vec2::new(inner_w, 16.0), egui::Sense::hover());
+        let p = ui.painter();
+        let hdr_font = PoeWealthApp::font_semibold(10.0);
+        if build_info.is_some() {
+            let right_hdr_w = p
+                .layout_no_wrap(
+                    "BUILD PRICE APPROX".to_string(),
+                    hdr_font.clone(),
+                    TEXT_MUTED,
+                )
+                .size()
+                .x
+                .ceil();
+            let left_hdr_w = (inner_w - right_hdr_w - col_gap).max(52.0);
+            p.with_clip_rect(egui::Rect::from_min_size(r1.min, Vec2::new(left_hdr_w, 16.0)))
+                .text(
+                    egui::pos2(r1.left(), r1.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "NET WORTH",
+                    hdr_font.clone(),
+                    TEXT_MUTED,
+                );
+            let r1_right = egui::Rect::from_min_max(
+                egui::pos2((r1.right() - right_hdr_w - 2.0).max(r1.left() + left_hdr_w), r1.top()),
+                r1.max,
+            );
+            p.with_clip_rect(r1_right).text(
+                egui::pos2(r1.right(), r1.center().y),
+                egui::Align2::RIGHT_CENTER,
+                "BUILD PRICE APPROX",
+                hdr_font,
+                TEXT_MUTED,
+            );
+        } else {
+            p.with_clip_rect(r1).text(
+                egui::pos2(r1.left(), r1.center().y),
+                egui::Align2::LEFT_CENTER,
+                "NET WORTH",
+                hdr_font,
+                TEXT_MUTED,
+            );
+        }
+
+        ui.add_space(8.0);
+
+        // Row 2 (`28px`): identical font, size, Y position, and ACCENT_GOLD color on both sides.
+        // Scales both numbers down symmetrically together ONLY when both wouldn't fit at 21px.
+        let (r2, _) = ui.allocate_exact_size(Vec2::new(inner_w, 28.0), egui::Sense::hover());
+        let p = ui.painter();
+        let mut hover_right_w = 0.0_f32;
+        if let Some((approx_str, _, _)) = &build_info {
+            let mut val_font_sz = 21.0_f32;
+            let mut right_val_w = 0.0_f32;
+            for &sz in &[21.0_f32, 19.0, 17.5, 16.0, 14.5, 13.0] {
+                let f = PoeWealthApp::font_mono_bold(sz);
+                let lw = p.layout_no_wrap(value.to_string(), f.clone(), ACCENT_GOLD).size().x;
+                let rw = p.layout_no_wrap(approx_str.clone(), f, ACCENT_GOLD).size().x;
+                val_font_sz = sz;
+                right_val_w = rw.ceil();
+                if lw + rw + col_gap <= inner_w {
+                    break;
+                }
+            }
+            let val_font = PoeWealthApp::font_mono_bold(val_font_sz);
+            let right_w = right_val_w.min((inner_w * 0.50).floor());
+            let left_w = (inner_w - right_w - col_gap).max(60.0);
+            hover_right_w = hover_right_w.max(right_w);
+            p.with_clip_rect(egui::Rect::from_min_size(r2.min, Vec2::new(left_w, 28.0)))
+                .text(
+                    egui::pos2(r2.left(), r2.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    value,
+                    val_font.clone(),
+                    ACCENT_GOLD,
+                );
+            let r2_right = egui::Rect::from_min_max(
+                egui::pos2((r2.right() - right_w - 2.0).max(r2.left() + left_w), r2.top()),
+                r2.max,
+            );
+            p.with_clip_rect(r2_right).text(
+                egui::pos2(r2.right(), r2.center().y),
+                egui::Align2::RIGHT_CENTER,
+                approx_str,
+                val_font,
+                ACCENT_GOLD,
+            );
+        } else {
+            p.with_clip_rect(r2).text(
+                egui::pos2(r2.left(), r2.center().y),
+                egui::Align2::LEFT_CENTER,
+                value,
+                PoeWealthApp::font_mono_bold(21.0),
+                ACCENT_GOLD,
+            );
+        }
+
+        ui.add_space(6.0);
+
+        // Row 3 (`16px`): identical font, size, Y position, and TEXT_SECONDARY color on both sides.
+        let (r3, _) = ui.allocate_exact_size(Vec2::new(inner_w, 16.0), egui::Sense::hover());
+        let p = ui.painter();
+        if let Some((_, range_txt, tip)) = &build_info {
+            let mut left_sub = sub.to_string();
+            let mut sub_font_sz = 11.0_f32;
+            let mut right_sub_w = 0.0_f32;
+            let mut fits = false;
+            for &sz in &[11.0_f32, 10.5, 10.0] {
+                let f = FontId::proportional(sz);
+                let lw = p.layout_no_wrap(left_sub.clone(), f.clone(), TEXT_SECONDARY).size().x;
+                let rw = p.layout_no_wrap(range_txt.clone(), f, TEXT_SECONDARY).size().x;
+                sub_font_sz = sz;
+                right_sub_w = rw.ceil();
+                if lw + rw + col_gap <= inner_w {
+                    fits = true;
+                    break;
+                }
+            }
+            if !fits {
+                left_sub = sub.replace(" valued stacks", " stacks");
+                for &sz in &[11.0_f32, 10.5, 10.0, 9.5] {
+                    let f = FontId::proportional(sz);
+                    let lw = p.layout_no_wrap(left_sub.clone(), f.clone(), TEXT_SECONDARY).size().x;
+                    let rw = p.layout_no_wrap(range_txt.clone(), f, TEXT_SECONDARY).size().x;
+                    sub_font_sz = sz;
+                    right_sub_w = rw.ceil();
+                    if lw + rw + col_gap <= inner_w {
+                        break;
+                    }
+                }
+            }
+            let sub_font = FontId::proportional(sub_font_sz);
+            let right_w = right_sub_w.min((inner_w * 0.50).floor());
+            let left_w = (inner_w - right_w - col_gap).max(60.0);
+            hover_right_w = hover_right_w.max(right_w).max(118.0);
+            p.with_clip_rect(egui::Rect::from_min_size(r3.min, Vec2::new(left_w, 16.0)))
+                .text(
+                    egui::pos2(r3.left(), r3.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    left_sub,
+                    sub_font.clone(),
+                    TEXT_SECONDARY,
+                );
+            let r3_right = egui::Rect::from_min_max(
+                egui::pos2((r3.right() - right_w - 2.0).max(r3.left() + left_w), r3.top()),
+                r3.max,
+            );
+            p.with_clip_rect(r3_right).text(
+                egui::pos2(r3.right(), r3.center().y),
+                egui::Align2::RIGHT_CENTER,
+                range_txt,
+                sub_font,
+                TEXT_SECONDARY,
+            );
+            let hit = egui::Rect::from_min_max(
+                egui::pos2((r1.right() - hover_right_w).max(r1.center().x), r1.top()),
+                r3.max,
+            );
+            ui.interact(
+                hit,
+                ui.id().with("overview_build_approx_hover"),
+                egui::Sense::hover(),
+            )
+            .on_hover_text(tip);
+        } else {
+            p.with_clip_rect(r3).text(
+                egui::pos2(r3.left(), r3.center().y),
+                egui::Align2::LEFT_CENTER,
+                sub,
+                FontId::proportional(11.0),
+                TEXT_SECONDARY,
+            );
+        }
+    });
+}
+
 fn render_kpi_card(
     ui: &mut egui::Ui,
     width: f32,
@@ -13531,6 +14424,7 @@ mod tests {
             sort_desc: true,
             selected_snapshot_id: None,
             snapshot_diff_tab: SnapshotDiffTab::ItemFlow,
+            gear_upgrades_all_history: false,
             goal_search_query: String::new(),
             goal_search_index: Vec::new(),
             goal_search_index_stamp: None,
@@ -13609,6 +14503,12 @@ mod tests {
         install_crisp_fonts(&ctx);
         apply_obsidian_theme(&ctx);
         let mut app = make_test_app();
+        {
+            let mut g = app.handle.state.lock();
+            g.build_approx_chaos = 58_000.0;
+            g.build_approx_priced = 14;
+            g.build_approx_total = 17;
+        }
         let state = app.handle.state.lock().clone();
 
         let sizes = [
@@ -13726,6 +14626,20 @@ mod tests {
                             text_rects[j].1
                         );
                     }
+                }
+
+                // 2b. Verify Overview NET WORTH card renders BUILD PRICE APPROX and -15% resale range cleanly
+                if tab == NavTab::Overview {
+                    assert!(
+                        text_rects.iter().any(|(s, _)| s == "BUILD PRICE APPROX"),
+                        "Overview NET WORTH card must display BUILD PRICE APPROX at {:?}",
+                        size
+                    );
+                    assert!(
+                        text_rects.iter().any(|(s, _)| s.contains("(-15%)")),
+                        "Overview NET WORTH card must display (-15%) conservative range at {:?}",
+                        size
+                    );
                 }
 
                 // 3. Verify Stash search bar and Category dropdown boxes & labels share exact vertical alignment
@@ -14165,6 +15079,8 @@ mod tests {
         };
         {
             let prices_mut = std::sync::Arc::make_mut(&mut state.prices);
+            prices_mut.by_name.clear();
+            prices_mut.total_entries = 0;
             add_entry(prices_mut, "Mirror of Kalandra", "", "Currency", 230_000.0);
             add_entry(prices_mut, "Mageblood", "4 Flasks", "UniqueAccessory", 55_000.0);
             add_entry(prices_mut, "Mageblood", "2 Flasks", "UniqueAccessory", 30_000.0);
@@ -15940,8 +16856,9 @@ mod tests {
             .collect();
         assert!(
             texts_sn.iter().any(|s| s == "Item Flow (0)")
-                && texts_sn.iter().any(|s| s == "Price Changes (1)"),
-            "Snapshots breakdown must display Item Flow and Price Changes sub-tabs; saw: {:?}",
+                && texts_sn.iter().any(|s| s == "Price Changes (1)")
+                && texts_sn.iter().any(|s| s == "Gear Upgrades (2)"),
+            "Snapshots breakdown must display Item Flow, Price Changes, and Gear Upgrades sub-tabs; saw: {:?}",
             texts_sn
         );
         assert!(
@@ -15950,6 +16867,69 @@ mod tests {
             "Price Changes sub-tab must display exact chaos before -> now unit prices for Divine Orb; saw: {:?}",
             texts_sn
         );
+
+        // Verify Gear Upgrades sub-tab renders both `This Snapshot` and `All History` cleanly
+        // with zero text overlap even at minimum window size (1240x860)!
+        app.snapshot_diff_tab = SnapshotDiffTab::GearUpgrades;
+        for all_hist in [false, true] {
+            app.gear_upgrades_all_history = all_hist;
+            let min_sz = Vec2::new(
+                crate::config::MIN_WINDOW_WIDTH,
+                crate::config::MIN_WINDOW_HEIGHT,
+            );
+            let out_gu = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, min_sz)),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.render_snapshots(ui, &state);
+                    });
+                },
+            );
+            let gu_rects: Vec<(String, egui::Rect)> = out_gu
+                .shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::Shape::Text(t) => {
+                        let txt = t.galley.text().trim().to_string();
+                        let vis = cs.shape.visual_bounding_rect().intersect(cs.clip_rect);
+                        (!txt.is_empty() && vis.width() > 1.0 && vis.height() > 1.0)
+                            .then_some((txt, vis))
+                    }
+                    _ => None,
+                })
+                .collect();
+            for i in 0..gu_rects.len() {
+                for j in (i + 1)..gu_rects.len() {
+                    let ov = gu_rects[i].1.intersect(gu_rects[j].1);
+                    assert!(
+                        ov.width() <= 2.0 || ov.height() <= 2.0,
+                        "Text overlap in Snapshots Gear Upgrades (all_history={all_hist}): {:?} ({:?}) vs {:?} ({:?})",
+                        gu_rects[i].0,
+                        gu_rects[i].1,
+                        gu_rects[j].0,
+                        gu_rects[j].1
+                    );
+                }
+            }
+            let gu_joined: String = gu_rects
+                .iter()
+                .map(|(s, _)| s.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                gu_joined.contains("This Snapshot (2)")
+                    && gu_joined.contains("All History (2)")
+                    && gu_joined.contains("GEAR")
+                    && gu_joined.contains("GEM")
+                    && gu_joined.contains("Mageblood")
+                    && gu_joined.contains("Penance Brand of Dissipation")
+                    && gu_joined.contains("Replaced Headhunter"),
+                "Missing expected Gear Upgrades rows (all_history={all_hist}); saw:\n{gu_joined}"
+            );
+        }
     }
 
     #[test]
@@ -16443,9 +17423,9 @@ mod tests {
         let out_cl = run_frame(&mut app, &ctx, 1.8, Vec::new());
         let tcl = collect_texts(&out_cl);
         assert!(tcl.iter().any(|s| s == "CHANGELOG"));
-        assert!(tcl.iter().any(|s| s == "v1.2.0"));
-        assert!(tcl.iter().any(|s| s == "v1.1.6"));
-        assert!(tcl.iter().any(|s| s == "v1.1.0"));
+        assert!(tcl.iter().any(|s| s == "v1.2.3"));
+        assert!(tcl.iter().any(|s| s == "v1.2.2"));
+        assert!(tcl.iter().any(|s| s == "v1.2.1"));
         // At rest (before scrolling), modal scrollbar alpha must be 0.0 (completely hidden)
         assert_eq!(
             app.modal_scroll_anims
@@ -16569,7 +17549,9 @@ mod tests {
         assert!(tcr.iter().any(|s| s == "pathofexile.com"));
         assert!(tcr.iter().any(|s| s == "poe.ninja"));
         assert!(tcr.iter().any(|s| s == "poedb.tw"));
+        assert!(tcr.iter().any(|s| s == "Awakened PoE Trade"));
         assert!(tcr.iter().any(|s| s == "exljbris.com"));
+        assert!(tcr.iter().any(|s| s.contains("does not aim to replace")));
         // Verify Credits renders uncropped with full disclaimer card inside the modal frame
         let cr_modal_rect = out_cr
             .shapes

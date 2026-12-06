@@ -95,6 +95,7 @@ struct RawPoeItem {
     fractured: bool,
     synthesised: bool,
     is_relic: bool,
+    foulborn: bool,
     searing: bool,
     tangled: bool,
     inventory_id: String,
@@ -114,6 +115,7 @@ struct RawPoeItem {
     crafted_mods: Vec<String>,
     veiled_mods: Vec<String>,
     crucible_mods: Vec<String>,
+    mod_meta: Vec<ItemModMeta>,
     hybrid_is_vaal: bool,
     hybrid_title: String,
     hybrid_properties: Vec<RawProperty>,
@@ -183,6 +185,22 @@ impl GemBonusBreakdown {
     }
 }
 
+/// Structured per-mod metadata preserved from GGG 3.29+ `ItemMod` objects (`hash`, `mods[].magnitudes`, `tier`)
+/// so Trade queries get exact stat IDs and official `(min, max)` roll bounds with zero guesswork.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ItemModMeta {
+    pub domain: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trade_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roll_min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roll_max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<u8>,
+}
+
 /// Rich in-game Path of Exile item tooltip metadata parsed directly from GGG's stash/character APIs.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ItemTooltipData {
@@ -200,6 +218,10 @@ pub struct ItemTooltipData {
     pub enchant_mods: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub implicit_mods: Vec<String>,
+    /// Inherent base utility flask effects (e.g. `40% increased Movement Speed` on Quicksilver Flask),
+    /// kept separately so Trade pricing never mistakes base flask effects for corrupted implicits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub utility_mods: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fractured_mods: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -210,6 +232,9 @@ pub struct ItemTooltipData {
     pub veiled_mods: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub crucible_mods: Vec<String>,
+    /// Optional structured GGG 3.29+ per-mod hashes and `(roll_min, roll_max)` bounds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mod_meta: Vec<ItemModMeta>,
     /// Optional tooltip header override for Vaal Hybrid Skill Gems whose primary stats belong to
     /// `hybrid.baseTypeName` (e.g. `Cold Snap of Power`) while the secondary Vaal block belongs
     /// to `typeLine` (e.g. `Vaal Cold Snap`). Keeps `NormalizedItem.display_name` intact for pricing.
@@ -237,6 +262,8 @@ pub struct ItemTooltipData {
     pub card_reward_raw: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub twice_corrupted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_foulborn: bool,
 }
 
 impl ItemTooltipData {
@@ -348,6 +375,10 @@ pub struct CharacterGearSnapshot {
     /// (such as Runegrafts & Tattoos).
     #[serde(default)]
     pub passive_global_mods: Vec<String>,
+    /// True when the character has allocated `The Unseen Hand` (Nameless Bloodline Ascendancy
+    /// node `43902`, `+1 Ring Slot`) on the passive skill tree.
+    #[serde(default)]
+    pub has_third_ring_slot: bool,
 }
 
 impl CharacterGearSnapshot {
@@ -365,6 +396,14 @@ impl CharacterGearSnapshot {
 
     pub fn has_weapon_swap(&self) -> bool {
         self.item_in_slot("Weapon2").is_some() || self.item_in_slot("Offhand2").is_some()
+    }
+
+    pub fn has_third_ring_visible(&self) -> bool {
+        self.has_third_ring_slot || self.item_in_slot("Ring3").is_some()
+    }
+
+    pub fn has_trinket_equipped(&self) -> bool {
+        self.item_in_slot("Trinket").is_some()
     }
 
     pub fn gear_count(&self) -> usize {
@@ -404,9 +443,18 @@ struct ParsedItemMod {
     text: String,
     fractured: bool,
     crafted: bool,
+    trade_hash: Option<String>,
+    roll_min: Option<f64>,
+    roll_max: Option<f64>,
+    tier: Option<u8>,
 }
 
-/// Parses both GGG 3.29+ `ItemMod` objects (`{"description": "...", "flags": {"fractured": true, ...}}`)
+fn parse_json_f64(v: &serde_json::Value) -> Option<f64> {
+    v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+}
+
+/// Parses both GGG 3.29+ `ItemMod` objects (`{"description": "...", "hash": "...", "mods": [...], "flags": {...}}`)
 /// and legacy plain string modifiers seamlessly.
 fn parse_item_mod_value(v: &serde_json::Value) -> Option<ParsedItemMod> {
     if let Some(s) = v.as_str() {
@@ -414,6 +462,10 @@ fn parse_item_mod_value(v: &serde_json::Value) -> Option<ParsedItemMod> {
             text: s.to_string(),
             fractured: false,
             crafted: false,
+            trade_hash: None,
+            roll_min: None,
+            roll_max: None,
+            tier: None,
         });
     }
     let obj = v.as_object()?;
@@ -431,10 +483,59 @@ fn parse_item_mod_value(v: &serde_json::Value) -> Option<ParsedItemMod> {
         .and_then(|f| f.get("crafted"))
         .and_then(|b| b.as_bool())
         .unwrap_or(false);
+    let trade_hash = obj
+        .get("hash")
+        .and_then(|h| h.as_str())
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(|h| h.strip_prefix("stat.").unwrap_or(h).to_string());
+    let mut roll_min = None;
+    let mut roll_max = None;
+    let mut tier = None;
+    if let Some(first_mod) = obj
+        .get("mods")
+        .and_then(|m| m.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|m| m.as_object())
+    {
+        if let Some(t_str) = first_mod.get("tier").and_then(|t| t.as_str()) {
+            let digits: String = t_str.chars().filter(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<u8>() {
+                if n > 0 {
+                    tier = Some(n);
+                }
+            }
+        }
+        if let Some(mags) = first_mod.get("magnitudes").and_then(|m| m.as_array()) {
+            if mags.len() == 1 {
+                if let Some(mo) = mags[0].as_object() {
+                    roll_min = mo.get("min").and_then(parse_json_f64);
+                    roll_max = mo.get("max").and_then(parse_json_f64);
+                }
+            } else if mags.len() == 2 {
+                // Range-style mods like `Adds X to Y Damage`: store average min/max bounds
+                if let (Some(m0), Some(m1)) = (mags[0].as_object(), mags[1].as_object()) {
+                    if let (Some(a0), Some(b0), Some(a1), Some(b1)) = (
+                        m0.get("min").and_then(parse_json_f64),
+                        m0.get("max").and_then(parse_json_f64),
+                        m1.get("min").and_then(parse_json_f64),
+                        m1.get("max").and_then(parse_json_f64),
+                    ) {
+                        roll_min = Some((a0 + a1) * 0.5);
+                        roll_max = Some((b0 + b1) * 0.5);
+                    }
+                }
+            }
+        }
+    }
     Some(ParsedItemMod {
         text,
         fractured,
         crafted,
+        trade_hash,
+        roll_min,
+        roll_max,
+        tier,
     })
 }
 
@@ -598,6 +699,13 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
         .and_then(|x| x.as_bool())
         .unwrap_or(false)
         || obj.get("foilVariation").is_some_and(|v| !v.is_null());
+    let foulborn = obj
+        .get("foulborn")
+        .or_else(|| obj.get("foulbornItem"))
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false)
+        || name.starts_with("Foulborn ")
+        || type_line.starts_with("Foulborn ");
     let searing = obj
         .get("searing")
         .and_then(|x| x.as_bool())
@@ -721,28 +829,70 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
     };
     let properties = parse_props("properties");
     let requirements = parse_props("requirements");
-    let enchant_mods = parse_str_arr("enchantMods");
-    let mut implicit_mods = parse_str_arr("implicitMods");
-    let scourge_mods = parse_str_arr("scourgeMods");
-    if !scourge_mods.is_empty() {
-        implicit_mods.extend(scourge_mods);
+    let mut mod_meta: Vec<ItemModMeta> = Vec::new();
+    let mut record_meta = |domain: &str, m: &ParsedItemMod| {
+        if m.trade_hash.is_some() || m.roll_min.is_some() || m.roll_max.is_some() || m.tier.is_some() {
+            for line in m.text.split('\n') {
+                let clean = strip_poe_markup(line);
+                if !clean.is_empty() {
+                    mod_meta.push(ItemModMeta {
+                        domain: domain.to_string(),
+                        text: clean,
+                        trade_hash: m.trade_hash.clone(),
+                        roll_min: m.roll_min,
+                        roll_max: m.roll_max,
+                        tier: m.tier,
+                    });
+                }
+            }
+        }
+    };
+    let mut enchant_mods = Vec::new();
+    for m in parse_typed_mods("enchantMods") {
+        record_meta("enchant", &m);
+        enchant_mods.push(m.text);
+    }
+    let mut implicit_mods = Vec::new();
+    for m in parse_typed_mods("implicitMods") {
+        record_meta("implicit", &m);
+        implicit_mods.push(m.text);
+    }
+    for m in parse_typed_mods("scourgeMods") {
+        record_meta("implicit", &m);
+        implicit_mods.push(m.text);
     }
     let utility_mods = parse_str_arr("utilityMods");
-    let mutated_mods = parse_str_arr("mutatedMods");
-    let mut fractured_mods = parse_str_arr("fracturedMods");
+    let mut mutated_mods = Vec::new();
+    for m in parse_typed_mods("mutatedMods") {
+        record_meta("explicit", &m);
+        mutated_mods.push(m.text);
+    }
+    let mut fractured_mods = Vec::new();
+    for m in parse_typed_mods("fracturedMods") {
+        record_meta("fractured", &m);
+        fractured_mods.push(m.text);
+    }
     let mut explicit_mods = Vec::new();
-    let mut crafted_mods = parse_str_arr("craftedMods");
+    let mut crafted_mods = Vec::new();
+    for m in parse_typed_mods("craftedMods") {
+        record_meta("crafted", &m);
+        crafted_mods.push(m.text);
+    }
     let veiled_mods = parse_str_arr("veiledMods");
     let crucible_mods = parse_str_arr("crucibleMods");
     for m in parse_typed_mods("explicitMods") {
         if m.fractured {
+            record_meta("fractured", &m);
             fractured_mods.push(m.text);
         } else if m.crafted {
+            record_meta("crafted", &m);
             crafted_mods.push(m.text);
         } else {
+            record_meta("explicit", &m);
             explicit_mods.push(m.text);
         }
     }
+    let foulborn = foulborn || (matches!(frame_type, 3 | 9 | 10) && !mutated_mods.is_empty());
     // Vaal / Hybrid Skill Gems carry secondary skill metadata under `hybrid`.
     let mut hybrid_is_vaal = obj
         .get("isVaalGem")
@@ -851,6 +1001,7 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
         fractured,
         synthesised,
         is_relic,
+        foulborn,
         searing,
         tangled,
         inventory_id,
@@ -870,6 +1021,7 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
         crafted_mods,
         veiled_mods,
         crucible_mods,
+        mod_meta,
         hybrid_is_vaal,
         hybrid_title,
         hybrid_properties,
@@ -1175,9 +1327,10 @@ impl PoeApiClient {
         );
         let passive_warn = match self.get_text_with_cookie(&passive_url, poesessid, None).await {
             Ok(body) => match parse_passive_skills_response(&body) {
-                Ok((jewels, global_mods)) => {
-                    snap.passive_jewels = jewels;
-                    snap.passive_global_mods = global_mods;
+                Ok(parsed) => {
+                    snap.passive_jewels = parsed.jewels;
+                    snap.passive_global_mods = parsed.global_mods;
+                    snap.has_third_ring_slot = parsed.has_third_ring_slot;
                     None
                 }
                 Err(err) => Some(format!("Passive jewels parse skipped: {err}")),
@@ -1275,6 +1428,7 @@ fn is_equipped_inventory_slot(inventory_id: &str) -> bool {
             | "Amulet"
             | "Ring"
             | "Ring2"
+            | "Ring3"
             | "Trinket"
             | "Flask"
     )
@@ -1332,12 +1486,22 @@ pub fn parse_character_items_response(
         equipped,
         passive_jewels: Vec::new(),
         passive_global_mods: Vec::new(),
+        has_third_ring_slot: false,
     })
 }
 
-/// Parses GGG `character-window/get-passive-skills` JSON into both socketed passive-tree jewels
-/// and global gem-level/quality modifier lines from allocated nodes, masteries, and `skill_overrides`.
-pub fn parse_passive_skills_response(body: &str) -> Result<(Vec<CharacterItem>, Vec<String>)> {
+/// Parsed output of GGG `character-window/get-passive-skills`.
+#[derive(Debug, Clone, Default)]
+pub struct PassiveSkillsParsed {
+    pub jewels: Vec<CharacterItem>,
+    pub global_mods: Vec<String>,
+    /// True when `The Unseen Hand` (Nameless Bloodline Ascendancy node `43902`, `+1 Ring Slot`) is allocated.
+    pub has_third_ring_slot: bool,
+}
+
+/// Parses GGG `character-window/get-passive-skills` JSON into socketed passive-tree jewels,
+/// global gem-level/quality modifier lines, and Bloodline Ascendancy slot unlocks (`The Unseen Hand`).
+pub fn parse_passive_skills_response(body: &str) -> Result<PassiveSkillsParsed> {
     let root: serde_json::Value = serde_json::from_str(body).with_context(|| {
         format!(
             "Invalid get-passive-skills JSON: {}",
@@ -1456,12 +1620,20 @@ pub fn parse_passive_skills_response(body: &str) -> Result<(Vec<CharacterItem>, 
         }
     }
 
-    Ok((jewels, passive_global_mods))
+    // Official GGG `grindinggear/skilltree-export` Bloodline Ascendancy node `43902`:
+    // `The Unseen Hand` (`KingInTheMists` / Nameless Bloodline) -> `+1 Ring Slot`.
+    let has_third_ring_slot = allocated_hashes.contains(&43902);
+
+    Ok(PassiveSkillsParsed {
+        jewels,
+        global_mods: passive_global_mods,
+        has_third_ring_slot,
+    })
 }
 
 #[cfg(test)]
 pub fn parse_passive_jewels_response(body: &str) -> Result<Vec<CharacterItem>> {
-    parse_passive_skills_response(body).map(|(jewels, _)| jewels)
+    parse_passive_skills_response(body).map(|p| p.jewels)
 }
 
 fn normalize_raw_item(raw: RawPoeItem, source_tab: String) -> NormalizedItem {
@@ -2069,11 +2241,13 @@ fn build_item_tooltip_data(raw: &RawPoeItem) -> ItemTooltipData {
         sec_descr_text,
         enchant_mods: clean_vec(&raw.enchant_mods),
         implicit_mods,
+        utility_mods: clean_vec(&raw.utility_mods),
         fractured_mods: clean_vec(&raw.fractured_mods),
         explicit_mods,
         crafted_mods: clean_vec(&raw.crafted_mods),
         veiled_mods: clean_vec(&raw.veiled_mods),
         crucible_mods: clean_vec(&raw.crucible_mods),
+        mod_meta: raw.mod_meta.clone(),
         display_title_override,
         hybrid_title,
         hybrid_properties,
@@ -2085,6 +2259,7 @@ fn build_item_tooltip_data(raw: &RawPoeItem) -> ItemTooltipData {
         card_art,
         card_reward_raw,
         twice_corrupted: raw.twice_corrupted,
+        is_foulborn: raw.foulborn,
     }
 }
 
@@ -3175,7 +3350,7 @@ fn extract_properties(props: &[RawProperty]) -> (Option<u8>, Option<u8>, Option<
     (gem_level, gem_quality, map_tier)
 }
 
-fn extract_mageblood_flask_count(mods: &[String]) -> Option<u8> {
+pub fn extract_mageblood_flask_count(mods: &[String]) -> Option<u8> {
     for m in mods {
         if m.contains("Magic Utility Flasks constantly apply their Flask Effects") {
             for tok in m.split_whitespace() {
@@ -3896,11 +4071,29 @@ mod tests {
                     "explicitMods": [
                         "+2 to Level of all Cold Skill Gems"
                     ]
+                },
+                {
+                    "id": "ring3_item",
+                    "name": "Nameless Band",
+                    "typeLine": "Amethyst Ring",
+                    "baseType": "Amethyst Ring",
+                    "frameType": 2,
+                    "inventoryId": "Ring3",
+                    "explicitMods": ["+35% to Chaos Resistance"]
+                },
+                {
+                    "id": "trinket1",
+                    "name": "Thief's Charm",
+                    "typeLine": "Thieves' Trinket",
+                    "baseType": "Thieves' Trinket",
+                    "frameType": 2,
+                    "inventoryId": "Trinket",
+                    "explicitMods": ["2% chance in Heist to receive Divine Orbs instead of Chaos Orbs"]
                 }
             ]
         }"#;
         let passive_json = r#"{
-            "hashes": [17380, 99999],
+            "hashes": [17380, 43902, 99999],
             "mastery_effects": {"17380": 38814},
             "skill_overrides": {
                 "99999": {"stats": ["+1 to Level of all non-Exceptional Support Gems"]}
@@ -3909,9 +4102,15 @@ mod tests {
         }"#;
 
         let mut snap = parse_character_items_response(items_json, "DweatideBrand").expect("parse");
-        let (jewels, passive_mods) = parse_passive_skills_response(passive_json).expect("passives");
-        snap.passive_jewels = jewels;
-        snap.passive_global_mods = passive_mods;
+        let parsed_passives = parse_passive_skills_response(passive_json).expect("passives");
+        snap.passive_jewels = parsed_passives.jewels;
+        snap.passive_global_mods = parsed_passives.global_mods;
+        snap.has_third_ring_slot = parsed_passives.has_third_ring_slot;
+        assert!(snap.has_third_ring_slot, "Node 43902 (The Unseen Hand) must unlock Ring3");
+        assert!(snap.has_third_ring_visible());
+        assert_eq!(snap.item_in_slot("Ring3").map(|r| r.name.as_str()), Some("Nameless Band"));
+        assert!(snap.has_trinket_equipped());
+        assert_eq!(snap.item_in_slot("Trinket").map(|t| t.name.as_str()), Some("Thief's Charm"));
 
         // 1. Taryn's Shiver: Quality augmented blue, Physical Damage default white, Weapon Range split, `(gem)` requirement suffix
         let staff = snap.item_in_slot("Weapon").expect("staff");

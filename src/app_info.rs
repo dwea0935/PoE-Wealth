@@ -28,6 +28,39 @@ pub struct ChangelogEntry {
 
 pub const CHANGELOG: &[ChangelogEntry] = &[
     ChangelogEntry {
+        version: "1.2.3",
+        date: "2026-12-06",
+        title: "Equipped Gem Estimates, Queued Build Upgrade History & Awakened PoE Trade Attribution",
+        changes: &[
+            "Split Character valuation into Gear and Gems sub-tabs: Active Gems followed by Support Gems sorted most-expensive first, with Gem Level/Quality/Corrupted/Imbued filters, live GGG Trade discriminator support for Transfigured and Vaal Transfigured gems, and persistent SQLite cost tracking.",
+            "Added queued build upgrade history (character_gear_events): Sync Char queues detected gear and gem upgrades into the next automatic or manual global snapshot with status indicators, surfaced under Snapshots -> Gear Upgrades (This Snapshot / All History).",
+            "Expanded Overview BUILD PRICE APPROX to combine equipped Gear and Gems (-15% to 0% conservative resale range) while keeping build valuation strictly separate from liquid Stash Net Worth and div/hr.",
+            "Added Awakened PoE Trade (MIT, Alexander Drozdov / SnosMe) credits and author attribution note in-app, on GitHub, and on poewealth.cc.",
+        ],
+    },
+    ChangelogEntry {
+        version: "1.2.2",
+        date: "2026-12-06",
+        title: "Heist Trinket & The Unseen Hand 3rd Ring Slots, Expandable Gear Estimates & Dynamic Wide Tooltips",
+        changes: &[
+            "Added Heist Thieves' Trinket slot beside the 5-Flask tray when equipped, and added the 3rd Ring slot (Ring3) mirrored opposite Amulet when The Unseen Hand is allocated.",
+            "Added expandable Gear Estimates using Awakened PoE Trade's filter rules: 62 unique fixedStats definitions, exact Timeless seeds, Watcher's Eye aura selection, Q20 Weapon DPS & Armour defences, Pseudo-stats, Golden/Silver Oil anointments, Cluster ilvl brackets, Influences, MAX-roll exact floors, and persistent SQLite checkbox memory.",
+            "Added persistent SQLite gear ID tracking (character_gear_items) saving manual/batch Trade checks across restarts, prompting purchase costs on new upgrades, and showing BUILD PRICE APPROX on Overview.",
+            "Added live GGG Trade API throttle visibility in the top-right status bar and in-game-style horizontal width expansion for tall tooltips.",
+        ],
+    },
+    ChangelogEntry {
+        version: "1.2.1",
+        date: "2026-12-06",
+        title: "Tooltip Requirements Separation, Augmented Value Colours & Live Gem Level/Quality Bonuses",
+        changes: &[
+            "Separated Properties from Item Level and Requirements with an ornate horizontal divider across Character, Stash, and Goals tooltips, and preserved GGG requirement suffixes such as (gem).",
+            "Preserved GGG property value colour codes across all tooltips so Quality, quality-boosted defences (Energy Shield, Armour, Evasion), boosted Gem Levels, and elemental damage render with authentic white, augmented blue, and elemental colours.",
+            "Computed live socketed gem Level and Quality breakdowns from matching socket colours (+10% Quality in PoE 3.29), host item local mods, linked Empower/Enhance/Awakened Supports, equipped gear, passive jewels, and passive masteries/Runegraft overrides.",
+            "Fixed Vaal Hybrid gem headers (e.g. Cold Snap of Power above Vaal Cold Snap) and added Twice Corrupted badge support.",
+        ],
+    },
+    ChangelogEntry {
         version: "1.2.0",
         date: "2026-12-06",
         title: "Character Equipment Viewer, Official PoE Sockets & Unified Command Header",
@@ -106,6 +139,12 @@ pub const CREDITS: &[CreditEntry] = &[
         role: "Item tooltip metadata and stash-tab UI icons (cdn.poedb.tw).",
     },
     CreditEntry {
+        project: "Awakened PoE Trade",
+        author: "Alexander Drozdov (SnosMe)",
+        url: "https://github.com/SnosMe/awakened-poe-trade",
+        role: "MIT-licensed price-checking filter rules, unique fixedStats & variant definitions, pseudo-stat aggregations, Q20 equipment math, and oil anointment mappings (snosme.github.io/awakened-poe-trade/download).",
+    },
+    CreditEntry {
         project: "Fontin Typeface",
         author: "Jos Buivenga (exljbris Font Foundry)",
         url: "https://www.exljbris.com/fontin.html",
@@ -113,7 +152,9 @@ pub const CREDITS: &[CreditEntry] = &[
     },
 ];
 
-pub const FAIR_USE_DISCLAIMER: &str = "PoE Wealth is a free, open-source, non-commercial community tool and is not affiliated with or endorsed by Grinding Gear Games, poe.ninja, or PoEDB. All game assets, icons, trademarks, and API data remain the property of their respective owners and are used fairly with local caching and rate-limit compliance.";
+pub const AUTHOR_ATTRIBUTION_NOTE: &str = "PoE Wealth does not aim to replace any of the credited tools above. I have great respect for the original developers and the effort they have put into building and maintaining their applications into what they are today. Where PoE Wealth borrows from their work, the goal is simply to be inspired by and apply proven solutions already shared openly under public licenses.";
+
+pub const FAIR_USE_DISCLAIMER: &str = "PoE Wealth is a free, open-source, non-commercial community tool and is not affiliated with or endorsed by Grinding Gear Games, poe.ninja, PoEDB, or Awakened PoE Trade. All game assets, icons, trademarks, and API data remain the property of their respective owners and are used fairly with local caching and rate-limit compliance; adapted Awakened PoE Trade filter logic is used under the MIT License (Copyright (c) 2020 Alexander Drozdov).";
 
 pub struct PolicySection {
     pub heading: &'static str,
@@ -314,12 +355,15 @@ mod tests {
         assert_eq!(APP_NAME, "PoE Wealth");
         assert_eq!(APP_DEVELOPER, "Dwea");
         assert_eq!(APP_ID, "local.poe.wealth");
-        assert_eq!(APP_VERSION, "1.2.0");
+        assert_eq!(APP_VERSION, "1.2.3");
         assert!(APP_REPO_URL.contains("PoE-Wealth"));
         assert!(APP_PRIVACY_URL.ends_with("/PRIVACY.md"));
         assert!(APP_CODE_SIGNING_URL.ends_with("/CODE_SIGNING.md"));
         assert!(!CHANGELOG.is_empty());
         assert_eq!(CHANGELOG[0].version, APP_VERSION);
+        assert!(CHANGELOG.iter().any(|c| c.version == "1.2.2"));
+        assert!(CHANGELOG.iter().any(|c| c.version == "1.2.1"));
+        assert!(CHANGELOG.iter().any(|c| c.version == "1.2.0"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.1.6"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.1.0"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.0.0"));

@@ -1,22 +1,25 @@
 # PoE Wealth
 
-**Version 1.2.0 — Developed by Dwea**  
+**Version 1.2.3 — Developed by Dwea**  
 **Website:** [poewealth.cc](https://poewealth.cc) · [Changelog](https://poewealth.cc/changelog) · [Privacy Policy](https://poewealth.cc/privacy) · [Code Signing](https://poewealth.cc/code-signing)
 
 Standalone native Rust (`eframe`/`egui`) net-worth, stash valuation, economy snapshot, and goal tracker for Path of Exile on **Linux (Wayland/X11)** and **Windows (x86_64)**.
 
 ![PoE Wealth Overview](assets/screenshots/overview.jpg)
 
-| Stash Valuation | Goal Tracking & Price History |
+| Character Gear Estimates & Inventory | Equipped Skill Gem Estimates |
 | :---: | :---: |
+| ![Character Gear Estimates](assets/screenshots/character-gear.jpg) | ![Character Gem Estimates](assets/screenshots/character-gems.jpg) |
+| **Stash Valuation** | **Goal Tracking & Price History** |
 | ![Stash](assets/screenshots/stash.jpg) | ![Goals](assets/screenshots/goals.jpg) |
-| **Economy Snapshots (`Item Flow` & `Price Changes`)** | **Settings** |
+| **Economy Snapshots (`Item Flow`, `Price Changes` & `Gear Upgrades`)** | **Settings** |
 | ![Snapshots](assets/screenshots/snapshots.jpg) | ![Settings](assets/screenshots/settings.jpg) |
 
 ## Features
-- **Net Worth & Asset Allocation:** Track total wealth in Divine/Chaos across selected stash tabs with live currency rates, net worth history, and category breakdown.
+- **Net Worth & Build Value Overview:** Track liquid stash wealth in Divine/Chaos alongside a separate `BUILD PRICE APPROX` (-15% to 0% conservative resale range), live currency rates, net worth history, and category breakdown.
+- **Character Equipment, Gear & Gem Estimates:** Inspect equipped gear, flasks, passive jewels, Heist Trinkets, 3rd Rings, and socketed Skill Gems with authentic PoE sockets and tooltips; run roll-matched GGG Trade API & `poe.ninja` price checks (split into `Gear` and Active/Support `Gems` sub-tabs) with persistent SQLite checkbox memory and upgrade cost history.
 - **Stash Valuation & In-Game Tooltips:** Supports quality-aware Skill Gems, Viscera implicit modifiers, endgame maps, 7-day price trends, and hold-to-inspect in-game tooltips (including Divination Cards).
-- **Economy Snapshots (`Item Flow` & `Price Changes`):** Separates physical gains/spends from market price shifts on `poe.ninja`, with automatic snapshots and Divine/hr tracking.
+- **Economy Snapshots (`Item Flow`, `Price Changes` & `Gear Upgrades`):** Separates physical drops/trades from `poe.ninja` market price shifts and commits queued character gear/gem upgrades into global snapshots (`This Snapshot` & `All History`), with automatic snapshots and Divine/hr tracking.
 - **Goals & Farming ETA:** Track target items with live `poe.ninja` price history, `poedb.tw` details, desktop arrival alerts, and farming ETA.
 
 ## Download
@@ -60,9 +63,12 @@ install -Dm644 assets/local.poe.wealth.desktop ~/.local/share/applications/local
 - **[Path of Exile](https://www.pathofexile.com)** (Grinding Gear Games) — official account stash/character APIs, item icons, and Divination Card artwork (`web.poecdn.com`).
 - **[poe.ninja](https://poe.ninja)** ([rasmuskl](https://github.com/rasmuskl) / Rasmus Kromann-Larsen) — live league economy pricing, currency rates, and historical price data.
 - **[PoEDB](https://poedb.tw)** (`chuanhsing`) — item tooltip data and stash-tab UI icons (`cdn.poedb.tw`).
+- **[Awakened PoE Trade](https://github.com/SnosMe/awakened-poe-trade)** ([SnosMe](https://github.com/SnosMe) / Alexander Drozdov · [Download](https://snosme.github.io/awakened-poe-trade/download)) — MIT-licensed price-checking filter rules, unique `fixedStats`/variant definitions, pseudo-stat aggregations, Q20 weapon/armour math, and anointment oil mappings (`Copyright (c) 2020 Alexander Drozdov`).
 - **[Fontin](https://www.exljbris.com/fontin.html)** (Jos Buivenga / exljbris Font Foundry) — free typeface used for Path of Exile-style headers and tooltips.
 
-*PoE Wealth is a free, open-source, non-commercial community tool and is not affiliated with or endorsed by Grinding Gear Games, poe.ninja, or PoEDB; all game assets, trademarks, and API data remain the property of their respective owners and are used fairly with local caching and rate-limit compliance.*
+> PoE Wealth does not aim to replace any of the credited tools above. I have great respect for the original developers and the effort they have put into building and maintaining their applications into what they are today. Where PoE Wealth borrows from their work, the goal is simply to be inspired by and apply proven solutions already shared openly under public licenses.
+
+*PoE Wealth is a free, open-source, non-commercial community tool and is not affiliated with or endorsed by Grinding Gear Games, poe.ninja, PoEDB, or Awakened PoE Trade; all game assets, trademarks, and API data remain the property of their respective owners and are used fairly with local caching and rate-limit compliance.*
 
 ## Privacy & Code Signing
 - **Privacy Policy** ([`PRIVACY.md`](PRIVACY.md) · [poewealth.cc/privacy](https://poewealth.cc/privacy)): PoE Wealth collects zero telemetry or analytics, runs no developer backend, and keeps all data and credentials strictly local on your device.

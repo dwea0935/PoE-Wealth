@@ -84,6 +84,75 @@ impl GggRateLimiter {
         }
     }
 
+    /// Dedicated conservative pacer for GGG Trade Search API (`POST /api/trade/search/...`),
+    /// matching GGG's `5:10:60, 15:60:300, 30:300:1800` IP limits until real headers arrive.
+    pub fn new_trade_search() -> Self {
+        let defaults = vec![
+            RateLimitWindow {
+                max_hits: 5,
+                period_secs: 10,
+                server_hits: 0,
+                local_hits: VecDeque::new(),
+            },
+            RateLimitWindow {
+                max_hits: 15,
+                period_secs: 60,
+                server_hits: 0,
+                local_hits: VecDeque::new(),
+            },
+            RateLimitWindow {
+                max_hits: 30,
+                period_secs: 300,
+                server_hits: 0,
+                local_hits: VecDeque::new(),
+            },
+        ];
+        Self {
+            inner: Arc::new(Mutex::new(LimiterInner {
+                windows: defaults,
+                blocked_until: None,
+                pacing_until: None,
+                pacing_reason: None,
+                last_request_at: None,
+                last_server_update: None,
+                min_spacing: Duration::from_millis(2200),
+                total_requests_sent: 0,
+                total_429s: 0,
+            })),
+        }
+    }
+
+    /// Dedicated conservative pacer for GGG Trade Fetch API (`GET /api/trade/fetch/...`).
+    pub fn new_trade_fetch() -> Self {
+        let defaults = vec![
+            RateLimitWindow {
+                max_hits: 6,
+                period_secs: 4,
+                server_hits: 0,
+                local_hits: VecDeque::new(),
+            },
+            RateLimitWindow {
+                max_hits: 16,
+                period_secs: 12,
+                server_hits: 0,
+                local_hits: VecDeque::new(),
+            },
+        ];
+        Self {
+            inner: Arc::new(Mutex::new(LimiterInner {
+                windows: defaults,
+                blocked_until: None,
+                pacing_until: None,
+                pacing_reason: None,
+                last_request_at: None,
+                last_server_update: None,
+                min_spacing: Duration::from_millis(850),
+                total_requests_sent: 0,
+                total_429s: 0,
+            })),
+        }
+    }
+
     /// Slow-mode cancellable wait: sleeps cleanly until any active 429 penalty or GGG rolling window
     /// expires, exposing live countdown seconds via `snapshot()`, and returning `false` immediately
     /// if `cancel` is triggered.
