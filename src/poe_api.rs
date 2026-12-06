@@ -98,6 +98,7 @@ struct RawPoeItem {
     inventory_id: String,
     sockets: Vec<RawSocket>,
     socket_index: Option<u8>,
+    gem_colour: String,
     is_support: bool,
     is_abyss_jewel: bool,
     properties: Vec<RawProperty>,
@@ -215,6 +216,8 @@ pub struct CharacterItem {
     pub sockets: Vec<ItemSocket>,
     pub links: u8,
     pub socket_index: Option<u8>,
+    #[serde(default)]
+    pub gem_colour: String,
     pub is_support: bool,
     pub is_abyss_jewel: bool,
     pub gem_level: Option<u8>,
@@ -560,6 +563,11 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
         .get("socket")
         .and_then(|v| v.as_u64())
         .map(|n| n.min(255) as u8);
+    let gem_colour = obj
+        .get("colour")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let is_support = obj
         .get("support")
         .and_then(|v| v.as_bool())
@@ -744,6 +752,7 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
         inventory_id,
         sockets,
         socket_index,
+        gem_colour,
         is_support,
         is_abyss_jewel,
         properties,
@@ -1133,6 +1142,7 @@ fn raw_to_character_item(raw: RawPoeItem) -> CharacterItem {
         sockets,
         links,
         socket_index: raw.socket_index,
+        gem_colour: raw.gem_colour,
         is_support: raw.is_support,
         is_abyss_jewel: raw.is_abyss_jewel,
         gem_level,

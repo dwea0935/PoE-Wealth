@@ -1271,9 +1271,9 @@ impl PoeWealthApp {
     }
 
     fn render_top_panels(&mut self, ctx: &egui::Context, state: &TrackerState) {
-        // 1. Custom Frameless App Header (SVG logo + POE WEALTH + drag/double-click + Sync + Min/Max/Close)
+        // 1. Custom Frameless App Header (SVG logo + POE WEALTH / Character+Ascendancy + Sync buttons & status/progress + Min/Max/Close)
         egui::TopBottomPanel::top("top_command_bar")
-            .exact_height(62.0)
+            .exact_height(68.0)
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
@@ -2958,15 +2958,15 @@ impl PoeWealthApp {
         }
 
         ui.horizontal_centered(|ui| {
-            // Top-left corner: PoE Wealth SVG vector icon + brand title + league badge + character switcher
+            // Top-left corner: PoE Wealth SVG vector icon + 2-row brand/league & character/level+ascendancy block
             let (logo_rect, _) =
-                ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::hover());
+                ui.allocate_exact_size(Vec2::splat(36.0), egui::Sense::hover());
             paint_poe_wealth_logo(ui.painter(), logo_rect);
-            ui.add_space(6.0);
+            ui.add_space(8.0);
 
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.add_space(1.0);
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.add_space(3.0);
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("POE WEALTH")
@@ -3050,7 +3050,7 @@ impl PoeWealthApp {
                     badge_resp.on_hover_text(tip);
                 });
 
-                // Underscored character name directly beneath POE WEALTH (no box, no arrow, no border)
+                // Underscored character name + `Lv. XX, Ascendancy` directly beneath POE WEALTH
                 ui.horizontal(|ui| {
                     let char_label = if !state.config.character_name.is_empty() {
                         state.config.character_name.as_str()
@@ -3113,359 +3113,495 @@ impl PoeWealthApp {
                         self.char_picker_open = !self.char_picker_open;
                     }
                     resp.on_hover_text("Click to switch active character");
-                });
-            });
-            ui.add_space(14.0);
 
-            // Allocate right-side window controls & action buttons first so the status line &
-            // animated progress bar dynamically expand to 100% of whatever horizontal width remains.
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Custom Frameless Window Controls: Close, Maximize/Restore, Minimize
-                // Smoothly animate into themed gold highlight (`ACCENT_GOLD`) on hover in/out.
-                let win_btn_sz = Vec2::new(32.0, 28.0);
-                let is_max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
-
-                let render_win_btn = |ui: &mut egui::Ui,
-                                      anim_id: &'static str,
-                                      tip: &str,
-                                      draw_icon: &dyn Fn(&egui::Painter, egui::Rect, Color32)|
-                 -> (egui::Rect, bool) {
-                    let (rect, resp) =
-                        ui.allocate_exact_size(win_btn_sz, egui::Sense::click());
-                    let active_or_hover = resp.hovered() || resp.is_pointer_button_down_on();
-                    let raw_t = ui.ctx().animate_bool_with_time(
-                        egui::Id::new(anim_id),
-                        active_or_hover,
-                        0.16,
-                    );
-                    let ease = raw_t * raw_t * (3.0 - 2.0 * raw_t);
-                    if ease > 0.002 {
-                        let fill_alpha = if resp.is_pointer_button_down_on() {
-                            52.0
-                        } else {
-                            28.0 * ease
-                        } as u8;
-                        let stroke_alpha = (140.0 * ease) as u8;
-                        ui.painter().rect(
-                            rect,
-                            CornerRadius::same(3),
-                            Color32::from_rgba_unmultiplied(
-                                ACCENT_GOLD.r(),
-                                ACCENT_GOLD.g(),
-                                ACCENT_GOLD.b(),
-                                fill_alpha,
-                            ),
-                            Stroke::new(
-                                1.0_f32,
-                                Color32::from_rgba_unmultiplied(
-                                    ACCENT_GOLD.r(),
-                                    ACCENT_GOLD.g(),
-                                    ACCENT_GOLD.b(),
-                                    stroke_alpha,
-                                ),
-                            ),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                    let fg = lerp_color(TEXT_SECONDARY, ACCENT_GOLD, ease);
-                    draw_icon(ui.painter(), rect, fg);
-                    let clicked = resp.on_hover_text(tip).clicked();
-                    (rect, clicked)
-                };
-
-                // 1. Close button (far right)
-                let (close_r, close_clicked) =
-                    render_win_btn(ui, "win_ctrl_close_anim", "Close", &|p, r, fg| {
-                        let c = r.center();
-                        let cr = 4.5_f32;
-                        p.line_segment(
-                            [egui::pos2(c.x - cr, c.y - cr), egui::pos2(c.x + cr, c.y + cr)],
-                            Stroke::new(1.35_f32, fg),
-                        );
-                        p.line_segment(
-                            [egui::pos2(c.x + cr, c.y - cr), egui::pos2(c.x - cr, c.y + cr)],
-                            Stroke::new(1.35_f32, fg),
-                        );
-                    });
-                if close_clicked {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-
-                ui.add_space(2.0);
-
-                // 2. Maximize / Restore button
-                let max_tip = if is_max { "Restore" } else { "Maximize" };
-                let (max_r, max_clicked) =
-                    render_win_btn(ui, "win_ctrl_max_anim", max_tip, &|p, r, fg| {
-                        let c = r.center();
-                        if is_max {
-                            let front = egui::Rect::from_center_size(
-                                egui::pos2(c.x - 1.5, c.y + 1.5),
-                                Vec2::splat(7.5),
-                            );
-                            p.rect_stroke(
-                                front,
-                                CornerRadius::same(1),
-                                Stroke::new(1.25_f32, fg),
-                                egui::StrokeKind::Inside,
-                            );
-                            p.line_segment(
-                                [
-                                    egui::pos2(front.left() + 2.0, front.top() - 2.5),
-                                    egui::pos2(front.right() + 2.5, front.top() - 2.5),
-                                ],
-                                Stroke::new(1.2_f32, fg),
-                            );
-                            p.line_segment(
-                                [
-                                    egui::pos2(front.right() + 2.5, front.top() - 2.5),
-                                    egui::pos2(front.right() + 2.5, front.bottom() - 2.0),
-                                ],
-                                Stroke::new(1.2_f32, fg),
-                            );
-                        } else {
-                            let sq = egui::Rect::from_center_size(c, Vec2::splat(9.0));
-                            p.rect_stroke(
-                                sq,
-                                CornerRadius::same(1),
-                                Stroke::new(1.25_f32, fg),
-                                egui::StrokeKind::Inside,
+                    // Display `Lv. XX, Ascendancy` cleanly right beside the active character name
+                    if !state.config.character_name.is_empty() {
+                        let gear_match = state.character_gear.as_ref().filter(|g| {
+                            g.character_name
+                                .eq_ignore_ascii_case(&state.config.character_name)
+                        });
+                        let char_meta = state.characters.iter().find(|c| {
+                            c.name
+                                .eq_ignore_ascii_case(&state.config.character_name)
+                        });
+                        let lv = gear_match
+                            .map(|g| g.level)
+                            .filter(|&l| l > 0)
+                            .or_else(|| char_meta.map(|c| c.level))
+                            .unwrap_or(0);
+                        let asc = gear_match
+                            .map(|g| g.class.as_str())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| char_meta.map(|c| c.class.as_str()))
+                            .unwrap_or("");
+                        let meta_txt = match (lv > 0, !asc.is_empty()) {
+                            (true, true) => format!("Lv. {lv}, {asc}"),
+                            (true, false) => format!("Lv. {lv}"),
+                            (false, true) => asc.to_string(),
+                            (false, false) => String::new(),
+                        };
+                        if !meta_txt.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(meta_txt)
+                                    .font(FontId::proportional(11.5))
+                                    .color(TEXT_MUTED),
                             );
                         }
-                    });
-                if max_clicked {
-                    ui.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
-                }
-
-                ui.add_space(2.0);
-
-                // 3. Minimize button
-                let (min_r, min_clicked) =
-                    render_win_btn(ui, "win_ctrl_min_anim", "Minimize", &|p, r, fg| {
-                        let c = r.center();
-                        p.line_segment(
-                            [
-                                egui::pos2(c.x - 5.0, c.y + 3.0),
-                                egui::pos2(c.x + 5.0, c.y + 3.0),
-                            ],
-                            Stroke::new(1.35_f32, fg),
-                        );
-                    });
-                if min_clicked {
-                    ui.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                }
-
-                self.window_controls_rect = close_r.union(max_r).union(min_r).expand(4.0);
-
-                // Subtle vertical hairline separating window controls from app actions
-                ui.add_space(6.0);
-                let (sep_r, _) =
-                    ui.allocate_exact_size(Vec2::new(1.0, 20.0), egui::Sense::hover());
-                ui.painter().line_segment(
-                    [
-                        egui::pos2(sep_r.center().x, sep_r.top()),
-                        egui::pos2(sep_r.center().x, sep_r.bottom()),
-                    ],
-                    Stroke::new(1.0_f32, BORDER_SUBTLE),
-                );
-                ui.add_space(6.0);
-
-                let sync_running = self.handle.is_stash_sync_running();
-                let busy = state.busy_message.is_some();
-                let needs_first_sync = state.needs_first_sync_glow();
-
-                if sync_running {
-                    let stop_btn = egui::Button::new(
-                        RichText::new("Stop Sync")
-                            .font(Self::font_semibold(12.0))
-                            .color(ACCENT_RED),
-                    )
-                    .fill(BG_CARD)
-                    .stroke(Stroke::new(1.0_f32, ACCENT_RED))
-                    .corner_radius(CornerRadius::same(3))
-                    .min_size(Vec2::new(92.0, 30.0));
-                    if ui.add(stop_btn).clicked() {
-                        self.handle.cancel_stash_sync();
                     }
-                } else if needs_first_sync && !busy {
-                    // Tabs are selected but the local SQLite database has zero snapshots yet:
-                    // glow full golden with a gentle breathing halo and show an instant tooltip on hover.
-                    let t = ui.ctx().input(|i| i.time);
-                    let pulse = (0.5 + 0.5 * (t * 3.0).sin()) as f32;
-                    ui.ctx().request_repaint();
+                });
+            });
 
-                    let (btn_rect, btn_resp) =
-                        ui.allocate_exact_size(Vec2::new(96.0, 30.0), egui::Sense::click());
-                    let pointer_in_btn = ui
-                        .ctx()
-                        .input(|i| i.pointer.hover_pos().is_some_and(|p| btn_rect.contains(p)));
-                    let hovered = !self.changelog_open
-                        && !self.credits_open
-                        && !self.privacy_open
-                        && !self.char_picker_open
-                        && !self.rates_picker_open
-                        && !self.settings_league_open
-                        && !self.settings_char_open
-                        && (btn_resp.hovered() || pointer_in_btn);
-                    let halo_a1 = ((34.0 + 36.0 * pulse) + if hovered { 22.0 } else { 0.0 }) as u8;
-                    let halo_a2 = ((72.0 + 48.0 * pulse) + if hovered { 28.0 } else { 0.0 }) as u8;
-                    let p = ui.painter();
-                    p.rect_filled(
-                        btn_rect.expand(4.5),
-                        CornerRadius::same(6),
-                        Color32::from_rgba_unmultiplied(238, 192, 92, halo_a1),
-                    );
-                    p.rect_filled(
-                        btn_rect.expand(2.0),
-                        CornerRadius::same(4),
-                        Color32::from_rgba_unmultiplied(245, 204, 108, halo_a2),
-                    );
-                    let base_fill = lerp_color(
-                        Color32::from_rgb(206, 158, 66),
-                        Color32::from_rgb(238, 194, 98),
-                        if hovered { 1.0 } else { pulse },
-                    );
-                    p.rect(
-                        btn_rect,
-                        CornerRadius::same(3),
-                        base_fill,
-                        Stroke::new(1.25_f32, Color32::from_rgb(255, 232, 166)),
-                        egui::StrokeKind::Inside,
-                    );
-                    let galley = p.layout_no_wrap(
-                        "Sync Stash".to_string(),
-                        Self::font_semibold(12.0),
-                        Color32::from_rgb(16, 18, 24),
-                    );
-                    p.galley(
-                        btn_rect.center() - galley.size() * 0.5,
-                        galley,
-                        Color32::from_rgb(16, 18, 24),
-                    );
+            // Right-aligned 2-row command & telemetry block:
+            //   Row 1: [Update Prices] [Sync Char] [Sync Stash] | [Min] [Max] [Close]
+            //   Row 2: Status information....................... [Quota X/Y]
+            //   Row 3: Sleek full-width progress bar track directly underneath
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                const RIGHT_BLOCK_W: f32 = 421.0;
+                const BTN_H: f32 = 27.0;
+                let block_w = RIGHT_BLOCK_W.min(ui.available_width().max(320.0));
+                let block_h = ui.available_height().max(52.0);
 
-                    if hovered {
-                        let tip_w = 278.0_f32;
-                        let tip_x = (btn_rect.right() - tip_w).max(8.0);
-                        let tip_y = btn_rect.bottom() + 8.0;
-                        let tp = ui.ctx().layer_painter(egui::LayerId::new(
-                            egui::Order::Tooltip,
-                            egui::Id::new("first_sync_instant_tooltip"),
-                        ));
-                        let inner_w = tip_w - 24.0;
-                        let title_g = tp.layout(
-                            "NO LOCAL SNAPSHOTS IN DATABASE".to_string(),
-                            Self::font_semibold(10.5),
-                            ACCENT_GOLD,
-                            inner_w,
-                        );
-                        let body_g = tp.layout(
-                            "There are no local snapshots in the database yet. Click Sync Stash to scan your selected tabs and record your first snapshot."
-                                .to_string(),
-                            FontId::proportional(11.5),
-                            TEXT_PRIMARY,
-                            inner_w,
-                        );
-                        let tip_h = 18.0 + title_g.size().y + 5.0 + body_g.size().y;
-                        let tip_rect =
-                            egui::Rect::from_min_size(egui::pos2(tip_x, tip_y), Vec2::new(tip_w, tip_h));
-                        tp.rect(
-                            tip_rect,
-                            CornerRadius::same(4),
-                            Color32::from_rgb(18, 21, 30),
-                            Stroke::new(1.0_f32, ACCENT_GOLD),
-                            egui::StrokeKind::Inside,
-                        );
-                        tp.galley(
-                            egui::pos2(tip_rect.left() + 12.0, tip_rect.top() + 9.0),
-                            title_g.clone(),
-                            ACCENT_GOLD,
-                        );
-                        tp.galley(
-                            egui::pos2(
-                                tip_rect.left() + 12.0,
-                                tip_rect.top() + 9.0 + title_g.size().y + 5.0,
-                            ),
-                            body_g,
-                            TEXT_PRIMARY,
-                        );
-                    }
-                    if btn_resp.clicked() {
-                        self.handle.send(TrackerCommand::RefreshTrackedStash);
-                        // First-run sync: jump straight to Overview so the user watches net worth populate live.
-                        self.switch_tab(NavTab::Overview);
-                    }
-                } else {
-                    let sync_stash_btn = egui::Button::new(
-                        RichText::new("Sync Stash")
-                            .font(Self::font_semibold(12.0))
-                            .color(if busy { TEXT_MUTED } else { ACCENT_GOLD }),
-                    )
-                    .fill(BG_CARD)
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if busy { BORDER_SUBTLE } else { ACCENT_GOLD_DIM },
-                    ))
-                    .corner_radius(CornerRadius::same(3))
-                    .min_size(Vec2::new(96.0, 30.0));
-
-                    if ui.add_enabled(!busy, sync_stash_btn).clicked() {
-                        self.handle.send(TrackerCommand::RefreshTrackedStash);
-                    }
-                }
-
-                ui.add_space(6.0);
-                let prices_btn = egui::Button::new(
-                    RichText::new("Update Prices")
-                        .font(Self::font_semibold(12.0))
-                        .color(if busy { TEXT_MUTED } else { ACCENT_GOLD }),
-                )
-                .fill(BG_CARD)
-                .stroke(Stroke::new(
-                    1.0_f32,
-                    if busy { BORDER_SUBTLE } else { ACCENT_GOLD_DIM },
-                ))
-                .corner_radius(CornerRadius::same(3))
-                .min_size(Vec2::new(108.0, 30.0));
-                let price_tip = if state.config.auto_price_refresh_mins == 0 {
-                    "Fetch latest poe.ninja prices for all tabs (auto-refresh off)".to_string()
-                } else if let Some(next_p) = state.next_price_refresh_at {
-                    let rem = next_p.signed_duration_since(Utc::now()).num_minutes().max(1);
-                    format!(
-                        "Fetch latest poe.ninja prices for all tabs (auto every {}m, next ~{}m)",
-                        state.config.auto_price_refresh_mins, rem
-                    )
-                } else {
-                    format!(
-                        "Fetch latest poe.ninja prices for all tabs (auto every {}m)",
-                        state.config.auto_price_refresh_mins
-                    )
-                };
-                if ui
-                    .add_enabled(!busy, prices_btn)
-                    .on_hover_text(price_tip)
-                    .clicked()
-                {
-                    self.handle
-                        .send(TrackerCommand::RefreshPrices { force: true });
-                }
-
-                ui.add_space(16.0);
-
-                // Dynamic-width status text + animated progress bar spanning full remaining width.
-                let slot_w = ui.available_width().max(60.0);
-                let slot_h = ui.available_height().max(32.0);
                 ui.allocate_ui_with_layout(
-                    Vec2::new(slot_w, slot_h),
+                    Vec2::new(block_w, block_h),
                     egui::Layout::top_down(egui::Align::LEFT),
                     |ui| {
-                        ui.set_min_width(slot_w);
-                        ui.set_max_width(slot_w);
+                        ui.set_min_width(block_w);
+                        ui.set_max_width(block_w);
+                        ui.spacing_mut().item_spacing.y = 0.0;
 
+                        // --- Row 1: Action Buttons + Window Controls (pinned to top-right) ---
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(block_w, BTN_H),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+
+                                let win_btn_sz = Vec2::new(32.0, BTN_H);
+                                let is_max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+
+                                let render_win_btn = |ui: &mut egui::Ui,
+                                                      anim_id: &'static str,
+                                                      tip: &str,
+                                                      draw_icon: &dyn Fn(&egui::Painter, egui::Rect, Color32)|
+                                 -> (egui::Rect, bool) {
+                                    let (rect, resp) =
+                                        ui.allocate_exact_size(win_btn_sz, egui::Sense::click());
+                                    let active_or_hover =
+                                        resp.hovered() || resp.is_pointer_button_down_on();
+                                    let raw_t = ui.ctx().animate_bool_with_time(
+                                        egui::Id::new(anim_id),
+                                        active_or_hover,
+                                        0.16,
+                                    );
+                                    let ease = raw_t * raw_t * (3.0 - 2.0 * raw_t);
+                                    if ease > 0.002 {
+                                        let fill_alpha = if resp.is_pointer_button_down_on() {
+                                            52.0
+                                        } else {
+                                            28.0 * ease
+                                        } as u8;
+                                        let stroke_alpha = (140.0 * ease) as u8;
+                                        ui.painter().rect(
+                                            rect,
+                                            CornerRadius::same(3),
+                                            Color32::from_rgba_unmultiplied(
+                                                ACCENT_GOLD.r(),
+                                                ACCENT_GOLD.g(),
+                                                ACCENT_GOLD.b(),
+                                                fill_alpha,
+                                            ),
+                                            Stroke::new(
+                                                1.0_f32,
+                                                Color32::from_rgba_unmultiplied(
+                                                    ACCENT_GOLD.r(),
+                                                    ACCENT_GOLD.g(),
+                                                    ACCENT_GOLD.b(),
+                                                    stroke_alpha,
+                                                ),
+                                            ),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                    }
+                                    let fg = lerp_color(TEXT_SECONDARY, ACCENT_GOLD, ease);
+                                    draw_icon(ui.painter(), rect, fg);
+                                    let clicked = resp.on_hover_text(tip).clicked();
+                                    (rect, clicked)
+                                };
+
+                                // 1. Close button (far right)
+                                let (close_r, close_clicked) =
+                                    render_win_btn(ui, "win_ctrl_close_anim", "Close", &|p, r, fg| {
+                                        let c = r.center();
+                                        let cr = 4.5_f32;
+                                        p.line_segment(
+                                            [
+                                                egui::pos2(c.x - cr, c.y - cr),
+                                                egui::pos2(c.x + cr, c.y + cr),
+                                            ],
+                                            Stroke::new(1.35_f32, fg),
+                                        );
+                                        p.line_segment(
+                                            [
+                                                egui::pos2(c.x + cr, c.y - cr),
+                                                egui::pos2(c.x - cr, c.y + cr),
+                                            ],
+                                            Stroke::new(1.35_f32, fg),
+                                        );
+                                    });
+                                if close_clicked {
+                                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+
+                                ui.add_space(2.0);
+
+                                // 2. Maximize / Restore button
+                                let max_tip = if is_max { "Restore" } else { "Maximize" };
+                                let (max_r, max_clicked) =
+                                    render_win_btn(ui, "win_ctrl_max_anim", max_tip, &|p, r, fg| {
+                                        let c = r.center();
+                                        if is_max {
+                                            let front = egui::Rect::from_center_size(
+                                                egui::pos2(c.x - 1.5, c.y + 1.5),
+                                                Vec2::splat(7.5),
+                                            );
+                                            p.rect_stroke(
+                                                front,
+                                                CornerRadius::same(1),
+                                                Stroke::new(1.25_f32, fg),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            p.line_segment(
+                                                [
+                                                    egui::pos2(front.left() + 2.0, front.top() - 2.5),
+                                                    egui::pos2(front.right() + 2.5, front.top() - 2.5),
+                                                ],
+                                                Stroke::new(1.2_f32, fg),
+                                            );
+                                            p.line_segment(
+                                                [
+                                                    egui::pos2(front.right() + 2.5, front.top() - 2.5),
+                                                    egui::pos2(front.right() + 2.5, front.bottom() - 2.0),
+                                                ],
+                                                Stroke::new(1.2_f32, fg),
+                                            );
+                                        } else {
+                                            let sq = egui::Rect::from_center_size(c, Vec2::splat(9.0));
+                                            p.rect_stroke(
+                                                sq,
+                                                CornerRadius::same(1),
+                                                Stroke::new(1.25_f32, fg),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        }
+                                    });
+                                if max_clicked {
+                                    ui.ctx()
+                                        .send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                                }
+
+                                ui.add_space(2.0);
+
+                                // 3. Minimize button
+                                let (min_r, min_clicked) =
+                                    render_win_btn(ui, "win_ctrl_min_anim", "Minimize", &|p, r, fg| {
+                                        let c = r.center();
+                                        p.line_segment(
+                                            [
+                                                egui::pos2(c.x - 5.0, c.y + 3.0),
+                                                egui::pos2(c.x + 5.0, c.y + 3.0),
+                                            ],
+                                            Stroke::new(1.35_f32, fg),
+                                        );
+                                    });
+                                if min_clicked {
+                                    ui.ctx()
+                                        .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                                }
+
+                                self.window_controls_rect =
+                                    close_r.union(max_r).union(min_r).expand(4.0);
+
+                                // Subtle vertical hairline separating window controls from app actions
+                                ui.add_space(6.0);
+                                let (sep_r, _) = ui.allocate_exact_size(
+                                    Vec2::new(1.0, 18.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(sep_r.center().x, sep_r.top()),
+                                        egui::pos2(sep_r.center().x, sep_r.bottom()),
+                                    ],
+                                    Stroke::new(1.0_f32, BORDER_SUBTLE),
+                                );
+                                ui.add_space(6.0);
+
+                                let sync_running = self.handle.is_stash_sync_running();
+                                let busy = state.busy_message.is_some();
+                                let needs_first_sync = state.needs_first_sync_glow();
+
+                                // 4. Sync Stash button (rightmost action button)
+                                if sync_running {
+                                    let stop_btn = egui::Button::new(
+                                        RichText::new("Stop Sync")
+                                            .font(Self::font_semibold(12.0))
+                                            .color(ACCENT_RED),
+                                    )
+                                    .fill(BG_CARD)
+                                    .stroke(Stroke::new(1.0_f32, ACCENT_RED))
+                                    .corner_radius(CornerRadius::same(3))
+                                    .min_size(Vec2::new(96.0, BTN_H));
+                                    if ui.add(stop_btn).clicked() {
+                                        self.handle.cancel_stash_sync();
+                                    }
+                                } else if needs_first_sync && !busy {
+                                    // Tabs are selected but local DB has zero snapshots yet:
+                                    // glow golden with a gentle breathing halo and instant hover tooltip.
+                                    let t = ui.ctx().input(|i| i.time);
+                                    let pulse = (0.5 + 0.5 * (t * 3.0).sin()) as f32;
+                                    ui.ctx().request_repaint();
+
+                                    let (btn_rect, btn_resp) = ui.allocate_exact_size(
+                                        Vec2::new(96.0, BTN_H),
+                                        egui::Sense::click(),
+                                    );
+                                    let pointer_in_btn = ui.ctx().input(|i| {
+                                        i.pointer.hover_pos().is_some_and(|p| btn_rect.contains(p))
+                                    });
+                                    let hovered = !self.changelog_open
+                                        && !self.credits_open
+                                        && !self.privacy_open
+                                        && !self.char_picker_open
+                                        && !self.rates_picker_open
+                                        && !self.settings_league_open
+                                        && !self.settings_char_open
+                                        && (btn_resp.hovered() || pointer_in_btn);
+                                    let halo_a1 = ((34.0 + 36.0 * pulse)
+                                        + if hovered { 22.0 } else { 0.0 })
+                                        as u8;
+                                    let halo_a2 = ((72.0 + 48.0 * pulse)
+                                        + if hovered { 28.0 } else { 0.0 })
+                                        as u8;
+                                    let p = ui.painter();
+                                    p.rect_filled(
+                                        btn_rect.expand(4.5),
+                                        CornerRadius::same(6),
+                                        Color32::from_rgba_unmultiplied(238, 192, 92, halo_a1),
+                                    );
+                                    p.rect_filled(
+                                        btn_rect.expand(2.0),
+                                        CornerRadius::same(4),
+                                        Color32::from_rgba_unmultiplied(245, 204, 108, halo_a2),
+                                    );
+                                    let base_fill = lerp_color(
+                                        Color32::from_rgb(206, 158, 66),
+                                        Color32::from_rgb(238, 194, 98),
+                                        if hovered { 1.0 } else { pulse },
+                                    );
+                                    p.rect(
+                                        btn_rect,
+                                        CornerRadius::same(3),
+                                        base_fill,
+                                        Stroke::new(1.25_f32, Color32::from_rgb(255, 232, 166)),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    let galley = p.layout_no_wrap(
+                                        "Sync Stash".to_string(),
+                                        Self::font_semibold(12.0),
+                                        Color32::from_rgb(16, 18, 24),
+                                    );
+                                    p.galley(
+                                        btn_rect.center() - galley.size() * 0.5,
+                                        galley,
+                                        Color32::from_rgb(16, 18, 24),
+                                    );
+
+                                    if hovered {
+                                        let tip_w = 278.0_f32;
+                                        let tip_x = (btn_rect.right() - tip_w).max(8.0);
+                                        let tip_y = btn_rect.bottom() + 8.0;
+                                        let tp = ui.ctx().layer_painter(egui::LayerId::new(
+                                            egui::Order::Tooltip,
+                                            egui::Id::new("first_sync_instant_tooltip"),
+                                        ));
+                                        let inner_w = tip_w - 24.0;
+                                        let title_g = tp.layout(
+                                            "NO LOCAL SNAPSHOTS IN DATABASE".to_string(),
+                                            Self::font_semibold(10.5),
+                                            ACCENT_GOLD,
+                                            inner_w,
+                                        );
+                                        let body_g = tp.layout(
+                                            "There are no local snapshots in the database yet. Click Sync Stash to scan your selected tabs and record your first snapshot."
+                                                .to_string(),
+                                            FontId::proportional(11.5),
+                                            TEXT_PRIMARY,
+                                            inner_w,
+                                        );
+                                        let tip_h = 18.0 + title_g.size().y + 5.0 + body_g.size().y;
+                                        let tip_rect = egui::Rect::from_min_size(
+                                            egui::pos2(tip_x, tip_y),
+                                            Vec2::new(tip_w, tip_h),
+                                        );
+                                        tp.rect(
+                                            tip_rect,
+                                            CornerRadius::same(4),
+                                            Color32::from_rgb(18, 21, 30),
+                                            Stroke::new(1.0_f32, ACCENT_GOLD),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        tp.galley(
+                                            egui::pos2(tip_rect.left() + 12.0, tip_rect.top() + 9.0),
+                                            title_g.clone(),
+                                            ACCENT_GOLD,
+                                        );
+                                        tp.galley(
+                                            egui::pos2(
+                                                tip_rect.left() + 12.0,
+                                                tip_rect.top() + 9.0 + title_g.size().y + 5.0,
+                                            ),
+                                            body_g,
+                                            TEXT_PRIMARY,
+                                        );
+                                    }
+                                    if btn_resp.clicked() {
+                                        self.handle.send(TrackerCommand::RefreshTrackedStash);
+                                        self.switch_tab(NavTab::Overview);
+                                    }
+                                } else {
+                                    let sync_stash_btn = egui::Button::new(
+                                        RichText::new("Sync Stash")
+                                            .font(Self::font_semibold(12.0))
+                                            .color(if busy { TEXT_MUTED } else { ACCENT_GOLD }),
+                                    )
+                                    .fill(BG_CARD)
+                                    .stroke(Stroke::new(
+                                        1.0_f32,
+                                        if busy { BORDER_SUBTLE } else { ACCENT_GOLD_DIM },
+                                    ))
+                                    .corner_radius(CornerRadius::same(3))
+                                    .min_size(Vec2::new(96.0, BTN_H));
+
+                                    if ui.add_enabled(!busy, sync_stash_btn).clicked() {
+                                        self.handle.send(TrackerCommand::RefreshTrackedStash);
+                                    }
+                                }
+
+                                ui.add_space(6.0);
+
+                                // 5. Sync Char button (placed right beside Sync Stash!)
+                                let can_sync_char = state.is_account_bound()
+                                    && !state.config.character_name.trim().is_empty()
+                                    && !state.character_gear_loading;
+                                let char_btn_label = if state.character_gear_loading {
+                                    "Syncing..."
+                                } else {
+                                    "Sync Char"
+                                };
+                                let sync_char_btn = egui::Button::new(
+                                    RichText::new(char_btn_label)
+                                        .font(Self::font_semibold(12.0))
+                                        .color(if can_sync_char {
+                                            ACCENT_GOLD
+                                        } else {
+                                            TEXT_MUTED
+                                        }),
+                                )
+                                .fill(BG_CARD)
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if can_sync_char {
+                                        ACCENT_GOLD_DIM
+                                    } else {
+                                        BORDER_SUBTLE
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(3))
+                                .min_size(Vec2::new(92.0, BTN_H));
+                                let char_tip = if !state.is_account_bound()
+                                    || state.config.character_name.trim().is_empty()
+                                {
+                                    "Sign in and select a character to sync equipped gear & jewels"
+                                        .to_string()
+                                } else if let Some(ref snap) = state.character_gear {
+                                    let ago =
+                                        (Utc::now() - snap.fetched_at).num_seconds().max(0);
+                                    let age_s = if ago < 60 {
+                                        "just now".to_string()
+                                    } else if ago < 3600 {
+                                        format!("{}m ago", ago / 60)
+                                    } else {
+                                        format!("{}h ago", ago / 3600)
+                                    };
+                                    format!(
+                                        "Fetch equipped gear, gems, flasks & passive jewels (last synced {age_s})"
+                                    )
+                                } else {
+                                    "Fetch equipped gear, gems, flasks & passive jewels from pathofexile.com"
+                                        .to_string()
+                                };
+                                if ui
+                                    .add_enabled(can_sync_char, sync_char_btn)
+                                    .on_hover_text(char_tip)
+                                    .clicked()
+                                {
+                                    self.char_ui.auto_requested_char =
+                                        Some(state.config.character_name.clone());
+                                    self.handle.send(TrackerCommand::FetchCharacterGear);
+                                }
+
+                                ui.add_space(6.0);
+
+                                // 6. Update Prices button
+                                let prices_btn = egui::Button::new(
+                                    RichText::new("Update Prices")
+                                        .font(Self::font_semibold(12.0))
+                                        .color(if busy { TEXT_MUTED } else { ACCENT_GOLD }),
+                                )
+                                .fill(BG_CARD)
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if busy { BORDER_SUBTLE } else { ACCENT_GOLD_DIM },
+                                ))
+                                .corner_radius(CornerRadius::same(3))
+                                .min_size(Vec2::new(108.0, BTN_H));
+                                let price_tip = if state.config.auto_price_refresh_mins == 0 {
+                                    "Fetch latest poe.ninja prices for all tabs (auto-refresh off)"
+                                        .to_string()
+                                } else if let Some(next_p) = state.next_price_refresh_at {
+                                    let rem = next_p
+                                        .signed_duration_since(Utc::now())
+                                        .num_minutes()
+                                        .max(1);
+                                    format!(
+                                        "Fetch latest poe.ninja prices for all tabs (auto every {}m, next ~{}m)",
+                                        state.config.auto_price_refresh_mins, rem
+                                    )
+                                } else {
+                                    format!(
+                                        "Fetch latest poe.ninja prices for all tabs (auto every {}m)",
+                                        state.config.auto_price_refresh_mins
+                                    )
+                                };
+                                if ui
+                                    .add_enabled(!busy, prices_btn)
+                                    .on_hover_text(price_tip)
+                                    .clicked()
+                                {
+                                    self.handle
+                                        .send(TrackerCommand::RefreshPrices { force: true });
+                                }
+                            },
+                        );
+
+                        ui.add_space(4.0);
+
+                        // --- Row 2: Status information + [Quota] directly underneath the buttons ---
                         let is_pacing = state.quota.waiting_secs >= 0.8;
-                        let show_bar =
-                            state.busy_message.is_some() || state.sync_progress.is_some();
+                        let show_bar = state.busy_message.is_some()
+                            || state.sync_progress.is_some()
+                            || state.character_gear_loading;
 
                         let (msg, col) = if let Some(busy_s) = &state.busy_message {
                             if is_pacing {
@@ -3484,19 +3620,20 @@ impl PoeWealthApp {
                             } else {
                                 (busy_s.clone(), ACCENT_GOLD)
                             }
+                        } else if state.character_gear_loading {
+                            (
+                                format!(
+                                    "Syncing character {}...",
+                                    state.config.character_name
+                                ),
+                                ACCENT_GOLD,
+                            )
                         } else if let Some(err_s) = &state.last_error {
                             (err_s.clone(), ACCENT_RED)
                         } else {
                             (state.status_banner.clone(), TEXT_SECONDARY)
                         };
 
-                        if !show_bar {
-                            ui.add_space(((slot_h - 16.0) / 2.0).max(0.0));
-                        } else {
-                            ui.add_space(4.0);
-                        }
-
-                        // Status line row: dynamic message on left + total progress & bracketed [Quota ...] on right
                         let (quota_bracket, quota_col) = if state.quota.waiting_secs >= 0.8 {
                             (
                                 format!("[Quota wait {:.0}s]", state.quota.waiting_secs.ceil()),
@@ -3511,84 +3648,86 @@ impl PoeWealthApp {
                             ("[Quota safe]".to_string(), TEXT_MUTED)
                         };
 
-                        ui.horizontal(|ui| {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    let q_resp = ui.label(
-                                        RichText::new(&quota_bracket)
-                                            .font(Self::font_mono(10.5))
-                                            .color(quota_col),
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(block_w, 15.0),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let q_resp = ui.label(
+                                    RichText::new(&quota_bracket)
+                                        .font(Self::font_mono(10.0))
+                                        .color(quota_col),
+                                );
+                                q_resp.on_hover_ui(|ui| {
+                                    ui.label(
+                                        RichText::new("GGG API Rate-Limit Windows")
+                                            .font(Self::font_semibold(11.0))
+                                            .color(TEXT_PRIMARY),
                                     );
-                                    q_resp.on_hover_ui(|ui| {
-                                        ui.label(
-                                            RichText::new("GGG API Rate-Limit Windows")
-                                                .font(Self::font_semibold(11.0))
-                                                .color(TEXT_PRIMARY),
-                                        );
-                                        for &(used, max, period) in &state.quota.rules {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{period}s window: {used}/{max}"
-                                                ))
-                                                .font(Self::font_mono(10.5))
-                                                .color(TEXT_SECONDARY),
-                                            );
-                                        }
+                                    for &(used, max, period) in &state.quota.rules {
                                         ui.label(
                                             RichText::new(format!(
-                                                "Sent: {}   429s: {}",
-                                                state.quota.total_requests_sent,
-                                                state.quota.total_429s
+                                                "{period}s window: {used}/{max}"
                                             ))
-                                            .font(Self::font_mono(10.0))
-                                            .color(TEXT_MUTED),
-                                        );
-                                    });
-
-                                    if let Some(prog) = &state.sync_progress {
-                                        let pct = (prog.fraction() * 100.0).round() as u32;
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{}/{}  {}%",
-                                                prog.completed, prog.total, pct
-                                            ))
-                                            .font(Self::font_mono(11.0))
-                                            .color(if is_pacing {
-                                                ACCENT_AMBER
-                                            } else {
-                                                TEXT_SECONDARY
-                                            }),
+                                            .font(Self::font_mono(10.5))
+                                            .color(TEXT_SECONDARY),
                                         );
                                     }
-
-                                    ui.add_space(6.0);
-                                    ui.with_layout(
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&msg)
-                                                        .font(FontId::proportional(11.5))
-                                                        .color(col),
-                                                )
-                                                .truncate(),
-                                            );
-                                        },
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Sent: {}   429s: {}",
+                                            state.quota.total_requests_sent,
+                                            state.quota.total_429s
+                                        ))
+                                        .font(Self::font_mono(10.0))
+                                        .color(TEXT_MUTED),
                                     );
-                                },
-                            );
-                        });
+                                });
 
-                        // Animated progress bar directly below status text, dynamically matching slot_w
+                                if let Some(prog) = &state.sync_progress {
+                                    let pct = (prog.fraction() * 100.0).round() as u32;
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}/{}  {}%",
+                                            prog.completed, prog.total, pct
+                                        ))
+                                        .font(Self::font_mono(10.5))
+                                        .color(if is_pacing {
+                                            ACCENT_AMBER
+                                        } else {
+                                            TEXT_SECONDARY
+                                        }),
+                                    );
+                                }
+
+                                ui.with_layout(
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        let lbl = ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&msg)
+                                                    .font(FontId::proportional(11.0))
+                                                    .color(col),
+                                            )
+                                            .truncate(),
+                                        );
+                                        if !msg.is_empty() {
+                                            lbl.on_hover_text(&msg);
+                                        }
+                                    },
+                                );
+                            },
+                        );
+
+                        ui.add_space(3.0);
+
+                        // --- Row 3: Sleek full-width progress bar directly underneath status text ---
+                        let (bar_rect, _) = ui.allocate_exact_size(
+                            Vec2::new(block_w, 3.5),
+                            egui::Sense::hover(),
+                        );
+                        let painter = ui.painter();
                         if show_bar {
-                            ui.add_space(5.0);
-                            let (bar_rect, _) = ui.allocate_exact_size(
-                                Vec2::new(slot_w, 4.0),
-                                egui::Sense::hover(),
-                            );
-                            let painter = ui.painter();
                             painter.rect_filled(bar_rect, CornerRadius::same(2), BORDER_SUBTLE);
 
                             let t = ui.input(|i| i.time) as f32;
@@ -3608,8 +3747,6 @@ impl PoeWealthApp {
                                     let dt = ui.ctx().input(|i| i.stable_dt.clamp(0.001, 0.033));
                                     let diff = target - self.sync_bar_frac;
                                     if diff.abs() > 0.0005 {
-                                        // Crisp, taut exponential step glide (~170ms to 90%):
-                                        // eliminates hard jumps without feeling overly floaty.
                                         self.sync_bar_frac += diff * (1.0 - (-dt / 0.075).exp());
                                     } else {
                                         self.sync_bar_frac = target;
@@ -3623,7 +3760,6 @@ impl PoeWealthApp {
                                 );
                                 painter.rect_filled(fill_rect, CornerRadius::same(2), base_col);
 
-                                // Subtle bright leading-edge cap so progress motion reads crisply
                                 let cap_w = 3.0_f32.min(fill_w);
                                 let cap_rect = egui::Rect::from_min_max(
                                     egui::pos2(fill_rect.max.x - cap_w, fill_rect.min.y),
@@ -3631,7 +3767,6 @@ impl PoeWealthApp {
                                 );
                                 painter.rect_filled(cap_rect, CornerRadius::same(1), shimmer_col);
 
-                                // Smooth animated specular sweep inside the filled region
                                 let sweep_w = (fill_w * 0.24).clamp(16.0, 84.0).min(fill_w);
                                 let speed = if is_pacing { 0.45 } else { 0.85 };
                                 let phase = (t * speed) % 1.35;
@@ -3652,7 +3787,6 @@ impl PoeWealthApp {
                             } else {
                                 self.sync_bar_active = false;
                                 self.sync_bar_frac = 0.0;
-                                // Indeterminate gliding gold highlight for single-shot fetches
                                 let pill_w = (bar_rect.width() * 0.24).clamp(40.0, 140.0);
                                 let travel = (bar_rect.width() - pill_w).max(0.0);
                                 let phase = 0.5 - 0.5 * (t * 2.4).cos();
@@ -3662,9 +3796,20 @@ impl PoeWealthApp {
                                 );
                                 painter.rect_filled(pill_rect, CornerRadius::same(2), base_col);
                             }
+                            ui.ctx().request_repaint();
                         } else {
                             self.sync_bar_active = false;
                             self.sync_bar_frac = 0.0;
+                            // Quiet recessed track line matching the clean bar under status info
+                            let idle_r = egui::Rect::from_min_size(
+                                egui::pos2(bar_rect.left(), bar_rect.center().y - 1.0),
+                                Vec2::new(bar_rect.width(), 2.0),
+                            );
+                            painter.rect_filled(
+                                idle_r,
+                                CornerRadius::same(1),
+                                Color32::from_rgba_unmultiplied(46, 54, 70, 110),
+                            );
                         }
                     },
                 );

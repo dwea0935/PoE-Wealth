@@ -245,6 +245,121 @@ impl IconCache {
             egui::Stroke::new(1.0_f32, col),
         );
     }
+
+    /// Ensures the official GGG Path of Exile socket/gem/link sprite atlas (`213x175`)
+    /// is loaded into GPU memory, returning `true` once ready.
+    pub fn ensure_poe_socket_sheet(&mut self) -> bool {
+        self.get_or_request(POE_SOCKET_SPRITE_URL).is_some()
+    }
+
+    /// Paints an official Path of Exile empty socket bezel (`35x35` tile in GGG's `socket.png`)
+    /// centered at `center` with exact width/height `socket_size`.
+    pub fn paint_poe_socket_sprite(
+        &mut self,
+        painter: &egui::Painter,
+        center: egui::Pos2,
+        socket_size: f32,
+        socket_colour: &str,
+    ) -> bool {
+        let Some(tex) = self.get_or_request(POE_SOCKET_SPRITE_URL) else {
+            return false;
+        };
+        let (sx, sy) = match socket_colour.trim().to_ascii_uppercase().as_str() {
+            "R" | "S" => (140.0_f32, 35.0_f32),
+            "G" | "D" => (70.0_f32, 105.0_f32),
+            "B" | "I" => (105.0_f32, 35.0_f32),
+            "W" | "G_WHITE" => (140.0_f32, 70.0_f32),
+            "A" => (35.0_f32, 70.0_f32),
+            "DV" => (105.0_f32, 70.0_f32),
+            _ => (140.0_f32, 70.0_f32),
+        };
+        let uv = sprite_uv(tex.size_vec2(), sx, sy, 35.0, 35.0);
+        let dst = Rect::from_center_size(center, Vec2::splat(socket_size));
+        painter.image(tex.id(), dst, uv, Color32::WHITE);
+        true
+    }
+
+    /// Paints an official Path of Exile socketed gem or Abyssal Jewel overlay (`31x31` tile in GGG's
+    /// `socket.png`, matching GGG's exact `31/35` ratio inside the socket bezel).
+    pub fn paint_poe_gem_sprite(
+        &mut self,
+        painter: &egui::Painter,
+        center: egui::Pos2,
+        socket_size: f32,
+        gem_colour: &str,
+        is_support: bool,
+        is_abyss_jewel: bool,
+    ) -> bool {
+        let Some(tex) = self.get_or_request(POE_SOCKET_SPRITE_URL) else {
+            return false;
+        };
+        let (sx, sy) = if is_abyss_jewel {
+            (2.0_f32, 2.0_f32)
+        } else {
+            let key = gem_colour.trim().to_ascii_uppercase();
+            match (is_support, key.as_str()) {
+                (false, "R" | "S") => (72.0, 37.0),
+                (false, "G" | "D") => (37.0, 37.0),
+                (false, "B" | "I") => (2.0, 37.0),
+                (false, _) => (2.0, 72.0),
+                (true, "R" | "S") => (72.0, 142.0),
+                (true, "G" | "D") => (2.0, 142.0),
+                (true, "B" | "I") => (142.0, 107.0),
+                (true, _) => (107.0, 142.0),
+            }
+        };
+        let uv = sprite_uv(tex.size_vec2(), sx, sy, 31.0, 31.0);
+        let gem_sz = socket_size * (31.0 / 35.0);
+        let dst = Rect::from_center_size(center, Vec2::splat(gem_sz));
+        painter.image(tex.id(), dst, uv, Color32::WHITE);
+        true
+    }
+
+    /// Paints an official Path of Exile horizontal (`38x15`) or vertical (`15x38`) link bar
+    /// from GGG's `socket.png` centered cleanly between two linked socket centers.
+    pub fn paint_poe_link_sprite(
+        &mut self,
+        painter: &egui::Painter,
+        c0: egui::Pos2,
+        c1: egui::Pos2,
+        socket_size: f32,
+    ) -> bool {
+        let Some(tex) = self.get_or_request(POE_SOCKET_SPRITE_URL) else {
+            return false;
+        };
+        let delta = c1 - c0;
+        let mid = egui::pos2((c0.x + c1.x) * 0.5, (c0.y + c1.y) * 0.5);
+        // Scale strictly using GGG's native ratio (`38x15` link on a `35px` socket)
+        let long_px = socket_size * (38.0 / 35.0);
+        let short_px = socket_size * (15.0 / 35.0);
+        let (uv, dst_sz) = if delta.x.abs() >= delta.y.abs() {
+            (
+                sprite_uv(tex.size_vec2(), 175.0, 0.0, 38.0, 15.0),
+                Vec2::new(long_px, short_px),
+            )
+        } else {
+            (
+                sprite_uv(tex.size_vec2(), 175.0, 15.0, 15.0, 38.0),
+                Vec2::new(short_px, long_px),
+            )
+        };
+        let dst = Rect::from_center_size(mid, dst_sz);
+        painter.image(tex.id(), dst, uv, Color32::WHITE);
+        true
+    }
+}
+
+/// Computes normalized texture UVs for a packed sprite cell with a `0.5px` half-texel
+/// inset so bilinear texture filtering never bleeds neighboring atlas sprites.
+fn sprite_uv(tex_size: Vec2, x: f32, y: f32, w: f32, h: f32) -> Rect {
+    let tw = tex_size.x.max(1.0);
+    let th = tex_size.y.max(1.0);
+    let pad_x = 0.5_f32.min(w * 0.15);
+    let pad_y = 0.5_f32.min(h * 0.15);
+    Rect::from_min_max(
+        egui::pos2((x + pad_x) / tw, (y + pad_y) / th),
+        egui::pos2((x + w - pad_x) / tw, (y + h - pad_y) / th),
+    )
 }
 
 async fn load_or_fetch_icon(http: &reqwest::Client, dir: &Path, url: &str) -> Option<ColorImage> {
@@ -300,6 +415,10 @@ pub const POE_DIV_CARD_FRAME_URL: &str =
     "https://www.poewiki.net/images/e/ec/Divination_card_frame.png";
 pub const POE_DIV_CARD_SEP_URL: &str =
     "https://www.poewiki.net/images/a/a5/Divination_card_separator.png";
+/// Official Grinding Gear Games Path of Exile socket, active/support gem, Abyssal Jewel,
+/// and horizontal/vertical link sprite atlas (`213x175` RGBA), disk-cached in `~/.config/poe-wealth/icons/`.
+pub const POE_SOCKET_SPRITE_URL: &str =
+    "https://web.poecdn.com/protected/image/gen/socket.png?v=1795664687656&key=mf1B3nj-F9flN8KRLcBQ8A";
 
 /// Official in-game Path of Exile item tooltip header caps, middle tile, and ornate separator URLs.
 pub fn poe_tooltip_art_urls(
