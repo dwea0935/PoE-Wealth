@@ -84,6 +84,7 @@ impl WealthDb {
                 gem_level         INTEGER,
                 gem_quality       INTEGER,
                 map_tier          INTEGER,
+                map_hint          TEXT,
                 flask_count_hint  INTEGER,
                 inventory_id      TEXT NOT NULL,
                 source_tab        TEXT NOT NULL,
@@ -109,6 +110,7 @@ impl WealthDb {
                 gem_level         INTEGER,
                 gem_quality       INTEGER,
                 map_tier          INTEGER,
+                map_hint          TEXT,
                 flask_count_hint  INTEGER,
                 inventory_id      TEXT NOT NULL,
                 source_tab        TEXT NOT NULL,
@@ -230,6 +232,8 @@ impl WealthDb {
             "ALTER TABLE tracked_goals ADD COLUMN properties_json TEXT NOT NULL DEFAULT '[]'",
             "ALTER TABLE tracked_goals ADD COLUMN description TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE tracked_goals ADD COLUMN last_unit_chaos REAL NOT NULL DEFAULT 0.0",
+            "ALTER TABLE stash_items ADD COLUMN map_hint TEXT",
+            "ALTER TABLE backpack_items ADD COLUMN map_hint TEXT",
         ] {
             let _ = conn.execute(ddl, []);
         }
@@ -434,8 +438,8 @@ impl WealthDb {
                 "INSERT INTO stash_items
                  (league, tab_id, slot_seq, item_uid, display_name, base_type, stack_size,
                   frame_type, ilvl, corrupted, identified, links, gem_level, gem_quality,
-                  map_tier, flask_count_hint, inventory_id, source_tab, icon, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                  map_tier, map_hint, flask_count_hint, inventory_id, source_tab, icon, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
             )?;
             for (seq, it) in items.iter().enumerate() {
                 stmt.execute(params![
@@ -454,6 +458,7 @@ impl WealthDb {
                     it.gem_level.map(|v| v as i64),
                     it.gem_quality.map(|v| v as i64),
                     it.map_tier.map(|v| v as i64),
+                    it.map_hint.as_deref(),
                     it.flask_count_hint.map(|v| v as i64),
                     it.inventory_id,
                     it.source_tab,
@@ -470,6 +475,24 @@ impl WealthDb {
         Ok(())
     }
 
+    pub fn load_tab_item_counts(
+        &self,
+        league: &str,
+    ) -> Result<std::collections::HashMap<String, usize>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT tab_id, COUNT(*) FROM stash_items WHERE league = ?1 GROUP BY tab_id",
+        )?;
+        let mut out = std::collections::HashMap::new();
+        let mut rows = stmt.query(params![league])?;
+        while let Some(r) = rows.next()? {
+            let tab_id: String = r.get(0)?;
+            let count: i64 = r.get(1)?;
+            out.insert(tab_id, count.max(0) as usize);
+        }
+        Ok(out)
+    }
+
     pub fn load_stash_items_for_tabs(
         &self,
         league: &str,
@@ -478,7 +501,7 @@ impl WealthDb {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT tab_id, item_uid, display_name, base_type, stack_size, frame_type, ilvl,
-                    corrupted, identified, links, gem_level, gem_quality, map_tier,
+                    corrupted, identified, links, gem_level, gem_quality, map_tier, map_hint,
                     flask_count_hint, inventory_id, source_tab, icon
              FROM stash_items WHERE league = ?1
              ORDER BY tab_id ASC, slot_seq ASC",
@@ -505,11 +528,12 @@ impl WealthDb {
                 gem_level: r.get::<_, Option<i64>>(10)?.map(|v| v.clamp(0, 255) as u8),
                 gem_quality: r.get::<_, Option<i64>>(11)?.map(|v| v.clamp(0, 255) as u8),
                 map_tier: r.get::<_, Option<i64>>(12)?.map(|v| v.clamp(0, 255) as u8),
-                flask_count_hint: r.get::<_, Option<i64>>(13)?.map(|v| v.clamp(0, 255) as u8),
-                inventory_id: r.get(14)?,
-                source_tab: r.get(15)?,
+                map_hint: r.get::<_, Option<String>>(13)?,
+                flask_count_hint: r.get::<_, Option<i64>>(14)?.map(|v| v.clamp(0, 255) as u8),
+                inventory_id: r.get(15)?,
+                source_tab: r.get(16)?,
                 tab_id,
-                icon: r.get(16)?,
+                icon: r.get(17)?,
             });
         }
         Ok(out)
@@ -533,8 +557,8 @@ impl WealthDb {
                 "INSERT INTO backpack_items
                  (league, character_name, slot_seq, item_uid, display_name, base_type, stack_size,
                   frame_type, ilvl, corrupted, identified, links, gem_level, gem_quality,
-                  map_tier, flask_count_hint, inventory_id, source_tab, icon, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                  map_tier, map_hint, flask_count_hint, inventory_id, source_tab, icon, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
             )?;
             for (seq, it) in items.iter().enumerate() {
                 stmt.execute(params![
@@ -553,6 +577,7 @@ impl WealthDb {
                     it.gem_level.map(|v| v as i64),
                     it.gem_quality.map(|v| v as i64),
                     it.map_tier.map(|v| v as i64),
+                    it.map_hint.as_deref(),
                     it.flask_count_hint.map(|v| v as i64),
                     it.inventory_id,
                     it.source_tab,
@@ -576,7 +601,7 @@ impl WealthDb {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT item_uid, display_name, base_type, stack_size, frame_type, ilvl,
-                    corrupted, identified, links, gem_level, gem_quality, map_tier,
+                    corrupted, identified, links, gem_level, gem_quality, map_tier, map_hint,
                     flask_count_hint, inventory_id, source_tab, icon
              FROM backpack_items WHERE league = ?1 AND character_name = ?2
              ORDER BY slot_seq ASC",
@@ -1256,11 +1281,12 @@ fn row_to_normalized_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<NormalizedI
         gem_level: r.get::<_, Option<i64>>(9)?.map(|v| v.clamp(0, 255) as u8),
         gem_quality: r.get::<_, Option<i64>>(10)?.map(|v| v.clamp(0, 255) as u8),
         map_tier: r.get::<_, Option<i64>>(11)?.map(|v| v.clamp(0, 255) as u8),
-        flask_count_hint: r.get::<_, Option<i64>>(12)?.map(|v| v.clamp(0, 255) as u8),
-        inventory_id: r.get(13)?,
-        source_tab: r.get(14)?,
+        map_hint: r.get::<_, Option<String>>(12)?,
+        flask_count_hint: r.get::<_, Option<i64>>(13)?.map(|v| v.clamp(0, 255) as u8),
+        inventory_id: r.get(14)?,
+        source_tab: r.get(15)?,
         tab_id: String::new(),
-        icon: r.get(15)?,
+        icon: r.get(16)?,
     })
 }
 
@@ -1305,6 +1331,7 @@ mod tests {
             gem_level: None,
             gem_quality: None,
             map_tier: None,
+            map_hint: None,
             flask_count_hint: None,
             inventory_id: String::new(),
             source_tab: "Currency".into(),

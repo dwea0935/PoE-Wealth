@@ -40,14 +40,14 @@ pub struct AppConfig {
     /// Optional explicit path to Path of Exile's `Client.txt`; auto-detected when empty.
     #[serde(default)]
     pub client_log_path: String,
-    /// Automatically sync all non-hidden, non-Folder stash tabs on "Sync Stash" (default true).
-    #[serde(default = "default_true")]
+    /// Legacy flag kept for config backwards compatibility; queried tabs are controlled by `tracked_tab_ids`.
+    #[serde(default)]
     pub sync_all_tabs: bool,
-    /// Tracked stash tab IDs used when `sync_all_tabs` is false.
+    /// Authoritative list of checked stash tab IDs (controlled via `Stash & Bag` checkboxes)
+    /// that are actually queried from GGG and included in valuation.
     #[serde(default)]
     pub tracked_tab_ids: Vec<String>,
-    /// Checked stash tab IDs displayed inside the `Stash & Bag` view (`None` = all tabs checked).
-    /// Completely independent of `Overview` Top Holdings and global Net Worth.
+    /// Legacy view filter kept for backwards config deserialization (superseded by `tracked_tab_ids`).
     #[serde(default)]
     pub stash_view_tab_ids: Option<Vec<String>>,
     /// Minimum item total value in Chaos to include in totals/tables (filters out 0.1c noise).
@@ -75,10 +75,6 @@ fn default_min_chaos() -> f64 {
     1.0
 }
 
-fn default_true() -> bool {
-    true
-}
-
 fn default_auto_snapshot_mins() -> u32 {
     30
 }
@@ -97,7 +93,7 @@ impl Default for AppConfig {
             client_log_path: guess_client_log_path()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default(),
-            sync_all_tabs: true,
+            sync_all_tabs: false,
             tracked_tab_ids: Vec::new(),
             stash_view_tab_ids: None,
             min_item_chaos: default_min_chaos(),

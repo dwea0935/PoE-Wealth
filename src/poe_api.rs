@@ -70,10 +70,13 @@ struct RawPoeItem {
     ilvl: u16,
     corrupted: bool,
     identified: bool,
+    is_relic: bool,
     inventory_id: String,
     sockets: Vec<RawSocket>,
     properties: Vec<RawProperty>,
+    implicit_mods: Vec<String>,
     explicit_mods: Vec<String>,
+    influences: Vec<String>,
     icon: String,
 }
 
@@ -190,6 +193,11 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
         .get("identified")
         .and_then(|x| x.as_bool())
         .unwrap_or(true);
+    let is_relic = obj
+        .get("isRelic")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false)
+        || obj.get("foilVariation").is_some_and(|v| !v.is_null());
     let inventory_id = obj
         .get("inventoryId")
         .and_then(|x| x.as_str())
@@ -234,6 +242,15 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
                 .collect()
         })
         .unwrap_or_default();
+    let implicit_mods = obj
+        .get("implicitMods")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
     let explicit_mods = obj
         .get("explicitMods")
         .and_then(|x| x.as_array())
@@ -243,6 +260,26 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
                 .collect()
         })
         .unwrap_or_default();
+    let mut influences: Vec<String> = obj
+        .get("influences")
+        .and_then(|x| x.as_object())
+        .map(|m| {
+            m.iter()
+                .filter(|(_, v)| v.as_bool().unwrap_or(false))
+                .map(|(k, _)| k.to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
+    if obj.get("shaper").and_then(|v| v.as_bool()).unwrap_or(false)
+        && !influences.iter().any(|s| s == "shaper")
+    {
+        influences.push("shaper".to_string());
+    }
+    if obj.get("elder").and_then(|v| v.as_bool()).unwrap_or(false)
+        && !influences.iter().any(|s| s == "elder")
+    {
+        influences.push("elder".to_string());
+    }
     let icon = obj
         .get("icon")
         .and_then(|x| x.as_str())
@@ -259,10 +296,13 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
         ilvl,
         corrupted,
         identified,
+        is_relic,
         inventory_id,
         sockets,
         properties,
+        implicit_mods,
         explicit_mods,
+        influences,
         icon,
     })
 }
@@ -351,6 +391,12 @@ pub struct NormalizedItem {
     pub gem_level: Option<u8>,
     pub gem_quality: Option<u8>,
     pub map_tier: Option<u8>,
+    /// Endgame map classification/influence hint extracted from `implicitMods`, `influences`,
+    /// `isRelic`, and base type (`Valdo`, `Nightmare`, `Originator`, `Blight-ravaged`, `Blighted`,
+    /// `Baran`, `Al-Hezmin`, `Drox`, `Veritania`, `The Purifier`, `The Constrictor`,
+    /// `The Eradicator`, `The Enslaver`, `Shaper Guardian`).
+    #[serde(default)]
+    pub map_hint: Option<String>,
     pub flask_count_hint: Option<u8>,
     pub inventory_id: String,
     pub source_tab: String,
@@ -362,6 +408,19 @@ pub struct NormalizedItem {
 impl NormalizedItem {
     pub fn is_backpack(&self) -> bool {
         self.inventory_id == "MainInventory"
+    }
+
+    pub fn is_map(&self) -> bool {
+        if self.map_tier.is_some() || self.map_hint.is_some() {
+            return true;
+        }
+        let b = self.base_type.as_str();
+        b.ends_with(" Map")
+            || b.starts_with("Map (Tier ")
+            || b.starts_with("Blighted ")
+            || b.starts_with("Blight-ravaged ")
+            || self.display_name.ends_with(" Map")
+            || self.display_name.starts_with("Map (Tier ")
     }
 }
 
@@ -566,14 +625,39 @@ fn normalize_raw_item(raw: RawPoeItem, source_tab: String) -> NormalizedItem {
     let display_name = if !clean_name.is_empty() {
         clean_name
     } else if !clean_type.is_empty() {
-        clean_type
+        clean_type.clone()
     } else {
         clean_base.clone()
     };
 
     let links = max_socket_links(&raw.sockets);
-    let (gem_level, gem_quality, map_tier) = extract_properties(&raw.properties);
+    let (gem_level, gem_quality, mut map_tier) = extract_properties(&raw.properties);
     let flask_count_hint = extract_mageblood_flask_count(&raw.explicit_mods);
+    if map_tier.is_none() {
+        map_tier = extract_tier_from_name(&clean_base).or_else(|| extract_tier_from_name(&clean_type));
+    }
+    let looks_like_map = map_tier.is_some()
+        || clean_base.ends_with(" Map")
+        || clean_type.ends_with(" Map")
+        || clean_base.starts_with("Map (Tier ")
+        || clean_base.starts_with("Blighted ")
+        || clean_base.starts_with("Blight-ravaged ");
+    let map_hint = if looks_like_map {
+        extract_map_hint(&raw, &clean_base, &clean_type, map_tier)
+    } else {
+        None
+    };
+
+    // Normalize Rare/Magic map display names so identical influenced/special maps group cleanly
+    // instead of splitting by random rare names, while preserving Unique & Valdo map names!
+    let display_name = if looks_like_map
+        && matches!(raw.frame_type, 0..=2)
+        && map_hint.as_deref() != Some("Valdo")
+    {
+        canonical_map_display_name(&clean_base, map_hint.as_deref(), map_tier, &display_name)
+    } else {
+        display_name
+    };
 
     NormalizedItem {
         id: raw.id,
@@ -588,11 +672,190 @@ fn normalize_raw_item(raw: RawPoeItem, source_tab: String) -> NormalizedItem {
         gem_level,
         gem_quality,
         map_tier,
+        map_hint,
         flask_count_hint,
         inventory_id: raw.inventory_id,
         source_tab,
         tab_id: String::new(),
         icon: raw.icon,
+    }
+}
+
+fn extract_tier_from_name(s: &str) -> Option<u8> {
+    let idx = s.find("(Tier ")?;
+    let rest = &s[idx + 6..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u8>().ok()
+}
+
+fn extract_map_hint(
+    raw: &RawPoeItem,
+    clean_base: &str,
+    clean_type: &str,
+    map_tier: Option<u8>,
+) -> Option<String> {
+    let base_l = clean_base.to_ascii_lowercase();
+    let type_l = clean_type.to_ascii_lowercase();
+    let all_mods_l: Vec<String> = raw
+        .implicit_mods
+        .iter()
+        .chain(raw.explicit_mods.iter())
+        .map(|m| m.to_ascii_lowercase())
+        .collect();
+
+    // 1. Valdo's Puzzle Box maps (foil/relic rare maps with Reward lines)
+    if (raw.is_relic || raw.frame_type == 9)
+        && (raw.frame_type == 2 || raw.frame_type == 9)
+        && (all_mods_l.iter().any(|m| m.starts_with("reward:"))
+            || raw.explicit_mods.iter().any(|m| m.contains("Reward:"))
+            || raw.frame_type == 2)
+    {
+        return Some("Valdo".to_string());
+    }
+    if all_mods_l.iter().any(|m| m.starts_with("reward:")) {
+        return Some("Valdo".to_string());
+    }
+
+    // 2. Blight-ravaged & Blighted maps
+    if base_l.contains("blight-ravaged")
+        || type_l.contains("blight-ravaged")
+        || all_mods_l.iter().any(|m| m.contains("blight-ravaged"))
+    {
+        return Some("Blight-ravaged".to_string());
+    }
+    if base_l.contains("blighted")
+        || type_l.contains("blighted")
+        || all_mods_l
+            .iter()
+            .any(|m| m.contains("infested with fungal growths"))
+    {
+        return Some("Blighted".to_string());
+    }
+
+    // 3. Conqueror-influenced maps
+    for (needle, label) in [
+        ("baran", "Baran"),
+        ("al-hezmin", "Al-Hezmin"),
+        ("drox", "Drox"),
+        ("veritania", "Veritania"),
+    ] {
+        if all_mods_l.iter().any(|m| m.contains(needle))
+            || type_l.starts_with(needle)
+            || base_l.starts_with(needle)
+        {
+            return Some(label.to_string());
+        }
+    }
+
+    // 4. Elder Guardian maps
+    for (needle, label) in [
+        ("the purifier", "The Purifier"),
+        ("the constrictor", "The Constrictor"),
+        ("the eradicator", "The Eradicator"),
+        ("the enslaver", "The Enslaver"),
+    ] {
+        if all_mods_l.iter().any(|m| m.contains(needle))
+            || type_l.contains(needle)
+            || base_l.contains(needle)
+        {
+            return Some(label.to_string());
+        }
+    }
+
+    // 5. Shaper Guardian maps
+    if matches!(
+        base_l.as_str(),
+        "forge of the phoenix map"
+            | "lair of the hydra map"
+            | "maze of the minotaur map"
+            | "pit of the chimera map"
+            | "shaper guardian map"
+    ) || raw.influences.iter().any(|i| i == "shaper")
+        || all_mods_l.iter().any(|m| {
+            m.contains("influenced by the shaper")
+                || m.contains("guardian of the phoenix")
+                || m.contains("guardian of the hydra")
+                || m.contains("guardian of the minotaur")
+                || m.contains("guardian of the chimera")
+        })
+    {
+        return Some("Shaper Guardian".to_string());
+    }
+
+    // 6. Originator-influenced / memory maps
+    if base_l.contains("originator")
+        || type_l.contains("originator")
+        || raw.influences.iter().any(|i| i.contains("originator"))
+        || all_mods_l.iter().any(|m| m.contains("originator"))
+    {
+        return Some("Originator".to_string());
+    }
+
+    // 7. Tier 17 / Nightmare endgame maps
+    if map_tier == Some(17)
+        || base_l.contains("nightmare")
+        || type_l.contains("nightmare")
+        || matches!(
+            base_l.as_str(),
+            "abomination map"
+                | "citadel map"
+                | "fortress map"
+                | "sanctuary map"
+                | "ziggurat map"
+        )
+    {
+        return Some("Nightmare".to_string());
+    }
+
+    None
+}
+
+fn canonical_map_display_name(
+    clean_base: &str,
+    map_hint: Option<&str>,
+    map_tier: Option<u8>,
+    fallback: &str,
+) -> String {
+    let base_l = clean_base.to_ascii_lowercase();
+    let tier = map_tier.unwrap_or(16);
+    if base_l == "vaal temple map" {
+        return match map_hint {
+            Some(
+                h @ ("Baran"
+                | "Al-Hezmin"
+                | "Drox"
+                | "Veritania"
+                | "The Purifier"
+                | "The Constrictor"
+                | "The Eradicator"
+                | "The Enslaver"),
+            ) => format!("{h} Vaal Temple Map"),
+            _ => "Vaal Temple Map".to_string(),
+        };
+    }
+    match map_hint {
+        Some(
+            h @ ("Baran"
+            | "Al-Hezmin"
+            | "Drox"
+            | "Veritania"
+            | "The Purifier"
+            | "The Constrictor"
+            | "The Eradicator"
+            | "The Enslaver"),
+        ) => format!("{h} Map (Tier {tier})"),
+        Some("Shaper Guardian") => "Shaper Guardian Map".to_string(),
+        Some("Nightmare") => "Nightmare Map".to_string(),
+        Some("Originator") => format!("Originator Map (Tier {tier})"),
+        Some("Blight-ravaged") => format!("Blight-ravaged Map (Tier {tier})"),
+        Some("Blighted") => format!("Blighted Map (Tier {tier})"),
+        _ => {
+            if !clean_base.is_empty() {
+                clean_base.to_string()
+            } else {
+                fallback.to_string()
+            }
+        }
     }
 }
 
@@ -731,5 +994,31 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].display_name, "Divine Orb");
         assert_eq!(items[0].stack_size, 12);
+    }
+
+    #[test]
+    fn parses_endgame_maps_with_influences_nightmare_originator_and_valdo_hints() {
+        let json = r#"{
+            "tabs": [],
+            "items": [
+                {"id":"m1","name":"Horror Bastion","typeLine":"Abomination Map","baseType":"Abomination Map","frameType":2,"properties":[{"name":"Map Tier","values":[["17",0]]}]},
+                {"id":"m2","name":"Storm Keep","typeLine":"Vaal Temple Map","baseType":"Vaal Temple Map","frameType":2,"properties":[{"name":"Map Tier","values":[["16",0]]}],"implicitMods":["Map contains Baran's Citadel"]},
+                {"id":"m3","name":"Echoing Dunes","typeLine":"Dunes Map","baseType":"Dunes Map","frameType":2,"properties":[{"name":"Map Tier","values":[["16",0]]}],"implicitMods":["Area is influenced by the Originator"]},
+                {"id":"m4","name":"Hidden Sanctuary","typeLine":"Sanctuary Map","baseType":"Sanctuary Map","frameType":9,"isRelic":true,"properties":[{"name":"Map Tier","values":[["17",0]]}],"explicitMods":["Reward: Foil Mageblood"]},
+                {"id":"m5","name":"Doryani's Machinarium","typeLine":"Maze Map","baseType":"Maze Map","frameType":3,"properties":[{"name":"Map Tier","values":[["16",0]]}]}
+            ]
+        }"#;
+        let (_, items) = parse_stash_response(json, 0, Some("Dump")).expect("map parse");
+        assert_eq!(items.len(), 5);
+        assert_eq!(items[0].map_hint.as_deref(), Some("Nightmare"));
+        assert_eq!(items[0].display_name, "Nightmare Map");
+        assert_eq!(items[1].map_hint.as_deref(), Some("Baran"));
+        assert_eq!(items[1].display_name, "Baran Vaal Temple Map");
+        assert_eq!(items[2].map_hint.as_deref(), Some("Originator"));
+        assert_eq!(items[2].display_name, "Originator Map (Tier 16)");
+        assert_eq!(items[3].map_hint.as_deref(), Some("Valdo"));
+        assert_eq!(items[3].display_name, "Hidden Sanctuary");
+        assert_eq!(items[4].display_name, "Doryani's Machinarium");
+        assert!(items[4].is_map());
     }
 }

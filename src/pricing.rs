@@ -328,6 +328,15 @@ impl PriceTable {
                 sparkline: vec![0.0; 7],
             });
         }
+        // 0. Endgame & Special Maps (handled before generic rarity rules so Rare/Magic maps
+        //    such as Vaal Temple, Nightmare/T17, Originator, Influenced Guardian, Blighted,
+        //    Blight-ravaged, Unique, and Valdo's foil maps are ALL accurately priced!)
+        if item.is_map() {
+            if let Some(m) = self.price_map(item) {
+                return Some(m);
+            }
+        }
+
         let base_key = item.base_type.to_ascii_lowercase();
 
         // Skip generic unpriced Rare / Magic gear unless it's a valued Cluster Jewel / Base / Map / Unique / Currency
@@ -492,6 +501,157 @@ impl PriceTable {
 
         None
     }
+
+    /// Resolves exact prices for all Path of Exile map classes:
+    /// Valdo's foil maps (`ValdoMap`), Unique maps (`UniqueMap`), Vaal Temple (normal + influenced),
+    /// Blight-ravaged & Blighted maps, Nightmare/T17 maps, Originator maps, Conqueror/Elder/Shaper
+    /// influenced maps, and standard tiered Atlas maps.
+    fn price_map(&self, item: &NormalizedItem) -> Option<PricedMatch> {
+        let name_key = item.display_name.to_ascii_lowercase();
+        let base_key = item.base_type.to_ascii_lowercase();
+        let hint = item.map_hint.as_deref();
+        let tier = item.map_tier.unwrap_or(16);
+
+        let lookup_cat = |key: &str, cat_pred: fn(&str) -> bool| -> Option<PricedMatch> {
+            let rows = self.by_name.get(key)?;
+            let matched: Vec<&PriceEntry> =
+                rows.iter().filter(|e| cat_pred(&e.category)).collect();
+            if matched.is_empty() {
+                return None;
+            }
+            let tier_tag = format!("T{tier}");
+            let picked = matched
+                .iter()
+                .find(|e| e.variant.contains(&tier_tag))
+                .or_else(|| matched.iter().min_by(|a, b| a.chaos.total_cmp(&b.chaos)))?;
+            Some(PricedMatch {
+                unit_chaos: picked.chaos,
+                category: friendly_category(&picked.category),
+                change_7d_pct: picked.change_7d_pct,
+                sparkline: picked.sparkline.clone(),
+            })
+        };
+
+        // 1. Valdo's Maps (1,272 distinct reward maps in `ValdoMap`)
+        if hint == Some("Valdo") || matches!(item.frame_type, 2 | 9) {
+            if let Some(m) = lookup_cat(&name_key, |c| c == "ValdoMap") {
+                return Some(m);
+            }
+        }
+
+        // 2. Unique Maps (`Cortex`, `Replica Cortex`, `Doryani's Machinarium`, Distant Memories, etc.)
+        if matches!(item.frame_type, 3 | 9) {
+            if let Some(m) = lookup_cat(&name_key, |c| c == "UniqueMap") {
+                return Some(m);
+            }
+        }
+
+        // 3. Vaal Temple Maps (Conqueror/Elder influenced + plain Vaal Temple)
+        if base_key == "vaal temple map" || name_key.contains("vaal temple map") {
+            if let Some(h) = hint {
+                let influenced_key = format!("{} vaal temple map", h.to_ascii_lowercase());
+                if let Some(m) = lookup_cat(&influenced_key, |c| c == "Map") {
+                    return Some(m);
+                }
+            }
+            if let Some(m) = lookup_cat("vaal temple map", |c| c == "Map") {
+                return Some(m);
+            }
+        }
+
+        // 4. Blight-ravaged & Blighted Maps
+        if hint == Some("Blight-ravaged") || base_key.contains("blight-ravaged") {
+            let k = format!("blight-ravaged map (tier {tier})");
+            if let Some(m) = lookup_cat(&k, |c| c == "BlightRavagedMap" || c == "Map") {
+                return Some(m);
+            }
+            if let Some(m) = lookup_cat("blight-ravaged map (tier 16)", |c| c == "BlightRavagedMap")
+            {
+                return Some(m);
+            }
+        }
+        if hint == Some("Blighted") || base_key.contains("blighted") {
+            let k = format!("blighted map (tier {tier})");
+            if let Some(m) = lookup_cat(&k, |c| c == "BlightedMap" || c == "Map") {
+                return Some(m);
+            }
+            if let Some(m) = lookup_cat(&base_key, |c| c == "BlightedMap") {
+                return Some(m);
+            }
+        }
+
+        // 5. Nightmare / Tier 17 Endgame Maps
+        if hint == Some("Nightmare") || item.map_tier == Some(17) {
+            if let Some(m) = lookup_cat(&base_key, |c| c == "Map") {
+                return Some(m);
+            }
+            if let Some(m) = lookup_cat("nightmare map", |c| c == "Map") {
+                return Some(m);
+            }
+        }
+
+        // 6. Originator-Influenced Maps (checks exact Originator entries first, then T17/tiered fallback)
+        if hint == Some("Originator") {
+            let k_tier = format!("originator map (tier {tier})");
+            if let Some(m) = lookup_cat(&k_tier, |c| c.contains("Map"))
+                .or_else(|| lookup_cat("originator map", |c| c.contains("Map")))
+                .or_else(|| lookup_cat(&base_key, |c| c == "Map"))
+            {
+                return Some(m);
+            }
+            if item.map_tier == Some(17) {
+                if let Some(m) = lookup_cat("nightmare map", |c| c == "Map") {
+                    return Some(m);
+                }
+            }
+        }
+
+        // 7. Conqueror / Elder Guardian / Shaper Guardian Influenced Maps
+        match hint {
+            Some(
+                h @ ("Baran"
+                | "Al-Hezmin"
+                | "Drox"
+                | "Veritania"
+                | "The Purifier"
+                | "The Constrictor"
+                | "The Eradicator"
+                | "The Enslaver"),
+            ) => {
+                let k = format!("{} map (tier {tier})", h.to_ascii_lowercase());
+                if let Some(m) = lookup_cat(&k, |c| c == "Map") {
+                    return Some(m);
+                }
+                let k16 = format!("{} map (tier 16)", h.to_ascii_lowercase());
+                if let Some(m) = lookup_cat(&k16, |c| c == "Map") {
+                    return Some(m);
+                }
+            }
+            Some("Shaper Guardian") => {
+                if let Some(m) = lookup_cat("shaper guardian map", |c| c == "Map")
+                    .or_else(|| lookup_cat(&base_key, |c| c == "Map"))
+                {
+                    return Some(m);
+                }
+            }
+            _ => {}
+        }
+
+        // 8. Exact map name / base match, then generic `Map (Tier N)` fallback
+        if let Some(m) = lookup_cat(&name_key, |c| c.contains("Map"))
+            .or_else(|| lookup_cat(&base_key, |c| c.contains("Map")))
+        {
+            return Some(m);
+        }
+        if let Some(t) = item.map_tier {
+            let generic_k = format!("map (tier {t})");
+            if let Some(m) = lookup_cat(&generic_k, |c| c == "Map") {
+                return Some(m);
+            }
+        }
+
+        None
+    }
 }
 
 pub async fn fetch_active_leagues() -> Result<Vec<String>> {
@@ -640,6 +800,7 @@ mod tests {
             gem_level: None,
             gem_quality: None,
             map_tier: None,
+            map_hint: None,
             flask_count_hint: None,
             inventory_id: "MainInventory".into(),
             source_tab: "Backpack".into(),
@@ -658,5 +819,65 @@ mod tests {
         };
         let m2 = table.price_item(&mb4).unwrap();
         assert_eq!(m2.unit_chaos, 55013.0);
+    }
+
+    #[test]
+    fn prices_endgame_nightmare_originator_influenced_unique_vaal_temple_and_valdo_maps() {
+        let mut table = PriceTable::default();
+        let add = |t: &mut PriceTable, name: &str, cat: &str, variant: &str, chaos: f64| {
+            t.by_name
+                .entry(name.to_ascii_lowercase())
+                .or_default()
+                .push(PriceEntry {
+                    name: name.into(),
+                    category: cat.into(),
+                    variant: variant.into(),
+                    chaos,
+                    change_7d_pct: Some(0.0),
+                    sparkline: vec![0.0; 7],
+                });
+        };
+        add(&mut table, "Nightmare Map", "Map", "T0, Gen-24", 54.0);
+        add(&mut table, "Originator Map (Tier 16)", "Map", "T0, Gen-24", 42.0);
+        add(&mut table, "Baran Vaal Temple Map", "Map", "T0, Atlas", 85.0);
+        add(&mut table, "Vaal Temple Map", "Map", "T0, Atlas", 69.0);
+        add(&mut table, "Baran Map (Tier 16)", "Map", "T0, Gen-24", 25.0);
+        add(&mut table, "The Purifier Map (Tier 16)", "Map", "T0, Gen-24", 7.0);
+        add(&mut table, "Shaper Guardian Map", "Map", "T0, Gen-24", 5.0);
+        add(&mut table, "Blight-ravaged Map (Tier 16)", "BlightRavagedMap", "T0, Gen-24", 119.0);
+        add(&mut table, "Doryani's Machinarium", "UniqueMap", "T0", 190.3);
+        add(&mut table, "Hidden Sanctuary", "ValdoMap", "T0", 52415.0);
+
+        let mk = |display: &str, base: &str, frame: u8, tier: Option<u8>, hint: Option<&str>| NormalizedItem {
+            id: "m".into(),
+            display_name: display.into(),
+            base_type: base.into(),
+            stack_size: 1,
+            frame_type: frame,
+            ilvl: 84,
+            corrupted: false,
+            identified: true,
+            links: 0,
+            gem_level: None,
+            gem_quality: None,
+            map_tier: tier,
+            map_hint: hint.map(str::to_string),
+            flask_count_hint: None,
+            inventory_id: String::new(),
+            source_tab: "Maps".into(),
+            tab_id: "t".into(),
+            icon: String::new(),
+        };
+
+        assert_eq!(table.price_item(&mk("Nightmare Map", "Abomination Map", 2, Some(17), Some("Nightmare"))).unwrap().unit_chaos, 54.0);
+        assert_eq!(table.price_item(&mk("Originator Map (Tier 16)", "Strand Map", 2, Some(16), Some("Originator"))).unwrap().unit_chaos, 42.0);
+        assert_eq!(table.price_item(&mk("Baran Vaal Temple Map", "Vaal Temple Map", 2, Some(16), Some("Baran"))).unwrap().unit_chaos, 85.0);
+        assert_eq!(table.price_item(&mk("Vaal Temple Map", "Vaal Temple Map", 2, Some(16), None)).unwrap().unit_chaos, 69.0);
+        assert_eq!(table.price_item(&mk("Baran Map (Tier 16)", "Crimson Temple Map", 2, Some(16), Some("Baran"))).unwrap().unit_chaos, 25.0);
+        assert_eq!(table.price_item(&mk("The Purifier Map (Tier 16)", "Dunes Map", 2, Some(16), Some("The Purifier"))).unwrap().unit_chaos, 7.0);
+        assert_eq!(table.price_item(&mk("Shaper Guardian Map", "Forge of the Phoenix Map", 2, Some(16), Some("Shaper Guardian"))).unwrap().unit_chaos, 5.0);
+        assert_eq!(table.price_item(&mk("Blight-ravaged Map (Tier 16)", "Blight-ravaged Map", 2, Some(16), Some("Blight-ravaged"))).unwrap().unit_chaos, 119.0);
+        assert_eq!(table.price_item(&mk("Doryani's Machinarium", "Maze Map", 3, Some(16), None)).unwrap().unit_chaos, 190.3);
+        assert_eq!(table.price_item(&mk("Hidden Sanctuary", "Sanctuary Map", 9, Some(17), Some("Valdo"))).unwrap().unit_chaos, 52415.0);
     }
 }

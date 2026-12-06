@@ -2379,7 +2379,38 @@ impl PoeWealthApp {
         let total_div = state.total_chaos / div_rate;
         let stash_div = state.stash_chaos / div_rate;
         let bag_div = state.backpack_chaos / div_rate;
-        let session_div = state.session_profit_chaos / div_rate;
+        let last_snap = state.snapshots.last();
+        let last_delta_chaos = last_snap.map(|s| s.delta_chaos).unwrap_or(0.0);
+        let last_div_rate = last_snap.map(|s| s.divine_chaos).unwrap_or(div_rate);
+        let last_snap_val = if last_snap.is_some() {
+            format_signed_chaos_or_div(last_delta_chaos, last_div_rate)
+        } else {
+            "+0.00 div".to_string()
+        };
+        let last_snap_col = if last_delta_chaos > 0.05 {
+            ACCENT_GREEN
+        } else if last_delta_chaos < -0.05 {
+            ACCENT_RED
+        } else {
+            TEXT_PRIMARY
+        };
+        let last_snap_sub = match last_snap {
+            Some(s) => {
+                let sign = if s.delta_chaos >= 0.0 { "+" } else { "" };
+                let hhmm = s.timestamp.with_timezone(&Local).format("%H:%M");
+                if s.duration_secs == 0 {
+                    format!("Baseline snapshot ({hhmm})")
+                } else {
+                    let span = if s.duration_secs < 3600 {
+                        format!("{}m", (s.duration_secs / 60).max(1))
+                    } else {
+                        format!("{:.1}h", s.duration_secs as f64 / 3600.0)
+                    };
+                    format!("{sign}{:.0} c  |  {span} span ({hhmm})", s.delta_chaos)
+                }
+            }
+            None => "Take a snapshot to track gains".to_string(),
+        };
         let div_hr = state.session_div_per_hour();
         let chaos_hr = state.session_chaos_per_hour();
 
@@ -2410,28 +2441,13 @@ impl PoeWealthApp {
                                 state.total_chaos, stash_div, bag_div
                             ),
                         );
-                        let sess_sign = if state.session_profit_chaos >= 0.0 {
-                            "+"
-                        } else {
-                            ""
-                        };
                         render_kpi_card(
                             ui,
                             card_w,
-                            "SESSION PROFIT",
-                            &format!("{sess_sign}{session_div:.2} div"),
-                            if session_div > 0.01 {
-                                ACCENT_GREEN
-                            } else if session_div < -0.01 {
-                                ACCENT_RED
-                            } else {
-                                TEXT_PRIMARY
-                            },
-                            &format!(
-                                "{sess_sign}{:.0} c across {} snapshots",
-                                state.session_profit_chaos,
-                                state.snapshots.len()
-                            ),
+                            "LAST SNAPSHOT",
+                            &last_snap_val,
+                            last_snap_col,
+                            &last_snap_sub,
                         );
                         render_kpi_card(
                             ui,
@@ -2458,28 +2474,13 @@ impl PoeWealthApp {
                                 state.total_chaos, stash_div, bag_div
                             ),
                         );
-                        let sess_sign = if state.session_profit_chaos >= 0.0 {
-                            "+"
-                        } else {
-                            ""
-                        };
                         render_kpi_card(
                             ui,
                             card_w,
-                            "SESSION PROFIT",
-                            &format!("{sess_sign}{session_div:.2} div"),
-                            if session_div > 0.01 {
-                                ACCENT_GREEN
-                            } else if session_div < -0.01 {
-                                ACCENT_RED
-                            } else {
-                                TEXT_PRIMARY
-                            },
-                            &format!(
-                                "{sess_sign}{:.0} c across {} snapshots",
-                                state.session_profit_chaos,
-                                state.snapshots.len()
-                            ),
+                            "LAST SNAPSHOT",
+                            &last_snap_val,
+                            last_snap_col,
+                            &last_snap_sub,
                         );
                     });
                     ui.add_space(gap);
@@ -2925,11 +2926,7 @@ impl PoeWealthApp {
                 });
             });
             ui.add_space(5.0);
-            let sess_sign = if state.session_profit_chaos >= 0.0 {
-                "+"
-            } else {
-                ""
-            };
+            let last_delta = state.snapshots.last().map(|s| s.delta_chaos).unwrap_or(0.0);
             let next_str = if state.config.auto_snapshot_mins == 0 {
                 "Auto: manual".to_string()
             } else if let Some(next_at) = state.next_auto_snapshot_at {
@@ -2945,11 +2942,10 @@ impl PoeWealthApp {
                 format!("Auto: every {}m", state.config.auto_snapshot_mins)
             };
             let summary = format!(
-                "Snapshots: {}   |   Best Gain: {}   |   Session: {}{:.2} div ({:.2} div/hr)   |   {}   |   DB: {:.2} MB",
+                "Snapshots: {}   |   Last: {}   |   Best Gain: {}   |   Rate: {:.2} div/hr   |   {}   |   DB: {:.2} MB",
                 total_snaps,
+                format_signed_chaos_or_div(last_delta, div_rate),
                 format_signed_chaos_or_div(best_delta, div_rate),
-                sess_sign,
-                state.session_profit_chaos / div_rate,
                 state.session_div_per_hour(),
                 next_str,
                 db_mb
@@ -3498,33 +3494,81 @@ impl PoeWealthApp {
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
 
-            // Left panel: WealthyExile-style colored Tracked Tabs list with live checkboxes
-            // (strictly filters the Stash & Bag view — completely independent of Overview Top Holdings)
+            // Left panel: WealthyExile-style colored Tracked Tabs list with live checkboxes.
+            // Checked tabs are the EXACT tabs queried from GGG on Sync Stash / Snapshots & valued!
+            let checked_set: HashSet<&str> = state
+                .config
+                .tracked_tab_ids
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let checked_count = playable_tabs
+                .iter()
+                .filter(|t| checked_set.contains(t.id.as_str()))
+                .count();
             column_card(ui, left_w, avail_h, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Tracked tabs")
-                            .font(Self::font_semibold(12.5))
-                            .color(TEXT_PRIMARY),
+                        RichText::new(format!(
+                            "Queried tabs ({}/{})",
+                            checked_count,
+                            playable_tabs.len()
+                        ))
+                        .font(Self::font_semibold(11.5))
+                        .color(TEXT_PRIMARY),
                     );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("None").clicked() {
-                            self.handle
-                                .send(TrackerCommand::UpdateStashViewTabs(Some(Vec::new())));
-                            self.filter_tab = "All".to_string();
-                        }
-                        if ui.small_button("All").clicked() {
-                            self.handle.send(TrackerCommand::UpdateStashViewTabs(None));
-                        }
-                    });
                 });
-                ui.add_space(8.0);
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if ui
+                        .small_button("All")
+                        .on_hover_text("Check all stash tabs for syncing")
+                        .clicked()
+                    {
+                        let all_ids: Vec<String> =
+                            playable_tabs.iter().map(|t| t.id.clone()).collect();
+                        self.draft_cfg.tracked_tab_ids = all_ids.clone();
+                        self.handle
+                            .send(TrackerCommand::UpdateTrackedTabs(all_ids));
+                    }
+                    if ui
+                        .small_button("Non-empty")
+                        .on_hover_text(
+                            "Check only tabs with cached items (skips empty tabs to save GGG API quota)",
+                        )
+                        .clicked()
+                    {
+                        let non_empty: Vec<String> = playable_tabs
+                            .iter()
+                            .filter(|t| {
+                                state.tab_item_counts.get(&t.id).copied().unwrap_or(0) > 0
+                            })
+                            .map(|t| t.id.clone())
+                            .collect();
+                        self.draft_cfg.tracked_tab_ids = non_empty.clone();
+                        self.handle
+                            .send(TrackerCommand::UpdateTrackedTabs(non_empty));
+                        self.filter_tab = "All".to_string();
+                    }
+                    if ui
+                        .small_button("None")
+                        .on_hover_text("Uncheck all stash tabs")
+                        .clicked()
+                    {
+                        self.draft_cfg.tracked_tab_ids.clear();
+                        self.handle
+                            .send(TrackerCommand::UpdateTrackedTabs(Vec::new()));
+                        self.filter_tab = "All".to_string();
+                    }
+                });
+                ui.add_space(6.0);
 
                 if playable_tabs.is_empty() {
                     ui.add(
                         egui::Label::new(
                             RichText::new(
-                                "No stash tabs loaded yet. Click Sync Stash or Load Stash Tabs in Settings.",
+                                "No stash tabs loaded yet. Click Load Stash Tabs in Settings.",
                             )
                             .font(FontId::proportional(11.5))
                             .color(TEXT_MUTED),
@@ -3537,7 +3581,7 @@ impl PoeWealthApp {
                         .entry("tracked_tabs")
                         .or_default()
                         .begin(ui.ctx());
-                    let list_h = (avail_h - 102.0).max(160.0);
+                    let list_h = (avail_h - 122.0).max(150.0);
                     let mut sa = egui::ScrollArea::vertical()
                         .id_salt("we_tracked_tabs_scroll")
                         .auto_shrink([false, false])
@@ -3552,11 +3596,14 @@ impl PoeWealthApp {
                         let strip_h = 25.0 * tabs_step.row_scale;
 
                         for tab in &playable_tabs {
-                            let is_checked = match &state.config.stash_view_tab_ids {
-                                None => true,
-                                Some(ids) => ids.contains(&tab.id),
-                            };
+                            let is_checked = checked_set.contains(tab.id.as_str());
                             let is_focused = self.filter_tab == tab.name;
+                            let is_substash_tab = matches!(
+                                tab.tab_type.as_str(),
+                                "MapStash" | "UniqueStash"
+                            );
+                            let cached_cnt =
+                                state.tab_item_counts.get(&tab.id).copied().unwrap_or(0);
 
                             let (r, g, b) = tab
                                 .colour
@@ -3610,9 +3657,28 @@ impl PoeWealthApp {
                                 self.icons
                                     .paint_icon_in_rect(&painter, icon_rect, tab_icon_url);
 
-                                // Tab name clipped cleanly inside the colored strip
+                                // Subtle right-aligned item count (or `sub` for MapStash/UniqueStash)
+                                let badge_str = if is_substash_tab && cached_cnt == 0 {
+                                    "sub".to_string()
+                                } else {
+                                    cached_cnt.to_string()
+                                };
+                                let badge_col = Color32::from_rgba_unmultiplied(
+                                    text_col.r(),
+                                    text_col.g(),
+                                    text_col.b(),
+                                    if cached_cnt == 0 { 115 } else { 180 },
+                                );
+                                let badge_g = painter.layout_no_wrap(
+                                    badge_str,
+                                    Self::font_mono(10.0),
+                                    badge_col,
+                                );
+                                let badge_x = bar_rect.max.x - 5.0 - badge_g.size().x;
+
+                                // Tab name clipped cleanly before the item count badge (zero overlap!)
                                 let text_x = bar_rect.min.x + 25.0;
-                                let text_max_w = (bar_rect.max.x - text_x - 6.0).max(20.0);
+                                let text_max_w = (badge_x - text_x - 6.0).max(20.0);
                                 let mut job = egui::text::LayoutJob::single_section(
                                     tab.name.clone(),
                                     egui::TextFormat {
@@ -3636,6 +3702,14 @@ impl PoeWealthApp {
                                     galley,
                                     text_col,
                                 );
+                                painter.galley(
+                                    egui::pos2(
+                                        badge_x,
+                                        bar_rect.center().y - badge_g.size().y * 0.5,
+                                    ),
+                                    badge_g,
+                                    badge_col,
+                                );
 
                                 if bar_resp.clicked() {
                                     if self.filter_tab == tab.name {
@@ -3644,18 +3718,17 @@ impl PoeWealthApp {
                                         self.filter_tab = tab.name.clone();
                                     }
                                 }
+                                if is_substash_tab {
+                                    bar_resp.on_hover_text(
+                                        "GGG's cookie endpoint returns empty for MapStash / UniqueStash sub-tabs. Uncheck to save quota unless using an OAuth client_id.",
+                                    );
+                                }
 
-                                // Right-hand checkbox toggles ONLY the Stash & Bag view
+                                // Right-hand checkbox directly controls which tabs are queried from GGG & valued
                                 let mut checked = is_checked;
-                                if ui.checkbox(&mut checked, "").changed() {
-                                    let mut next_ids: Vec<String> =
-                                        match &state.config.stash_view_tab_ids {
-                                            None => playable_tabs
-                                                .iter()
-                                                .map(|t| t.id.clone())
-                                                .collect(),
-                                            Some(ids) => ids.clone(),
-                                        };
+                                let cb_resp = ui.checkbox(&mut checked, "");
+                                if cb_resp.changed() {
+                                    let mut next_ids = state.config.tracked_tab_ids.clone();
                                     if checked {
                                         if !next_ids.contains(&tab.id) {
                                             next_ids.push(tab.id.clone());
@@ -3663,13 +3736,9 @@ impl PoeWealthApp {
                                     } else {
                                         next_ids.retain(|id| id != &tab.id);
                                     }
-                                    let payload = if next_ids.len() == playable_tabs.len() {
-                                        None
-                                    } else {
-                                        Some(next_ids)
-                                    };
+                                    self.draft_cfg.tracked_tab_ids = next_ids.clone();
                                     self.handle
-                                        .send(TrackerCommand::UpdateStashViewTabs(payload));
+                                        .send(TrackerCommand::UpdateTrackedTabs(next_ids));
                                 }
                             });
                         }
@@ -3717,25 +3786,14 @@ impl PoeWealthApp {
             });
 
             // Compute Stash & Bag filtered items FIRST so `# Items Selected` can render right inside the top filter card!
-            let view_tab_set: Option<HashSet<&str>> = state
-                .config
-                .stash_view_tab_ids
-                .as_ref()
-                .map(|ids| ids.iter().map(String::as_str).collect());
+            // `state.items` already reflects strictly the checked tabs (+ Backpack), so only apply focused tab / search / category.
             let q = self.search_query.trim().to_ascii_lowercase();
             let mut filtered: Vec<&PricedItemRow> = state
                 .items
                 .iter()
                 .filter(|r| {
-                    // Apply left-side Stash & Bag checkboxes unless specifically inspecting Backpack or focusing a single tab
-                    if self.filter_tab != "All" {
-                        if r.source_tab != self.filter_tab {
-                            return false;
-                        }
-                    } else if let Some(allowed) = &view_tab_set {
-                        if !r.tab_id.is_empty() && !allowed.contains(r.tab_id.as_str()) {
-                            return false;
-                        }
+                    if self.filter_tab != "All" && r.source_tab != self.filter_tab {
+                        return false;
                     }
                     if !q.is_empty() && !r.name.to_ascii_lowercase().contains(&q) {
                         return false;
@@ -5976,15 +6034,19 @@ impl PoeWealthApp {
             );
             ui.add_space(14.0);
 
-            if ui
-                .checkbox(
-                    &mut self.draft_cfg.sync_all_tabs,
-                    "Sync all stash tabs automatically (slow-mode rate-limited)",
-                )
-                .changed()
-            {
-                self.settings_dirty = true;
-            }
+            let playable_cnt = state
+                .stash_tabs
+                .iter()
+                .filter(|t| !t.hidden && !t.tab_type.eq_ignore_ascii_case("Folder"))
+                .count();
+            let checked_cnt = state.config.tracked_tab_ids.len();
+            ui.label(
+                RichText::new(format!(
+                    "Queried stash tabs: {checked_cnt} / {playable_cnt} selected (configure checkboxes in Stash & Bag)"
+                ))
+                .font(FontId::proportional(11.5))
+                .color(TEXT_SECONDARY),
+            );
             ui.add_space(6.0);
             if ui
                 .checkbox(
@@ -6265,41 +6327,57 @@ impl PoeWealthApp {
                 .filter(|t| !t.hidden && !t.tab_type.eq_ignore_ascii_case("Folder"))
                 .count();
             ui.horizontal(|ui| {
-                let heading = if self.draft_cfg.sync_all_tabs {
-                    format!("TRACKED STASH TABS (ALL {playable_count} ENABLED)")
-                } else {
-                    format!(
-                        "TRACKED STASH TABS ({}/{playable_count} SELECTED)",
-                        self.draft_cfg.tracked_tab_ids.len()
-                    )
-                };
                 ui.label(
-                    RichText::new(heading)
-                        .font(Self::font_semibold(10.0))
-                        .color(TEXT_MUTED),
+                    RichText::new(format!(
+                        "QUERIED STASH TABS ({}/{playable_count} SELECTED)",
+                        state.config.tracked_tab_ids.len()
+                    ))
+                    .font(Self::font_semibold(10.0))
+                    .color(TEXT_MUTED),
                 );
-                if !self.draft_cfg.sync_all_tabs {
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            if ui.small_button("Clear").clicked() {
-                                self.draft_cfg.tracked_tab_ids.clear();
-                                self.settings_dirty = true;
-                            }
-                            if ui.small_button("All").clicked() {
-                                self.draft_cfg.tracked_tab_ids = state
-                                    .stash_tabs
-                                    .iter()
-                                    .filter(|t| {
-                                        !t.hidden && !t.tab_type.eq_ignore_ascii_case("Folder")
-                                    })
-                                    .map(|t| t.id.clone())
-                                    .collect();
-                                self.settings_dirty = true;
-                            }
-                        },
-                    );
-                }
+                ui.with_layout(
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        if ui.small_button("Clear").clicked() {
+                            self.draft_cfg.tracked_tab_ids.clear();
+                            self.handle
+                                .send(TrackerCommand::UpdateTrackedTabs(Vec::new()));
+                        }
+                        if ui
+                            .small_button("Non-empty")
+                            .on_hover_text("Select only tabs with cached items")
+                            .clicked()
+                        {
+                            let non_empty: Vec<String> = state
+                                .stash_tabs
+                                .iter()
+                                .filter(|t| {
+                                    !t.hidden
+                                        && !t.tab_type.eq_ignore_ascii_case("Folder")
+                                        && state.tab_item_counts.get(&t.id).copied().unwrap_or(0)
+                                            > 0
+                                })
+                                .map(|t| t.id.clone())
+                                .collect();
+                            self.draft_cfg.tracked_tab_ids = non_empty.clone();
+                            self.handle
+                                .send(TrackerCommand::UpdateTrackedTabs(non_empty));
+                        }
+                        if ui.small_button("All").clicked() {
+                            let all_ids: Vec<String> = state
+                                .stash_tabs
+                                .iter()
+                                .filter(|t| {
+                                    !t.hidden && !t.tab_type.eq_ignore_ascii_case("Folder")
+                                })
+                                .map(|t| t.id.clone())
+                                .collect();
+                            self.draft_cfg.tracked_tab_ids = all_ids.clone();
+                            self.handle
+                                .send(TrackerCommand::UpdateTrackedTabs(all_ids));
+                        }
+                    },
+                );
             });
             ui.add_space(8.0);
 
@@ -6307,22 +6385,10 @@ impl PoeWealthApp {
                 ui.add(
                     egui::Label::new(
                         RichText::new(
-                            "Sign in with Path of Exile, then click Load Stash Tabs or Sync Stash to scan all tabs.",
+                            "Sign in with Path of Exile, then click Load Stash Tabs to list all tabs (all start unchecked until you pick the ones to query).",
                         )
                         .font(FontId::proportional(11.5))
                         .color(TEXT_MUTED),
-                    )
-                    .wrap(),
-                );
-            } else if self.draft_cfg.sync_all_tabs {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!(
-                            "All {playable_count} tabs in {} will be crawled continuously, sleeping cleanly whenever GGG rate-limit windows fill up. Uncheck \"Sync all stash tabs\" above to pick individual tabs.",
-                            self.draft_cfg.league
-                        ))
-                        .font(FontId::proportional(11.5))
-                        .color(TEXT_SECONDARY),
                     )
                     .wrap(),
                 );
@@ -6337,7 +6403,8 @@ impl PoeWealthApp {
                                 continue;
                             }
                             let mut checked =
-                                self.draft_cfg.tracked_tab_ids.contains(&tab.id);
+                                state.config.tracked_tab_ids.contains(&tab.id);
+                            let cnt = state.tab_item_counts.get(&tab.id).copied().unwrap_or(0);
                             ui.horizontal(|ui| {
                                 let (sw, _) = ui.allocate_exact_size(
                                     Vec2::splat(10.0),
@@ -6352,22 +6419,21 @@ impl PoeWealthApp {
                                 if ui
                                     .checkbox(
                                         &mut checked,
-                                        format!("{}  ({})", tab.name, tab.tab_type),
+                                        format!("{}  ({}, {} items)", tab.name, tab.tab_type, cnt),
                                     )
                                     .changed()
                                 {
+                                    let mut next_ids = state.config.tracked_tab_ids.clone();
                                     if checked {
-                                        if !self.draft_cfg.tracked_tab_ids.contains(&tab.id) {
-                                            self.draft_cfg
-                                                .tracked_tab_ids
-                                                .push(tab.id.clone());
+                                        if !next_ids.contains(&tab.id) {
+                                            next_ids.push(tab.id.clone());
                                         }
                                     } else {
-                                        self.draft_cfg
-                                            .tracked_tab_ids
-                                            .retain(|id| id != &tab.id);
+                                        next_ids.retain(|id| id != &tab.id);
                                     }
-                                    self.settings_dirty = true;
+                                    self.draft_cfg.tracked_tab_ids = next_ids.clone();
+                                    self.handle
+                                        .send(TrackerCommand::UpdateTrackedTabs(next_ids));
                                 }
                             });
                         }
@@ -8091,7 +8157,7 @@ mod tests {
                         .collect();
                     let kpi_heights: Vec<(&str, f32)> = [
                         "NET WORTH",
-                        "SESSION PROFIT",
+                        "LAST SNAPSHOT",
                         "FARMING RATE",
                         "CURRENCY RATES",
                     ]

@@ -140,6 +140,8 @@ pub struct TrackerState {
     pub available_leagues: Vec<String>,
     pub characters: Vec<CharacterSummary>,
     pub stash_tabs: Vec<StashTabMeta>,
+    /// Cached item row count per `tab_id` from SQLite (used to badge tabs & power `Non-empty`).
+    pub tab_item_counts: HashMap<String, usize>,
     pub prices: PriceTable,
     pub items: Vec<PricedItemRow>,
     pub category_totals: Vec<(String, f64)>,
@@ -220,7 +222,8 @@ pub enum TrackerCommand {
     ResetSession,
     SaveSettings { config: AppConfig, new_poesessid: Option<String> },
     SelectCharacter(String),
-    UpdateStashViewTabs(Option<Vec<String>>),
+    /// Updates the exact set of checked stash tabs queried from GGG & included in valuation.
+    UpdateTrackedTabs(Vec<String>),
     UpdateCurrencyRatePairs(Vec<CurrencyRatePair>),
     AddTrackedGoal { name: String, variant: String, raw_category: String },
     RemoveTrackedGoal(i64),
@@ -273,8 +276,13 @@ impl TrackerHandle {
         let (cmd_tx, _rx) = mpsc::unbounded_channel();
         let limiter = GggRateLimiter::new();
         let now = Utc::now();
+        let mut test_cfg = AppConfig::default();
+        test_cfg.tracked_tab_ids = vec!["t1".to_string(), "t2".to_string()];
+        let mut test_tab_counts = HashMap::new();
+        test_tab_counts.insert("t1".to_string(), 1);
+        test_tab_counts.insert("t2".to_string(), 1);
         let state = TrackerState {
-            config: AppConfig::default(),
+            config: test_cfg,
             poesessid_configured: false,
             available_leagues: vec!["Covens".to_string(), "Standard".to_string()],
             characters: vec![
@@ -309,6 +317,7 @@ impl TrackerHandle {
                     hidden: false,
                 },
             ],
+            tab_item_counts: test_tab_counts,
             prices: {
                 let mut by_name = HashMap::new();
                 by_name.insert(
@@ -583,8 +592,10 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
     });
     let characters = db.load_characters().unwrap_or_default();
     let stash_tabs = db.load_stash_tabs(&config.league).unwrap_or_default();
+    let tab_item_counts = db.load_tab_item_counts(&config.league).unwrap_or_default();
+    let allowed_tabs: HashSet<String> = config.tracked_tab_ids.iter().cloned().collect();
     let stash_items = db
-        .load_stash_items_for_tabs(&config.league, None)
+        .load_stash_items_for_tabs(&config.league, Some(&allowed_tabs))
         .unwrap_or_default();
     let backpack_items = db
         .load_backpack_items(&config.league, &config.character_name)
@@ -639,6 +650,7 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         available_leagues: vec![config.league.clone(), "Standard".to_string()],
         characters,
         stash_tabs,
+        tab_item_counts,
         prices: cached_prices,
         items: Vec::new(),
         category_totals: Vec::new(),
@@ -742,10 +754,14 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
 }
 
 fn reload_valuation_from_db(g: &mut TrackerState, db: &WealthDb) {
-    // Overview Top Holdings, global Net Worth, and Asset Allocation ALWAYS include all synced
-    // stash tabs + backpack independently of Stash & Bag view checkboxes.
+    // Valuate strictly the user-selected (checked) stash tabs + character backpack so
+    // Overview, Stash & Bag, and Snapshots all reflect the exact queried tab set.
+    g.tab_item_counts = db
+        .load_tab_item_counts(&g.config.league)
+        .unwrap_or_default();
+    let allowed: HashSet<String> = g.config.tracked_tab_ids.iter().cloned().collect();
     let stash = db
-        .load_stash_items_for_tabs(&g.config.league, None)
+        .load_stash_items_for_tabs(&g.config.league, Some(&allowed))
         .unwrap_or_default();
     let bag = db
         .load_backpack_items(&g.config.league, &g.config.character_name)
@@ -953,16 +969,31 @@ async fn run_tracker_loop(
                                     .iter()
                                     .filter(|t| !t.hidden && !t.tab_type.eq_ignore_ascii_case("Folder"))
                                     .collect();
-                                if g.config.tracked_tab_ids.is_empty() {
-                                    g.config.tracked_tab_ids =
-                                        playable_tabs.iter().map(|t| t.id.clone()).collect();
+                                let valid_ids: HashSet<&str> =
+                                    playable_tabs.iter().map(|t| t.id.as_str()).collect();
+                                // Drop stale IDs from other accounts/leagues, and NEVER auto-check all tabs
+                                // on account attach so zero wasted tab queries are sent before user selection!
+                                let prev_len = g.config.tracked_tab_ids.len();
+                                g.config
+                                    .tracked_tab_ids
+                                    .retain(|id| valid_ids.contains(id.as_str()));
+                                if g.config.tracked_tab_ids.len() != prev_len {
                                     let _ = save_config(&g.config);
                                 }
-                                g.status_banner = format!(
-                                    "Found {} stash tabs in {} (saved to SQLite)",
-                                    playable_tabs.len(),
-                                    g.config.league
-                                );
+                                g.status_banner = if g.config.tracked_tab_ids.is_empty() {
+                                    format!(
+                                        "Loaded {} stash tabs in {} (all unchecked) — select tabs to query in Stash & Bag.",
+                                        playable_tabs.len(),
+                                        g.config.league
+                                    )
+                                } else {
+                                    format!(
+                                        "Loaded {} stash tabs in {} ({} selected to query).",
+                                        playable_tabs.len(),
+                                        g.config.league,
+                                        g.config.tracked_tab_ids.len()
+                                    )
+                                };
                                 g.stash_tabs = tabs;
                                 g.last_error = None;
                                 reload_valuation_from_db(&mut g, &db);
@@ -1060,9 +1091,24 @@ async fn run_tracker_loop(
                         drop(g);
                         handle.request_repaint();
                     }
-                    TrackerCommand::SaveSettings { config, new_poesessid } => {
-                        let prev_log = handle.state.lock().config.client_log_path.clone();
-                        let prev_league = handle.state.lock().config.league.clone();
+                    TrackerCommand::SaveSettings { mut config, new_poesessid } => {
+                        let (prev_log, prev_league, prev_account) = {
+                            let g = handle.state.lock();
+                            (
+                                g.config.client_log_path.clone(),
+                                g.config.league.clone(),
+                                g.config.account_name.clone(),
+                            )
+                        };
+                        let account_changed = !config
+                            .account_name
+                            .trim()
+                            .eq_ignore_ascii_case(prev_account.trim());
+                        if account_changed {
+                            // Newly attached/switched account: uncheck all tabs before any tab queries run
+                            config.tracked_tab_ids.clear();
+                            config.sync_all_tabs = false;
+                        }
                         if let Some(raw_sess) = new_poesessid {
                             if let Err(err) = save_poesessid(&raw_sess) {
                                 handle.state.lock().last_error =
@@ -1126,11 +1172,16 @@ async fn run_tracker_loop(
                                 ));
                             }
                         }
-                        if config.league != prev_league {
-                            let _ = handle
-                                .cmd_tx
-                                .send(TrackerCommand::RefreshPrices { force: false });
+                        if config.league != prev_league || account_changed {
+                            if config.league != prev_league {
+                                let _ = handle
+                                    .cmd_tx
+                                    .send(TrackerCommand::RefreshPrices { force: false });
+                            }
                             if !poesessid.is_empty() && !config.account_name.trim().is_empty() {
+                                if account_changed {
+                                    let _ = handle.cmd_tx.send(TrackerCommand::FetchCharacters);
+                                }
                                 let _ = handle.cmd_tx.send(TrackerCommand::FetchStashTabList);
                             }
                         }
@@ -1158,10 +1209,22 @@ async fn run_tracker_loop(
                             snapshot_backpack_flow(&handle, &api, &db, &poesessid).await;
                         }
                     }
-                    TrackerCommand::UpdateStashViewTabs(tab_ids) => {
+                    TrackerCommand::UpdateTrackedTabs(tab_ids) => {
                         let mut g = handle.state.lock();
-                        g.config.stash_view_tab_ids = tab_ids;
+                        g.config.tracked_tab_ids = tab_ids;
+                        g.config.sync_all_tabs = false;
                         let _ = save_config(&g.config);
+                        reload_valuation_from_db(&mut g, &db);
+                        let playable_cnt = g
+                            .stash_tabs
+                            .iter()
+                            .filter(|t| !t.hidden && !t.tab_type.eq_ignore_ascii_case("Folder"))
+                            .count();
+                        g.status_banner = format!(
+                            "Selected {}/{} stash tabs to query & value.",
+                            g.config.tracked_tab_ids.len(),
+                            playable_cnt
+                        );
                         drop(g);
                         handle.request_repaint();
                     }
@@ -1411,7 +1474,18 @@ async fn run_tracker_loop(
                                         g.last_error = None;
                                         if let Some(acct) = login.account_name {
                                             if !acct.trim().is_empty() {
+                                                let acct_changed = g.config.account_name.trim().is_empty()
+                                                    || !g
+                                                        .config
+                                                        .account_name
+                                                        .eq_ignore_ascii_case(acct.trim());
                                                 g.config.account_name = acct.trim().to_string();
+                                                if acct_changed {
+                                                    // Fresh account attach: list all tabs once and leave ALL unchecked
+                                                    // so we never burn GGG quota querying empty tabs automatically!
+                                                    g.config.tracked_tab_ids.clear();
+                                                    g.config.sync_all_tabs = false;
+                                                }
                                                 let _ = save_config(&g.config);
                                             }
                                         }
@@ -1465,6 +1539,7 @@ async fn run_tracker_loop(
                         g.config.auto_price_refresh_mins,
                         !poesessid.is_empty()
                             && !g.config.account_name.trim().is_empty()
+                            && !g.config.tracked_tab_ids.is_empty()
                             && idle,
                         idle,
                     )
@@ -1558,26 +1633,53 @@ async fn refresh_tracked_stash_flow(
     poesessid: &str,
     is_auto: bool,
 ) {
-    let cfg = handle.state.lock().config.clone();
-    // Capture pre-sync economy baseline BEFORE crawling tabs so even the very first snapshot
-    // after launch/migration diffs cleanly against the previously cached stash!
-    let pre_sync_baseline = {
+    let (cfg, probe_index, pre_sync_baseline) = {
+        let g = handle.state.lock();
+        let cfg = g.config.clone();
+        let selected: HashSet<&str> = cfg.tracked_tab_ids.iter().map(String::as_str).collect();
+        let probe_index = g
+            .stash_tabs
+            .iter()
+            .find(|t| !t.hidden && selected.contains(t.id.as_str()))
+            .map(|t| t.index)
+            .unwrap_or(0);
         let stored = db.load_snapshot_baseline(&cfg.league).unwrap_or_default();
-        if stored.is_empty() {
-            build_economy_baseline(&handle.state.lock().items)
+        let baseline = if stored.is_empty() {
+            build_economy_baseline(&g.items)
         } else {
             stored
-        }
+        };
+        (cfg, probe_index, baseline)
     };
+    if cfg.tracked_tab_ids.is_empty() {
+        let mut g = handle.state.lock();
+        g.status_banner =
+            "No stash tabs checked — select the tabs you want to query in Stash & Bag.".to_string();
+        drop(g);
+        set_sync_status(handle, None, None);
+        return;
+    }
     let cancel = handle.sync_cancel.as_ref();
-    set_sync_status(handle, Some("Discovering stash tabs...".to_string()), None);
+    set_sync_status(
+        handle,
+        Some(format!(
+            "Syncing 1/{} checked stash tabs...",
+            cfg.tracked_tab_ids.len()
+        )),
+        Some(SyncProgress {
+            completed: 0,
+            total: cfg.tracked_tab_ids.len(),
+        }),
+    );
 
-    let (tabs, first_tab_items) = match api
+    // Fetch the FIRST checked tab with `include_tabs=true` so syncing K checked tabs costs
+    // strictly K HTTP requests (zero wasted query on tab 0 when tab 0 is unchecked!).
+    let (tabs, probe_items) = match api
         .fetch_stash_tab_cancellable(
             &cfg.account_name,
             &cfg.league,
             &cfg.realm,
-            0,
+            probe_index,
             None,
             true,
             poesessid,
@@ -1612,26 +1714,19 @@ async fn refresh_tracked_stash_flow(
     let targets: Vec<StashTabMeta> = {
         let mut g = handle.state.lock();
         g.quota = api.limiter().snapshot();
-        if g.config.tracked_tab_ids.is_empty() {
-            g.config.tracked_tab_ids = playable_tabs.iter().map(|t| t.id.clone()).collect();
-            let _ = save_config(&g.config);
-        }
         g.stash_tabs = tabs.clone();
-        if g.config.sync_all_tabs {
-            playable_tabs
-        } else {
-            let selected: HashSet<String> = g.config.tracked_tab_ids.iter().cloned().collect();
-            playable_tabs
-                .into_iter()
-                .filter(|t| selected.contains(&t.id))
-                .collect()
-        }
+        let selected: HashSet<String> = g.config.tracked_tab_ids.iter().cloned().collect();
+        playable_tabs
+            .into_iter()
+            .filter(|t| selected.contains(&t.id))
+            .collect()
     };
 
     let total_targets = targets.len();
     if total_targets == 0 {
         let mut g = handle.state.lock();
-        g.status_banner = "No stash tabs selected to sync — enable tabs in Settings.".to_string();
+        g.status_banner =
+            "No stash tabs checked — select the tabs you want to query in Stash & Bag.".to_string();
         drop(g);
         set_sync_status(handle, None, None);
         return;
@@ -1646,8 +1741,8 @@ async fn refresh_tracked_stash_flow(
             break;
         }
 
-        if tab.index == 0 {
-            let _ = db.upsert_tab_items(&cfg.league, &tab.id, &first_tab_items);
+        if tab.index == probe_index {
+            let _ = db.upsert_tab_items(&cfg.league, &tab.id, &probe_items);
             synced_tabs += 1;
             {
                 let mut g = handle.state.lock();
@@ -2293,6 +2388,7 @@ mod tests {
             gem_level: None,
             gem_quality: None,
             map_tier: None,
+            map_hint: None,
             flask_count_hint: None,
             inventory_id: inv.into(),
             source_tab: tab.into(),
