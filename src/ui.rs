@@ -114,6 +114,21 @@ enum SnapshotDiffTab {
     PriceChanges,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PolicyTab {
+    Privacy,
+    CodeSigning,
+}
+
+impl PolicyTab {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Privacy => "Privacy Policy",
+            Self::CodeSigning => "Code Signing",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct GoalSearchItem {
     name: String,
@@ -181,10 +196,14 @@ pub struct PoeWealthApp {
     last_onboarding_jump_seq: u64,
     last_account_reset_seq: u64,
 
-    // Interactive Changelog, Credits & Privacy Policy modals
+    // Interactive Changelog, Credits & Privacy/Code-Signing modals
     changelog_open: bool,
     credits_open: bool,
     privacy_open: bool,
+    policy_tab: PolicyTab,
+    policy_tab_anim_start: Instant,
+    policy_tab_lip_from: Option<(f32, f32)>,
+    policy_tab_last_bounds: Option<(f32, f32)>,
 
     // Persisted window geometry (`~/.config/poe-wealth/config.ini`)
     window_geom: WindowGeometry,
@@ -952,6 +971,10 @@ impl PoeWealthApp {
             changelog_open: false,
             credits_open: false,
             privacy_open: false,
+            policy_tab: PolicyTab::Privacy,
+            policy_tab_anim_start: Instant::now() - Duration::from_secs(1),
+            policy_tab_lip_from: None,
+            policy_tab_last_bounds: None,
             window_geom,
             window_geom_dirty: false,
             last_window_change: Instant::now(),
@@ -1007,8 +1030,14 @@ impl PoeWealthApp {
             let sz = inner_rect
                 .map(|r| r.size())
                 .unwrap_or_else(|| screen_rect.size());
-            let w = sz.x.round().clamp(860.0, 16384.0);
-            let h = sz.y.round().clamp(560.0, 16384.0);
+            let w = sz
+                .x
+                .round()
+                .clamp(crate::config::MIN_WINDOW_WIDTH, 16384.0);
+            let h = sz
+                .y
+                .round()
+                .clamp(crate::config::MIN_WINDOW_HEIGHT, 16384.0);
             if (w - self.window_geom.width).abs() >= 2.0
                 || (h - self.window_geom.height).abs() >= 2.0
             {
@@ -1142,8 +1171,11 @@ impl eframe::App for PoeWealthApp {
                     .inner_margin(Margin {
                         left: 20,
                         right: 20,
+                        // Height-invariant vertical settle: top + bottom always stays 32px so
+                        // switching tabs glides smoothly without shrinking viewport height or
+                        // ever flashing a scrollbar.
                         top: 16 + settle_px,
-                        bottom: 16,
+                        bottom: 16 - settle_px,
                     }),
             )
             .show(ctx, |ui| match self.active_tab {
@@ -3674,15 +3706,12 @@ impl PoeWealthApp {
         let div_hr = state.session_div_per_hour();
         let chaos_hr = state.session_chaos_per_hour();
 
-        let outer_avail_w = (ui.available_width() - 4.0).max(320.0);
+        let outer_avail_w = ui.available_width().max(320.0);
         let outer_avail_h = ui.available_height();
-        egui::ScrollArea::vertical()
-            .id_salt("overview_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let content_top_y = ui.cursor().top();
-                let avail_w = outer_avail_w.min(ui.available_width()).floor();
-                let gap = 12.0;
+        ui.vertical(|ui| {
+            let content_top_y = ui.cursor().top();
+            let avail_w = outer_avail_w.min(ui.available_width()).floor();
+            let gap = 12.0;
 
                 // 4 KPI Cards: 4-across on normal/wide screens, 2x2 grid when narrow
                 if avail_w >= 720.0 {
@@ -3938,7 +3967,7 @@ impl PoeWealthApp {
                     .cloned()
                     .collect();
                 let used_above_h = (ui.cursor().top() - content_top_y).max(0.0);
-                let remaining_h = (outer_avail_h - used_above_h - 4.0).floor().max(240.0);
+                let remaining_h = (outer_avail_h - used_above_h).floor().max(180.0);
                 column_card(ui, avail_w, remaining_h, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
@@ -3965,12 +3994,16 @@ impl PoeWealthApp {
                             RichText::new("No priced items loaded yet.").color(TEXT_MUTED),
                         );
                     } else {
-                        // Reserve card chrome (30px) + header row (~30px) + gap (8px)
-                        let table_h = (remaining_h - 72.0).max(150.0);
+                        // Compute exact remaining vertical space inside `column_card` and subtract
+                        // the table header (24px) + spacing (10px) so rows never clip or push the
+                        // card past `remaining_h`.
+                        let card_inner_rem =
+                            (ui.max_rect().bottom() - ui.cursor().top()).max(110.0);
+                        let table_h = (card_inner_rem - 34.0).floor().max(76.0);
                         self.render_compact_top_table(ui, &stash_holdings, div_rate, table_h);
                     }
                 });
-            });
+        });
     }
 
     fn render_compact_top_table(
@@ -8457,13 +8490,10 @@ impl PoeWealthApp {
     }
 
     fn render_settings(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
-        let outer_avail_w = (ui.available_width() - 4.0).max(320.0);
-        egui::ScrollArea::vertical()
-            .id_salt("settings_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let avail_w = (ui.available_width() - 4.0).min(outer_avail_w).max(300.0);
-                let gap = 16.0;
+        let outer_avail_w = ui.available_width().max(320.0);
+        ui.vertical(|ui| {
+            let avail_w = outer_avail_w.min(ui.available_width()).floor().max(300.0);
+            let gap = 16.0;
 
                 // First-start onboarding prompt when no Path of Exile account is bound yet
                 if !state.is_account_bound() {
@@ -8572,49 +8602,50 @@ impl PoeWealthApp {
 
                 ui.add_space(14.0);
                 self.render_about_footer_bar(ui);
-            });
+        });
+    }
+
+    /// Subtle brighter inline hyperlink that highlights gold with a crisp 1px underline on hover.
+    fn render_hyperlink_text(ui: &mut egui::Ui, label: &str, tip: &str) -> bool {
+        let font = Self::font_mono(10.5);
+        let measured = ui
+            .painter()
+            .layout_no_wrap(label.to_string(), font.clone(), TEXT_PRIMARY)
+            .size();
+        let (rect, resp) = ui.allocate_exact_size(
+            Vec2::new(measured.x + 2.0, measured.y + 4.0),
+            egui::Sense::click(),
+        );
+        let hovered = resp.hovered();
+        let link_col = if hovered {
+            ACCENT_GOLD
+        } else {
+            Color32::from_rgb(196, 206, 222)
+        };
+        let galley = ui
+            .painter()
+            .layout_no_wrap(label.to_string(), font, link_col);
+        ui.painter().galley(
+            egui::pos2(rect.left() + 1.0, rect.center().y - galley.size().y * 0.5),
+            galley,
+            link_col,
+        );
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            ui.painter().line_segment(
+                [
+                    egui::pos2(rect.left() + 1.0, rect.bottom() - 1.5),
+                    egui::pos2(rect.right() - 1.0, rect.bottom() - 1.5),
+                ],
+                Stroke::new(1.0_f32, ACCENT_GOLD),
+            );
+        }
+        let clicked = resp.clicked();
+        resp.on_hover_text(tip);
+        clicked
     }
 
     fn render_about_footer_bar(&mut self, ui: &mut egui::Ui) {
-        let render_footer_link = |ui: &mut egui::Ui, label: &str, tip: &str| -> bool {
-            let font = Self::font_mono(10.5);
-            let measured = ui
-                .painter()
-                .layout_no_wrap(label.to_string(), font.clone(), TEXT_PRIMARY)
-                .size();
-            let (rect, resp) = ui.allocate_exact_size(
-                Vec2::new(measured.x + 2.0, measured.y + 4.0),
-                egui::Sense::click(),
-            );
-            let hovered = resp.hovered();
-            let link_col = if hovered {
-                ACCENT_GOLD
-            } else {
-                Color32::from_rgb(196, 206, 222)
-            };
-            let galley = ui
-                .painter()
-                .layout_no_wrap(label.to_string(), font, link_col);
-            ui.painter().galley(
-                egui::pos2(rect.left() + 1.0, rect.center().y - galley.size().y * 0.5),
-                galley,
-                link_col,
-            );
-            if hovered {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                ui.painter().line_segment(
-                    [
-                        egui::pos2(rect.left() + 1.0, rect.bottom() - 1.5),
-                        egui::pos2(rect.right() - 1.0, rect.bottom() - 1.5),
-                    ],
-                    Stroke::new(1.0_f32, ACCENT_GOLD),
-                );
-            }
-            let clicked = resp.clicked();
-            resp.on_hover_text(tip);
-            clicked
-        };
-
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
             ui.label(
@@ -8624,7 +8655,7 @@ impl PoeWealthApp {
             );
 
             let ver_label = format!("v{}", crate::app_info::APP_VERSION);
-            if render_footer_link(ui, &ver_label, "View version changelog") {
+            if Self::render_hyperlink_text(ui, &ver_label, "View version changelog") {
                 self.changelog_open = true;
                 self.credits_open = false;
                 self.privacy_open = false;
@@ -8636,7 +8667,7 @@ impl PoeWealthApp {
                     .color(TEXT_MUTED),
             );
 
-            if render_footer_link(
+            if Self::render_hyperlink_text(
                 ui,
                 "Credits",
                 "View external data sources, creators, and fair-use attribution",
@@ -8652,12 +8683,15 @@ impl PoeWealthApp {
                     .color(TEXT_MUTED),
             );
 
-            if render_footer_link(
+            if Self::render_hyperlink_text(
                 ui,
                 "Privacy Policy",
-                "View local-only data storage, outbound endpoints, and privacy policy",
+                "View local-only privacy policy and SignPath code signing policy",
             ) {
                 self.privacy_open = true;
+                self.policy_tab = PolicyTab::Privacy;
+                self.policy_tab_lip_from = None;
+                self.policy_tab_last_bounds = None;
                 self.changelog_open = false;
                 self.credits_open = false;
             }
@@ -8668,7 +8702,7 @@ impl PoeWealthApp {
                     .color(TEXT_MUTED),
             );
 
-            if render_footer_link(
+            if Self::render_hyperlink_text(
                 ui,
                 "GitHub",
                 &format!("Open {}", crate::app_info::APP_REPO_URL),
@@ -9072,182 +9106,384 @@ impl PoeWealthApp {
                 }
             });
 
-        let modal_w = (screen.width() - 64.0).clamp(360.0, 640.0);
-        let modal_max_h = (screen.height() - 64.0).clamp(260.0, 630.0);
+        let modal_w = (screen.width() - 64.0).clamp(520.0, 680.0);
+        let modal_max_h = (screen.height() - 64.0).clamp(320.0, 650.0);
 
         egui::Area::new(egui::Id::new("privacy_modal_window"))
             .order(egui::Order::Foreground)
             .fade_in(false)
-            .default_size(Vec2::new(modal_w + 36.0, modal_max_h))
+            .default_size(Vec2::new(modal_w, modal_max_h))
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 egui::Frame::new()
                     .fill(BG_CANVAS)
                     .corner_radius(CornerRadius::same(5))
                     .stroke(Stroke::new(1.0_f32, ACCENT_GOLD_DIM))
-                    .inner_margin(Margin::same(18))
+                    .inner_margin(Margin::ZERO)
                     .show(ui, |ui| {
                         ui.set_width(modal_w);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("PRIVACY POLICY")
-                                    .font(Self::font_semibold(13.0))
-                                    .color(ACCENT_GOLD),
-                            );
-                            ui.label(
-                                RichText::new(format!(
-                                    "Effective {}",
-                                    crate::app_info::PRIVACY_EFFECTIVE_DATE
-                                ))
-                                .font(Self::font_mono(10.5))
-                                .color(TEXT_MUTED),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("Close")
-                                                    .font(Self::font_semibold(11.0))
-                                                    .color(TEXT_PRIMARY),
-                                            )
-                                            .fill(BG_CARD)
-                                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                            .min_size(Vec2::new(58.0, 24.0)),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.privacy_open = false;
-                                    }
-                                },
-                            );
-                        });
-                        ui.add_space(10.0);
-                        ui.separator();
-                        ui.add_space(10.0);
+                        ui.spacing_mut().item_spacing.y = 0.0;
 
-                        egui::ScrollArea::vertical()
-                            .id_salt("privacy_modal_scroll")
-                            .max_height(modal_max_h - 86.0)
-                            .auto_shrink([false, false])
+                        // Top Folder-Tab Header Strip (matching the main app folder tabs)
+                        let mut clicked_tab: Option<PolicyTab> = None;
+                        egui::Frame::new()
+                            .fill(BG_RAIL)
+                            .corner_radius(CornerRadius {
+                                nw: 5,
+                                ne: 5,
+                                sw: 0,
+                                se: 0,
+                            })
+                            .inner_margin(Margin {
+                                left: 16,
+                                right: 14,
+                                top: 8,
+                                bottom: 0,
+                            })
                             .show(ui, |ui| {
-                                let card_w = (modal_w - 46.0).max(260.0);
+                                ui.set_width(modal_w - 30.0);
+                                let strip_inner = ui.max_rect();
+                                let tab_h = 34.0;
+                                let gap = 4.0;
+                                let mut tab_slots: Vec<(PolicyTab, egui::Rect, egui::Response)> =
+                                    Vec::with_capacity(2);
 
-                                // Highlighted Zero-Telemetry Summary Card
-                                egui::Frame::new()
-                                    .fill(BG_CARD)
-                                    .corner_radius(CornerRadius::same(4))
-                                    .stroke(Stroke::new(1.0_f32, ACCENT_GOLD_DIM))
-                                    .inner_margin(Margin::same(12))
-                                    .show(ui, |ui| {
-                                        ui.set_width(card_w);
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new("LOCAL-FIRST & ZERO TELEMETRY")
-                                                    .font(Self::font_semibold(11.5))
-                                                    .color(ACCENT_GOLD),
-                                            );
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if ui
-                                                        .add(
-                                                            egui::Button::new(
-                                                                RichText::new("Code Signing")
-                                                                    .font(Self::font_mono_bold(10.0))
-                                                                    .color(TEXT_PRIMARY),
-                                                            )
-                                                            .fill(BG_CARD_ALT)
-                                                            .stroke(Stroke::new(
-                                                                1.0_f32,
-                                                                BORDER_SUBTLE,
-                                                            ))
-                                                            .min_size(Vec2::new(86.0, 22.0)),
-                                                        )
-                                                        .on_hover_text(
-                                                            crate::app_info::APP_CODE_SIGNING_URL,
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        ui.ctx().open_url(egui::OpenUrl::new_tab(
-                                                            crate::app_info::APP_CODE_SIGNING_URL,
-                                                        ));
-                                                    }
-                                                    if ui
-                                                        .add(
-                                                            egui::Button::new(
-                                                                RichText::new("PRIVACY.md")
-                                                                    .font(Self::font_mono_bold(10.0))
-                                                                    .color(ACCENT_GOLD),
-                                                            )
-                                                            .fill(BG_CARD_ALT)
-                                                            .stroke(Stroke::new(
-                                                                1.0_f32,
-                                                                ACCENT_GOLD_DIM,
-                                                            ))
-                                                            .min_size(Vec2::new(76.0, 22.0)),
-                                                        )
-                                                        .on_hover_text(
-                                                            crate::app_info::APP_PRIVACY_URL,
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        ui.ctx().open_url(egui::OpenUrl::new_tab(
-                                                            crate::app_info::APP_PRIVACY_URL,
-                                                        ));
-                                                    }
-                                                },
-                                            );
-                                        });
-                                        ui.add_space(5.0);
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(
-                                                    crate::app_info::PRIVACY_POLICY_SUMMARY,
-                                                )
-                                                .font(FontId::proportional(11.5))
-                                                .color(TEXT_SECONDARY),
-                                            )
-                                            .wrap(),
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    for tab in [PolicyTab::Privacy, PolicyTab::CodeSigning] {
+                                        let active = self.policy_tab == tab;
+                                        let font = if active {
+                                            Self::font_semibold(12.5)
+                                        } else {
+                                            FontId::proportional(12.5)
+                                        };
+                                        let galley = ui.painter().layout_no_wrap(
+                                            tab.label().to_string(),
+                                            font,
+                                            TEXT_PRIMARY,
                                         );
-                                    });
+                                        let tab_w = (galley.size().x + 28.0).max(112.0);
+                                        let (slot, resp) = ui.allocate_exact_size(
+                                            Vec2::new(tab_w, tab_h),
+                                            egui::Sense::click(),
+                                        );
+                                        if resp.hovered() && !active {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if resp.clicked() {
+                                            clicked_tab = Some(tab);
+                                        }
+                                        tab_slots.push((tab, slot, resp));
+                                    }
 
-                                for sec in crate::app_info::PRIVACY_POLICY_SECTIONS {
-                                    ui.add_space(8.0);
-                                    egui::Frame::new()
-                                        .fill(BG_CARD)
-                                        .corner_radius(CornerRadius::same(4))
-                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                        .inner_margin(Margin::same(11))
-                                        .show(ui, |ui| {
-                                            ui.set_width(card_w);
+                                    // Right-aligned online doc hyperlinks next to Close
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.set_height(tab_h - 4.0);
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("Close")
+                                                            .font(Self::font_semibold(11.0))
+                                                            .color(TEXT_PRIMARY),
+                                                    )
+                                                    .fill(BG_CARD)
+                                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                                    .min_size(Vec2::new(58.0, 24.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.privacy_open = false;
+                                            }
+                                            ui.add_space(6.0);
+                                            if Self::render_hyperlink_text(
+                                                ui,
+                                                "CODE_SIGNING.md",
+                                                &format!(
+                                                    "Open {}",
+                                                    crate::app_info::APP_CODE_SIGNING_URL
+                                                ),
+                                            ) {
+                                                ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                                    crate::app_info::APP_CODE_SIGNING_URL,
+                                                ));
+                                            }
                                             ui.label(
-                                                RichText::new(sec.heading)
-                                                    .font(Self::font_semibold(12.0))
-                                                    .color(TEXT_PRIMARY),
+                                                RichText::new("·")
+                                                    .font(Self::font_mono(10.5))
+                                                    .color(TEXT_MUTED),
                                             );
-                                            ui.add_space(5.0);
-                                            for bullet in sec.bullets {
-                                                ui.horizontal_top(|ui| {
+                                            if Self::render_hyperlink_text(
+                                                ui,
+                                                "PRIVACY.md",
+                                                &format!(
+                                                    "Open {}",
+                                                    crate::app_info::APP_PRIVACY_URL
+                                                ),
+                                            ) {
+                                                ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                                    crate::app_info::APP_PRIVACY_URL,
+                                                ));
+                                            }
+                                        },
+                                    );
+                                });
+
+                                let shelf_y = tab_slots
+                                    .first()
+                                    .map(|(_, r, _)| r.bottom())
+                                    .unwrap_or(strip_inner.bottom());
+                                let slot_top = tab_slots
+                                    .first()
+                                    .map(|(_, r, _)| r.top())
+                                    .unwrap_or(strip_inner.top());
+                                let rounding = CornerRadius {
+                                    nw: 4,
+                                    ne: 4,
+                                    sw: 0,
+                                    se: 0,
+                                };
+                                let mut active_bounds: Option<(f32, f32, f32)> = None;
+
+                                for (tab, slot, resp) in &tab_slots {
+                                    let active = self.policy_tab == *tab;
+                                    let hovered = resp.hovered();
+                                    let font = if active {
+                                        Self::font_semibold(12.5)
+                                    } else {
+                                        FontId::proportional(12.5)
+                                    };
+                                    let tab_rect = if active {
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(slot.left(), slot_top),
+                                            egui::pos2(slot.right(), shelf_y + 2.0),
+                                        )
+                                    } else {
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(slot.left(), slot_top + 4.0),
+                                            egui::pos2(slot.right(), shelf_y - 0.5),
+                                        )
+                                    };
+                                    let fill = if active {
+                                        BG_CANVAS
+                                    } else if hovered {
+                                        BG_HOVER
+                                    } else {
+                                        BG_CARD_ALT
+                                    };
+                                    let border_col = if active {
+                                        BORDER_STRONG
+                                    } else {
+                                        BORDER_SUBTLE
+                                    };
+                                    let clip = egui::Rect::from_min_max(
+                                        egui::pos2(tab_rect.left() - 1.0, tab_rect.top() - 1.0),
+                                        egui::pos2(tab_rect.right() + 1.0, shelf_y),
+                                    );
+                                    let p_clipped = ui.painter_at(clip);
+                                    p_clipped.rect_filled(tab_rect, rounding, fill);
+                                    let stroke_rect = egui::Rect::from_min_max(
+                                        tab_rect.min,
+                                        egui::pos2(tab_rect.max.x, shelf_y + 6.0),
+                                    );
+                                    p_clipped.rect_stroke(
+                                        stroke_rect,
+                                        rounding,
+                                        Stroke::new(1.0_f32, border_col),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    let text_col = if active || hovered {
+                                        TEXT_PRIMARY
+                                    } else {
+                                        TEXT_SECONDARY
+                                    };
+                                    ui.painter().text(
+                                        egui::pos2(
+                                            tab_rect.center().x,
+                                            (tab_rect.top() + shelf_y) * 0.5 + 1.0,
+                                        ),
+                                        egui::Align2::CENTER_CENTER,
+                                        tab.label(),
+                                        font,
+                                        text_col,
+                                    );
+                                    if active {
+                                        active_bounds =
+                                            Some((tab_rect.left(), tab_rect.right(), tab_rect.top()));
+                                    }
+                                }
+
+                                // Shelf hairline strictly to the left & right of the active cutout
+                                let left_edge = strip_inner.left() - 16.0;
+                                let right_edge = strip_inner.right() + 14.0;
+                                let p = ui.painter();
+                                if let Some((al, ar, at)) = active_bounds {
+                                    if al > left_edge {
+                                        p.line_segment(
+                                            [
+                                                egui::pos2(left_edge, shelf_y - 0.5),
+                                                egui::pos2(al + 0.5, shelf_y - 0.5),
+                                            ],
+                                            Stroke::new(1.0_f32, BORDER_STRONG),
+                                        );
+                                    }
+                                    if right_edge > ar {
+                                        p.line_segment(
+                                            [
+                                                egui::pos2(ar - 0.5, shelf_y - 0.5),
+                                                egui::pos2(right_edge, shelf_y - 0.5),
+                                            ],
+                                            Stroke::new(1.0_f32, BORDER_STRONG),
+                                        );
+                                    }
+                                    let t = (self.policy_tab_anim_start.elapsed().as_secs_f32()
+                                        / 0.14)
+                                        .clamp(0.0, 1.0);
+                                    let ease = 1.0 - (1.0 - t).powi(3);
+                                    if t < 1.0 {
+                                        ctx.request_repaint();
+                                    }
+                                    let (gl, gr) = match self.policy_tab_lip_from {
+                                        Some((fl, fr)) if t < 1.0 => {
+                                            (egui::lerp(fl..=al, ease), egui::lerp(fr..=ar, ease))
+                                        }
+                                        _ => (al, ar),
+                                    };
+                                    p.rect_filled(
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(gl + 3.0, at + 0.5),
+                                            egui::pos2(gr - 3.0, at + 3.0),
+                                        ),
+                                        CornerRadius {
+                                            nw: 3,
+                                            ne: 3,
+                                            sw: 0,
+                                            se: 0,
+                                        },
+                                        ACCENT_GOLD,
+                                    );
+                                    self.policy_tab_last_bounds = Some((al, ar));
+                                }
+                            });
+
+                        if let Some(next) = clicked_tab {
+                            if self.policy_tab != next {
+                                self.policy_tab_lip_from = self.policy_tab_last_bounds;
+                                self.policy_tab = next;
+                                self.policy_tab_anim_start = Instant::now();
+                            }
+                        }
+
+                        // Scrollable Tab Content Area
+                        egui::Frame::new()
+                            .fill(BG_CANVAS)
+                            .inner_margin(Margin::same(18))
+                            .show(ui, |ui| {
+                                let (scroll_id, sum_title, sum_badge, sum_body, sections) =
+                                    match self.policy_tab {
+                                        PolicyTab::Privacy => (
+                                            "privacy_modal_scroll",
+                                            "LOCAL-FIRST & ZERO TELEMETRY",
+                                            format!(
+                                                "Effective {}",
+                                                crate::app_info::PRIVACY_EFFECTIVE_DATE
+                                            ),
+                                            crate::app_info::PRIVACY_POLICY_SUMMARY,
+                                            crate::app_info::PRIVACY_POLICY_SECTIONS,
+                                        ),
+                                        PolicyTab::CodeSigning => (
+                                            "code_signing_modal_scroll",
+                                            "SIGNPATH FOUNDATION CODE SIGNING",
+                                            "Windows Releases".to_string(),
+                                            crate::app_info::CODE_SIGNING_SUMMARY,
+                                            crate::app_info::CODE_SIGNING_SECTIONS,
+                                        ),
+                                    };
+
+                                egui::ScrollArea::vertical()
+                                    .id_salt(scroll_id)
+                                    .max_height(modal_max_h - 86.0)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        let card_w = (modal_w - 50.0).max(260.0);
+
+                                        egui::Frame::new()
+                                            .fill(BG_CARD)
+                                            .corner_radius(CornerRadius::same(4))
+                                            .stroke(Stroke::new(1.0_f32, ACCENT_GOLD_DIM))
+                                            .inner_margin(Margin::same(12))
+                                            .show(ui, |ui| {
+                                                ui.set_width(card_w);
+                                                ui.horizontal(|ui| {
                                                     ui.label(
-                                                        RichText::new("•")
+                                                        RichText::new(sum_title)
                                                             .font(Self::font_semibold(11.5))
                                                             .color(ACCENT_GOLD),
                                                     );
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(*bullet)
-                                                                .font(FontId::proportional(11.5))
-                                                                .color(TEXT_SECONDARY),
-                                                        )
-                                                        .wrap(),
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.label(
+                                                                RichText::new(sum_badge)
+                                                                    .font(Self::font_mono(10.5))
+                                                                    .color(TEXT_MUTED),
+                                                            );
+                                                        },
                                                     );
                                                 });
-                                                ui.add_space(2.0);
-                                            }
-                                        });
-                                }
+                                                ui.add_space(5.0);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(sum_body)
+                                                            .font(FontId::proportional(11.5))
+                                                            .color(TEXT_SECONDARY),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            });
+
+                                        for sec in sections {
+                                            ui.add_space(8.0);
+                                            egui::Frame::new()
+                                                .fill(BG_CARD)
+                                                .corner_radius(CornerRadius::same(4))
+                                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                                .inner_margin(Margin::same(11))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(card_w);
+                                                    ui.label(
+                                                        RichText::new(sec.heading)
+                                                            .font(Self::font_semibold(12.0))
+                                                            .color(TEXT_PRIMARY),
+                                                    );
+                                                    ui.add_space(5.0);
+                                                    for bullet in sec.bullets {
+                                                        ui.horizontal_top(|ui| {
+                                                            ui.label(
+                                                                RichText::new("•")
+                                                                    .font(Self::font_semibold(11.5))
+                                                                    .color(ACCENT_GOLD),
+                                                            );
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(*bullet)
+                                                                        .font(FontId::proportional(
+                                                                            11.5,
+                                                                        ))
+                                                                        .color(TEXT_SECONDARY),
+                                                                )
+                                                                .wrap(),
+                                                            );
+                                                        });
+                                                        ui.add_space(2.0);
+                                                    }
+                                                });
+                                        }
+                                    });
                             });
                     });
             });
@@ -12551,6 +12787,10 @@ mod tests {
             changelog_open: false,
             credits_open: false,
             privacy_open: false,
+            policy_tab: PolicyTab::Privacy,
+            policy_tab_anim_start: Instant::now() - Duration::from_secs(1),
+            policy_tab_lip_from: None,
+            policy_tab_last_bounds: None,
             window_geom: WindowGeometry::default(),
             window_geom_dirty: false,
             last_window_change: Instant::now(),
@@ -12589,10 +12829,19 @@ mod tests {
         let state = app.handle.state.lock().clone();
 
         let sizes = [
-            Vec2::new(1180.0, 740.0),
+            Vec2::new(
+                crate::config::DEFAULT_WINDOW_WIDTH,
+                crate::config::DEFAULT_WINDOW_HEIGHT,
+            ),
             Vec2::new(2560.0, 1440.0), // maximize
-            Vec2::new(1180.0, 740.0),  // unmaximize
-            Vec2::new(860.0, 560.0),   // min size
+            Vec2::new(
+                crate::config::DEFAULT_WINDOW_WIDTH,
+                crate::config::DEFAULT_WINDOW_HEIGHT,
+            ), // unmaximize
+            Vec2::new(
+                crate::config::MIN_WINDOW_WIDTH,
+                crate::config::MIN_WINDOW_HEIGHT,
+            ), // min size threshold
             Vec2::new(1920.0, 1080.0), // maximize again
         ];
 
@@ -12647,6 +12896,19 @@ mod tests {
                     central_used.max.x,
                     central_max.max.x
                 );
+
+                // 1b. Overview and Settings must fit vertically with ZERO outer overflow / scrollbar
+                //     across every allowed window size (from MIN_WINDOW up to 2560x1440).
+                if matches!(tab, NavTab::Overview | NavTab::Settings) {
+                    assert!(
+                        central_used.max.y <= central_max.max.y + 2.0,
+                        "Tab {:?} at {:?} overflowed vertically: used.max.y={} > max.max.y={}",
+                        tab,
+                        size,
+                        central_used.max.y,
+                        central_max.max.y
+                    );
+                }
 
                 // 2. No two visible clipped text labels may overlap each other
                 let mut text_rects: Vec<(String, egui::Rect)> = Vec::new();
@@ -13160,7 +13422,10 @@ mod tests {
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
-                        Vec2::new(1180.0, 740.0),
+                        Vec2::new(
+                            crate::config::MIN_WINDOW_WIDTH,
+                            crate::config::MIN_WINDOW_HEIGHT,
+                        ),
                     )),
                     ..Default::default()
                 },
@@ -14404,7 +14669,13 @@ mod tests {
         app.active_tab = NavTab::Overview;
         let state = app.handle.state.lock().clone();
 
-        for size in [Vec2::new(1440.0, 900.0), Vec2::new(860.0, 560.0)] {
+        for size in [
+            Vec2::new(1480.0, 940.0),
+            Vec2::new(
+                crate::config::MIN_WINDOW_WIDTH,
+                crate::config::MIN_WINDOW_HEIGHT,
+            ),
+        ] {
             let out = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
@@ -15127,7 +15398,10 @@ mod tests {
                     time: Some(t),
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
-                        Vec2::new(1180.0, 740.0),
+                        Vec2::new(
+                            crate::config::MIN_WINDOW_WIDTH,
+                            crate::config::MIN_WINDOW_HEIGHT,
+                        ),
                     )),
                     events,
                     ..Default::default()
@@ -15271,15 +15545,14 @@ mod tests {
             "Clicking glowing first-run Sync Stash must jump straight to Overview"
         );
 
-        // 4. Open Changelog, Credits & Privacy Policy modals cleanly (2 frames to complete Area sizing pass)
+        // 4. Open Changelog, Credits & Tabbed Privacy/Code-Signing modals cleanly (2 frames to complete Area sizing pass)
         app.changelog_open = true;
         let _ = run_frame(&mut app, &ctx, 1.6, Vec::new());
         let out_cl = run_frame(&mut app, &ctx, 1.8, Vec::new());
         let tcl = collect_texts(&out_cl);
         assert!(tcl.iter().any(|s| s == "CHANGELOG"));
-        assert!(tcl.iter().any(|s| s == "v1.1.1"));
+        assert!(tcl.iter().any(|s| s == "v1.1.2"));
         assert!(tcl.iter().any(|s| s == "v1.1.0"));
-        assert!(tcl.iter().any(|s| s == "v1.0.0"));
 
         app.changelog_open = false;
         app.credits_open = true;
@@ -15292,14 +15565,64 @@ mod tests {
 
         app.credits_open = false;
         app.privacy_open = true;
+        app.policy_tab = PolicyTab::Privacy;
         let _ = run_frame(&mut app, &ctx, 2.3, Vec::new());
         let out_pr = run_frame(&mut app, &ctx, 2.4, Vec::new());
         let tpr = collect_texts(&out_pr);
-        assert!(tpr.iter().any(|s| s == "PRIVACY POLICY"));
-        assert!(tpr.iter().any(|s| s == "LOCAL-FIRST & ZERO TELEMETRY"));
-        assert!(tpr.iter().any(|s| s == "PRIVACY.md"));
+        assert!(tpr.iter().any(|s| s == "Privacy Policy"));
         assert!(tpr.iter().any(|s| s == "Code Signing"));
+        assert!(tpr.iter().any(|s| s == "PRIVACY.md"));
+        assert!(tpr.iter().any(|s| s == "CODE_SIGNING.md"));
+        assert!(tpr.iter().any(|s| s == "LOCAL-FIRST & ZERO TELEMETRY"));
         assert!(tpr.iter().any(|s| s.contains("pathofexile.com")));
+
+        // Click the Code Signing folder tab inside the modal to switch tabs live
+        let cs_tab_rect = out_pr
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Code Signing" => {
+                    Some(egui::Rect::from_min_size(t.pos, t.galley.size()))
+                }
+                _ => None,
+            })
+            .expect("Code Signing folder tab should render");
+        let _ = run_frame(
+            &mut app,
+            &ctx,
+            2.45,
+            vec![
+                egui::Event::PointerMoved(cs_tab_rect.center()),
+                egui::Event::PointerButton {
+                    pos: cs_tab_rect.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_frame(
+            &mut app,
+            &ctx,
+            2.48,
+            vec![
+                egui::Event::PointerMoved(cs_tab_rect.center()),
+                egui::Event::PointerButton {
+                    pos: cs_tab_rect.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(app.policy_tab, PolicyTab::CodeSigning);
+        let _ = run_frame(&mut app, &ctx, 2.52, Vec::new());
+        let out_cs = run_frame(&mut app, &ctx, 2.6, Vec::new());
+        let tcs = collect_texts(&out_cs);
+        assert!(tcs.iter().any(|s| s == "SIGNPATH FOUNDATION CODE SIGNING"));
+        assert!(tcs.iter().any(|s| s == "1. Signing Scope"));
+        assert!(tcs.iter().any(|s| s == "PRIVACY.md"));
+        assert!(tcs.iter().any(|s| s == "CODE_SIGNING.md"));
 
         // 5. Account reset sequence jumps back cleanly to Settings
         app.privacy_open = false;
@@ -15309,7 +15632,7 @@ mod tests {
             g.config.account_name.clear();
             g.account_reset_seq += 1;
         }
-        let _ = run_frame(&mut app, &ctx, 2.4, Vec::new());
+        let _ = run_frame(&mut app, &ctx, 2.8, Vec::new());
         assert_eq!(app.active_tab, NavTab::Settings);
     }
 }

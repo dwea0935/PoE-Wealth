@@ -197,6 +197,11 @@ pub fn normalize_tab_order(raw: &[String]) -> Vec<String> {
     out
 }
 
+pub const DEFAULT_WINDOW_WIDTH: f32 = 1480.0;
+pub const DEFAULT_WINDOW_HEIGHT: f32 = 940.0;
+pub const MIN_WINDOW_WIDTH: f32 = 1240.0;
+pub const MIN_WINDOW_HEIGHT: f32 = 860.0;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowGeometry {
     pub width: f32,
@@ -210,8 +215,8 @@ pub struct WindowGeometry {
 impl Default for WindowGeometry {
     fn default() -> Self {
         Self {
-            width: 1180.0,
-            height: 740.0,
+            width: DEFAULT_WINDOW_WIDTH,
+            height: DEFAULT_WINDOW_HEIGHT,
             x: None,
             y: None,
             maximized: false,
@@ -245,14 +250,14 @@ pub fn parse_window_ini(raw: &str) -> WindowGeometry {
             "width" => {
                 if let Ok(n) = val.parse::<f32>() {
                     if n.is_finite() {
-                        g.width = n.clamp(860.0, 16384.0);
+                        g.width = n.clamp(MIN_WINDOW_WIDTH, 16384.0);
                     }
                 }
             }
             "height" => {
                 if let Ok(n) = val.parse::<f32>() {
                     if n.is_finite() {
-                        g.height = n.clamp(560.0, 16384.0);
+                        g.height = n.clamp(MIN_WINDOW_HEIGHT, 16384.0);
                     }
                 }
             }
@@ -584,8 +589,11 @@ mod tests {
         let clamped = parse_window_ini(
             "[window]\nwidth=100\nheight=50\nmaximized=false\ntab_order=goals,goals,bogus,stash\n",
         );
-        assert_eq!(clamped.width, 860.0);
-        assert_eq!(clamped.height, 560.0);
+        assert_eq!(clamped.width, MIN_WINDOW_WIDTH);
+        assert_eq!(clamped.height, MIN_WINDOW_HEIGHT);
+        let def = WindowGeometry::default();
+        assert_eq!(def.width, DEFAULT_WINDOW_WIDTH);
+        assert_eq!(def.height, DEFAULT_WINDOW_HEIGHT);
         assert!(clamped.x.is_none());
         assert!(!clamped.maximized);
         assert_eq!(
