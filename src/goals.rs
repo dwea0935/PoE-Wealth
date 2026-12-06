@@ -178,43 +178,87 @@ pub fn format_eta_hours(hours: f64) -> String {
 
 /// Sends a reliable desktop notification with sound without stealing focus from Path of Exile:
 /// - Linux: GNOME/FreeDesktop D-Bus (`urgency=CRITICAL` + `resident=true`) + `canberra-gtk-play`
-/// - Windows: Native Windows 10/11 Action Center Toast notification + system chime (`CREATE_NO_WINDOW`)
+/// - Windows: Pure Win32 `Shell_NotifyIconW` (`NIF_INFO` Action Center notification) + `MessageBeep`
+///   (zero subprocess or shell invocation).
 pub fn send_goal_reached_notification(title: &str, body: &str) {
     let title_owned = title.to_string();
     let body_owned = body.to_string();
 
     #[cfg(target_os = "windows")]
-    tokio::spawn(async move {
-        let esc = |s: &str| {
-            s.replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
-                .replace('"', "&quot;")
-                .replace('\'', "&apos;")
+    std::thread::spawn(move || {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::Shell::{
+            Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIIF_LARGE_ICON, NIIF_USER,
+            NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, NOTIFYICONDATAW_0,
         };
-        let t_xml = esc(&title_owned);
-        let b_xml = esc(&body_owned);
-        let ps_script = format!(
-            "$ErrorActionPreference='SilentlyContinue'; \
-             try {{ \
-               [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
-               [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null; \
-               $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
-               $xml.LoadXml('<toast duration=\"long\"><visual><binding template=\"ToastGeneric\"><text>{t_xml}</text><text>{b_xml}</text></binding></visual><audio src=\"ms-winsoundevent:Notification.Default\"/></toast>'); \
-               $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
-               $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('PoE Wealth'); \
-               $notifier.Show($toast); \
-             }} catch {{ \
-               Add-Type -AssemblyName System.Windows.Forms; \
-               [System.Media.SystemSounds]::Exclamation.Play(); \
-             }}"
-        );
-        let mut cmd = tokio::process::Command::new("powershell.exe");
-        cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps_script])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        let _ = cmd.status().await;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, LoadIconW, HWND_MESSAGE, IDI_APPLICATION,
+            MB_ICONASTERISK,
+        };
+
+        fn copy_utf16<const N: usize>(src: &str) -> [u16; N] {
+            let mut buf = [0u16; N];
+            for (dst, ch) in buf.iter_mut().take(N - 1).zip(src.encode_utf16()) {
+                *dst = ch;
+            }
+            buf
+        }
+
+        let static_cls: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let wnd_name: Vec<u16> = "PoE Wealth\0".encode_utf16().collect();
+
+        unsafe {
+            let hinst = GetModuleHandleW(null());
+            let hwnd = CreateWindowExW(
+                0,
+                static_cls.as_ptr(),
+                wnd_name.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                null_mut(),
+                hinst,
+                null(),
+            );
+            if hwnd.is_null() {
+                let _ = MessageBeep(MB_ICONASTERISK);
+                return;
+            }
+
+            // Load embedded PE resource icon ID 1 (`assets/poe-wealth.ico`), falling back to stock app icon
+            let mut hicon = LoadIconW(hinst, std::ptr::without_provenance::<u16>(1));
+            if hicon.is_null() {
+                hicon = LoadIconW(null_mut(), IDI_APPLICATION);
+            }
+
+            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd;
+            nid.uID = 1;
+            nid.uFlags = NIF_ICON | NIF_TIP | NIF_INFO;
+            nid.hIcon = hicon;
+            nid.szTip = copy_utf16::<128>("PoE Wealth");
+            nid.szInfoTitle = copy_utf16::<64>(&title_owned);
+            nid.szInfo = copy_utf16::<256>(&body_owned);
+            nid.Anonymous = NOTIFYICONDATAW_0 { uTimeout: 8000 };
+            nid.dwInfoFlags = if hicon.is_null() {
+                NIIF_INFO
+            } else {
+                NIIF_USER | NIIF_LARGE_ICON
+            };
+            nid.hBalloonIcon = hicon;
+
+            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+            let _ = MessageBeep(MB_ICONASTERISK);
+            std::thread::sleep(std::time::Duration::from_secs(8));
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            let _ = DestroyWindow(hwnd);
+        }
     });
 
     #[cfg(not(target_os = "windows"))]

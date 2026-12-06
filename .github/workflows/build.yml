@@ -1,0 +1,130 @@
+name: Build Release Binaries
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-msvc:
+    name: Windows x86_64 (MSVC + WebView2)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup MSVC developer environment (link.exe + rc.exe)
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Setup Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-msvc-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-msvc-
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Run Clippy
+        run: cargo clippy --locked -- -D warnings
+
+      - name: Build Windows MSVC release binary
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Package Windows release artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/poe-wealth-windows-x86_64 | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/poe-wealth.exe dist/poe-wealth-windows-x86_64/
+          Copy-Item LICENSE dist/poe-wealth-windows-x86_64/
+          Copy-Item README.md dist/poe-wealth-windows-x86_64/
+          Compress-Archive -Path dist/poe-wealth-windows-x86_64/* -DestinationPath dist/poe-wealth-windows-x86_64.zip -Force
+          Get-FileHash dist/poe-wealth-windows-x86_64/poe-wealth.exe -Algorithm SHA256
+
+      - name: Upload Windows MSVC artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: poe-wealth-windows-x86_64-msvc
+          path: dist/poe-wealth-windows-x86_64.zip
+          if-no-files-found: error
+
+  linux-x86_64:
+    name: Linux x86_64 (Wayland/X11)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev \
+            libwebkitgtk-6.0-dev \
+            libsqlite3-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            pkg-config
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-linux-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-linux-
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Run Clippy
+        run: cargo clippy --locked -- -D warnings
+
+      - name: Build Linux release binary
+        run: cargo build --release --locked
+
+      - name: Package Linux release artifact
+        run: |
+          mkdir -p dist/poe-wealth-linux-x86_64
+          cp target/release/poe-wealth LICENSE README.md assets/local.poe.wealth.svg assets/local.poe.wealth.desktop dist/poe-wealth-linux-x86_64/
+          tar -C dist -czf dist/poe-wealth-linux-x86_64.tar.gz poe-wealth-linux-x86_64
+          sha256sum dist/poe-wealth-linux-x86_64/poe-wealth
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: poe-wealth-linux-x86_64
+          path: dist/poe-wealth-linux-x86_64.tar.gz
+          if-no-files-found: error

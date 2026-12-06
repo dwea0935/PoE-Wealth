@@ -41,7 +41,18 @@ webkit6 = { version = "0.4", features = ["v2_42"] }
 
 [target.'cfg(windows)'.dependencies]
 rusqlite = { version = "0.32", features = ["bundled"] }
-windows-sys = { version = "0.59", features = ["Win32_System_Console"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(all(windows, target_env = "msvc"))'.dependencies]
+tao = "0.34"
+wry = "0.52"
 
 [profile.release]
 opt-level = 3

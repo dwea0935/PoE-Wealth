@@ -364,18 +364,175 @@ pub fn run_login_window() -> anyhow::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// Windows Native Ephemeral Sign-In Window (Microsoft Edge / Chrome / Brave)
-// Opens an isolated `--app` window with a temporary `--user-data-dir` (wiped on exit)
-// and reads the HttpOnly `POESESSID` cookie + AccountName via localhost-only CDP.
-// Zero external DLL dependencies (no WebView2Loader.dll required).
+// Windows Native MSVC Embedded WebView2 Sign-In Window (`tao` + `wry`)
+// Uses Microsoft's official WebView2 COM runtime in incognito mode (zero CDP,
+// zero browser CLI flags, zero external DLLs via `WebView2LoaderStatic.lib`).
 // ---------------------------------------------------------------------------
-#[cfg(any(target_os = "windows", test))]
+#[cfg(all(target_os = "windows", target_env = "msvc"))]
+pub fn run_login_window() -> anyhow::Result<()> {
+    use tao::dpi::LogicalSize;
+    use tao::event::{Event, WindowEvent};
+    use tao::event_loop::{ControlFlow, EventLoopBuilder};
+    use tao::window::{Icon, Theme, WindowBuilder};
+    use wry::{PageLoadEvent, WebContext, WebViewBuilder};
+
+    #[derive(Debug)]
+    enum LoginEvent {
+        PageFinished(String),
+        ProbePayload(String),
+        Tick,
+    }
+
+    let profile_dir = std::env::temp_dir().join(format!(
+        "poe-wealth-webview2-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&profile_dir);
+
+    let event_loop = EventLoopBuilder::<LoginEvent>::with_user_event().build();
+    let proxy_load = event_loop.create_proxy();
+    let proxy_ipc = event_loop.create_proxy();
+    let proxy_tick = event_loop.create_proxy();
+
+    let win_icon = {
+        const PNG_BYTES: &[u8] = include_bytes!("../assets/poe-wealth-64.png");
+        image::load_from_memory(PNG_BYTES)
+            .ok()
+            .and_then(|img| {
+                let rgba = img.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                Icon::from_rgba(rgba.into_raw(), w, h).ok()
+            })
+    };
+
+    let window = WindowBuilder::new()
+        .with_title("Sign in to Path of Exile — PoE Wealth")
+        .with_inner_size(LogicalSize::new(980.0, 740.0))
+        .with_theme(Some(Theme::Dark))
+        .with_window_icon(win_icon)
+        .build(&event_loop)
+        .map_err(|e| anyhow::anyhow!("Failed creating WebView2 login window: {e}"))?;
+
+    let mut web_context = WebContext::new(Some(profile_dir.clone()));
+    let webview = WebViewBuilder::new_with_web_context(&mut web_context)
+        .with_url(POE_LOGIN_URL)
+        .with_incognito(true)
+        .with_background_color((11, 13, 17, 255))
+        .with_on_page_load_handler(move |ev, url| {
+            if matches!(ev, PageLoadEvent::Finished) {
+                let _ = proxy_load.send_event(LoginEvent::PageFinished(url));
+            }
+        })
+        .with_ipc_handler(move |req| {
+            let _ = proxy_ipc.send_event(LoginEvent::ProbePayload(req.into_body()));
+        })
+        .build(&window)
+        .map_err(|e| anyhow::anyhow!("Failed initializing Microsoft Edge WebView2: {e}"))?;
+
+    // Lightweight periodic probe so SPA/OAuth redirects after Steam/Epic login are caught cleanly
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            if proxy_tick.send_event(LoginEvent::Tick).is_err() {
+                break;
+            }
+        }
+    });
+
+    let probe_script = format!("try {{ window.ipc.postMessage({AUTH_PROBE_JS}); }} catch (_) {{}}");
+    let mut emitted = false;
+    let mut navigated_to_account = false;
+
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+        let _keep_window = &window;
+
+        let trigger_probe = |wv: &wry::WebView, url: &str| {
+            if is_poe_host(url) && !is_login_or_auth_path(url) {
+                let _ = wv.evaluate_script(&probe_script);
+            }
+        };
+
+        match event {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                let _ = std::fs::remove_dir_all(&profile_dir);
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::UserEvent(LoginEvent::PageFinished(url)) if !emitted => {
+                trigger_probe(&webview, &url);
+            }
+            Event::UserEvent(LoginEvent::Tick) if !emitted => {
+                if let Ok(url) = webview.url() {
+                    trigger_probe(&webview, &url);
+                }
+            }
+            Event::UserEvent(LoginEvent::ProbePayload(raw)) if !emitted => {
+                let Ok(probe) = serde_json::from_str::<DomProbe>(&raw) else {
+                    return;
+                };
+                if !probe.logged_in {
+                    return;
+                }
+
+                let mut found_sess: Option<String> = None;
+                for cookie_url in ["https://www.pathofexile.com", "https://pathofexile.com"] {
+                    if let Ok(cookies) = webview.cookies_for_url(cookie_url) {
+                        if let Some(c) = cookies.into_iter().find(|c| {
+                            c.name() == "POESESSID" && !c.value().trim().is_empty()
+                        }) {
+                            found_sess = Some(c.value().trim().to_string());
+                            break;
+                        }
+                    }
+                }
+
+                let Some(poesessid) = found_sess else {
+                    if !navigated_to_account {
+                        navigated_to_account = true;
+                        let _ = webview.load_url(POE_ACCOUNT_URL);
+                    }
+                    return;
+                };
+
+                let account = probe.account.trim().to_string();
+                if account.is_empty() && !navigated_to_account {
+                    navigated_to_account = true;
+                    let _ = webview.load_url(POE_ACCOUNT_URL);
+                    return;
+                }
+
+                emitted = true;
+                let payload = WebLoginResult {
+                    poesessid,
+                    account_name: (!account.is_empty()).then_some(account),
+                };
+                if let Ok(json) = serde_json::to_string(&payload) {
+                    let mut out = std::io::stdout().lock();
+                    let _ = writeln!(out, "{AUTH_LINE_PREFIX}{json}");
+                    let _ = out.flush();
+                }
+                let _ = std::fs::remove_dir_all(&profile_dir);
+                *control_flow = ControlFlow::Exit;
+            }
+            _ => {}
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Windows MinGW-w64 Fallback Sign-In Window (Microsoft Edge / Chrome / Brave)
+// Used only when cross-compiling via `x86_64-pc-windows-gnu` (MSVC uses native WebView2 above).
+// ---------------------------------------------------------------------------
+#[cfg(any(all(target_os = "windows", not(target_env = "msvc")), test))]
 mod win_cdp {
     use super::*;
     use std::io::Read;
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", not(target_env = "msvc")))]
     use std::io::Write;
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", not(target_env = "msvc")))]
     use std::net::TcpStream;
 
     pub fn ws_encode_masked_text_frame(payload: &[u8], mask_key: [u8; 4]) -> Vec<u8> {
@@ -470,13 +627,13 @@ mod win_cdp {
         None
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", not(target_env = "msvc")))]
     pub struct LoopbackWs {
         stream: TcpStream,
         next_id: u64,
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", not(target_env = "msvc")))]
     impl LoopbackWs {
         pub fn connect(port: u16, path: &str) -> anyhow::Result<Self> {
             let mut stream = TcpStream::connect(("127.0.0.1", port))?;
@@ -560,7 +717,7 @@ mod win_cdp {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", not(target_env = "msvc")))]
     pub fn http_get_localhost_json(port: u16, path: &str) -> anyhow::Result<serde_json::Value> {
         let mut stream = TcpStream::connect(("127.0.0.1", port))?;
         stream.set_read_timeout(Some(std::time::Duration::from_millis(1200)))?;
@@ -580,7 +737,7 @@ mod win_cdp {
         Ok(serde_json::from_slice(body)?)
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", not(target_env = "msvc")))]
     pub fn find_chromium_browser() -> Option<std::path::PathBuf> {
         let mut candidates = Vec::new();
         for env_key in ["ProgramFiles(x86)", "ProgramFiles", "LocalAppData"] {
@@ -600,7 +757,7 @@ mod win_cdp {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", not(target_env = "msvc")))]
 pub fn run_login_window() -> anyhow::Result<()> {
     use std::os::windows::process::CommandExt;
 

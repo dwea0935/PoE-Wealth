@@ -81,9 +81,26 @@ fn compile_windows_resources() {
         }
     } else if target_env == "msvc" {
         let res_file = out_dir.join("poe-wealth.res");
-        let rc_candidates = ["rc.exe", "rc", "llvm-rc"];
+        let mut rc_candidates: Vec<PathBuf> = vec![
+            PathBuf::from("rc.exe"),
+            PathBuf::from("rc"),
+            PathBuf::from("llvm-rc"),
+        ];
+        // Also discover Windows SDK `rc.exe` automatically when not launched from VS Developer Prompt
+        if let Ok(kits) = std::fs::read_dir(r"C:\Program Files (x86)\Windows Kits\10\bin") {
+            let mut sdk_versions: Vec<PathBuf> = kits
+                .flatten()
+                .map(|e| e.path().join("x64").join("rc.exe"))
+                .filter(|p| p.is_file())
+                .collect();
+            sdk_versions.sort();
+            sdk_versions.reverse(); // newest SDK first
+            rc_candidates.extend(sdk_versions);
+        }
+        let mut compiled = false;
         for tool in rc_candidates {
-            let status = Command::new(tool)
+            let status = Command::new(&tool)
+                .arg("/nologo")
                 .arg("/I")
                 .arg(&assets_dir)
                 .arg("/fo")
@@ -93,9 +110,13 @@ fn compile_windows_resources() {
             if let Ok(st) = status {
                 if st.success() {
                     println!("cargo:rustc-link-arg={}", res_file.display());
+                    compiled = true;
                     break;
                 }
             }
+        }
+        if !compiled {
+            panic!("Failed compiling Windows PE resource file with rc.exe (ensure Windows SDK is installed)");
         }
     }
 }
