@@ -40,13 +40,53 @@ const ACCENT_GREEN: Color32 = Color32::from_rgb(78, 184, 137);
 const ACCENT_RED: Color32 = Color32::from_rgb(217, 107, 107);
 const ACCENT_AMBER: Color32 = Color32::from_rgb(217, 155, 78);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum NavTab {
     Overview,
     Snapshots,
     Inventory,
     Goals,
     Settings,
+}
+
+impl NavTab {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Overview => "overview",
+            Self::Inventory => "stash",
+            Self::Goals => "goals",
+            Self::Snapshots => "snapshots",
+            Self::Settings => "settings",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Inventory => "Stash",
+            Self::Goals => "Goals",
+            Self::Snapshots => "Snapshots",
+            Self::Settings => "Settings",
+        }
+    }
+
+    fn from_key(k: &str) -> Option<Self> {
+        match k.trim().to_ascii_lowercase().as_str() {
+            "overview" => Some(Self::Overview),
+            "stash" | "inventory" => Some(Self::Inventory),
+            "goals" => Some(Self::Goals),
+            "snapshots" => Some(Self::Snapshots),
+            "settings" => Some(Self::Settings),
+            _ => None,
+        }
+    }
+
+    fn order_from_keys(raw: &[String]) -> Vec<Self> {
+        crate::config::normalize_tab_order(raw)
+            .into_iter()
+            .filter_map(|k| Self::from_key(&k))
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +173,13 @@ pub struct PoeWealthApp {
     icons: IconCache,
 
     // Smooth tab-switch micro-animation (140ms ease-out gold lip glide + subtle settle)
+    // and persistent drag-and-drop folder tab ordering (`config.ini` `tab_order`)
+    tab_order: Vec<NavTab>,
+    tab_drag_tab: Option<NavTab>,
+    tab_drag_active: bool,
+    tab_drag_start_x: f32,
+    tab_drag_grab_x: f32,
+    tab_x_smooth: HashMap<NavTab, f32>,
     tab_anim_start: Instant,
     tab_lip_from: Option<(f32, f32)>,
     tab_last_bounds: Option<(f32, f32)>,
@@ -828,6 +875,7 @@ impl PoeWealthApp {
             NavTab::Settings
         };
 
+        let tab_order = NavTab::order_from_keys(&window_geom.tab_order);
         Self {
             handle,
             active_tab: initial_tab,
@@ -870,6 +918,12 @@ impl PoeWealthApp {
             last_window_change: Instant::now(),
             window_controls_rect: egui::Rect::NOTHING,
             icons,
+            tab_order,
+            tab_drag_tab: None,
+            tab_drag_active: false,
+            tab_drag_start_x: 0.0,
+            tab_drag_grab_x: 0.0,
+            tab_x_smooth: HashMap::new(),
             tab_anim_start: Instant::now() - Duration::from_secs(1),
             tab_lip_from: None,
             tab_last_bounds: None,
@@ -2284,119 +2338,35 @@ impl PoeWealthApp {
         let full_rect = ui.max_rect();
         let shelf_y = full_rect.bottom();
 
-        // Allow dragging / double-clicking empty space on the folder tab strip to move/maximize window
-        let strip_drag = ui.interact(
-            full_rect.expand2(Vec2::new(20.0, 2.0)),
-            egui::Id::new("window_tabstrip_drag"),
-            egui::Sense::click_and_drag(),
-        );
-        if strip_drag.double_clicked() {
-            let is_max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
-        } else if strip_drag.drag_started_by(egui::PointerButton::Primary) {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        if self.tab_order.len() != 5 {
+            self.tab_order = NavTab::order_from_keys(&self.window_geom.tab_order);
         }
 
-        let tabs = [
-            (NavTab::Overview, "Overview"),
-            (NavTab::Inventory, "Stash"),
-            (NavTab::Goals, "Goals"),
-            (NavTab::Snapshots, "Snapshots"),
-            (NavTab::Settings, "Settings"),
-        ];
+        let order_snapshot = self.tab_order.clone();
+        let tab_h = 34.0;
+        let gap = 4.0;
 
-        let mut active_bounds: Option<(f32, f32, f32)> = None; // (left, right, top)
         let mut clicked_tab: Option<NavTab> = None;
+        let mut slots: Vec<(NavTab, egui::Rect, egui::Response)> =
+            Vec::with_capacity(order_snapshot.len());
 
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().item_spacing.x = gap;
 
-            for (tab, label) in tabs {
+            for &tab in &order_snapshot {
                 let active = self.active_tab == tab;
                 let font = if active {
                     Self::font_semibold(12.5)
                 } else {
                     FontId::proportional(12.5)
                 };
-                let galley = ui
-                    .painter()
-                    .layout_no_wrap(label.to_string(), font.clone(), TEXT_PRIMARY);
+                let galley =
+                    ui.painter()
+                        .layout_no_wrap(tab.label().to_string(), font, TEXT_PRIMARY);
                 let tab_w = (galley.size().x + 30.0).max(96.0);
-                let tab_h = 34.0;
                 let (slot, resp) =
-                    ui.allocate_exact_size(Vec2::new(tab_w, tab_h), egui::Sense::click());
-
-                // Active folder cutout rises cleanly and flows directly into BG_CANVAS with zero bottom line;
-                // inactive folder tabs sit slightly recessed on top of the continuous shelf line.
-                let tab_rect = if active {
-                    egui::Rect::from_min_max(
-                        egui::pos2(slot.min.x, slot.min.y),
-                        egui::pos2(slot.max.x, shelf_y + 2.0),
-                    )
-                } else {
-                    egui::Rect::from_min_max(
-                        egui::pos2(slot.min.x, slot.min.y + 4.0),
-                        egui::pos2(slot.max.x, shelf_y - 0.5),
-                    )
-                };
-
-                let rounding = CornerRadius {
-                    nw: 4,
-                    ne: 4,
-                    sw: 0,
-                    se: 0,
-                };
-                let fill = if active {
-                    BG_CANVAS
-                } else if resp.hovered() {
-                    BG_HOVER
-                } else {
-                    BG_CARD_ALT
-                };
-                let border_col = if active { BORDER_STRONG } else { BORDER_SUBTLE };
-
-                // Clip stroke to `top..shelf_y` so rounded top corners draw seamlessly with zero bottom edge
-                let clip = egui::Rect::from_min_max(
-                    egui::pos2(tab_rect.left() - 1.0, tab_rect.top() - 1.0),
-                    egui::pos2(tab_rect.right() + 1.0, shelf_y),
-                );
-                let p_clipped = ui.painter_at(clip);
-                p_clipped.rect_filled(tab_rect, rounding, fill);
-                let stroke_rect = egui::Rect::from_min_max(
-                    tab_rect.min,
-                    egui::pos2(tab_rect.max.x, shelf_y + 6.0),
-                );
-                p_clipped.rect_stroke(
-                    stroke_rect,
-                    rounding,
-                    Stroke::new(1.0_f32, border_col),
-                    egui::StrokeKind::Inside,
-                );
-
-                if active {
-                    active_bounds = Some((tab_rect.left(), tab_rect.right(), tab_rect.top()));
-                }
-
-                let text_col = if active || resp.hovered() {
-                    TEXT_PRIMARY
-                } else {
-                    TEXT_SECONDARY
-                };
-                ui.painter().text(
-                    egui::pos2(
-                        tab_rect.center().x,
-                        (tab_rect.top() + shelf_y) * 0.5 + 1.0,
-                    ),
-                    egui::Align2::CENTER_CENTER,
-                    label,
-                    font,
-                    text_col,
-                );
-
-                if resp.clicked() {
-                    clicked_tab = Some(tab);
-                }
+                    ui.allocate_exact_size(Vec2::new(tab_w, tab_h), egui::Sense::click_and_drag());
+                slots.push((tab, slot, resp));
             }
 
             // Right-aligned live Zone / Active Run compact pill (GGG Quota moved into top status bar)
@@ -2414,7 +2384,7 @@ impl PoeWealthApp {
                     let zone_text = state.current_zone.clone();
                     egui::Frame::new()
                         .fill(BG_CARD_ALT)
-                        .corner_radius(CornerRadius::same(4))
+                        .corner_radius(CornerRadius::same(3))
                         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                         .inner_margin(Margin::symmetric(8, 3))
                         .show(ui, |ui| {
@@ -2440,7 +2410,256 @@ impl PoeWealthApp {
             });
         });
 
-        // Draw shelf hairline STRICTLY to the left and right of the active cutout — ZERO line under active tab!
+        let (ptr_pos, primary_down, dt) = ui.ctx().input(|i| {
+            (
+                i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+                i.pointer.primary_down(),
+                i.stable_dt.clamp(0.001, 0.05),
+            )
+        });
+
+        // Handle clicks and drag-to-reorder initiation on individual folder tabs (never drags window!)
+        let press_origin_x = ui.ctx().input(|i| i.pointer.press_origin().map(|p| p.x));
+        for (tab, slot, resp) in &slots {
+            if self.tab_drag_tab.is_none()
+                && (resp.is_pointer_button_down_on()
+                    || resp.drag_started_by(egui::PointerButton::Primary))
+            {
+                let start_x = press_origin_x
+                    .or_else(|| ptr_pos.map(|p| p.x))
+                    .unwrap_or(slot.center().x);
+                self.tab_drag_tab = Some(*tab);
+                self.tab_drag_start_x = start_x;
+                self.tab_drag_grab_x = (start_x - slot.min.x).clamp(0.0, slot.width());
+                self.tab_drag_active = false;
+            }
+            if resp.clicked() && !self.tab_drag_active {
+                clicked_tab = Some(*tab);
+            }
+        }
+
+        let strip_left = slots.first().map(|(_, r, _)| r.min.x).unwrap_or(full_rect.left());
+        let strip_right = slots.last().map(|(_, r, _)| r.max.x).unwrap_or(full_rect.right());
+        let slot_top = slots.first().map(|(_, r, _)| r.min.y).unwrap_or(full_rect.top());
+
+        // Live drag-and-drop tab reordering with smooth neighbor glide and config.ini persistence
+        let mut active_drag_left: Option<(NavTab, f32, f32)> = None;
+        if let Some(dragged) = self.tab_drag_tab {
+            if !primary_down {
+                if self.tab_drag_active {
+                    self.window_geom.tab_order = self
+                        .tab_order
+                        .iter()
+                        .map(|t| t.key().to_string())
+                        .collect();
+                    let _ = save_window_ini(&self.window_geom);
+                }
+                self.tab_drag_tab = None;
+                self.tab_drag_active = false;
+            } else if let Some(pos) = ptr_pos {
+                if !self.tab_drag_active && (pos.x - self.tab_drag_start_x).abs() >= 5.0 {
+                    self.tab_drag_active = true;
+                    if self.active_tab != dragged {
+                        self.switch_tab(dragged);
+                    }
+                }
+                if self.tab_drag_active {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    if let Some(cur_idx) = self.tab_order.iter().position(|&t| t == dragged) {
+                        let dragged_w = slots
+                            .iter()
+                            .find(|(t, _, _)| *t == dragged)
+                            .map(|(_, r, _)| r.width())
+                            .unwrap_or(96.0);
+                        let drag_left = (pos.x - self.tab_drag_grab_x)
+                            .clamp(strip_left, (strip_right - dragged_w).max(strip_left));
+                        let drag_cx = drag_left + dragged_w * 0.5;
+
+                        // Compute current target slot centers from self.tab_order and swap when crossing midpoint
+                        let mut x_acc = strip_left;
+                        let mut target_rects: Vec<(NavTab, f32, f32)> =
+                            Vec::with_capacity(self.tab_order.len());
+                        for &t in &self.tab_order {
+                            let w = slots
+                                .iter()
+                                .find(|(st, _, _)| *st == t)
+                                .map(|(_, r, _)| r.width())
+                                .unwrap_or(96.0);
+                            target_rects.push((t, x_acc, w));
+                            x_acc += w + gap;
+                        }
+
+                        let mut swapped = false;
+                        if cur_idx > 0 {
+                            let (_, nl, nw) = target_rects[cur_idx - 1];
+                            if drag_cx < nl + nw * 0.5 {
+                                self.tab_order.swap(cur_idx, cur_idx - 1);
+                                swapped = true;
+                            }
+                        }
+                        if !swapped && cur_idx + 1 < self.tab_order.len() {
+                            let (_, nl, nw) = target_rects[cur_idx + 1];
+                            if drag_cx > nl + nw * 0.5 {
+                                self.tab_order.swap(cur_idx, cur_idx + 1);
+                                swapped = true;
+                            }
+                        }
+                        if swapped {
+                            self.window_geom.tab_order = self
+                                .tab_order
+                                .iter()
+                                .map(|t| t.key().to_string())
+                                .collect();
+                            self.window_geom_dirty = true;
+                            self.last_window_change = Instant::now();
+                        }
+                        active_drag_left = Some((dragged, drag_left, dragged_w));
+                    }
+                }
+            }
+        }
+
+        // Compute target visual x for each tab in `self.tab_order` and smoothly ease non-dragged tabs
+        let mut target_layout: Vec<(NavTab, f32, f32, bool)> =
+            Vec::with_capacity(self.tab_order.len());
+        let mut x_acc = strip_left;
+        let mut any_gliding = false;
+        let glide_alpha = 1.0 - (-dt / 0.045_f32).exp();
+        for &tab in &self.tab_order {
+            let (w, hovered) = slots
+                .iter()
+                .find(|(t, _, _)| *t == tab)
+                .map(|(_, r, resp)| (r.width(), resp.hovered()))
+                .unwrap_or((96.0, false));
+            let visual_x = if let Some((dt_tab, dl, _)) = active_drag_left {
+                if dt_tab == tab {
+                    self.tab_x_smooth.insert(tab, dl);
+                    dl
+                } else {
+                    let cur = self.tab_x_smooth.entry(tab).or_insert(x_acc);
+                    if (*cur - x_acc).abs() > 0.35 {
+                        *cur += (x_acc - *cur) * glide_alpha;
+                        any_gliding = true;
+                    } else {
+                        *cur = x_acc;
+                    }
+                    *cur
+                }
+            } else {
+                let cur = self.tab_x_smooth.entry(tab).or_insert(x_acc);
+                if (*cur - x_acc).abs() > 0.35 {
+                    *cur += (x_acc - *cur) * glide_alpha;
+                    any_gliding = true;
+                } else {
+                    *cur = x_acc;
+                }
+                *cur
+            };
+            target_layout.push((tab, visual_x, w, hovered));
+            x_acc += w + gap;
+        }
+        if any_gliding || active_drag_left.is_some() {
+            ui.ctx().request_repaint();
+        }
+
+        let rounding = CornerRadius {
+            nw: 4,
+            ne: 4,
+            sw: 0,
+            se: 0,
+        };
+
+        let paint_tab = |ui: &egui::Ui, tab: NavTab, x: f32, w: f32, hovered: bool, is_dragged: bool| -> (f32, f32, f32) {
+            let active = self.active_tab == tab;
+            let font = if active {
+                Self::font_semibold(12.5)
+            } else {
+                FontId::proportional(12.5)
+            };
+            let tab_rect = if active || is_dragged {
+                egui::Rect::from_min_max(
+                    egui::pos2(x, slot_top),
+                    egui::pos2(x + w, shelf_y + 2.0),
+                )
+            } else {
+                egui::Rect::from_min_max(
+                    egui::pos2(x, slot_top + 4.0),
+                    egui::pos2(x + w, shelf_y - 0.5),
+                )
+            };
+            let fill = if active || is_dragged {
+                BG_CANVAS
+            } else if hovered {
+                BG_HOVER
+            } else {
+                BG_CARD_ALT
+            };
+            let border_col = if is_dragged {
+                ACCENT_GOLD
+            } else if active {
+                BORDER_STRONG
+            } else {
+                BORDER_SUBTLE
+            };
+
+            let clip = egui::Rect::from_min_max(
+                egui::pos2(tab_rect.left() - 1.0, tab_rect.top() - 1.0),
+                egui::pos2(tab_rect.right() + 1.0, shelf_y),
+            );
+            let p_clipped = ui.painter_at(clip);
+            p_clipped.rect_filled(tab_rect, rounding, fill);
+            let stroke_rect = egui::Rect::from_min_max(
+                tab_rect.min,
+                egui::pos2(tab_rect.max.x, shelf_y + 6.0),
+            );
+            p_clipped.rect_stroke(
+                stroke_rect,
+                rounding,
+                Stroke::new(if is_dragged { 1.25_f32 } else { 1.0_f32 }, border_col),
+                egui::StrokeKind::Inside,
+            );
+
+            let text_col = if is_dragged {
+                ACCENT_GOLD
+            } else if active || hovered {
+                TEXT_PRIMARY
+            } else {
+                TEXT_SECONDARY
+            };
+            ui.painter().text(
+                egui::pos2(
+                    tab_rect.center().x,
+                    (tab_rect.top() + shelf_y) * 0.5 + 1.0,
+                ),
+                egui::Align2::CENTER_CENTER,
+                tab.label(),
+                font,
+                text_col,
+            );
+            (tab_rect.left(), tab_rect.right(), tab_rect.top())
+        };
+
+        let mut active_bounds: Option<(f32, f32, f32)> = None;
+        // 1. Paint all non-dragged tabs first
+        for &(tab, vx, w, hovered) in &target_layout {
+            if active_drag_left.is_some_and(|(dt_tab, _, _)| dt_tab == tab) {
+                continue;
+            }
+            let bounds = paint_tab(ui, tab, vx, w, hovered, false);
+            if self.active_tab == tab {
+                active_bounds = Some(bounds);
+            }
+        }
+
+        // 2. Paint the dragged tab on top so it glides cleanly over neighbors
+        if let Some((dragged, dl, dw)) = active_drag_left {
+            let bounds = paint_tab(ui, dragged, dl, dw, true, true);
+            if self.active_tab == dragged {
+                active_bounds = Some(bounds);
+            }
+        }
+
+        // 3. Draw shelf hairline STRICTLY to the left and right of the active cutout — ZERO line under active tab!
         let left_edge = full_rect.left() - 24.0;
         let right_edge = full_rect.right() + 24.0;
         let p = ui.painter();
@@ -2464,12 +2683,19 @@ impl PoeWealthApp {
                 );
             }
 
-            // Smoothly animated gliding gold top lip accent (140ms ease-out cubic)
-            let t = (self.tab_anim_start.elapsed().as_secs_f32() / 0.14).clamp(0.0, 1.0);
-            let ease = 1.0 - (1.0 - t).powi(3);
-            let (gl, gr) = match self.tab_lip_from {
-                Some((fl, fr)) if t < 1.0 => (egui::lerp(fl..=al, ease), egui::lerp(fr..=ar, ease)),
-                _ => (al, ar),
+            // Smoothly animated gliding gold top lip accent (glued live while dragging!)
+            let (gl, gr) = if active_drag_left.is_some() {
+                self.tab_lip_from = None;
+                (al, ar)
+            } else {
+                let t = (self.tab_anim_start.elapsed().as_secs_f32() / 0.14).clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - t).powi(3);
+                match self.tab_lip_from {
+                    Some((fl, fr)) if t < 1.0 => {
+                        (egui::lerp(fl..=al, ease), egui::lerp(fr..=ar, ease))
+                    }
+                    _ => (al, ar),
+                }
             };
             p.rect_filled(
                 egui::Rect::from_min_max(
@@ -2582,8 +2808,8 @@ impl PoeWealthApp {
     }
 
     fn render_top_bar(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
-        // Background drag & double-click maximize handler across the entire custom app header
-        let bar_rect = ui.max_rect().expand2(Vec2::new(16.0, 7.0));
+        // Window dragging & double-click maximize strictly restricted to the top command bar
+        let bar_rect = ui.max_rect().expand2(Vec2::new(16.0, 7.0)).intersect(ui.clip_rect());
         let title_drag = ui.interact(
             bar_rect,
             egui::Id::new("custom_window_titlebar_drag"),
@@ -2698,94 +2924,120 @@ impl PoeWealthApp {
             // Allocate right-side window controls & action buttons first so the status line &
             // animated progress bar dynamically expand to 100% of whatever horizontal width remains.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Custom Frameless Window Controls: Close, Maximize/Restore, Minimize (vector-crisp)
+                // Custom Frameless Window Controls: Close, Maximize/Restore, Minimize
+                // Smoothly animate into themed gold highlight (`ACCENT_GOLD`) on hover in/out.
                 let win_btn_sz = Vec2::new(32.0, 28.0);
                 let is_max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
 
+                let render_win_btn = |ui: &mut egui::Ui,
+                                      anim_id: &'static str,
+                                      tip: &str,
+                                      draw_icon: &dyn Fn(&egui::Painter, egui::Rect, Color32)|
+                 -> (egui::Rect, bool) {
+                    let (rect, resp) =
+                        ui.allocate_exact_size(win_btn_sz, egui::Sense::click());
+                    let active_or_hover = resp.hovered() || resp.is_pointer_button_down_on();
+                    let raw_t = ui.ctx().animate_bool_with_time(
+                        egui::Id::new(anim_id),
+                        active_or_hover,
+                        0.16,
+                    );
+                    let ease = raw_t * raw_t * (3.0 - 2.0 * raw_t);
+                    if ease > 0.002 {
+                        let fill_alpha = if resp.is_pointer_button_down_on() {
+                            52.0
+                        } else {
+                            28.0 * ease
+                        } as u8;
+                        let stroke_alpha = (140.0 * ease) as u8;
+                        ui.painter().rect(
+                            rect,
+                            CornerRadius::same(3),
+                            Color32::from_rgba_unmultiplied(
+                                ACCENT_GOLD.r(),
+                                ACCENT_GOLD.g(),
+                                ACCENT_GOLD.b(),
+                                fill_alpha,
+                            ),
+                            Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(
+                                    ACCENT_GOLD.r(),
+                                    ACCENT_GOLD.g(),
+                                    ACCENT_GOLD.b(),
+                                    stroke_alpha,
+                                ),
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let fg = lerp_color(TEXT_SECONDARY, ACCENT_GOLD, ease);
+                    draw_icon(ui.painter(), rect, fg);
+                    let clicked = resp.on_hover_text(tip).clicked();
+                    (rect, clicked)
+                };
+
                 // 1. Close button (far right)
-                let (close_r, close_resp) =
-                    ui.allocate_exact_size(win_btn_sz, egui::Sense::click());
-                let close_bg = if close_resp.is_pointer_button_down_on() {
-                    Color32::from_rgb(164, 38, 46)
-                } else if close_resp.hovered() {
-                    Color32::from_rgb(192, 50, 58)
-                } else {
-                    Color32::TRANSPARENT
-                };
-                let close_fg = if close_resp.hovered() || close_resp.is_pointer_button_down_on() {
-                    Color32::WHITE
-                } else {
-                    TEXT_SECONDARY
-                };
-                if close_bg != Color32::TRANSPARENT {
-                    ui.painter()
-                        .rect_filled(close_r, CornerRadius::same(3), close_bg);
-                }
-                let cc = close_r.center();
-                let cr = 4.5_f32;
-                ui.painter().line_segment(
-                    [egui::pos2(cc.x - cr, cc.y - cr), egui::pos2(cc.x + cr, cc.y + cr)],
-                    Stroke::new(1.35_f32, close_fg),
-                );
-                ui.painter().line_segment(
-                    [egui::pos2(cc.x + cr, cc.y - cr), egui::pos2(cc.x - cr, cc.y + cr)],
-                    Stroke::new(1.35_f32, close_fg),
-                );
-                if close_resp.on_hover_text("Close").clicked() {
+                let (close_r, close_clicked) =
+                    render_win_btn(ui, "win_ctrl_close_anim", "Close", &|p, r, fg| {
+                        let c = r.center();
+                        let cr = 4.5_f32;
+                        p.line_segment(
+                            [egui::pos2(c.x - cr, c.y - cr), egui::pos2(c.x + cr, c.y + cr)],
+                            Stroke::new(1.35_f32, fg),
+                        );
+                        p.line_segment(
+                            [egui::pos2(c.x + cr, c.y - cr), egui::pos2(c.x - cr, c.y + cr)],
+                            Stroke::new(1.35_f32, fg),
+                        );
+                    });
+                if close_clicked {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
 
                 ui.add_space(2.0);
 
                 // 2. Maximize / Restore button
-                let (max_r, max_resp) = ui.allocate_exact_size(win_btn_sz, egui::Sense::click());
-                if max_resp.hovered() || max_resp.is_pointer_button_down_on() {
-                    ui.painter()
-                        .rect_filled(max_r, CornerRadius::same(3), BG_HOVER);
-                }
-                let max_fg = if max_resp.hovered() {
-                    TEXT_PRIMARY
-                } else {
-                    TEXT_SECONDARY
-                };
-                let mc = max_r.center();
-                if is_max {
-                    // Classic overlapping restore squares
-                    let front = egui::Rect::from_center_size(
-                        egui::pos2(mc.x - 1.5, mc.y + 1.5),
-                        Vec2::splat(7.5),
-                    );
-                    ui.painter().rect_stroke(
-                        front,
-                        CornerRadius::same(1),
-                        Stroke::new(1.25_f32, max_fg),
-                        egui::StrokeKind::Inside,
-                    );
-                    ui.painter().line_segment(
-                        [
-                            egui::pos2(front.left() + 2.0, front.top() - 2.5),
-                            egui::pos2(front.right() + 2.5, front.top() - 2.5),
-                        ],
-                        Stroke::new(1.2_f32, max_fg),
-                    );
-                    ui.painter().line_segment(
-                        [
-                            egui::pos2(front.right() + 2.5, front.top() - 2.5),
-                            egui::pos2(front.right() + 2.5, front.bottom() - 2.0),
-                        ],
-                        Stroke::new(1.2_f32, max_fg),
-                    );
-                } else {
-                    let sq = egui::Rect::from_center_size(mc, Vec2::splat(9.0));
-                    ui.painter().rect_stroke(
-                        sq,
-                        CornerRadius::same(1),
-                        Stroke::new(1.25_f32, max_fg),
-                        egui::StrokeKind::Inside,
-                    );
-                }
                 let max_tip = if is_max { "Restore" } else { "Maximize" };
-                if max_resp.on_hover_text(max_tip).clicked() {
+                let (max_r, max_clicked) =
+                    render_win_btn(ui, "win_ctrl_max_anim", max_tip, &|p, r, fg| {
+                        let c = r.center();
+                        if is_max {
+                            let front = egui::Rect::from_center_size(
+                                egui::pos2(c.x - 1.5, c.y + 1.5),
+                                Vec2::splat(7.5),
+                            );
+                            p.rect_stroke(
+                                front,
+                                CornerRadius::same(1),
+                                Stroke::new(1.25_f32, fg),
+                                egui::StrokeKind::Inside,
+                            );
+                            p.line_segment(
+                                [
+                                    egui::pos2(front.left() + 2.0, front.top() - 2.5),
+                                    egui::pos2(front.right() + 2.5, front.top() - 2.5),
+                                ],
+                                Stroke::new(1.2_f32, fg),
+                            );
+                            p.line_segment(
+                                [
+                                    egui::pos2(front.right() + 2.5, front.top() - 2.5),
+                                    egui::pos2(front.right() + 2.5, front.bottom() - 2.0),
+                                ],
+                                Stroke::new(1.2_f32, fg),
+                            );
+                        } else {
+                            let sq = egui::Rect::from_center_size(c, Vec2::splat(9.0));
+                            p.rect_stroke(
+                                sq,
+                                CornerRadius::same(1),
+                                Stroke::new(1.25_f32, fg),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                    });
+                if max_clicked {
                     ui.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
                 }
@@ -2793,25 +3045,18 @@ impl PoeWealthApp {
                 ui.add_space(2.0);
 
                 // 3. Minimize button
-                let (min_r, min_resp) = ui.allocate_exact_size(win_btn_sz, egui::Sense::click());
-                if min_resp.hovered() || min_resp.is_pointer_button_down_on() {
-                    ui.painter()
-                        .rect_filled(min_r, CornerRadius::same(3), BG_HOVER);
-                }
-                let min_fg = if min_resp.hovered() {
-                    TEXT_PRIMARY
-                } else {
-                    TEXT_SECONDARY
-                };
-                let nc = min_r.center();
-                ui.painter().line_segment(
-                    [
-                        egui::pos2(nc.x - 5.0, nc.y + 3.0),
-                        egui::pos2(nc.x + 5.0, nc.y + 3.0),
-                    ],
-                    Stroke::new(1.35_f32, min_fg),
-                );
-                if min_resp.on_hover_text("Minimize").clicked() {
+                let (min_r, min_clicked) =
+                    render_win_btn(ui, "win_ctrl_min_anim", "Minimize", &|p, r, fg| {
+                        let c = r.center();
+                        p.line_segment(
+                            [
+                                egui::pos2(c.x - 5.0, c.y + 3.0),
+                                egui::pos2(c.x + 5.0, c.y + 3.0),
+                            ],
+                            Stroke::new(1.35_f32, fg),
+                        );
+                    });
+                if min_clicked {
                     ui.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 }
@@ -5339,10 +5584,28 @@ impl PoeWealthApp {
                     let art_url = card_art_url.as_deref().unwrap_or("");
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = art_gap;
-                        self.render_stash_item_tooltip_plate(
-                            ui, state, &row, div_rate, tip_w, true,
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(tip_w, 0.0),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                ui.set_min_width(tip_w);
+                                ui.set_max_width(tip_w);
+                                self.render_stash_item_tooltip_plate(
+                                    ui, state, &row, div_rate, tip_w, true,
+                                );
+                            },
                         );
-                        self.render_divination_card_art_plate(ui, &row, art_url, art_plate_w);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(art_plate_w, 0.0),
+                            egui::Layout::top_down(egui::Align::LEFT),
+                            |ui| {
+                                ui.set_min_width(art_plate_w);
+                                ui.set_max_width(art_plate_w);
+                                self.render_divination_card_art_plate(
+                                    ui, &row, art_url, art_plate_w,
+                                );
+                            },
+                        );
                     });
                 } else {
                     self.render_stash_item_tooltip_plate(ui, state, &row, div_rate, tip_w, false);
@@ -9690,6 +9953,12 @@ mod tests {
             last_window_change: Instant::now(),
             window_controls_rect: egui::Rect::NOTHING,
             icons: IconCache::new(),
+            tab_order: NavTab::order_from_keys(&crate::config::default_tab_order()),
+            tab_drag_tab: None,
+            tab_drag_active: false,
+            tab_drag_start_x: 0.0,
+            tab_drag_grab_x: 0.0,
+            tab_x_smooth: HashMap::new(),
             tab_anim_start: Instant::now() - Duration::from_secs(1),
             tab_lip_from: None,
             tab_last_bounds: None,
@@ -11290,6 +11559,7 @@ mod tests {
         app.stash_hover_since = Instant::now() - Duration::from_millis(3500);
         let mut card_tip_texts = Vec::new();
         let mut card_tip_has_mesh = false;
+        let mut card_tip_shapes = Vec::new();
         for _ in 0..2 {
             let out_card = ctx.run(
                 egui::RawInput {
@@ -11308,6 +11578,7 @@ mod tests {
                 .shapes
                 .iter()
                 .any(|cs| matches!(cs.shape, egui::Shape::Mesh(_)));
+            card_tip_shapes = out_card.shapes;
         }
         assert!(
             card_tip_texts.iter().any(|t| t.contains("Mageblood"))
@@ -11321,7 +11592,53 @@ mod tests {
             card_tip_has_mesh,
             "Divination Card tooltip must paint the side-by-side card artwork texture"
         );
-        // Side art plate shows card title caption beside the main tooltip header -> >= 2 occurrences of "The Apothecary" in tooltip
+        // Verify vertical stacking inside the tooltip plate: Stack Size & reward MUST sit BELOW
+        // the tooltip header and share its horizontal column (never stretched horizontally!).
+        let reward_r = card_tip_shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.text().trim() == "Mageblood" => {
+                    Some(cs.shape.visual_bounding_rect())
+                }
+                _ => None,
+            })
+            .expect("Reward line visible");
+        let stack_r = card_tip_shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.text().contains("Stack Size: 2/5") => {
+                    Some(cs.shape.visual_bounding_rect())
+                }
+                _ => None,
+            })
+            .expect("Stack Size visible");
+        let art_mesh_r = card_tip_shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Mesh(_) => Some(cs.shape.visual_bounding_rect()),
+                _ => None,
+            })
+            .expect("Card artwork mesh visible");
+        assert!(
+            reward_r.top() > stack_r.bottom(),
+            "Reward must stack vertically below Stack Size (reward={:?}, stack={:?})",
+            reward_r,
+            stack_r
+        );
+        assert!(
+            (reward_r.center().x - stack_r.center().x).abs() < 20.0
+                && art_mesh_r.left() > reward_r.right(),
+            "Tooltip body must stay in its own left column while card art sits cleanly to its right (reward={:?}, stack={:?}, art={:?})",
+            reward_r,
+            stack_r,
+            art_mesh_r
+        );
+        assert!(
+            app.stash_hover_size.x <= 610.0,
+            "Combined tooltip + side card art width must stay compact (~594px, not stretched); got {:?}",
+            app.stash_hover_size
+        );
+        // Side art plate shows card title caption beside the main tooltip header -> >= 3 occurrences of "The Apothecary"
         let apoth_count = card_tip_texts
             .iter()
             .filter(|t| t.trim() == "The Apothecary")
@@ -11563,6 +11880,82 @@ mod tests {
                 .any(|c| matches!(c, egui::ViewportCommand::StartDrag)),
             "Clicking Close button must NEVER fire StartDrag; got {:?}",
             root_cmds
+        );
+
+        // Verify dragging on a folder tab reorders `tab_order` & updates `window_geom.tab_order`
+        // WITHOUT ever firing `ViewportCommand::StartDrag` (window drag is restricted to top command bar!)
+        let out_tabs = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, click_sz)),
+                ..Default::default()
+            },
+            |ctx| app.render_top_panels(ctx, &state),
+        );
+        let overview_pos = out_tabs
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.text().trim() == "Overview" => {
+                    Some(cs.shape.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("Overview tab visible");
+        let stash_pos = out_tabs
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.text().trim() == "Stash" => {
+                    Some(cs.shape.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("Stash tab visible");
+
+        // Press on Overview tab and drag past Stash tab's center
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, click_sz)),
+                events: vec![
+                    egui::Event::PointerMoved(overview_pos),
+                    egui::Event::PointerButton {
+                        pos: overview_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| app.render_top_panels(ctx, &state),
+        );
+        let drag_target = egui::pos2(stash_pos.x + 25.0, overview_pos.y);
+        let out_drag = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, click_sz)),
+                events: vec![egui::Event::PointerMoved(drag_target)],
+                ..Default::default()
+            },
+            |ctx| app.render_top_panels(ctx, &state),
+        );
+        let drag_cmds = &out_drag.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(
+            !drag_cmds
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::StartDrag)),
+            "Dragging a folder tab must NEVER drag the window; got {:?}",
+            drag_cmds
+        );
+        assert_eq!(
+            app.tab_order[0],
+            NavTab::Inventory,
+            "Dragging Overview past Stash must reorder Stash to slot 0; got {:?}",
+            app.tab_order
+        );
+        assert_eq!(app.tab_order[1], NavTab::Overview);
+        assert_eq!(
+            app.window_geom.tab_order[0], "stash",
+            "Updated tab order must sync directly into window_geom for config.ini persistence"
         );
     }
 }

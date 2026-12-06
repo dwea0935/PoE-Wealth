@@ -138,6 +138,40 @@ pub fn icons_cache_dir() -> PathBuf {
     app_data_dir().join("icons")
 }
 
+pub const CANONICAL_TAB_KEYS: [&str; 5] = [
+    "overview",
+    "stash",
+    "goals",
+    "snapshots",
+    "settings",
+];
+
+pub fn default_tab_order() -> Vec<String> {
+    CANONICAL_TAB_KEYS.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// Ensures `tab_order` always contains every canonical tab key exactly once,
+/// preserving user-chosen order while safely dropping unknown keys and appending any new ones.
+pub fn normalize_tab_order(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(CANONICAL_TAB_KEYS.len());
+    for item in raw {
+        let k = item.trim().to_ascii_lowercase();
+        let canonical = match k.as_str() {
+            "inventory" => "stash",
+            other => other,
+        };
+        if CANONICAL_TAB_KEYS.contains(&canonical) && !out.iter().any(|x| x == canonical) {
+            out.push(canonical.to_string());
+        }
+    }
+    for key in CANONICAL_TAB_KEYS {
+        if !out.iter().any(|x| x == key) {
+            out.push(key.to_string());
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowGeometry {
     pub width: f32,
@@ -145,6 +179,7 @@ pub struct WindowGeometry {
     pub x: Option<f32>,
     pub y: Option<f32>,
     pub maximized: bool,
+    pub tab_order: Vec<String>,
 }
 
 impl Default for WindowGeometry {
@@ -155,6 +190,7 @@ impl Default for WindowGeometry {
             x: None,
             y: None,
             maximized: false,
+            tab_order: default_tab_order(),
         }
     }
 }
@@ -212,6 +248,14 @@ pub fn parse_window_ini(raw: &str) -> WindowGeometry {
             "maximized" => {
                 g.maximized = matches!(val.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
             }
+            "tab_order" => {
+                let parts: Vec<String> = val
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                g.tab_order = normalize_tab_order(&parts);
+            }
             _ => {}
         }
     }
@@ -229,6 +273,8 @@ pub fn format_window_ini(g: &WindowGeometry) -> String {
         out.push_str(&format!("y={}\n", y.round() as i32));
     }
     out.push_str(&format!("maximized={}\n", g.maximized));
+    let norm_tabs = normalize_tab_order(&g.tab_order);
+    out.push_str(&format!("tab_order={}\n", norm_tabs.join(",")));
     out
 }
 
@@ -415,16 +461,29 @@ mod tests {
             x: Some(2560.0),
             y: Some(64.0),
             maximized: true,
+            tab_order: vec![
+                "stash".to_string(),
+                "goals".to_string(),
+                "overview".to_string(),
+                "snapshots".to_string(),
+                "settings".to_string(),
+            ],
         };
         let ini = format_window_ini(&geom);
         let parsed = parse_window_ini(&ini);
         assert_eq!(parsed, geom);
 
-        // Enforces minimum bounds on corrupt/tiny sizes
-        let clamped = parse_window_ini("[window]\nwidth=100\nheight=50\nmaximized=false\n");
+        // Enforces minimum bounds on corrupt/tiny sizes and normalizes partial/duplicate tab orders
+        let clamped = parse_window_ini(
+            "[window]\nwidth=100\nheight=50\nmaximized=false\ntab_order=goals,goals,bogus,stash\n",
+        );
         assert_eq!(clamped.width, 860.0);
         assert_eq!(clamped.height, 560.0);
         assert!(clamped.x.is_none());
         assert!(!clamped.maximized);
+        assert_eq!(
+            clamped.tab_order,
+            vec!["goals", "stash", "overview", "snapshots", "settings"]
+        );
     }
 }
