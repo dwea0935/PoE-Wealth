@@ -12,7 +12,9 @@ use crate::config::{
     CurrencyRatePair, WindowGeometry,
 };
 use crate::goals::{estimate_goal_eta, format_eta_hours, GoalHistoryPoint, TrackedGoal};
-use crate::icons::{official_stash_tab_icon_url, IconCache};
+use crate::icons::{
+    official_stash_tab_icon_url, IconCache, POE_DIV_CARD_FRAME_URL, POE_DIV_CARD_SEP_URL,
+};
 use crate::pricing::{format_chaos_or_div, format_rate_value};
 use crate::tracker::{
     NetWorthPoint, PricedItemRow, TrackerCommand, TrackerHandle, TrackerState,
@@ -5527,13 +5529,18 @@ impl PoeWealthApp {
             self.stash_hover_pos = pos;
         }
 
+        let is_div_card = row.effective_item_class() == 6;
         let card_art_url = divination_card_art_url(&row);
 
         let held = self.stash_hover_since.elapsed();
         if held < HOLD_DELAY {
-            // Warm Divination Card full artwork in the background during the 3s hold so it fades in with zero pop-in!
-            if let Some(ref art_url) = card_art_url {
-                let _ = self.icons.get_or_request(art_url);
+            // Warm Divination Card frame, separator, and artwork during the 3s hold for zero pop-in!
+            if is_div_card {
+                let _ = self.icons.get_or_request(POE_DIV_CARD_FRAME_URL);
+                let _ = self.icons.get_or_request(POE_DIV_CARD_SEP_URL);
+                if let Some(ref art_url) = card_art_url {
+                    let _ = self.icons.get_or_request(art_url);
+                }
             }
             // Passive single timer wakeup — 0% CPU while waiting for the 3-second hold!
             self.stash_hover_pos = pos;
@@ -5547,28 +5554,21 @@ impl PoeWealthApp {
         }
         let alpha = 1.0 - (1.0 - fade_t).powi(3);
 
-        let has_card_art = card_art_url
-            .as_deref()
-            .is_some_and(|u| self.icons.get_or_request(u).is_some());
-
         // Position beside the hovered item icon/name without ever clipping off screen
         let screen = ctx.screen_rect();
-        let art_gap = 8.0_f32;
-        let art_plate_w = if has_card_art {
-            246.0_f32.min((screen.width() * 0.34).max(170.0))
+        let (card_w, card_h, total_w) = if is_div_card {
+            let h = (screen.height() - 90.0).clamp(320.0, 442.0);
+            let w = (h * (440.0 / 668.0)).round().min((screen.width() - 24.0).max(210.0));
+            (w, (w * (668.0 / 440.0)).round(), w)
         } else {
-            0.0
+            let w = 340.0_f32.min((screen.width() - 24.0).max(220.0));
+            (w, 0.0, w)
         };
-        let tip_w = 340.0_f32.min(
-            (screen.width() - 24.0 - if has_card_art { art_plate_w + art_gap } else { 0.0 })
-                .max(220.0),
-        );
-        let total_w = if has_card_art {
-            tip_w + art_gap + art_plate_w
+        let est_h = if is_div_card {
+            (card_h + 52.0).min(screen.height() - 20.0)
         } else {
-            tip_w
+            self.stash_hover_size.y.clamp(120.0, screen.height() - 24.0)
         };
-        let est_h = self.stash_hover_size.y.clamp(120.0, screen.height() - 24.0);
         let mut x = self.stash_hover_pos.x + 22.0;
         if x + total_w > screen.right() - 10.0 {
             x = (self.stash_hover_pos.x - total_w - 18.0).max(screen.left() + 10.0);
@@ -5584,35 +5584,13 @@ impl PoeWealthApp {
                 ui.set_min_width(total_w);
                 ui.set_max_width(total_w);
                 let start_idx = next_shape_idx(ctx, ui.layer_id());
-                if has_card_art {
+                if is_div_card {
                     let art_url = card_art_url.as_deref().unwrap_or("");
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = art_gap;
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(tip_w, 0.0),
-                            egui::Layout::top_down(egui::Align::LEFT),
-                            |ui| {
-                                ui.set_min_width(tip_w);
-                                ui.set_max_width(tip_w);
-                                self.render_stash_item_tooltip_plate(
-                                    ui, state, &row, div_rate, tip_w, true,
-                                );
-                            },
-                        );
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(art_plate_w, 0.0),
-                            egui::Layout::top_down(egui::Align::LEFT),
-                            |ui| {
-                                ui.set_min_width(art_plate_w);
-                                ui.set_max_width(art_plate_w);
-                                self.render_divination_card_art_plate(
-                                    ui, &row, art_url, art_plate_w,
-                                );
-                            },
-                        );
-                    });
+                    self.render_full_divination_card_tooltip(
+                        ui, state, &row, art_url, div_rate, card_w, card_h,
+                    );
                 } else {
-                    self.render_stash_item_tooltip_plate(ui, state, &row, div_rate, tip_w, false);
+                    self.render_stash_item_tooltip_plate(ui, state, &row, div_rate, total_w, false);
                 }
                 if alpha < 0.995 {
                     let layer_id = ui.layer_id();
@@ -5634,69 +5612,361 @@ impl PoeWealthApp {
         }
     }
 
-    /// Renders a framed Path of Exile Divination Card artwork panel directly beside the Stash tooltip.
-    fn render_divination_card_art_plate(
+    /// Renders a full authentic in-game Path of Exile Divination Card (`440x668` official ornate
+    /// frame, card art inside the beveled window, inked title ribbon, stack count crest, colored
+    /// reward text, official separator, and italic bronze flavour text) with a compact valuation
+    /// footer neatly tucked underneath.
+    #[allow(clippy::too_many_arguments)]
+    fn render_full_divination_card_tooltip(
         &mut self,
         ui: &mut egui::Ui,
+        state: &TrackerState,
         row: &PricedItemRow,
         art_url: &str,
-        plate_w: f32,
+        div_rate: f64,
+        card_w: f32,
+        card_h: f32,
     ) {
-        let (title_col, border_col, _) = poe_rarity_palette(6);
-        let poe_bg = Color32::from_rgb(6, 7, 10);
-        let inner_w = (plate_w - 16.0).max(120.0);
-        // Official GGG Divination Card artwork is 237x170 (~1.394 aspect ratio)
-        let art_h = (inner_w / 1.394).round();
+        let goal_fallback = (row.tooltip.explicit_mods.is_empty()
+            && row.tooltip.flavour_text.is_empty())
+        .then(|| {
+            state
+                .goals
+                .iter()
+                .find(|g| g.name.eq_ignore_ascii_case(&row.name))
+        })
+        .flatten();
 
-        egui::Frame::new()
-            .fill(poe_bg)
-            .corner_radius(CornerRadius::same(2))
-            .stroke(Stroke::new(
-                1.0_f32,
-                Color32::from_rgba_unmultiplied(border_col.r(), border_col.g(), border_col.b(), 210),
-            ))
-            .shadow(egui::Shadow {
-                offset: [0, 8],
-                blur: 22,
-                spread: 0,
-                color: Color32::from_rgba_unmultiplied(0, 0, 0, 190),
+        let stack_text = row
+            .tooltip
+            .properties
+            .iter()
+            .find_map(|p| {
+                p.strip_prefix("Stack Size:")
+                    .or_else(|| p.strip_prefix("stack size:"))
+                    .map(|s| s.trim().to_string())
             })
-            .inner_margin(Margin::same(8))
-            .show(ui, |ui| {
-                ui.set_min_width(inner_w);
-                ui.set_max_width(inner_w);
-                ui.vertical_centered(|ui| {
-                    let (art_rect, _) = ui.allocate_exact_size(
-                        Vec2::new(inner_w, art_h),
-                        egui::Sense::hover(),
-                    );
-                    ui.painter().rect_filled(
-                        art_rect,
-                        CornerRadius::same(2),
-                        Color32::from_rgb(12, 14, 20),
-                    );
-                    self.icons
-                        .paint_icon_in_rect(ui.painter(), art_rect.shrink(1.0), art_url);
-                    ui.painter().rect_stroke(
-                        art_rect,
-                        CornerRadius::same(2),
-                        Stroke::new(
-                            1.0_f32,
-                            Color32::from_rgba_unmultiplied(184, 160, 110, 120),
-                        ),
-                        egui::StrokeKind::Inside,
-                    );
-                    ui.add_space(6.0);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&row.name)
-                                .font(Self::font_poe_smallcaps(12.5))
-                                .color(title_col),
-                        )
-                        .wrap(),
-                    );
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("{}", row.quantity));
+
+        let explicit_mods: Vec<String> = if !row.tooltip.explicit_mods.is_empty() {
+            row.tooltip.explicit_mods.clone()
+        } else if let Some(g) = goal_fallback {
+            g.explicit_mods.clone()
+        } else {
+            Vec::new()
+        };
+        let flavour_lines: Vec<String> = if !row.tooltip.flavour_text.is_empty() {
+            row.tooltip.flavour_text.clone()
+        } else if let Some(g) = goal_fallback.filter(|g| !g.flavour_text.is_empty()) {
+            vec![g.flavour_text.clone()]
+        } else {
+            Vec::new()
+        };
+
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        let s = card_w / 440.0;
+
+        ui.vertical(|ui| {
+            ui.set_min_width(card_w);
+            ui.set_max_width(card_w);
+            ui.spacing_mut().item_spacing.y = 5.0;
+
+            let (card_rect, _) =
+                ui.allocate_exact_size(Vec2::new(card_w, card_h), egui::Sense::hover());
+            let sub = |x: f32, y: f32, w: f32, h: f32| -> egui::Rect {
+                egui::Rect::from_min_size(
+                    egui::pos2(card_rect.left() + x * s, card_rect.top() + y * s),
+                    Vec2::new(w * s, h * s),
+                )
+            };
+
+            // Soft ambient drop shadow behind the ornate card
+            ui.painter().rect_filled(
+                card_rect.translate(Vec2::new(0.0, 5.0)).expand(2.0),
+                CornerRadius::same(4),
+                Color32::from_rgba_unmultiplied(0, 0, 0, 130),
+            );
+
+            // 1. Card artwork inside GGG's official `26, 56, 390x280` art recess
+            let art_rect = sub(26.0, 56.0, 390.0, 280.0);
+            ui.painter()
+                .rect_filled(art_rect, CornerRadius::ZERO, Color32::from_rgb(22, 22, 24));
+            if !art_url.is_empty() {
+                if let Some(tex) = self.icons.get_or_request(art_url) {
+                    ui.painter_at(art_rect)
+                        .image(tex.id(), art_rect, uv, Color32::WHITE);
+                }
+            }
+
+            // 2. Official in-game Divination Card ornate frame (`440x668` alpha cutout)
+            if let Some(frame_tex) = self.icons.get_or_request(POE_DIV_CARD_FRAME_URL) {
+                ui.painter()
+                    .image(frame_tex.id(), card_rect, uv, Color32::WHITE);
+            } else {
+                // Clean offline vector fallback preserving exact PoE card structure
+                let lower_bg = sub(10.0, 326.0, 420.0, 332.0);
+                ui.painter()
+                    .rect_filled(lower_bg, CornerRadius::same(2), Color32::from_rgb(16, 15, 18));
+                let ribbon = sub(16.0, 14.0, 408.0, 42.0);
+                ui.painter().rect_filled(
+                    ribbon,
+                    CornerRadius::same(2),
+                    Color32::from_rgb(198, 186, 160),
+                );
+                ui.painter().rect_stroke(
+                    card_rect,
+                    CornerRadius::same(3),
+                    Stroke::new(2.0_f32, Color32::from_rgb(122, 108, 86)),
+                    egui::StrokeKind::Inside,
+                );
+                let stack_bg = sub(42.0, 309.0, 70.0, 38.0);
+                ui.painter().rect(
+                    stack_bg,
+                    CornerRadius::same(2),
+                    Color32::from_rgb(14, 14, 18),
+                    Stroke::new(1.2_f32, Color32::from_rgb(142, 126, 98)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+
+            // 3. Card Title inked on the top parchment ribbon (`top: 14, h: 42`)
+            let header_rect = sub(34.0, 14.0, 372.0, 42.0);
+            let mut title_job = egui::text::LayoutJob::single_section(
+                row.name.clone(),
+                egui::TextFormat {
+                    font_id: Self::font_poe_smallcaps((19.5 * s).clamp(11.0, 14.5)),
+                    color: Color32::from_rgb(12, 10, 8),
+                    ..Default::default()
+                },
+            );
+            title_job.halign = egui::Align::Center;
+            title_job.wrap.max_width = header_rect.width();
+            let title_g = ui.painter().layout_job(title_job);
+            ui.painter_at(header_rect).galley(
+                egui::pos2(
+                    header_rect.center().x,
+                    header_rect.center().y - title_g.size().y * 0.5,
+                ),
+                title_g,
+                Color32::from_rgb(12, 10, 8),
+            );
+
+            // 4. Stack Size crest badge (`left: 42, top: 309, 70x38`)
+            let stack_rect = sub(42.0, 309.0, 70.0, 38.0);
+            let mut stack_job = egui::text::LayoutJob::single_section(
+                stack_text,
+                egui::TextFormat {
+                    font_id: Self::font_poe_smallcaps((15.5 * s).clamp(9.5, 12.0)),
+                    color: Color32::WHITE,
+                    ..Default::default()
+                },
+            );
+            stack_job.halign = egui::Align::Center;
+            let stack_g = ui.painter().layout_job(stack_job);
+            ui.painter_at(stack_rect).galley(
+                egui::pos2(
+                    stack_rect.center().x,
+                    stack_rect.center().y - stack_g.size().y * 0.5,
+                ),
+                stack_g,
+                Color32::WHITE,
+            );
+
+            // 5. Lower Card Face (`left: 36, top: 350, 368x282`): Reward + Separator + Flavour
+            let face_rect = sub(36.0, 350.0, 368.0, 282.0);
+            let face_max_w = (face_rect.width() - 12.0).max(100.0);
+            let flavour_joined = flavour_lines.join("\n");
+            let has_reward = !row.tooltip.card_reward_raw.is_empty() || !explicit_mods.is_empty();
+            let has_flavour = !flavour_joined.is_empty();
+            let sep_h = (3.0 * s).max(2.0);
+
+            let build_face_galleys = |font_scale: f32| {
+                let reward_font =
+                    Self::font_poe_smallcaps((16.5 * s * font_scale).clamp(9.5, 13.0));
+                let flavour_font =
+                    Self::font_poe_italic((15.5 * s * font_scale).clamp(9.0, 12.5));
+
+                let reward_g = has_reward.then(|| {
+                    let mut job = egui::text::LayoutJob {
+                        halign: egui::Align::Center,
+                        ..Default::default()
+                    };
+                    job.wrap.max_width = face_max_w;
+                    if !row.tooltip.card_reward_raw.is_empty() {
+                        for (idx, raw_line) in row.tooltip.card_reward_raw.iter().enumerate() {
+                            if idx > 0 {
+                                job.append(
+                                    "\n",
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: reward_font.clone(),
+                                        color: Color32::from_rgb(199, 114, 52),
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                            append_poe_markup_line(
+                                &mut job,
+                                raw_line,
+                                &reward_font,
+                                Color32::from_rgb(199, 114, 52),
+                            );
+                        }
+                    } else {
+                        for (idx, line) in explicit_mods.iter().enumerate() {
+                            if idx > 0 {
+                                job.append(
+                                    "\n",
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: reward_font.clone(),
+                                        color: Color32::from_rgb(199, 114, 52),
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                            let col = infer_div_card_line_color(line);
+                            job.append(
+                                line,
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: reward_font.clone(),
+                                    color: col,
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                    }
+                    ui.painter().layout_job(job)
                 });
-            });
+
+                let flavour_g = has_flavour.then(|| {
+                    let mut job = egui::text::LayoutJob::single_section(
+                        flavour_joined.clone(),
+                        egui::TextFormat {
+                            font_id: flavour_font,
+                            color: Color32::from_rgb(175, 96, 37),
+                            ..Default::default()
+                        },
+                    );
+                    job.halign = egui::Align::Center;
+                    job.wrap.max_width = face_max_w;
+                    ui.painter().layout_job(job)
+                });
+                (reward_g, flavour_g)
+            };
+
+            // Auto-fit font scale slightly for rare ultra-verbose cards so nothing ever clips the stone frame
+            let mut chosen = build_face_galleys(1.0);
+            for scale_try in [0.88_f32, 0.78_f32] {
+                let rh = chosen.0.as_ref().map(|g| g.size().y).unwrap_or(0.0);
+                let fh = chosen.1.as_ref().map(|g| g.size().y).unwrap_or(0.0);
+                let needed = rh + fh + if has_reward && has_flavour { sep_h + 24.0 } else { 8.0 };
+                if needed <= face_rect.height() - 10.0 {
+                    break;
+                }
+                chosen = build_face_galleys(scale_try);
+            }
+
+            let (reward_g, flavour_g) = chosen;
+            let rh = reward_g.as_ref().map(|g| g.size().y).unwrap_or(0.0);
+            let fh = flavour_g.as_ref().map(|g| g.size().y).unwrap_or(0.0);
+            let show_sep = has_reward && has_flavour;
+            let gap = if show_sep {
+                ((face_rect.height() - rh - fh - sep_h) / 3.8).clamp(8.0, 24.0)
+            } else {
+                0.0
+            };
+            let content_h = rh + fh + if show_sep { sep_h + gap * 2.0 } else { 0.0 };
+            let mut cur_y = face_rect.top() + ((face_rect.height() - content_h) * 0.46).max(6.0);
+            let fp = ui.painter_at(face_rect);
+
+            if let Some(rg) = reward_g {
+                fp.galley(
+                    egui::pos2(face_rect.center().x, cur_y),
+                    rg,
+                    Color32::from_rgb(199, 114, 52),
+                );
+                cur_y += rh;
+            }
+            if show_sep {
+                cur_y += gap;
+                let sep_w = (256.0 * s).min(face_rect.width() - 16.0);
+                let sep_r = egui::Rect::from_center_size(
+                    egui::pos2(face_rect.center().x, cur_y + sep_h * 0.5),
+                    Vec2::new(sep_w, sep_h),
+                );
+                if let Some(sep_tex) = self.icons.get_or_request(POE_DIV_CARD_SEP_URL) {
+                    fp.image(sep_tex.id(), sep_r, uv, Color32::WHITE);
+                } else {
+                    fp.line_segment(
+                        [
+                            egui::pos2(sep_r.left(), sep_r.center().y),
+                            egui::pos2(sep_r.right(), sep_r.center().y),
+                        ],
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(180, 160, 120, 140)),
+                    );
+                }
+                cur_y += sep_h + gap;
+            }
+            if let Some(fg) = flavour_g {
+                fp.galley(
+                    egui::pos2(face_rect.center().x, cur_y),
+                    fg,
+                    Color32::from_rgb(175, 96, 37),
+                );
+            }
+
+            // 6. Compact obsidian valuation footer tucked directly beneath the card
+            let unit_s = format_chaos_or_div(row.unit_chaos, div_rate);
+            let total_s = format_chaos_or_div(row.total_chaos, div_rate);
+            let trend_s = row
+                .change_7d_pct
+                .map(|p| {
+                    if p >= 0.0 {
+                        format!("  |  7d +{p:.0}%")
+                    } else {
+                        format!("  |  7d {p:.0}%")
+                    }
+                })
+                .unwrap_or_default();
+
+            egui::Frame::new()
+                .fill(Color32::from_rgb(8, 10, 14))
+                .corner_radius(CornerRadius::same(2))
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(120, 112, 92, 165),
+                ))
+                .shadow(egui::Shadow {
+                    offset: [0, 6],
+                    blur: 16,
+                    spread: 0,
+                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 175),
+                })
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_min_width((card_w - 22.0).max(100.0));
+                    ui.set_max_width((card_w - 22.0).max(100.0));
+                    ui.vertical_centered(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.5;
+                        ui.label(
+                            RichText::new(format!(
+                                "Unit {unit_s}  |  Total ({}x) {total_s}{trend_s}",
+                                row.quantity
+                            ))
+                            .font(Self::font_mono(10.0))
+                            .color(ACCENT_GOLD),
+                        );
+                        ui.label(
+                            RichText::new(format!("Tab: {}  |  {}", row.source_tab, row.category))
+                                .font(FontId::proportional(9.5))
+                                .color(TEXT_MUTED),
+                        );
+                    });
+                });
+        });
     }
 
     /// Renders an authentic in-game Path of Exile hover tooltip plate for a Stash item:
@@ -8952,6 +9222,100 @@ fn paint_bell_button(painter: &egui::Painter, rect: egui::Rect, active: bool, ho
     painter.circle_filled(egui::pos2(c.x, c.y + 5.1), 1.3, fg);
 }
 
+fn poe_markup_tag_color(tag: &str) -> Option<Color32> {
+    match tag.trim().to_ascii_lowercase().as_str() {
+        "uniqueitem" | "unique" => Some(Color32::from_rgb(199, 114, 52)),
+        "currencyitem" | "currency" => Some(Color32::from_rgb(196, 176, 132)),
+        "gemitem" | "gem" => Some(Color32::from_rgb(36, 178, 168)),
+        "rareitem" | "rare" => Some(Color32::from_rgb(235, 224, 118)),
+        "magicitem" | "magic" | "augmented" => Some(Color32::from_rgb(136, 136, 255)),
+        "whiteitem" | "normal" => Some(Color32::from_rgb(218, 220, 228)),
+        "divination" => Some(Color32::from_rgb(102, 188, 224)),
+        "corrupted" => Some(Color32::from_rgb(210, 48, 48)),
+        "default" => Some(Color32::from_rgb(148, 148, 156)),
+        "enchanted" | "crafted" => Some(Color32::from_rgb(184, 218, 242)),
+        _ => None,
+    }
+}
+
+/// Parses GGG rich-text markup (`<currencyitem>{2x Divine Orb}`, `<default>{Item Level:} <normal>{100}`)
+/// into colored `LayoutJob` spans for authentic in-game Divination Card rewards.
+fn append_poe_markup_line(
+    job: &mut egui::text::LayoutJob,
+    raw: &str,
+    font: &FontId,
+    default_col: Color32,
+) {
+    let mut color_stack = vec![default_col];
+    let mut pending_tag_col: Option<Color32> = None;
+    let mut buf = String::new();
+    let flush = |job: &mut egui::text::LayoutJob, buf: &mut String, col: Color32| {
+        if !buf.is_empty() {
+            job.append(
+                buf,
+                0.0,
+                egui::TextFormat {
+                    font_id: font.clone(),
+                    color: col,
+                    ..Default::default()
+                },
+            );
+            buf.clear();
+        }
+    };
+
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '<' {
+            let mut tag = String::new();
+            for nc in chars.by_ref() {
+                if nc == '>' {
+                    break;
+                }
+                tag.push(nc);
+            }
+            if let Some(col) = poe_markup_tag_color(&tag) {
+                pending_tag_col = Some(col);
+            }
+        } else if c == '{' {
+            let cur = *color_stack.last().unwrap_or(&default_col);
+            flush(job, &mut buf, cur);
+            color_stack.push(pending_tag_col.take().unwrap_or(cur));
+        } else if c == '}' {
+            let cur = *color_stack.last().unwrap_or(&default_col);
+            flush(job, &mut buf, cur);
+            if color_stack.len() > 1 {
+                color_stack.pop();
+            }
+        } else if c != '\r' {
+            buf.push(c);
+        }
+    }
+    let cur = *color_stack.last().unwrap_or(&default_col);
+    flush(job, &mut buf, cur);
+}
+
+fn infer_div_card_line_color(line: &str) -> Color32 {
+    let l = line.trim().to_ascii_lowercase();
+    if l == "corrupted" || l.contains("corrupted") {
+        Color32::from_rgb(210, 48, 48)
+    } else if l.starts_with("item level:") || l.starts_with("quality:") {
+        Color32::from_rgb(156, 156, 166)
+    } else if l.starts_with("level ") || l.contains("support") || l.contains("skill gem") {
+        Color32::from_rgb(36, 178, 168)
+    } else if [
+        "orb", "mirror", "shard", "scroll", "essence", "fossil", "scarab", "oil", "catalyst",
+        "tattoo", "omen", "sextant", "coin", "splinter", "resonator",
+    ]
+    .iter()
+    .any(|kw| l.contains(kw))
+    {
+        Color32::from_rgb(196, 176, 132)
+    } else {
+        Color32::from_rgb(199, 114, 52)
+    }
+}
+
 fn divination_card_art_url(row: &PricedItemRow) -> Option<String> {
     if row.effective_item_class() != 6 {
         return None;
@@ -11451,6 +11815,10 @@ mod tests {
             237,
             170,
         );
+        app.icons
+            .insert_test_texture(&ctx, POE_DIV_CARD_FRAME_URL, 440, 668);
+        app.icons
+            .insert_test_texture(&ctx, POE_DIV_CARD_SEP_URL, 256, 3);
 
         let size = Vec2::new(1360.0, 760.0);
         let collect_texts = |shapes: &[egui::epaint::ClippedShape]| -> Vec<String> {
@@ -11594,10 +11962,19 @@ mod tests {
         );
         assert!(
             card_tip_has_mesh,
-            "Divination Card tooltip must paint the side-by-side card artwork texture"
+            "Divination Card tooltip must paint the official card artwork, frame, and separator textures"
         );
-        // Verify vertical stacking inside the tooltip plate: Stack Size & reward MUST sit BELOW
-        // the tooltip header and share its horizontal column (never stretched horizontally!).
+        // Verify full in-game Divination Card layout: Stack Size (`2/5`), reward (`Mageblood`),
+        // and flavour sit inside a single vertical `440:668` card frame (`<= 310px` wide)
+        let stack_r = card_tip_shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.text().trim() == "2/5" => {
+                    Some(cs.shape.visual_bounding_rect())
+                }
+                _ => None,
+            })
+            .expect("Divination Card stack crest `2/5` visible");
         let reward_r = card_tip_shapes
             .iter()
             .find_map(|cs| match &cs.shape {
@@ -11607,49 +11984,36 @@ mod tests {
                 _ => None,
             })
             .expect("Reward line visible");
-        let stack_r = card_tip_shapes
+        let flavour_r = card_tip_shapes
             .iter()
             .find_map(|cs| match &cs.shape {
-                egui::Shape::Text(t) if t.galley.text().contains("Stack Size: 2/5") => {
+                egui::Shape::Text(t)
+                    if t.galley.text().contains("Some things are better left bottled") =>
+                {
                     Some(cs.shape.visual_bounding_rect())
                 }
                 _ => None,
             })
-            .expect("Stack Size visible");
-        let art_mesh_r = card_tip_shapes
+            .expect("Flavour text visible");
+        let mesh_count = card_tip_shapes
             .iter()
-            .find_map(|cs| match &cs.shape {
-                egui::Shape::Mesh(_) => Some(cs.shape.visual_bounding_rect()),
-                _ => None,
-            })
-            .expect("Card artwork mesh visible");
-        assert!(
-            reward_r.top() > stack_r.bottom(),
-            "Reward must stack vertically below Stack Size (reward={:?}, stack={:?})",
-            reward_r,
-            stack_r
-        );
-        assert!(
-            (reward_r.center().x - stack_r.center().x).abs() < 20.0
-                && art_mesh_r.left() > reward_r.right(),
-            "Tooltip body must stay in its own left column while card art sits cleanly to its right (reward={:?}, stack={:?}, art={:?})",
-            reward_r,
-            stack_r,
-            art_mesh_r
-        );
-        assert!(
-            app.stash_hover_size.x <= 610.0,
-            "Combined tooltip + side card art width must stay compact (~594px, not stretched); got {:?}",
-            app.stash_hover_size
-        );
-        // Side art plate shows card title caption beside the main tooltip header -> >= 3 occurrences of "The Apothecary"
-        let apoth_count = card_tip_texts
-            .iter()
-            .filter(|t| t.trim() == "The Apothecary")
+            .filter(|cs| matches!(cs.shape, egui::Shape::Mesh(_)))
             .count();
         assert!(
-            apoth_count >= 3,
-            "Expected The Apothecary in table row, tooltip header, and side artwork caption; got {apoth_count}"
+            mesh_count >= 3,
+            "Expected art + ornate frame + separator textures inside full Divination Card; got {mesh_count}"
+        );
+        assert!(
+            reward_r.top() > stack_r.top() && flavour_r.top() > reward_r.bottom(),
+            "Card stack -> reward -> flavour must stack vertically inside the card frame (stack={:?}, reward={:?}, flavour={:?})",
+            stack_r,
+            reward_r,
+            flavour_r
+        );
+        assert!(
+            app.stash_hover_size.x <= 310.0 && app.stash_hover_size.y >= 360.0,
+            "Full Divination Card tooltip must preserve authentic vertical 440:668 card proportions; got {:?}",
+            app.stash_hover_size
         );
 
         // Searching by Viscera mod text must filter cleanly to that Viscera row

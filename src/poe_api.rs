@@ -116,6 +116,10 @@ pub struct ItemTooltipData {
     pub descr_text: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub card_art: String,
+    /// Raw GGG markup lines for Divination Card rewards (`<uniqueitem>{...}`, `<currencyitem>{...}`,
+    /// `<corrupted>{...}`) so authentic in-game reward colors render inside the card frame.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub card_reward_raw: Vec<String>,
 }
 
 impl ItemTooltipData {
@@ -915,6 +919,17 @@ fn build_item_tooltip_data(raw: &RawPoeItem) -> ItemTooltipData {
         }
     }
 
+    let card_reward_raw: Vec<String> = if raw.frame_type == 6 {
+        raw.explicit_mods
+            .iter()
+            .flat_map(|s| s.split('\n'))
+            .map(|s| s.replace('\r', "").trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     ItemTooltipData {
         properties,
         requirements,
@@ -927,6 +942,7 @@ fn build_item_tooltip_data(raw: &RawPoeItem) -> ItemTooltipData {
         flavour_text: clean_vec(&raw.flavour_text),
         descr_text,
         card_art,
+        card_reward_raw,
     }
 }
 

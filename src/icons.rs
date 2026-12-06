@@ -290,6 +290,13 @@ pub fn icon_cache_key(url: &str) -> String {
     format!("{hash:016x}")
 }
 
+/// Official Path of Exile Divination Card ornate frame (`440x668` transparent art window) and
+/// tapered card separator (`256x3`), permanently disk-cached in `~/.config/poe-wealth/icons/`.
+pub const POE_DIV_CARD_FRAME_URL: &str =
+    "https://www.poewiki.net/images/e/ec/Divination_card_frame.png";
+pub const POE_DIV_CARD_SEP_URL: &str =
+    "https://www.poewiki.net/images/a/a5/Divination_card_separator.png";
+
 /// Official in-game Path of Exile item tooltip header caps, middle tile, and ornate separator URLs.
 pub fn poe_tooltip_art_urls(
     item_class: u8,
