@@ -1112,6 +1112,12 @@ impl eframe::App for PoeWealthApp {
         self.handle_frameless_window_chrome(ctx);
     }
 
+    #[cfg(target_os = "windows")]
+    fn on_exit(&mut self) {
+        let _ = save_window_ini(&self.window_geom);
+    }
+
+    #[cfg(not(target_os = "windows"))]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         let _ = save_window_ini(&self.window_geom);
     }

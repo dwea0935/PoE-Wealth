@@ -26,6 +26,17 @@ fn attach_parent_console_if_available() {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn show_windows_error_dialog(message: &str) {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let title: Vec<u16> = "PoE Wealth — Startup Error\0".encode_utf16().collect();
+    let body: Vec<u16> = format!("{message}\0").encode_utf16().collect();
+    unsafe {
+        let _ = MessageBoxW(null_mut(), body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+    }
+}
+
 fn load_embedded_window_icon() -> Option<Arc<egui::IconData>> {
     const PNG_BYTES: &[u8] = include_bytes!("../assets/poe-wealth-64.png");
     let img = image::load_from_memory(PNG_BYTES).ok()?.to_rgba8();
@@ -37,7 +48,49 @@ fn load_embedded_window_icon() -> Option<Arc<egui::IconData>> {
     }))
 }
 
-fn main() -> Result<()> {
+#[cfg(target_os = "windows")]
+fn build_windows_wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
+    use eframe::wgpu::{Backend, Backends, DeviceType};
+
+    let mut setup = WgpuSetupCreateNew::default();
+    setup.instance_descriptor.backends = Backends::DX12 | Backends::VULKAN;
+    // Prefer hardware DX12/Vulkan GPU on real PCs, seamlessly falling back to Windows'
+    // built-in DirectX 12 WARP (`Microsoft Basic Render Driver`) inside VMs or RDP sessions.
+    setup.native_adapter_selector = Some(Arc::new(|adapters, surface| {
+        let rank = |a: &eframe::wgpu::Adapter| -> u8 {
+            let info = a.get_info();
+            let dev_rank = match info.device_type {
+                DeviceType::DiscreteGpu => 0,
+                DeviceType::IntegratedGpu => 2,
+                DeviceType::VirtualGpu => 4,
+                DeviceType::Cpu => 6,
+                DeviceType::Other => 8,
+            };
+            let backend_rank = match info.backend {
+                Backend::Dx12 => 0,
+                Backend::Vulkan => 1,
+                _ => 2,
+            };
+            dev_rank + backend_rank
+        };
+        adapters
+            .iter()
+            .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
+            .min_by_key(|a| rank(a))
+            .cloned()
+            .ok_or_else(|| {
+                "No compatible DirectX 12 or Vulkan graphics adapter found.".to_string()
+            })
+    }));
+
+    WgpuConfiguration {
+        wgpu_setup: WgpuSetup::CreateNew(setup),
+        ..Default::default()
+    }
+}
+
+fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     if args.iter().any(|a| a == "-V" || a == "--version") {
@@ -54,7 +107,7 @@ fn main() -> Result<()> {
     }
 
     // Subprocess mode: isolated ephemeral Path of Exile sign-in window
-    // (GTK4 + WebKitGTK on Linux; isolated Edge/Chrome app window + loopback CDP on Windows).
+    // (GTK4 + WebKitGTK on Linux; native WebView2 on Windows MSVC).
     if args.iter().any(|a| a == "--login-window") {
         return login_window::run_login_window();
     }
@@ -90,6 +143,15 @@ fn main() -> Result<()> {
         viewport = viewport.with_position([x, y]);
     }
 
+    #[cfg(target_os = "windows")]
+    let native_options = eframe::NativeOptions {
+        viewport,
+        renderer: eframe::Renderer::Wgpu,
+        wgpu_options: build_windows_wgpu_options(),
+        ..Default::default()
+    };
+
+    #[cfg(not(target_os = "windows"))]
     let native_options = eframe::NativeOptions {
         viewport,
         ..Default::default()
@@ -103,4 +165,19 @@ fn main() -> Result<()> {
     .map_err(|e| anyhow::anyhow!("eframe exited with error: {e}"))?;
 
     Ok(())
+}
+
+fn main() -> Result<()> {
+    match run() {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            #[cfg(target_os = "windows")]
+            {
+                if !std::env::args().any(|a| a == "--login-window") {
+                    show_windows_error_dialog(&format!("{err:#}"));
+                }
+            }
+            Err(err)
+        }
+    }
 }
