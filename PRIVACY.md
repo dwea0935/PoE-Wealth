@@ -3,7 +3,7 @@
 **Effective Date:** December 6, 2026  
 **Application:** PoE Wealth ([github.com/dwea0935/PoE-Wealth](https://github.com/dwea0935/PoE-Wealth))  
 **Website:** [poewealth.cc/privacy](https://poewealth.cc/privacy)  
-**Maintainer:** Dwea (`dwea0935`)
+**Maintainer:** Dwea (`dwea0935`) · [dwea@poewealth.cc](mailto:dwea@poewealth.cc)
 
 ## Summary
 
@@ -53,4 +53,4 @@ You have complete control over your local data at all times:
 
 ## 5. Changes, Related Policies & Contact
 
-Updates to this Privacy Policy are published in this file ([`PRIVACY.md`](PRIVACY.md)), on the official website at [poewealth.cc/privacy](https://poewealth.cc/privacy), and inside the in-app **Privacy Policy** viewer. See also the **Code Signing Policy** ([`CODE_SIGNING.md`](CODE_SIGNING.md) · [poewealth.cc/code-signing](https://poewealth.cc/code-signing)). Questions or privacy/security concerns can be submitted via [GitHub Issues](https://github.com/dwea0935/PoE-Wealth/issues) or [GitHub Security Advisories](https://github.com/dwea0935/PoE-Wealth/security).
+Updates to this Privacy Policy are published in this file ([`PRIVACY.md`](PRIVACY.md)), on the official website at [poewealth.cc/privacy](https://poewealth.cc/privacy), and inside the in-app **Privacy Policy** viewer. See also the **Code Signing Policy** ([`CODE_SIGNING.md`](CODE_SIGNING.md) · [poewealth.cc/code-signing](https://poewealth.cc/code-signing)). Questions or privacy/security concerns can be sent to [dwea@poewealth.cc](mailto:dwea@poewealth.cc) or submitted via [GitHub Issues](https://github.com/dwea0935/PoE-Wealth/issues) or [GitHub Security Advisories](https://github.com/dwea0935/PoE-Wealth/security).
