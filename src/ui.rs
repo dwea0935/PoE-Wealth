@@ -20,6 +20,9 @@ use crate::tracker::{
     NetWorthPoint, PricedItemRow, TrackerCommand, TrackerHandle, TrackerState,
 };
 
+#[path = "character_ui.rs"]
+mod character_ui;
+
 // Restrained obsidian / financial-terminal palette (zero neon, zero emoji)
 const BG_CANVAS: Color32 = Color32::from_rgb(11, 13, 17);
 const BG_RAIL: Color32 = Color32::from_rgb(16, 19, 25);
@@ -48,6 +51,7 @@ enum NavTab {
     Snapshots,
     Inventory,
     Goals,
+    Character,
     Settings,
 }
 
@@ -58,6 +62,7 @@ impl NavTab {
             Self::Inventory => "stash",
             Self::Goals => "goals",
             Self::Snapshots => "snapshots",
+            Self::Character => "character",
             Self::Settings => "settings",
         }
     }
@@ -68,6 +73,7 @@ impl NavTab {
             Self::Inventory => "Stash",
             Self::Goals => "Goals",
             Self::Snapshots => "Snapshots",
+            Self::Character => "Character",
             Self::Settings => "Settings",
         }
     }
@@ -78,6 +84,7 @@ impl NavTab {
             "stash" | "inventory" => Some(Self::Inventory),
             "goals" => Some(Self::Goals),
             "snapshots" => Some(Self::Snapshots),
+            "character" => Some(Self::Character),
             "settings" => Some(Self::Settings),
             _ => None,
         }
@@ -186,6 +193,9 @@ pub struct PoeWealthApp {
     char_picker_open: bool,
     char_picker_anchor: egui::Pos2,
     char_trigger_rect: egui::Rect,
+
+    // Character equipment & tooltips tab state
+    char_ui: character_ui::CharacterTabUiState,
 
     // Floating currency rate pair configurator popup anchored to the Overview Currency Rates card
     rates_picker_open: bool,
@@ -966,6 +976,7 @@ impl PoeWealthApp {
             char_picker_open: false,
             char_picker_anchor: egui::Pos2::ZERO,
             char_trigger_rect: egui::Rect::NOTHING,
+            char_ui: character_ui::CharacterTabUiState::default(),
             rates_picker_open: false,
             rates_picker_anchor: egui::Pos2::ZERO,
             rates_trigger_rect: egui::Rect::NOTHING,
@@ -1136,6 +1147,7 @@ impl eframe::App for PoeWealthApp {
             self.filter_category = "All".to_string();
             self.selected_snapshot_id = None;
             self.selected_goal_id = None;
+            self.char_ui = character_ui::CharacterTabUiState::default();
             self.char_picker_open = false;
             self.rates_picker_open = false;
             self.settings_league_open = false;
@@ -1196,6 +1208,7 @@ impl eframe::App for PoeWealthApp {
                 NavTab::Snapshots => self.render_snapshots(ui, &state),
                 NavTab::Inventory => self.render_inventory(ui, &state),
                 NavTab::Goals => self.render_goals(ui, &state),
+                NavTab::Character => self.render_character(ui, &state),
                 NavTab::Settings => self.render_settings(ui, &state),
             });
 
@@ -2495,7 +2508,7 @@ impl PoeWealthApp {
         let full_rect = ui.max_rect();
         let shelf_y = full_rect.bottom();
 
-        if self.tab_order.len() != 5 {
+        if self.tab_order.len() != crate::config::CANONICAL_TAB_KEYS.len() {
             self.tab_order = NavTab::order_from_keys(&self.window_geom.tab_order);
         }
 
@@ -12916,7 +12929,7 @@ fn apply_obsidian_theme(ctx: &egui::Context) {
 mod tests {
     use super::*;
 
-    fn make_test_app() -> PoeWealthApp {
+    pub(super) fn make_test_app() -> PoeWealthApp {
         let handle = TrackerHandle::dummy_for_test();
         PoeWealthApp {
             handle,
@@ -12949,6 +12962,7 @@ mod tests {
             char_picker_open: false,
             char_picker_anchor: egui::Pos2::ZERO,
             char_trigger_rect: egui::Rect::NOTHING,
+            char_ui: character_ui::CharacterTabUiState::default(),
             rates_picker_open: false,
             rates_picker_anchor: egui::Pos2::ZERO,
             rates_trigger_rect: egui::Rect::NOTHING,
@@ -13031,6 +13045,7 @@ mod tests {
             NavTab::Snapshots,
             NavTab::Inventory,
             NavTab::Goals,
+            NavTab::Character,
         ] {
             app.active_tab = tab;
             for size in sizes {
@@ -13059,6 +13074,7 @@ mod tests {
                                     NavTab::Snapshots => app.render_snapshots(ui, &state),
                                     NavTab::Inventory => app.render_inventory(ui, &state),
                                     NavTab::Goals => app.render_goals(ui, &state),
+                                    NavTab::Character => app.render_character(ui, &state),
                                     NavTab::Settings => app.render_settings(ui, &state),
                                 }
                                 central_used = ui.min_rect();
@@ -13077,9 +13093,12 @@ mod tests {
                     central_max.max.x
                 );
 
-                // 1b. Overview and Settings must fit vertically with ZERO outer overflow / scrollbar
+                // 1b. Overview, Settings, and Character must fit vertically with ZERO outer overflow / scrollbar
                 //     across every allowed window size (from MIN_WINDOW up to 2560x1440).
-                if matches!(tab, NavTab::Overview | NavTab::Settings) {
+                if matches!(
+                    tab,
+                    NavTab::Overview | NavTab::Settings | NavTab::Character
+                ) {
                     assert!(
                         central_used.max.y <= central_max.max.y + 2.0,
                         "Tab {:?} at {:?} overflowed vertically: used.max.y={} > max.max.y={}",
@@ -15122,7 +15141,7 @@ mod tests {
                 |ctx| app.render_top_panels(ctx, &state),
             );
         }
-        let prelast_pos = find_tab_pos(&settled_out, "Snapshots");
+        let prelast_pos = find_tab_pos(&settled_out, "Character");
         let last_pos = find_tab_pos(&settled_out, "Settings");
         let _ = ctx.run(
             egui::RawInput {
@@ -15149,9 +15168,9 @@ mod tests {
             |ctx| app.render_top_panels(ctx, &state),
         );
         assert_eq!(
-            app.tab_order[4],
-            NavTab::Snapshots,
-            "Dragging pre-last tab right onto last slot must place it at index 4; got {:?}",
+            app.tab_order[5],
+            NavTab::Character,
+            "Dragging pre-last tab right onto last slot must place it at index 5; got {:?}",
             app.tab_order
         );
     }

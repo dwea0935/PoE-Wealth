@@ -163,11 +163,12 @@ pub fn icons_cache_dir() -> PathBuf {
     app_data_dir().join("icons")
 }
 
-pub const CANONICAL_TAB_KEYS: [&str; 5] = [
+pub const CANONICAL_TAB_KEYS: [&str; 6] = [
     "overview",
     "stash",
     "goals",
     "snapshots",
+    "character",
     "settings",
 ];
 
@@ -577,6 +578,7 @@ mod tests {
                 "stash".to_string(),
                 "goals".to_string(),
                 "overview".to_string(),
+                "character".to_string(),
                 "snapshots".to_string(),
                 "settings".to_string(),
             ],
@@ -598,7 +600,14 @@ mod tests {
         assert!(!clamped.maximized);
         assert_eq!(
             clamped.tab_order,
-            vec!["goals", "stash", "overview", "snapshots", "settings"]
+            vec![
+                "goals",
+                "stash",
+                "overview",
+                "snapshots",
+                "character",
+                "settings"
+            ]
         );
     }
 }

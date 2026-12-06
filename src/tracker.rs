@@ -21,8 +21,8 @@ use crate::goals::{
 };
 use crate::login_window::{parse_login_stdout, WebLoginResult};
 use crate::poe_api::{
-    CharacterSummary, ItemTooltipData, NormalizedItem, PoeApiClient, StashTabMeta,
-    SYNC_CANCELLED_ERR,
+    CharacterGearSnapshot, CharacterSummary, ItemTooltipData, NormalizedItem, PoeApiClient,
+    StashTabMeta, SYNC_CANCELLED_ERR,
 };
 use crate::pricing::{
     build_sorted_league_list, fetch_league_catalog, format_chaos_or_div, is_private_league,
@@ -212,6 +212,9 @@ pub struct TrackerState {
     pub league_catalog: LeagueCatalog,
     pub available_leagues: Vec<String>,
     pub characters: Arc<Vec<CharacterSummary>>,
+    pub character_gear: Option<Arc<CharacterGearSnapshot>>,
+    pub character_gear_loading: bool,
+    pub character_gear_error: Option<String>,
     pub stash_tabs: Arc<Vec<StashTabMeta>>,
     /// Cached item row count per `tab_id` from SQLite (used to badge tabs & power `Non-empty`).
     pub tab_item_counts: Arc<HashMap<String, usize>>,
@@ -301,6 +304,11 @@ pub enum TrackerCommand {
     RefreshPrices { force: bool },
     FetchLeagues,
     FetchCharacters,
+    FetchCharacterGear,
+    CharacterGearLoaded {
+        character_name: String,
+        result: Result<(CharacterGearSnapshot, Option<String>), String>,
+    },
     FetchStashTabList,
     RefreshTrackedStash,
     TakeAutoSnapshot,
@@ -389,6 +397,9 @@ impl TrackerHandle {
                     level: 100,
                 },
             ]),
+            character_gear: Some(Arc::new(dummy_character_gear_for_test(now))),
+            character_gear_loading: false,
+            character_gear_error: None,
             stash_tabs: Arc::new(vec![
                 StashTabMeta {
                     id: "t1".to_string(),
@@ -695,6 +706,499 @@ impl TrackerHandle {
     }
 }
 
+#[cfg(test)]
+fn dummy_character_gear_for_test(now: DateTime<Utc>) -> CharacterGearSnapshot {
+    use crate::poe_api::{CharacterItem, ItemSocket};
+
+    let make_sock = |group: u8, colour: &str| ItemSocket {
+        group,
+        colour: colour.to_string(),
+        attr: match colour {
+            "R" => "S",
+            "G" => "D",
+            "B" => "I",
+            "A" => "A",
+            _ => "G",
+        }
+        .to_string(),
+    };
+    let make_gem = |id: &str, name: &str, socket_idx: u8, lv: u8, qual: u8, support: bool| CharacterItem {
+        id: id.to_string(),
+        name: name.to_string(),
+        type_line: name.to_string(),
+        base_type: name.to_string(),
+        frame_type: 4,
+        ilvl: 0,
+        w: 1,
+        h: 1,
+        x: 0,
+        y: 0,
+        inventory_id: String::new(),
+        corrupted: lv >= 21,
+        identified: true,
+        mirrored: false,
+        split: false,
+        fractured: false,
+        synthesised: false,
+        is_relic: false,
+        searing: false,
+        tangled: false,
+        influences: Vec::new(),
+        sockets: Vec::new(),
+        links: 0,
+        socket_index: Some(socket_idx),
+        is_support: support,
+        is_abyss_jewel: false,
+        gem_level: Some(lv),
+        gem_quality: Some(qual),
+        icon: String::new(),
+        tooltip: ItemTooltipData {
+            properties: vec![
+                format!("Level: {lv}"),
+                format!("Quality: +{qual}%"),
+            ],
+            requirements: vec!["Requires Level 70, 155 Int".to_string()],
+            sec_descr_text: "Creates a magical brand which attaches to nearby enemies."
+                .to_string(),
+            explicit_mods: vec![
+                "Deals 612 to 918 Lightning Damage".to_string(),
+                "Activates every 0.50 seconds while Attached".to_string(),
+            ],
+            descr_text: "Place into an item socket of the right colour to gain this skill."
+                .to_string(),
+            ..ItemTooltipData::default()
+        },
+        socketed_items: Vec::new(),
+    };
+
+    let equipped = vec![
+        CharacterItem {
+            id: "w1".to_string(),
+            name: "Gale Song".to_string(),
+            type_line: "Profane Wand".to_string(),
+            base_type: "Profane Wand".to_string(),
+            frame_type: 2,
+            ilvl: 85,
+            w: 1,
+            h: 3,
+            x: 0,
+            y: 0,
+            inventory_id: "Weapon".to_string(),
+            corrupted: false,
+            identified: true,
+            mirrored: false,
+            split: false,
+            fractured: true,
+            synthesised: false,
+            is_relic: false,
+            searing: false,
+            tangled: false,
+            influences: Vec::new(),
+            sockets: vec![make_sock(0, "B"), make_sock(0, "B"), make_sock(0, "R")],
+            links: 3,
+            socket_index: None,
+            is_support: false,
+            is_abyss_jewel: false,
+            gem_level: None,
+            gem_quality: None,
+            icon: String::new(),
+            tooltip: ItemTooltipData {
+                properties: vec!["Wand".to_string(), "Item Level: 85".to_string()],
+                requirements: vec!["Requires Level 70, 237 Int".to_string()],
+                implicit_mods: vec!["14% increased Cast Speed".to_string()],
+                fractured_mods: vec!["+1 to Level of all Spell Skill Gems".to_string()],
+                explicit_mods: vec![
+                    "+1 to Level of all Lightning Spell Skill Gems".to_string(),
+                    "98% increased Spell Damage".to_string(),
+                ],
+                crafted_mods: vec!["Trigger a Socketed Spell when you Use a Skill".to_string()],
+                ..ItemTooltipData::default()
+            },
+            socketed_items: vec![
+                make_gem("wg1", "Arcane Surge Support", 0, 20, 20, true),
+                make_gem("wg2", "Flame Dash", 1, 20, 20, false),
+            ],
+        },
+        CharacterItem {
+            id: "o1".to_string(),
+            name: "Aegis Aurora".to_string(),
+            type_line: "Champion Kite Shield".to_string(),
+            base_type: "Champion Kite Shield".to_string(),
+            frame_type: 3,
+            ilvl: 84,
+            w: 2,
+            h: 3,
+            x: 0,
+            y: 0,
+            inventory_id: "Offhand".to_string(),
+            corrupted: false,
+            identified: true,
+            mirrored: false,
+            split: false,
+            fractured: false,
+            synthesised: false,
+            is_relic: false,
+            searing: false,
+            tangled: false,
+            influences: Vec::new(),
+            sockets: vec![make_sock(0, "B"), make_sock(0, "R"), make_sock(0, "G")],
+            links: 3,
+            socket_index: None,
+            is_support: false,
+            is_abyss_jewel: false,
+            gem_level: None,
+            gem_quality: None,
+            icon: String::new(),
+            tooltip: ItemTooltipData {
+                properties: vec![
+                    "Chance to Block: 30%".to_string(),
+                    "Armour: 1420".to_string(),
+                    "Energy Shield: 312".to_string(),
+                ],
+                explicit_mods: vec![
+                    "+5% to maximum Cold Resistance".to_string(),
+                    "Replenishes Energy Shield by 2% of Armour when you Block".to_string(),
+                ],
+                flavour_text: vec!["In the heart of the glacier, the shield holds." .to_string()],
+                ..ItemTooltipData::default()
+            },
+            socketed_items: vec![make_gem("og1", "Tempest Shield", 0, 20, 20, false)],
+        },
+        CharacterItem {
+            id: "w2".to_string(),
+            name: "Obliteration".to_string(),
+            type_line: "Imbued Wand".to_string(),
+            base_type: "Imbued Wand".to_string(),
+            frame_type: 3,
+            ilvl: 82,
+            w: 1,
+            h: 3,
+            x: 0,
+            y: 0,
+            inventory_id: "Weapon2".to_string(),
+            corrupted: false,
+            identified: true,
+            mirrored: false,
+            split: false,
+            fractured: false,
+            synthesised: false,
+            is_relic: false,
+            searing: false,
+            tangled: false,
+            influences: Vec::new(),
+            sockets: vec![make_sock(0, "B"), make_sock(0, "B"), make_sock(0, "B")],
+            links: 3,
+            socket_index: None,
+            is_support: false,
+            is_abyss_jewel: false,
+            gem_level: None,
+            gem_quality: None,
+            icon: String::new(),
+            tooltip: ItemTooltipData {
+                explicit_mods: vec!["Enemies you Kill have a 20% chance to Explode".to_string()],
+                ..ItemTooltipData::default()
+            },
+            socketed_items: Vec::new(),
+        },
+        CharacterItem {
+            id: "h1".to_string(),
+            name: "Crown of the Inward Eye".to_string(),
+            type_line: "Prophet Crown".to_string(),
+            base_type: "Prophet Crown".to_string(),
+            frame_type: 3,
+            ilvl: 85,
+            w: 2,
+            h: 2,
+            x: 0,
+            y: 0,
+            inventory_id: "Helm".to_string(),
+            corrupted: true,
+            identified: true,
+            mirrored: false,
+            split: false,
+            fractured: false,
+            synthesised: false,
+            is_relic: false,
+            searing: false,
+            tangled: false,
+            influences: Vec::new(),
+            sockets: vec![
+                make_sock(0, "R"),
+                make_sock(0, "B"),
+                make_sock(0, "B"),
+                make_sock(0, "G"),
+            ],
+            links: 4,
+            socket_index: None,
+            is_support: false,
+            is_abyss_jewel: false,
+            gem_level: None,
+            gem_quality: None,
+            icon: String::new(),
+            tooltip: ItemTooltipData {
+                implicit_mods: vec!["90% Cost & Reservation Multiplier of Socketed Gems".to_string()],
+                explicit_mods: vec![
+                    "21% increased maximum Life, Mana and Global Energy Shield".to_string(),
+                    "Transfiguration of Soul".to_string(),
+                ],
+                ..ItemTooltipData::default()
+            },
+            socketed_items: vec![
+                make_gem("hg1", "Determination", 0, 20, 0, false),
+                make_gem("hg2", "Enlighten Support", 1, 4, 0, true),
+            ],
+        },
+        CharacterItem {
+            id: "b1".to_string(),
+            name: "Bramble Shroud".to_string(),
+            type_line: "Vaal Regalia".to_string(),
+            base_type: "Vaal Regalia".to_string(),
+            frame_type: 2,
+            ilvl: 86,
+            w: 2,
+            h: 3,
+            x: 0,
+            y: 0,
+            inventory_id: "BodyArmour".to_string(),
+            corrupted: false,
+            identified: true,
+            mirrored: false,
+            split: false,
+            fractured: true,
+            synthesised: false,
+            is_relic: false,
+            searing: true,
+            tangled: true,
+            influences: Vec::new(),
+            sockets: vec![
+                make_sock(0, "B"),
+                make_sock(0, "B"),
+                make_sock(0, "B"),
+                make_sock(0, "G"),
+                make_sock(0, "R"),
+                make_sock(0, "W"),
+            ],
+            links: 6,
+            socket_index: None,
+            is_support: false,
+            is_abyss_jewel: false,
+            gem_level: None,
+            gem_quality: None,
+            icon: String::new(),
+            tooltip: ItemTooltipData {
+                properties: vec![
+                    "Quality: +20%".to_string(),
+                    "Energy Shield: 712".to_string(),
+                    "Item Level: 86".to_string(),
+                ],
+                requirements: vec!["Requires Level 68, 194 Int".to_string()],
+                implicit_mods: vec![
+                    "14% increased effect of Non-Curse Auras from your Skills".to_string(),
+                    "+2% to all maximum Elemental Resistances".to_string(),
+                ],
+                fractured_mods: vec!["+122 to maximum Energy Shield".to_string()],
+                explicit_mods: vec![
+                    "108% increased Energy Shield".to_string(),
+                    "+46% to Lightning Resistance".to_string(),
+                    "14% chance to Suppress Spell Damage".to_string(),
+                ],
+                crafted_mods: vec!["10% of Physical Damage from Hits taken as Fire Damage".to_string()],
+                ..ItemTooltipData::default()
+            },
+            socketed_items: vec![
+                make_gem("bg1", "Penance Brand of Dissipation", 0, 21, 20, false),
+                make_gem("bg2", "Awakened Lightning Penetration Support", 1, 5, 20, true),
+                make_gem("bg3", "Swiftbrand Support", 2, 20, 20, true),
+                make_gem("bg4", "Empower Support", 3, 4, 0, true),
+                make_gem("bg5", "Inspiration Support", 4, 20, 20, true),
+                make_gem("bg6", "Increased Critical Damage Support", 5, 20, 20, true),
+            ],
+        },
+        CharacterItem {
+            id: "belt1".to_string(),
+            name: "Mageblood".to_string(),
+            type_line: "Heavy Belt".to_string(),
+            base_type: "Heavy Belt".to_string(),
+            frame_type: 3,
+            ilvl: 84,
+            w: 2,
+            h: 1,
+            x: 0,
+            y: 0,
+            inventory_id: "Belt".to_string(),
+            corrupted: false,
+            identified: true,
+            mirrored: false,
+            split: false,
+            fractured: false,
+            synthesised: false,
+            is_relic: false,
+            searing: false,
+            tangled: false,
+            influences: Vec::new(),
+            sockets: Vec::new(),
+            links: 0,
+            socket_index: None,
+            is_support: false,
+            is_abyss_jewel: false,
+            gem_level: None,
+            gem_quality: None,
+            icon: String::new(),
+            tooltip: ItemTooltipData {
+                implicit_mods: vec!["+35 to Strength".to_string()],
+                explicit_mods: vec![
+                    "+42 to Dexterity".to_string(),
+                    "+24% to Fire Resistance".to_string(),
+                    "Leftmost 4 Magic Utility Flasks constantly apply their Flask Effects to you"
+                        .to_string(),
+                ],
+                flavour_text: vec!["Rivers of power course through every vein.".to_string()],
+                ..ItemTooltipData::default()
+            },
+            socketed_items: Vec::new(),
+        },
+        CharacterItem {
+            id: "f0".to_string(),
+            name: "Alchemist's Quicksilver Flask of the Cheetah".to_string(),
+            type_line: "Alchemist's Quicksilver Flask of the Cheetah".to_string(),
+            base_type: "Quicksilver Flask".to_string(),
+            frame_type: 1,
+            ilvl: 85,
+            w: 1,
+            h: 2,
+            x: 0,
+            y: 0,
+            inventory_id: "Flask".to_string(),
+            corrupted: false,
+            identified: true,
+            mirrored: false,
+            split: false,
+            fractured: false,
+            synthesised: false,
+            is_relic: false,
+            searing: false,
+            tangled: false,
+            influences: Vec::new(),
+            sockets: Vec::new(),
+            links: 0,
+            socket_index: None,
+            is_support: false,
+            is_abyss_jewel: false,
+            gem_level: None,
+            gem_quality: None,
+            icon: String::new(),
+            tooltip: ItemTooltipData {
+                enchant_mods: vec!["70% increased effect".to_string()],
+                implicit_mods: vec!["40% increased Movement Speed".to_string()],
+                explicit_mods: vec![
+                    "25% increased effect".to_string(),
+                    "14% increased Movement Speed during Effect".to_string(),
+                ],
+                ..ItemTooltipData::default()
+            },
+            socketed_items: Vec::new(),
+        },
+    ];
+
+    let passive_jewels = vec![
+        CharacterItem {
+            id: "pj1".to_string(),
+            name: "Watcher's Eye".to_string(),
+            type_line: "Prismatic Jewel".to_string(),
+            base_type: "Prismatic Jewel".to_string(),
+            frame_type: 3,
+            ilvl: 86,
+            w: 1,
+            h: 1,
+            x: 0,
+            y: 0,
+            inventory_id: "PassiveJewels".to_string(),
+            corrupted: false,
+            identified: true,
+            mirrored: false,
+            split: false,
+            fractured: false,
+            synthesised: false,
+            is_relic: false,
+            searing: false,
+            tangled: false,
+            influences: Vec::new(),
+            sockets: Vec::new(),
+            links: 0,
+            socket_index: None,
+            is_support: false,
+            is_abyss_jewel: false,
+            gem_level: None,
+            gem_quality: None,
+            icon: String::new(),
+            tooltip: ItemTooltipData {
+                explicit_mods: vec![
+                    "5% increased maximum Energy Shield".to_string(),
+                    "Gain 12% of Maximum Mana as Extra Maximum Energy Shield while affected by Clarity".to_string(),
+                    "+8% Chance to Block Attack Damage while affected by Determination".to_string(),
+                ],
+                ..ItemTooltipData::default()
+            },
+            socketed_items: Vec::new(),
+        },
+        CharacterItem {
+            id: "pj2".to_string(),
+            name: "Vortex Heart".to_string(),
+            type_line: "Large Cluster Jewel".to_string(),
+            base_type: "Large Cluster Jewel".to_string(),
+            frame_type: 2,
+            ilvl: 84,
+            w: 1,
+            h: 1,
+            x: 1,
+            y: 0,
+            inventory_id: "PassiveJewels".to_string(),
+            corrupted: false,
+            identified: true,
+            mirrored: false,
+            split: false,
+            fractured: false,
+            synthesised: false,
+            is_relic: false,
+            searing: false,
+            tangled: false,
+            influences: Vec::new(),
+            sockets: Vec::new(),
+            links: 0,
+            socket_index: None,
+            is_support: false,
+            is_abyss_jewel: false,
+            gem_level: None,
+            gem_quality: None,
+            icon: String::new(),
+            tooltip: ItemTooltipData {
+                enchant_mods: vec![
+                    "Adds 8 Passive Skills".to_string(),
+                    "2 Added Passive Skills are Jewel Sockets".to_string(),
+                    "Added Small Passive Skills grant: 12% increased Lightning Damage".to_string(),
+                ],
+                explicit_mods: vec![
+                    "1 Added Passive Skill is Storm Drinker".to_string(),
+                    "1 Added Passive Skill is Sadist".to_string(),
+                    "1 Added Passive Skill is Prismatic Heart".to_string(),
+                ],
+                ..ItemTooltipData::default()
+            },
+            socketed_items: Vec::new(),
+        },
+    ];
+
+    CharacterGearSnapshot {
+        character_name: "StormBrandExile".to_string(),
+        league: "Covens".to_string(),
+        class: "Elementalist".to_string(),
+        level: 97,
+        fetched_at: now,
+        equipped,
+        passive_jewels,
+    }
+}
+
 pub fn spawn_tracker() -> Result<TrackerHandle> {
     let config = load_config();
     let sess = load_poesessid();
@@ -770,6 +1274,9 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         league_catalog: init_catalog,
         available_leagues: init_available_leagues,
         characters: Arc::new(characters),
+        character_gear: None,
+        character_gear_loading: false,
+        character_gear_error: None,
         stash_tabs: Arc::new(stash_tabs),
         tab_item_counts: Arc::new(tab_item_counts),
         prices: Arc::new(cached_prices),
@@ -1437,6 +1944,86 @@ async fn run_tracker_loop(
                         }
                         handle.request_repaint();
                     }
+                    TrackerCommand::FetchCharacterGear => {
+                        let (cfg, already_loading) = {
+                            let mut g = handle.state.lock();
+                            let loading = g.character_gear_loading;
+                            if !loading {
+                                g.character_gear_loading = true;
+                                g.character_gear_error = None;
+                            }
+                            (g.config.clone(), loading)
+                        };
+                        if already_loading {
+                            continue;
+                        }
+                        if cfg.account_name.trim().is_empty()
+                            || cfg.character_name.trim().is_empty()
+                            || poesessid.trim().is_empty()
+                        {
+                            let mut g = handle.state.lock();
+                            g.character_gear_loading = false;
+                            g.character_gear_error = Some(
+                                "Sign in and select a character in Settings to load equipped gear."
+                                    .to_string(),
+                            );
+                            drop(g);
+                            handle.request_repaint();
+                            continue;
+                        }
+                        handle.request_repaint();
+                        let api_clone = api.clone();
+                        let tx = handle.cmd_tx.clone();
+                        let sess = poesessid.clone();
+                        let acct = cfg.account_name.clone();
+                        let ch = cfg.character_name.clone();
+                        let realm = cfg.realm.clone();
+                        tokio::spawn(async move {
+                            let res = api_clone
+                                .fetch_character_gear(&acct, &ch, &realm, &sess)
+                                .await
+                                .map_err(|e| format!("{e:#}"));
+                            let _ = tx.send(TrackerCommand::CharacterGearLoaded {
+                                character_name: ch,
+                                result: res,
+                            });
+                        });
+                    }
+                    TrackerCommand::CharacterGearLoaded {
+                        character_name,
+                        result,
+                    } => {
+                        {
+                            let mut g = handle.state.lock();
+                            g.quota = api.limiter().snapshot();
+                            g.character_gear_loading = false;
+                            // Ignore stale response if the user switched characters mid-flight
+                            if g.config
+                                .character_name
+                                .eq_ignore_ascii_case(&character_name)
+                            {
+                                match result {
+                                    Ok((snap, passive_warn)) => {
+                                        let gear_n = snap.gear_count();
+                                        let flask_n = snap.flask_count();
+                                        let jewel_n = snap.total_jewels();
+                                        let gem_n = snap.total_socketed_gems();
+                                        g.character_gear = Some(Arc::new(snap));
+                                        g.character_gear_error = passive_warn;
+                                        g.status_banner = format!(
+                                            "Loaded {character_name}: {gear_n} gear · {flask_n} flasks · {jewel_n} jewels · {gem_n} gems."
+                                        );
+                                    }
+                                    Err(err) => {
+                                        g.character_gear_error = Some(err.clone());
+                                        g.status_banner =
+                                            format!("Character sync failed for {character_name}.");
+                                    }
+                                }
+                            }
+                        }
+                        handle.request_repaint();
+                    }
                     TrackerCommand::SelectCharacter(char_name) => {
                         let trimmed = char_name.trim().to_string();
                         if trimmed.is_empty() {
@@ -1444,7 +2031,12 @@ async fn run_tracker_loop(
                         }
                         {
                             let mut g = handle.state.lock();
+                            let changed = !g.config.character_name.eq_ignore_ascii_case(&trimmed);
                             g.config.character_name = trimmed.clone();
+                            if changed {
+                                g.character_gear = None;
+                                g.character_gear_error = None;
+                            }
                             let _ = save_config(&g.config);
                             g.status_banner = format!("Switched active character to {trimmed}.");
                         }
@@ -1787,6 +2379,9 @@ async fn run_tracker_loop(
                             g.config = fresh_cfg.clone();
                             g.poesessid_configured = false;
                             g.characters = Arc::new(Vec::new());
+                            g.character_gear = None;
+                            g.character_gear_loading = false;
+                            g.character_gear_error = None;
                             g.stash_tabs = Arc::new(Vec::new());
                             g.tab_item_counts = Arc::new(HashMap::new());
                             g.items = Arc::new(Vec::new());

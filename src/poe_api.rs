@@ -48,9 +48,22 @@ pub struct StashTabMeta {
     pub hidden: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ItemSocket {
+    pub group: u8,
+    /// Socket colour code from GGG (`"R"`, `"G"`, `"B"`, `"W"`, `"A"`, `"DV"`).
+    #[serde(default)]
+    pub colour: String,
+    /// Socket attribute code from GGG (`"S"`, `"D"`, `"I"`, `"G"`, `"A"`, `"DV"`).
+    #[serde(default)]
+    pub attr: String,
+}
+
+#[derive(Debug, Clone, Default)]
 struct RawSocket {
     group: u8,
+    colour: String,
+    attr: String,
 }
 
 #[derive(Debug, Clone)]
@@ -69,11 +82,24 @@ struct RawPoeItem {
     stack_size: Option<u32>,
     frame_type: u8,
     ilvl: u16,
+    w: u8,
+    h: u8,
+    x: u16,
+    y: u16,
     corrupted: bool,
     identified: bool,
+    mirrored: bool,
+    split: bool,
+    fractured: bool,
+    synthesised: bool,
     is_relic: bool,
+    searing: bool,
+    tangled: bool,
     inventory_id: String,
     sockets: Vec<RawSocket>,
+    socket_index: Option<u8>,
+    is_support: bool,
+    is_abyss_jewel: bool,
     properties: Vec<RawProperty>,
     requirements: Vec<RawProperty>,
     enchant_mods: Vec<String>,
@@ -83,15 +109,22 @@ struct RawPoeItem {
     fractured_mods: Vec<String>,
     explicit_mods: Vec<String>,
     crafted_mods: Vec<String>,
+    veiled_mods: Vec<String>,
+    crucible_mods: Vec<String>,
+    hybrid_title: String,
+    hybrid_properties: Vec<RawProperty>,
+    hybrid_sec_descr: String,
+    hybrid_explicit_mods: Vec<String>,
     flavour_text: Vec<String>,
     descr_text: String,
     sec_descr_text: String,
     art_filename: String,
     influences: Vec<String>,
     icon: String,
+    socketed_items: Vec<RawPoeItem>,
 }
 
-/// Rich in-game Path of Exile item tooltip metadata parsed directly from GGG's stash API.
+/// Rich in-game Path of Exile item tooltip metadata parsed directly from GGG's stash/character APIs.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ItemTooltipData {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -110,6 +143,18 @@ pub struct ItemTooltipData {
     pub explicit_mods: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub crafted_mods: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub veiled_mods: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub crucible_mods: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hybrid_title: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hybrid_properties: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hybrid_sec_descr: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hybrid_explicit_mods: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flavour_text: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -132,9 +177,142 @@ impl ItemTooltipData {
             && self.fractured_mods.is_empty()
             && self.explicit_mods.is_empty()
             && self.crafted_mods.is_empty()
+            && self.veiled_mods.is_empty()
+            && self.crucible_mods.is_empty()
+            && self.hybrid_title.is_empty()
             && self.flavour_text.is_empty()
             && self.descr_text.is_empty()
             && self.card_art.is_empty()
+    }
+}
+
+/// Equipped character item, flask, passive-tree jewel, or socketed gem/Abyssal Jewel.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CharacterItem {
+    pub id: String,
+    /// Clean title (`name` when present, otherwise `typeLine` so Magic/Flask titles stay complete).
+    pub name: String,
+    /// Clean `typeLine` (shown as secondary header line when distinct from `name`).
+    pub type_line: String,
+    pub base_type: String,
+    pub frame_type: u8,
+    pub ilvl: u16,
+    pub w: u8,
+    pub h: u8,
+    pub x: u16,
+    pub y: u16,
+    pub inventory_id: String,
+    pub corrupted: bool,
+    pub identified: bool,
+    pub mirrored: bool,
+    pub split: bool,
+    pub fractured: bool,
+    pub synthesised: bool,
+    pub is_relic: bool,
+    pub searing: bool,
+    pub tangled: bool,
+    pub influences: Vec<String>,
+    pub sockets: Vec<ItemSocket>,
+    pub links: u8,
+    pub socket_index: Option<u8>,
+    pub is_support: bool,
+    pub is_abyss_jewel: bool,
+    pub gem_level: Option<u8>,
+    pub gem_quality: Option<u8>,
+    pub icon: String,
+    pub tooltip: ItemTooltipData,
+    pub socketed_items: Vec<CharacterItem>,
+}
+
+impl CharacterItem {
+    /// Canonical PoE rarity visual class (`0` Normal, `1` Magic, `2` Rare, `3` Unique/Relic, `4` Gem).
+    pub fn effective_item_class(&self) -> u8 {
+        match self.frame_type {
+            15 => 15,
+            3 | 9 | 10 => 3,
+            4 => 4,
+            6 => 6,
+            5 => 5,
+            2 => 2,
+            1 => 1,
+            _ => 0,
+        }
+    }
+
+    /// Returns secondary title line for authentic 2-line PoE headers (Rare/Unique items).
+    pub fn subtitle_line(&self) -> &str {
+        if !self.type_line.is_empty() && !self.type_line.eq_ignore_ascii_case(&self.name) {
+            self.type_line.as_str()
+        } else if !self.base_type.is_empty() && !self.base_type.eq_ignore_ascii_case(&self.name) {
+            self.base_type.as_str()
+        } else {
+            ""
+        }
+    }
+}
+
+/// Complete bare-bones snapshot of a character's equipped gear, flasks, and passive-tree jewels.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CharacterGearSnapshot {
+    pub character_name: String,
+    pub league: String,
+    pub class: String,
+    pub level: u32,
+    pub fetched_at: chrono::DateTime<chrono::Utc>,
+    /// Equipped items excluding `MainInventory` (Weapon, Offhand, Weapon2, Offhand2, Helm,
+    /// BodyArmour, Gloves, Boots, Belt, Amulet, Ring, Ring2, Trinket, Flask).
+    pub equipped: Vec<CharacterItem>,
+    /// Jewels & Cluster Jewels socketed in the Passive Skill Tree (`get-passive-skills`).
+    pub passive_jewels: Vec<CharacterItem>,
+}
+
+impl CharacterGearSnapshot {
+    pub fn item_in_slot(&self, inventory_id: &str) -> Option<&CharacterItem> {
+        self.equipped
+            .iter()
+            .find(|i| i.inventory_id.eq_ignore_ascii_case(inventory_id))
+    }
+
+    pub fn flask_in_slot(&self, slot_index: u16) -> Option<&CharacterItem> {
+        self.equipped
+            .iter()
+            .find(|i| i.inventory_id.eq_ignore_ascii_case("Flask") && i.x == slot_index)
+    }
+
+    pub fn has_weapon_swap(&self) -> bool {
+        self.item_in_slot("Weapon2").is_some() || self.item_in_slot("Offhand2").is_some()
+    }
+
+    pub fn gear_count(&self) -> usize {
+        self.equipped
+            .iter()
+            .filter(|i| !i.inventory_id.eq_ignore_ascii_case("Flask"))
+            .count()
+    }
+
+    pub fn flask_count(&self) -> usize {
+        self.equipped
+            .iter()
+            .filter(|i| i.inventory_id.eq_ignore_ascii_case("Flask"))
+            .count()
+    }
+
+    pub fn total_socketed_gems(&self) -> usize {
+        self.equipped
+            .iter()
+            .flat_map(|i| i.socketed_items.iter())
+            .filter(|s| !s.is_abyss_jewel)
+            .count()
+    }
+
+    pub fn total_jewels(&self) -> usize {
+        let abyss_in_gear = self
+            .equipped
+            .iter()
+            .flat_map(|i| i.socketed_items.iter())
+            .filter(|s| s.is_abyss_jewel)
+            .count();
+        self.passive_jewels.len() + abyss_in_gear
     }
 }
 
@@ -281,6 +459,26 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
         .and_then(|x| x.as_u64())
         .unwrap_or(0)
         .min(u16::MAX as u64) as u16;
+    let w = obj
+        .get("w")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(1)
+        .clamp(1, 4) as u8;
+    let h = obj
+        .get("h")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(1)
+        .clamp(1, 6) as u8;
+    let x = obj
+        .get("x")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(u16::MAX as u64) as u16;
+    let y = obj
+        .get("y")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(u16::MAX as u64) as u16;
     let corrupted = obj
         .get("corrupted")
         .and_then(|x| x.as_bool())
@@ -289,11 +487,36 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
         .get("identified")
         .and_then(|x| x.as_bool())
         .unwrap_or(true);
+    let mirrored = obj
+        .get("duplicated")
+        .or_else(|| obj.get("mirrored"))
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let split = obj
+        .get("split")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let fractured = obj
+        .get("fractured")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let synthesised = obj
+        .get("synthesised")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
     let is_relic = obj
         .get("isRelic")
         .and_then(|x| x.as_bool())
         .unwrap_or(false)
         || obj.get("foilVariation").is_some_and(|v| !v.is_null());
+    let searing = obj
+        .get("searing")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let tangled = obj
+        .get("tangled")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
     let inventory_id = obj
         .get("inventoryId")
         .and_then(|x| x.as_str())
@@ -306,45 +529,79 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
             arr.iter()
                 .filter_map(|s| {
                     let g = s.get("group").and_then(|v| v.as_u64())?;
+                    let attr = s
+                        .get("attr")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let colour = s
+                        .get("sColour")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| match attr.as_str() {
+                            "S" => "R".to_string(),
+                            "D" => "G".to_string(),
+                            "I" => "B".to_string(),
+                            "G" => "W".to_string(),
+                            "A" => "A".to_string(),
+                            "DV" => "DV".to_string(),
+                            _ => "W".to_string(),
+                        });
                     Some(RawSocket {
                         group: g.min(255) as u8,
+                        colour,
+                        attr,
                     })
                 })
                 .collect()
         })
         .unwrap_or_default();
-    let parse_props = |key: &str| -> Vec<RawProperty> {
-        obj.get(key)
-            .and_then(|x| x.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|p| {
-                        let po = p.as_object()?;
-                        let pname = po
-                            .get("name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let values = po
-                            .get("values")
-                            .and_then(|v| v.as_array())
-                            .cloned()
-                            .unwrap_or_default();
-                        let display_mode = po
-                            .get("displayMode")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0)
-                            .min(255) as u8;
-                        Some(RawProperty {
-                            name: pname,
-                            values,
-                            display_mode,
+    let socket_index = obj
+        .get("socket")
+        .and_then(|v| v.as_u64())
+        .map(|n| n.min(255) as u8);
+    let is_support = obj
+        .get("support")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let is_abyss_jewel = obj
+        .get("abyssJewel")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let parse_props_from =
+        |map: &serde_json::Map<String, serde_json::Value>, key: &str| -> Vec<RawProperty> {
+            map.get(key)
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|p| {
+                            let po = p.as_object()?;
+                            let pname = po
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let values = po
+                                .get("values")
+                                .and_then(|v| v.as_array())
+                                .cloned()
+                                .unwrap_or_default();
+                            let display_mode = po
+                                .get("displayMode")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0)
+                                .min(255) as u8;
+                            Some(RawProperty {
+                                name: pname,
+                                values,
+                                display_mode,
+                            })
                         })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+    let parse_props = |key: &str| -> Vec<RawProperty> { parse_props_from(obj, key) };
     let parse_str_arr = |key: &str| -> Vec<String> {
         obj.get(key)
             .and_then(|x| x.as_array())
@@ -375,6 +632,8 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
     let mut fractured_mods = parse_str_arr("fracturedMods");
     let mut explicit_mods = Vec::new();
     let mut crafted_mods = parse_str_arr("craftedMods");
+    let veiled_mods = parse_str_arr("veiledMods");
+    let crucible_mods = parse_str_arr("crucibleMods");
     for m in parse_typed_mods("explicitMods") {
         if m.fractured {
             fractured_mods.push(m.text);
@@ -384,11 +643,29 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
             explicit_mods.push(m.text);
         }
     }
-    // Vaal / Hybrid Skill Gems carry base skill description & mods under `hybrid`
-    if explicit_mods.is_empty() {
-        if let Some(hyb) = obj.get("hybrid").and_then(|h| h.as_object()) {
-            if let Some(arr) = hyb.get("explicitMods").and_then(|x| x.as_array()) {
-                explicit_mods.extend(arr.iter().filter_map(parse_item_mod_value).map(|m| m.text));
+    // Vaal / Hybrid Skill Gems carry secondary skill metadata under `hybrid`.
+    let mut hybrid_title = String::new();
+    let mut hybrid_properties = Vec::new();
+    let mut hybrid_sec_descr = String::new();
+    let mut hybrid_explicit_mods = Vec::new();
+    if let Some(hyb) = obj.get("hybrid").and_then(|h| h.as_object()) {
+        if let Some(bt) = hyb.get("baseTypeName").and_then(|x| x.as_str()) {
+            hybrid_title = bt.to_string();
+        }
+        hybrid_properties = parse_props_from(hyb, "properties");
+        if let Some(sec) = hyb.get("secDescrText").and_then(|x| x.as_str()) {
+            hybrid_sec_descr = sec.to_string();
+        }
+        if let Some(arr) = hyb.get("explicitMods").and_then(|x| x.as_array()) {
+            let hmods: Vec<String> = arr
+                .iter()
+                .filter_map(parse_item_mod_value)
+                .map(|m| m.text)
+                .collect();
+            if explicit_mods.is_empty() {
+                explicit_mods = hmods;
+            } else {
+                hybrid_explicit_mods = hmods;
             }
         }
     }
@@ -403,14 +680,8 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_string();
-    if sec_descr_text.is_empty() {
-        if let Some(hyb_sec) = obj
-            .get("hybrid")
-            .and_then(|h| h.get("secDescrText"))
-            .and_then(|x| x.as_str())
-        {
-            sec_descr_text = hyb_sec.to_string();
-        }
+    if sec_descr_text.is_empty() && !hybrid_sec_descr.is_empty() {
+        sec_descr_text = std::mem::take(&mut hybrid_sec_descr);
     }
     let art_filename = obj
         .get("artFilename")
@@ -443,6 +714,11 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_string();
+    let socketed_items = obj
+        .get("socketedItems")
+        .and_then(|x| x.as_array())
+        .map(|arr| arr.iter().filter_map(parse_raw_item).collect())
+        .unwrap_or_default();
 
     Some(RawPoeItem {
         id,
@@ -452,11 +728,24 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
         stack_size,
         frame_type,
         ilvl,
+        w,
+        h,
+        x,
+        y,
         corrupted,
         identified,
+        mirrored,
+        split,
+        fractured,
+        synthesised,
         is_relic,
+        searing,
+        tangled,
         inventory_id,
         sockets,
+        socket_index,
+        is_support,
+        is_abyss_jewel,
         properties,
         requirements,
         enchant_mods,
@@ -466,12 +755,19 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
         fractured_mods,
         explicit_mods,
         crafted_mods,
+        veiled_mods,
+        crucible_mods,
+        hybrid_title,
+        hybrid_properties,
+        hybrid_sec_descr,
+        hybrid_explicit_mods,
         flavour_text,
         descr_text,
         sec_descr_text,
         art_filename,
         influences,
         icon,
+        socketed_items,
     })
 }
 
@@ -735,6 +1031,232 @@ impl PoeApiClient {
         let body = self.get_text_with_cookie(&url, poesessid, cancel).await?;
         parse_stash_response(&body, tab_index, tab_label)
     }
+
+    /// Fetches equipped gear, flasks, socketed gems/Abyssal Jewels (`get-items`), and
+    /// passive-tree jewels (`get-passive-skills`) for the selected character.
+    pub async fn fetch_character_gear(
+        &self,
+        account_name: &str,
+        character_name: &str,
+        realm: &str,
+        poesessid: &str,
+    ) -> Result<(CharacterGearSnapshot, Option<String>)> {
+        let acct = account_name.trim();
+        let ch = character_name.trim();
+        if acct.is_empty() || ch.is_empty() {
+            bail!("Configure Account Name and Character in Settings first.");
+        }
+        let enc_acct = urlencoding::encode(acct);
+        let enc_char = urlencoding::encode(ch);
+        let enc_realm = urlencoding::encode(realm.trim());
+
+        let items_url = format!(
+            "{POE_BASE_URL}/character-window/get-items?accountName={enc_acct}&realm={enc_realm}&character={enc_char}"
+        );
+        let items_body = self.get_text_with_cookie(&items_url, poesessid, None).await?;
+        let mut snap = parse_character_items_response(&items_body, ch)?;
+
+        let passive_url = format!(
+            "{POE_BASE_URL}/character-window/get-passive-skills?accountName={enc_acct}&realm={enc_realm}&character={enc_char}"
+        );
+        let passive_warn = match self.get_text_with_cookie(&passive_url, poesessid, None).await {
+            Ok(body) => match parse_passive_jewels_response(&body) {
+                Ok(jewels) => {
+                    snap.passive_jewels = jewels;
+                    None
+                }
+                Err(err) => Some(format!("Passive jewels parse skipped: {err}")),
+            },
+            Err(err) => Some(format!("Passive tree jewels unavailable: {err}")),
+        };
+
+        Ok((snap, passive_warn))
+    }
+}
+
+fn raw_to_character_item(raw: RawPoeItem) -> CharacterItem {
+    let clean_name = strip_loc_tags(&raw.name);
+    let clean_type = strip_loc_tags(&raw.type_line);
+    let clean_base = if !raw.base_type.trim().is_empty() {
+        strip_loc_tags(&raw.base_type)
+    } else {
+        clean_type.clone()
+    };
+    let name = if !clean_name.is_empty() {
+        clean_name
+    } else if !clean_type.is_empty() {
+        clean_type.clone()
+    } else {
+        clean_base.clone()
+    };
+    let links = max_socket_links(&raw.sockets);
+    let (gem_level, gem_quality, _) = extract_properties(&raw.properties);
+    let tooltip = build_item_tooltip_data(&raw);
+    let sockets: Vec<ItemSocket> = raw
+        .sockets
+        .into_iter()
+        .map(|s| ItemSocket {
+            group: s.group,
+            colour: s.colour,
+            attr: s.attr,
+        })
+        .collect();
+    let mut socketed_items: Vec<CharacterItem> = raw
+        .socketed_items
+        .into_iter()
+        .map(raw_to_character_item)
+        .collect();
+    socketed_items.sort_by_key(|s| s.socket_index.unwrap_or(u8::MAX));
+
+    CharacterItem {
+        id: raw.id,
+        name,
+        type_line: clean_type,
+        base_type: clean_base,
+        frame_type: raw.frame_type,
+        ilvl: raw.ilvl,
+        w: raw.w,
+        h: raw.h,
+        x: raw.x,
+        y: raw.y,
+        inventory_id: raw.inventory_id,
+        corrupted: raw.corrupted,
+        identified: raw.identified,
+        mirrored: raw.mirrored,
+        split: raw.split,
+        fractured: raw.fractured || !tooltip.fractured_mods.is_empty(),
+        synthesised: raw.synthesised,
+        is_relic: raw.is_relic,
+        searing: raw.searing,
+        tangled: raw.tangled,
+        influences: raw.influences,
+        sockets,
+        links,
+        socket_index: raw.socket_index,
+        is_support: raw.is_support,
+        is_abyss_jewel: raw.is_abyss_jewel,
+        gem_level,
+        gem_quality,
+        icon: raw.icon,
+        tooltip,
+        socketed_items,
+    }
+}
+
+fn is_equipped_inventory_slot(inventory_id: &str) -> bool {
+    matches!(
+        inventory_id,
+        "Weapon"
+            | "Offhand"
+            | "Weapon2"
+            | "Offhand2"
+            | "Helm"
+            | "BodyArmour"
+            | "Gloves"
+            | "Boots"
+            | "Belt"
+            | "Amulet"
+            | "Ring"
+            | "Ring2"
+            | "Trinket"
+            | "Flask"
+    )
+}
+
+pub fn parse_character_items_response(
+    body: &str,
+    fallback_character: &str,
+) -> Result<CharacterGearSnapshot> {
+    let root: serde_json::Value = serde_json::from_str(body)
+        .with_context(|| format!("Invalid get-items JSON: {}", truncate_preview(body, 140)))?;
+    check_ggg_error(&root, "get-items")?;
+
+    let char_obj = root.get("character").and_then(|v| v.as_object());
+    let character_name = char_obj
+        .and_then(|c| c.get("name"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(fallback_character)
+        .to_string();
+    let league = char_obj
+        .and_then(|c| c.get("league"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let class = char_obj
+        .and_then(|c| c.get("class"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let level = char_obj
+        .and_then(|c| c.get("level"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(u32::MAX as u64) as u32;
+
+    let equipped: Vec<CharacterItem> = root
+        .get("items")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(parse_raw_item)
+                .filter(|raw| is_equipped_inventory_slot(&raw.inventory_id))
+                .map(raw_to_character_item)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(CharacterGearSnapshot {
+        character_name,
+        league,
+        class,
+        level,
+        fetched_at: chrono::Utc::now(),
+        equipped,
+        passive_jewels: Vec::new(),
+    })
+}
+
+pub fn parse_passive_jewels_response(body: &str) -> Result<Vec<CharacterItem>> {
+    let root: serde_json::Value = serde_json::from_str(body).with_context(|| {
+        format!(
+            "Invalid get-passive-skills JSON: {}",
+            truncate_preview(body, 140)
+        )
+    })?;
+    check_ggg_error(&root, "get-passive-skills")?;
+
+    let mut jewels: Vec<CharacterItem> = root
+        .get("items")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(parse_raw_item)
+                .map(raw_to_character_item)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Organize cleanly: Cluster Jewels -> Unique Jewels -> Rare -> Magic -> socket index
+    jewels.sort_by(|a, b| {
+        let rank = |item: &CharacterItem| -> u8 {
+            if item.base_type.contains("Cluster Jewel") {
+                0
+            } else if matches!(item.frame_type, 3 | 9 | 10) {
+                1
+            } else if item.frame_type == 2 {
+                2
+            } else {
+                3
+            }
+        };
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.x.cmp(&b.x))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    Ok(jewels)
 }
 
 fn normalize_raw_item(raw: RawPoeItem, source_tab: String) -> NormalizedItem {
@@ -947,6 +1469,12 @@ fn build_item_tooltip_data(raw: &RawPoeItem) -> ItemTooltipData {
         Vec::new()
     };
 
+    let hybrid_properties: Vec<String> = raw
+        .hybrid_properties
+        .iter()
+        .filter_map(format_raw_property)
+        .collect();
+
     ItemTooltipData {
         properties,
         requirements,
@@ -956,6 +1484,12 @@ fn build_item_tooltip_data(raw: &RawPoeItem) -> ItemTooltipData {
         fractured_mods: clean_vec(&raw.fractured_mods),
         explicit_mods,
         crafted_mods: clean_vec(&raw.crafted_mods),
+        veiled_mods: clean_vec(&raw.veiled_mods),
+        crucible_mods: clean_vec(&raw.crucible_mods),
+        hybrid_title: strip_poe_markup(&raw.hybrid_title),
+        hybrid_properties,
+        hybrid_sec_descr: strip_poe_markup(&raw.hybrid_sec_descr),
+        hybrid_explicit_mods: clean_vec(&raw.hybrid_explicit_mods),
         flavour_text: clean_vec(&raw.flavour_text),
         descr_text,
         card_art,
@@ -1240,12 +1774,12 @@ mod tests {
             "Uzaza's Valley"
         );
         let sockets = vec![
-            RawSocket { group: 0 },
-            RawSocket { group: 0 },
-            RawSocket { group: 0 },
-            RawSocket { group: 0 },
-            RawSocket { group: 0 },
-            RawSocket { group: 0 },
+            RawSocket { group: 0, ..Default::default() },
+            RawSocket { group: 0, ..Default::default() },
+            RawSocket { group: 0, ..Default::default() },
+            RawSocket { group: 0, ..Default::default() },
+            RawSocket { group: 0, ..Default::default() },
+            RawSocket { group: 0, ..Default::default() },
         ];
         assert_eq!(max_socket_links(&sockets), 6);
         assert_eq!(
@@ -1542,5 +2076,140 @@ mod tests {
         let (_tabs, items) = parse_stash_response(json, 0, Some("Currency")).unwrap();
         let names: Vec<&str> = items.iter().map(|i| i.display_name.as_str()).collect();
         assert_eq!(names, vec!["Portal", "Armourer's Scrap", "Chaos Orb"]);
+    }
+
+    #[test]
+    fn parses_character_gear_sockets_gems_flasks_and_passive_jewels_excluding_backpack() {
+        let items_json = r#"{
+            "character": {"name": "StormBrandExile", "league": "Covens", "class": "Elementalist", "level": 98},
+            "items": [
+                {
+                    "id": "body1",
+                    "name": "Bramble Jack",
+                    "typeLine": "Vaal Regalia",
+                    "baseType": "Vaal Regalia",
+                    "frameType": 2,
+                    "ilvl": 86,
+                    "w": 2,
+                    "h": 3,
+                    "inventoryId": "BodyArmour",
+                    "searing": true,
+                    "tangled": true,
+                    "sockets": [
+                        {"group": 0, "attr": "I", "sColour": "B"},
+                        {"group": 0, "attr": "I", "sColour": "B"},
+                        {"group": 0, "attr": "D", "sColour": "G"},
+                        {"group": 0, "attr": "S", "sColour": "R"},
+                        {"group": 0, "attr": "G", "sColour": "W"},
+                        {"group": 0, "attr": "I", "sColour": "B"}
+                    ],
+                    "implicitMods": ["+14% to Cold Resistance", "12% increased Effect of Non-Curse Auras"],
+                    "explicitMods": [
+                        {"description": "+115 to maximum Energy Shield", "flags": {"fractured": true}},
+                        {"description": "+48% to Lightning Resistance"}
+                    ],
+                    "socketedItems": [
+                        {
+                            "id": "gem_vls",
+                            "socket": 0,
+                            "name": "",
+                            "typeLine": "Vaal Lightning Strike",
+                            "baseType": "Vaal Lightning Strike",
+                            "frameType": 4,
+                            "corrupted": true,
+                            "properties": [
+                                {"name": "Level", "values": [["21 (Max)", 0]], "displayMode": 0},
+                                {"name": "Quality", "values": [["+20%", 1]], "displayMode": 0}
+                            ],
+                            "secDescrText": "Infuses your melee weapon with electrical energies.",
+                            "explicitMods": ["Fires 3 Projectiles"],
+                            "hybrid": {
+                                "baseTypeName": "Vaal Lightning Strike",
+                                "properties": [{"name": "Souls Per Use", "values": [["30", 0]], "displayMode": 0}],
+                                "secDescrText": "Strikes the ground to unleash lightning pulses.",
+                                "explicitMods": ["Fires 7 Projectiles"]
+                            }
+                        },
+                        {
+                            "id": "gem_sup",
+                            "socket": 1,
+                            "support": true,
+                            "name": "",
+                            "typeLine": "Awakened Elemental Damage with Attacks Support",
+                            "baseType": "Awakened Elemental Damage with Attacks Support",
+                            "frameType": 4,
+                            "properties": [{"name": "Level", "values": [["5", 0]], "displayMode": 0}]
+                        }
+                    ]
+                },
+                {
+                    "id": "belt1",
+                    "name": "Mageblood",
+                    "typeLine": "Heavy Belt",
+                    "baseType": "Heavy Belt",
+                    "frameType": 3,
+                    "ilvl": 84,
+                    "w": 2,
+                    "h": 1,
+                    "inventoryId": "Belt",
+                    "explicitMods": ["Leftmost 4 Magic Utility Flasks constantly apply their Flask Effects to you"]
+                },
+                {
+                    "id": "flask2",
+                    "name": "",
+                    "typeLine": "Alchemist's Quicksilver Flask of the Cheetah",
+                    "baseType": "Quicksilver Flask",
+                    "frameType": 1,
+                    "ilvl": 85,
+                    "w": 1,
+                    "h": 2,
+                    "x": 1,
+                    "inventoryId": "Flask",
+                    "utilityMods": ["40% increased Movement Speed"]
+                },
+                {
+                    "id": "bag_junk",
+                    "name": "",
+                    "typeLine": "Chaos Orb",
+                    "baseType": "Chaos Orb",
+                    "frameType": 5,
+                    "inventoryId": "MainInventory"
+                }
+            ]
+        }"#;
+        let snap = parse_character_items_response(items_json, "Fallback").expect("character parse");
+        assert_eq!(snap.character_name, "StormBrandExile");
+        assert_eq!(snap.level, 98);
+        assert_eq!(snap.equipped.len(), 3, "MainInventory must be excluded");
+        let body = snap.item_in_slot("BodyArmour").expect("body slot");
+        assert_eq!(body.links, 6);
+        assert_eq!(body.sockets.len(), 6);
+        assert_eq!(body.sockets[4].colour, "W");
+        assert!(body.fractured);
+        assert!(body.searing && body.tangled);
+        assert_eq!(body.socketed_items.len(), 2);
+        let vls = &body.socketed_items[0];
+        assert_eq!(vls.gem_level, Some(21));
+        assert_eq!(vls.gem_quality, Some(20));
+        assert_eq!(vls.tooltip.hybrid_title, "Vaal Lightning Strike");
+        assert_eq!(vls.tooltip.hybrid_explicit_mods, vec!["Fires 7 Projectiles"]);
+        assert!(body.socketed_items[1].is_support);
+
+        let flask = snap.flask_in_slot(1).expect("flask slot 2 (x=1)");
+        assert_eq!(flask.name, "Alchemist's Quicksilver Flask of the Cheetah");
+        assert_eq!(flask.tooltip.implicit_mods, vec!["40% increased Movement Speed"]);
+
+        let passive_json = r#"{
+            "items": [
+                {"id": "j1", "name": "Blight Glimmer", "typeLine": "Cobalt Jewel", "baseType": "Cobalt Jewel", "frameType": 2, "x": 5, "inventoryId": "PassiveJewels"},
+                {"id": "j2", "name": "Watcher's Eye", "typeLine": "Prismatic Jewel", "baseType": "Prismatic Jewel", "frameType": 3, "x": 2, "inventoryId": "PassiveJewels"},
+                {"id": "j3", "name": "Dusk Essence", "typeLine": "Large Cluster Jewel", "baseType": "Large Cluster Jewel", "frameType": 2, "x": 9, "inventoryId": "PassiveJewels"}
+            ]
+        }"#;
+        let jewels = parse_passive_jewels_response(passive_json).expect("passive jewels parse");
+        assert_eq!(jewels.len(), 3);
+        assert_eq!(jewels[0].base_type, "Large Cluster Jewel");
+        assert_eq!(jewels[1].name, "Watcher's Eye");
+        assert_eq!(jewels[2].name, "Blight Glimmer");
     }
 }
