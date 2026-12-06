@@ -11,6 +11,10 @@ pub const APP_CREDIT: &str = "Developed by Dwea";
 pub const APP_LICENSE: &str = env!("CARGO_PKG_LICENSE");
 pub const APP_DESCRIPTION: &str = env!("CARGO_PKG_DESCRIPTION");
 pub const APP_REPO_URL: &str = env!("CARGO_PKG_REPOSITORY");
+pub const APP_PRIVACY_URL: &str = "https://github.com/dwea0935/PoE-Wealth/blob/main/PRIVACY.md";
+pub const APP_CODE_SIGNING_URL: &str =
+    "https://github.com/dwea0935/PoE-Wealth/blob/main/CODE_SIGNING.md";
+pub const PRIVACY_EFFECTIVE_DATE: &str = "2026-12-06";
 pub const BUILD_GIT_SHA: &str = env!("POE_WEALTH_GIT_SHA");
 pub const BUILD_TARGET: &str = env!("POE_WEALTH_TARGET");
 pub const BUILD_DATE: &str = env!("POE_WEALTH_BUILD_DATE");
@@ -23,6 +27,15 @@ pub struct ChangelogEntry {
 }
 
 pub const CHANGELOG: &[ChangelogEntry] = &[
+    ChangelogEntry {
+        version: "1.1.1",
+        date: "2026-12-06",
+        title: "In-App Privacy Policy & Code Signing Governance",
+        changes: &[
+            "Added interactive Privacy Policy hyperlink in the Settings footer that opens an in-app Privacy Policy window detailing local-only storage, zero telemetry, exact outbound domains, and full data reset.",
+            "Published repository PRIVACY.md and SignPath Foundation CODE_SIGNING.md policies in preparation for signed Windows releases and GGG OAuth verification.",
+        ],
+    },
     ChangelogEntry {
         version: "1.1.0",
         date: "2026-12-06",
@@ -85,6 +98,48 @@ pub const CREDITS: &[CreditEntry] = &[
 ];
 
 pub const FAIR_USE_DISCLAIMER: &str = "PoE Wealth is a free, open-source, non-commercial community tool and is not affiliated with or endorsed by Grinding Gear Games, poe.ninja, or PoEDB. All game assets, icons, trademarks, and API data remain the property of their respective owners and are used fairly with local caching and rate-limit compliance.";
+
+pub struct PrivacySection {
+    pub heading: &'static str,
+    pub bullets: &'static [&'static str],
+}
+
+pub const PRIVACY_POLICY_SUMMARY: &str = "PoE Wealth is a free, open-source, local-first desktop application. It collects zero telemetry, analytics, crash reports, or usage tracking, operates no developer-owned servers, and never shares your Path of Exile credentials or account data with any third party.";
+
+pub const PRIVACY_POLICY_SECTIONS: &[PrivacySection] = &[
+    PrivacySection {
+        heading: "1. Local-Only Storage & Session Isolation",
+        bullets: &[
+            "All data stays strictly on your device in ~/.config/poe-wealth/ (Linux) or %APPDATA%\\poe-wealth\\ (Windows): SQLite snapshots (poe-wealth.db), preferences (config.json / config.ini), cached icons (icons/), and your isolated session token (session.key).",
+            "session.key is stored separately from config.json with owner-only (0600) permissions on Linux and inside your private Windows user profile directory. It is never written to logs and is only sent over HTTPS to official pathofexile.com endpoints.",
+            "The built-in Sign in with Path of Exile window runs an isolated, ephemeral WebView2 (Windows) or GTK4/WebKitGTK (Linux) session pointing directly to pathofexile.com/login. Your password and third-party login credentials (Steam/Epic/email) are never accessed or stored.",
+        ],
+    },
+    PrivacySection {
+        heading: "2. Outbound Network Requests",
+        bullets: &[
+            "Grinding Gear Games (pathofexile.com, api.pathofexile.com) — official login, league/character lists, and your own stash tabs using your POESESSID cookie while respecting X-Rate-Limit headers.",
+            "poe.ninja — public, unauthenticated league economy pricing, currency exchange rates, and historical price graphs. No credentials, account names, or character names are ever sent.",
+            "PoEDB (poedb.tw, cdn.poedb.tw), web.poecdn.com, and poewiki.net — public, unauthenticated item tooltip details, stash-tab icons, and Divination Card artwork cached locally on disk.",
+            "External links (GitHub, Credits, Privacy Policy) only open in your default system browser when you explicitly click them.",
+        ],
+    },
+    PrivacySection {
+        heading: "3. Zero Telemetry & Open-Source Auditability",
+        bullets: &[
+            "No analytics SDKs, telemetry pings, advertising frameworks, or automatic crash uploaders exist anywhere in PoE Wealth.",
+            "No account data, stash contents, or session tokens are ever sent to the developer or any third-party relay server.",
+            "The full source code is published under the MIT License so every network call and file write can be independently audited.",
+        ],
+    },
+    PrivacySection {
+        heading: "4. Deleting Your Data",
+        bullets: &[
+            "Click Disconnect Account in Settings (with confirmation) to immediately delete session.key, wipe and vacuum all SQLite tables, remove local history files, and reset configuration to defaults.",
+            "You can also delete the entire local data folder (~/.config/poe-wealth/ or %APPDATA%\\poe-wealth\\) at any time to remove all stored data and cached icons.",
+        ],
+    },
+];
 
 /// Standard HTTP User-Agent sent to poe.ninja, PoE CDN, and poedb.tw.
 #[cfg(target_os = "windows")]
@@ -209,11 +264,18 @@ mod tests {
         assert_eq!(APP_NAME, "PoE Wealth");
         assert_eq!(APP_DEVELOPER, "Dwea");
         assert_eq!(APP_ID, "local.poe.wealth");
-        assert_eq!(APP_VERSION, "1.1.0");
+        assert_eq!(APP_VERSION, "1.1.1");
         assert!(APP_REPO_URL.contains("PoE-Wealth"));
+        assert!(APP_PRIVACY_URL.ends_with("/PRIVACY.md"));
+        assert!(APP_CODE_SIGNING_URL.ends_with("/CODE_SIGNING.md"));
         assert!(!CHANGELOG.is_empty());
         assert_eq!(CHANGELOG[0].version, APP_VERSION);
         assert!(CREDITS.len() >= 4);
+        assert!(PRIVACY_POLICY_SECTIONS.len() >= 4);
+        assert!(PRIVACY_POLICY_SECTIONS
+            .iter()
+            .flat_map(|s| s.bullets.iter())
+            .any(|b| b.contains("Disconnect Account")));
         #[cfg(target_os = "linux")]
         {
             assert_eq!(POE_WEALTH_ELF_NOTE.namesz as usize, NOTE_OWNER.len());

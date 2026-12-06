@@ -1,6 +1,6 @@
 # PoE Wealth
 
-**Version 1.1.0 — Developed by Dwea**
+**Version 1.1.1 — Developed by Dwea**
 
 Standalone native Rust (`eframe`/`egui`) net-worth, stash valuation, economy snapshot, and goal tracker for Path of Exile on **Linux (Wayland/X11)** and **Windows (x86_64)**.
 

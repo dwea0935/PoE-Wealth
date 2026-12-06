@@ -181,9 +181,10 @@ pub struct PoeWealthApp {
     last_onboarding_jump_seq: u64,
     last_account_reset_seq: u64,
 
-    // Interactive Changelog (v1.1.0) & Credits modals
+    // Interactive Changelog, Credits & Privacy Policy modals
     changelog_open: bool,
     credits_open: bool,
+    privacy_open: bool,
 
     // Persisted window geometry (`~/.config/poe-wealth/config.ini`)
     window_geom: WindowGeometry,
@@ -950,6 +951,7 @@ impl PoeWealthApp {
             last_account_reset_seq: init_reset_seq,
             changelog_open: false,
             credits_open: false,
+            privacy_open: false,
             window_geom,
             window_geom_dirty: false,
             last_window_change: Instant::now(),
@@ -1175,12 +1177,15 @@ impl eframe::App for PoeWealthApp {
             }
         }
 
-        // Interactive Changelog (`v1.1.0`) & Credits modals
+        // Interactive Changelog, Credits & Privacy Policy modals
         if self.changelog_open {
             self.render_changelog_modal(ctx);
         }
         if self.credits_open {
             self.render_credits_modal(ctx);
+        }
+        if self.privacy_open {
+            self.render_privacy_modal(ctx);
         }
 
         // Custom frameless window chrome: 1px outer frame hairline + 8-direction Wayland resize handles
@@ -3240,6 +3245,7 @@ impl PoeWealthApp {
                         .input(|i| i.pointer.hover_pos().is_some_and(|p| btn_rect.contains(p)));
                     let hovered = !self.changelog_open
                         && !self.credits_open
+                        && !self.privacy_open
                         && !self.char_picker_open
                         && !self.rates_picker_open
                         && !self.settings_league_open
@@ -8621,6 +8627,7 @@ impl PoeWealthApp {
             if render_footer_link(ui, &ver_label, "View version changelog") {
                 self.changelog_open = true;
                 self.credits_open = false;
+                self.privacy_open = false;
             }
 
             ui.label(
@@ -8636,6 +8643,23 @@ impl PoeWealthApp {
             ) {
                 self.credits_open = true;
                 self.changelog_open = false;
+                self.privacy_open = false;
+            }
+
+            ui.label(
+                RichText::new("·")
+                    .font(Self::font_mono(10.5))
+                    .color(TEXT_MUTED),
+            );
+
+            if render_footer_link(
+                ui,
+                "Privacy Policy",
+                "View local-only data storage, outbound endpoints, and privacy policy",
+            ) {
+                self.privacy_open = true;
+                self.changelog_open = false;
+                self.credits_open = false;
             }
 
             ui.label(
@@ -9020,6 +9044,210 @@ impl PoeWealthApp {
                                             .wrap(),
                                         );
                                     });
+                            });
+                    });
+            });
+    }
+
+    fn render_privacy_modal(&mut self, ctx: &egui::Context) {
+        let screen = ctx.screen_rect();
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.privacy_open = false;
+            return;
+        }
+
+        egui::Area::new(egui::Id::new("privacy_modal_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (bg_rect, bg_resp) =
+                    ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter().rect_filled(
+                    bg_rect,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(6, 8, 13, 182),
+                );
+                if bg_resp.clicked() {
+                    self.privacy_open = false;
+                }
+            });
+
+        let modal_w = (screen.width() - 64.0).clamp(360.0, 640.0);
+        let modal_max_h = (screen.height() - 64.0).clamp(260.0, 630.0);
+
+        egui::Area::new(egui::Id::new("privacy_modal_window"))
+            .order(egui::Order::Foreground)
+            .fade_in(false)
+            .default_size(Vec2::new(modal_w + 36.0, modal_max_h))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(BG_CANVAS)
+                    .corner_radius(CornerRadius::same(5))
+                    .stroke(Stroke::new(1.0_f32, ACCENT_GOLD_DIM))
+                    .inner_margin(Margin::same(18))
+                    .show(ui, |ui| {
+                        ui.set_width(modal_w);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("PRIVACY POLICY")
+                                    .font(Self::font_semibold(13.0))
+                                    .color(ACCENT_GOLD),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "Effective {}",
+                                    crate::app_info::PRIVACY_EFFECTIVE_DATE
+                                ))
+                                .font(Self::font_mono(10.5))
+                                .color(TEXT_MUTED),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Close")
+                                                    .font(Self::font_semibold(11.0))
+                                                    .color(TEXT_PRIMARY),
+                                            )
+                                            .fill(BG_CARD)
+                                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                            .min_size(Vec2::new(58.0, 24.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.privacy_open = false;
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(10.0);
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("privacy_modal_scroll")
+                            .max_height(modal_max_h - 86.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let card_w = (modal_w - 46.0).max(260.0);
+
+                                // Highlighted Zero-Telemetry Summary Card
+                                egui::Frame::new()
+                                    .fill(BG_CARD)
+                                    .corner_radius(CornerRadius::same(4))
+                                    .stroke(Stroke::new(1.0_f32, ACCENT_GOLD_DIM))
+                                    .inner_margin(Margin::same(12))
+                                    .show(ui, |ui| {
+                                        ui.set_width(card_w);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("LOCAL-FIRST & ZERO TELEMETRY")
+                                                    .font(Self::font_semibold(11.5))
+                                                    .color(ACCENT_GOLD),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new("Code Signing")
+                                                                    .font(Self::font_mono_bold(10.0))
+                                                                    .color(TEXT_PRIMARY),
+                                                            )
+                                                            .fill(BG_CARD_ALT)
+                                                            .stroke(Stroke::new(
+                                                                1.0_f32,
+                                                                BORDER_SUBTLE,
+                                                            ))
+                                                            .min_size(Vec2::new(86.0, 22.0)),
+                                                        )
+                                                        .on_hover_text(
+                                                            crate::app_info::APP_CODE_SIGNING_URL,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                                            crate::app_info::APP_CODE_SIGNING_URL,
+                                                        ));
+                                                    }
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new("PRIVACY.md")
+                                                                    .font(Self::font_mono_bold(10.0))
+                                                                    .color(ACCENT_GOLD),
+                                                            )
+                                                            .fill(BG_CARD_ALT)
+                                                            .stroke(Stroke::new(
+                                                                1.0_f32,
+                                                                ACCENT_GOLD_DIM,
+                                                            ))
+                                                            .min_size(Vec2::new(76.0, 22.0)),
+                                                        )
+                                                        .on_hover_text(
+                                                            crate::app_info::APP_PRIVACY_URL,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                                            crate::app_info::APP_PRIVACY_URL,
+                                                        ));
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(5.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(
+                                                    crate::app_info::PRIVACY_POLICY_SUMMARY,
+                                                )
+                                                .font(FontId::proportional(11.5))
+                                                .color(TEXT_SECONDARY),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+
+                                for sec in crate::app_info::PRIVACY_POLICY_SECTIONS {
+                                    ui.add_space(8.0);
+                                    egui::Frame::new()
+                                        .fill(BG_CARD)
+                                        .corner_radius(CornerRadius::same(4))
+                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                        .inner_margin(Margin::same(11))
+                                        .show(ui, |ui| {
+                                            ui.set_width(card_w);
+                                            ui.label(
+                                                RichText::new(sec.heading)
+                                                    .font(Self::font_semibold(12.0))
+                                                    .color(TEXT_PRIMARY),
+                                            );
+                                            ui.add_space(5.0);
+                                            for bullet in sec.bullets {
+                                                ui.horizontal_top(|ui| {
+                                                    ui.label(
+                                                        RichText::new("•")
+                                                            .font(Self::font_semibold(11.5))
+                                                            .color(ACCENT_GOLD),
+                                                    );
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(*bullet)
+                                                                .font(FontId::proportional(11.5))
+                                                                .color(TEXT_SECONDARY),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                });
+                                                ui.add_space(2.0);
+                                            }
+                                        });
+                                }
                             });
                     });
             });
@@ -12322,6 +12550,7 @@ mod tests {
             last_account_reset_seq: 0,
             changelog_open: false,
             credits_open: false,
+            privacy_open: false,
             window_geom: WindowGeometry::default(),
             window_geom_dirty: false,
             last_window_change: Instant::now(),
@@ -14924,11 +15153,14 @@ mod tests {
                     if app.credits_open {
                         app.render_credits_modal(ctx);
                     }
+                    if app.privacy_open {
+                        app.render_privacy_modal(ctx);
+                    }
                 },
             )
         };
 
-        // 1. Unbound Settings view shows compact onboarding banner (never bloated!), aligned SSF COVENS badge, v1.1.0, Credits, GitHub
+        // 1. Unbound Settings view shows compact onboarding banner (never bloated!), aligned SSF COVENS badge, version, Credits, Privacy Policy, GitHub
         let out1 = run_frame(&mut app, &ctx, 1.0, Vec::new());
         let t1 = collect_texts(&out1);
         assert!(t1.iter().any(|s| s.contains("GET STARTED")));
@@ -14949,6 +15181,7 @@ mod tests {
         assert!(t1.iter().any(|s| s == "SSF COVENS"));
         assert!(t1.iter().any(|s| *s == format!("v{}", crate::app_info::APP_VERSION)));
         assert!(t1.iter().any(|s| s == "Credits"));
+        assert!(t1.iter().any(|s| s == "Privacy Policy"));
         assert!(t1.iter().any(|s| s == "GitHub"));
 
         // 2. Bind account -> auto-jumps to Stash tab showing empty selection + GGG API QUOTA ADVISORY
@@ -15038,12 +15271,13 @@ mod tests {
             "Clicking glowing first-run Sync Stash must jump straight to Overview"
         );
 
-        // 4. Open Changelog & Credits modals cleanly (2 frames to complete Area sizing pass)
+        // 4. Open Changelog, Credits & Privacy Policy modals cleanly (2 frames to complete Area sizing pass)
         app.changelog_open = true;
         let _ = run_frame(&mut app, &ctx, 1.6, Vec::new());
         let out_cl = run_frame(&mut app, &ctx, 1.8, Vec::new());
         let tcl = collect_texts(&out_cl);
         assert!(tcl.iter().any(|s| s == "CHANGELOG"));
+        assert!(tcl.iter().any(|s| s == "v1.1.1"));
         assert!(tcl.iter().any(|s| s == "v1.1.0"));
         assert!(tcl.iter().any(|s| s == "v1.0.0"));
 
@@ -15056,8 +15290,19 @@ mod tests {
         assert!(tcr.iter().any(|s| s == "poe.ninja"));
         assert!(tcr.iter().any(|s| s == "PoEDB"));
 
-        // 5. Account reset sequence jumps back cleanly to Settings
         app.credits_open = false;
+        app.privacy_open = true;
+        let _ = run_frame(&mut app, &ctx, 2.3, Vec::new());
+        let out_pr = run_frame(&mut app, &ctx, 2.4, Vec::new());
+        let tpr = collect_texts(&out_pr);
+        assert!(tpr.iter().any(|s| s == "PRIVACY POLICY"));
+        assert!(tpr.iter().any(|s| s == "LOCAL-FIRST & ZERO TELEMETRY"));
+        assert!(tpr.iter().any(|s| s == "PRIVACY.md"));
+        assert!(tpr.iter().any(|s| s == "Code Signing"));
+        assert!(tpr.iter().any(|s| s.contains("pathofexile.com")));
+
+        // 5. Account reset sequence jumps back cleanly to Settings
+        app.privacy_open = false;
         {
             let mut g = app.handle.state.lock();
             g.poesessid_configured = false;
