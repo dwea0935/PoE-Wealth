@@ -968,6 +968,32 @@ impl WealthDb {
         Ok(stats)
     }
 
+    /// Wipes every persisted account table (`characters`, `stash_tabs`, `stash_items`,
+    /// `economy_snapshots`, `snapshot_deltas`, `snapshot_baseline_items`, `tracked_goals`, etc.)
+    /// when disconnecting an authenticated account to reset the app cleanly back to default state.
+    pub fn clear_all_data(&self) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        for table in [
+            "snapshot_deltas",
+            "economy_snapshots",
+            "snapshot_baseline_items",
+            "run_loot",
+            "runs",
+            "net_worth_snapshots",
+            "backpack_items",
+            "stash_items",
+            "stash_tabs",
+            "characters",
+            "tracked_goals",
+        ] {
+            tx.execute(&format!("DELETE FROM {table}"), [])?;
+        }
+        tx.commit()?;
+        let _ = conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
+        Ok(())
+    }
+
     pub fn db_stats(&self, league: &str, db_path: Option<&Path>) -> DbMaintenanceStats {
         let conn = self.conn.lock();
         let total_snapshots: usize = conn
@@ -1552,5 +1578,13 @@ mod tests {
 
         db.delete_goal(g2).unwrap();
         assert_eq!(db.load_goals("Covens").unwrap().len(), 1);
+
+        // Full account disconnect reset clears all persisted tables cleanly
+        db.clear_all_data().unwrap();
+        assert!(db.load_characters().unwrap().is_empty());
+        assert!(db.load_stash_tabs("Covens").unwrap().is_empty());
+        assert!(db.load_stash_items_for_tabs("Covens", None).unwrap().is_empty());
+        assert!(db.load_economy_snapshots("Covens", 100).unwrap().is_empty());
+        assert!(db.load_goals("Covens").unwrap().is_empty());
     }
 }

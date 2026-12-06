@@ -25,7 +25,8 @@ use crate::poe_api::{
     SYNC_CANCELLED_ERR,
 };
 use crate::pricing::{
-    fetch_active_leagues, format_chaos_or_div, PriceEntry, PriceTable, PricedMatch,
+    build_sorted_league_list, fetch_league_catalog, format_chaos_or_div, is_private_league,
+    resolve_pricing_league, LeagueCatalog, PriceEntry, PriceTable, PricedMatch,
 };
 use crate::rate_limit::{GggRateLimiter, QuotaSnapshot};
 
@@ -208,6 +209,7 @@ impl SyncProgress {
 pub struct TrackerState {
     pub config: AppConfig,
     pub poesessid_configured: bool,
+    pub league_catalog: LeagueCatalog,
     pub available_leagues: Vec<String>,
     pub characters: Arc<Vec<CharacterSummary>>,
     pub stash_tabs: Arc<Vec<StashTabMeta>>,
@@ -240,9 +242,25 @@ pub struct TrackerState {
     pub quota: QuotaSnapshot,
     pub db_path: String,
     pub db_stats: DbMaintenanceStats,
+    /// Incremented whenever an unbound account successfully binds -> UI auto-jumps to Stash tab.
+    pub onboarding_jump_to_stash_seq: u64,
+    /// Incremented whenever DisconnectAccount resets local state -> UI resets cleanly to Settings.
+    pub account_reset_seq: u64,
 }
 
 impl TrackerState {
+    pub fn is_account_bound(&self) -> bool {
+        self.poesessid_configured && !self.config.account_name.trim().is_empty()
+    }
+
+    /// True when the user has bound an account and selected stash tabs to track,
+    /// but the local SQLite database still has zero recorded snapshots.
+    pub fn needs_first_sync_glow(&self) -> bool {
+        self.is_account_bound()
+            && !self.config.tracked_tab_ids.is_empty()
+            && self.snapshots.is_empty()
+    }
+
     pub fn divine_chaos(&self) -> f64 {
         self.prices.divine_chaos.max(20.0)
     }
@@ -304,6 +322,8 @@ pub enum TrackerCommand {
     GoalDetailsLoaded { id: i64, payload: GoalDetailsPayload },
     LaunchWebLogin,
     WebLoginCompleted(Result<Option<WebLoginResult>, String>),
+    /// Revokes local POESESSID, clears SQLite tables & saved config, and resets back to default state.
+    DisconnectAccount,
 }
 
 #[derive(Clone)]
@@ -353,6 +373,7 @@ impl TrackerHandle {
         let state = TrackerState {
             config: test_cfg,
             poesessid_configured: false,
+            league_catalog: LeagueCatalog::default(),
             available_leagues: vec!["Covens".to_string(), "Standard".to_string()],
             characters: Arc::new(vec![
                 CharacterSummary {
@@ -660,6 +681,8 @@ impl TrackerHandle {
                 pruned_snapshots: 0,
                 pruned_deltas: 0,
             },
+            onboarding_jump_to_stash_seq: 0,
+            account_reset_seq: 0,
         };
         Self {
             state: Arc::new(Mutex::new(state)),
@@ -737,9 +760,15 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
     let (initial_session_start, initial_session_baseline) =
         detect_active_session_anchor(&snapshots, now_init);
 
+    let init_char_leagues: Vec<String> = characters.iter().map(|c| c.league.clone()).collect();
+    let init_catalog = LeagueCatalog::default();
+    let init_available_leagues =
+        build_sorted_league_list(&init_catalog, &init_char_leagues, &config.league);
+
     let mut init_state = TrackerState {
         poesessid_configured: !sess.is_empty(),
-        available_leagues: vec![config.league.clone(), "Standard".to_string()],
+        league_catalog: init_catalog,
+        available_leagues: init_available_leagues,
         characters: Arc::new(characters),
         stash_tabs: Arc::new(stash_tabs),
         tab_item_counts: Arc::new(tab_item_counts),
@@ -778,6 +807,8 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         quota: limiter.snapshot(),
         db_path: db_file.to_string_lossy().into_owned(),
         db_stats,
+        onboarding_jump_to_stash_seq: 0,
+        account_reset_seq: 0,
         config,
     };
 
@@ -840,6 +871,12 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
     }
 
     Ok(handle)
+}
+
+fn rebuild_available_leagues(g: &mut TrackerState) {
+    let char_leagues: Vec<String> = g.characters.iter().map(|c| c.league.clone()).collect();
+    g.available_leagues =
+        build_sorted_league_list(&g.league_catalog, &char_leagues, &g.config.league);
 }
 
 fn reload_valuation_from_db(g: &mut TrackerState, db: &WealthDb) {
@@ -937,27 +974,73 @@ async fn run_tracker_loop(
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
                     TrackerCommand::FetchLeagues => {
-                        if let Ok(leagues) = fetch_active_leagues().await {
-                            let mut g = handle.state.lock();
-                            g.available_leagues = leagues;
-                            drop(g);
+                        if let Ok(catalog) = fetch_league_catalog().await {
+                            let need_price_refresh = {
+                                let mut g = handle.state.lock();
+                                g.league_catalog = catalog;
+                                if !g.is_account_bound() && g.config.league.trim().is_empty() {
+                                    if let Some(cur) = g.league_catalog.current_challenge.clone() {
+                                        g.config.league = cur;
+                                    }
+                                }
+                                rebuild_available_leagues(&mut g);
+                                let resolved =
+                                    resolve_pricing_league(&g.config.league, &g.league_catalog);
+                                g.prices.total_entries == 0
+                                    || !g.prices.league.eq_ignore_ascii_case(&resolved)
+                            };
                             handle.request_repaint();
+                            if need_price_refresh {
+                                let _ = handle
+                                    .cmd_tx
+                                    .send(TrackerCommand::RefreshPrices { force: false });
+                            }
                         }
                     }
                     TrackerCommand::RefreshPrices { force } => {
-                        let (league, price_mins) = {
+                        let (league, fallback_price_league, price_mins) = {
                             let g = handle.state.lock();
-                            (g.config.league.clone(), g.config.auto_price_refresh_mins)
+                            let fallback =
+                                resolve_pricing_league(&g.config.league, &g.league_catalog);
+                            (
+                                g.config.league.clone(),
+                                fallback,
+                                g.config.auto_price_refresh_mins,
+                            )
+                        };
+                        let try_own_private = is_private_league(&league);
+                        let primary_cache_key = if try_own_private {
+                            league.as_str()
+                        } else {
+                            fallback_price_league.as_str()
                         };
                         mins_since_price_refresh = 0;
-                        let need_fetch = force || PriceTable::load_cached(&league, 25).is_none();
-                        if !need_fetch {
-                            if let Some(cached) = PriceTable::load_cached(&league, 25) {
+
+                        if !force {
+                            let cached_opt = PriceTable::load_cached(primary_cache_key, 25)
+                                .or_else(|| {
+                                    if try_own_private {
+                                        PriceTable::load_cached(&fallback_price_league, 25)
+                                    } else {
+                                        None
+                                    }
+                                });
+                            if let Some(cached) = cached_opt {
                                 let mut g = handle.state.lock();
-                                g.status_banner = format!(
-                                    "Loaded {} {} prices from cache (1 div = {:.1}c)",
-                                    cached.total_entries, cached.league, cached.divine_chaos
-                                );
+                                g.status_banner = if cached.league.eq_ignore_ascii_case(&league) {
+                                    format!(
+                                        "Loaded {} {} prices from cache (1 div = {:.1}c)",
+                                        cached.total_entries, cached.league, cached.divine_chaos
+                                    )
+                                } else {
+                                    format!(
+                                        "Loaded {} {} reference prices for {} (1 div = {:.1}c)",
+                                        cached.total_entries,
+                                        cached.league,
+                                        league,
+                                        cached.divine_chaos
+                                    )
+                                };
                                 g.prices = Arc::new(cached);
                                 g.next_price_refresh_at = (price_mins > 0).then(|| {
                                     Utc::now() + chrono::Duration::minutes(price_mins as i64)
@@ -965,17 +1048,55 @@ async fn run_tracker_loop(
                                 reload_valuation_from_db(&mut g, &db);
                                 drop(g);
                                 handle.request_repaint();
+                                continue;
                             }
-                            continue;
                         }
-                        set_busy(&handle, Some(format!("Fetching poe.ninja prices for {league}...")));
-                        match PriceTable::fetch_live(&league).await {
+
+                        // For Private Leagues, try their own poe.ninja economy first; if poe.ninja
+                        // doesn't index that private league (0 entries), fall back cleanly to the
+                        // parent regular trade league so valuation still works!
+                        let mut live_result: Option<Result<PriceTable>> = None;
+                        if try_own_private {
+                            set_busy(
+                                &handle,
+                                Some(format!("Fetching poe.ninja prices for {league}...")),
+                            );
+                            if let Ok(pl_table) = PriceTable::fetch_live(&league).await {
+                                if pl_table.total_entries > 0 {
+                                    live_result = Some(Ok(pl_table));
+                                }
+                            }
+                        }
+                        let final_res = match live_result {
+                            Some(ok) => ok,
+                            None => {
+                                set_busy(
+                                    &handle,
+                                    Some(format!(
+                                        "Fetching poe.ninja prices for {fallback_price_league}..."
+                                    )),
+                                );
+                                PriceTable::fetch_live(&fallback_price_league).await
+                            }
+                        };
+
+                        match final_res {
                             Ok(table) => {
                                 let mut g = handle.state.lock();
-                                g.status_banner = format!(
-                                    "Synced {} {} prices from poe.ninja (1 div = {:.1}c)",
-                                    table.total_entries, table.league, table.divine_chaos
-                                );
+                                g.status_banner = if table.league.eq_ignore_ascii_case(&league) {
+                                    format!(
+                                        "Synced {} {} prices from poe.ninja (1 div = {:.1}c)",
+                                        table.total_entries, table.league, table.divine_chaos
+                                    )
+                                } else {
+                                    format!(
+                                        "Synced {} {} reference prices for {} (1 div = {:.1}c)",
+                                        table.total_entries,
+                                        table.league,
+                                        league,
+                                        table.divine_chaos
+                                    )
+                                };
                                 g.last_error = None;
                                 g.prices = Arc::new(table);
                                 g.next_price_refresh_at = (price_mins > 0).then(|| {
@@ -995,27 +1116,58 @@ async fn run_tracker_loop(
                     TrackerCommand::FetchCharacters => {
                         let cfg = handle.state.lock().config.clone();
                         set_busy(&handle, Some("Fetching characters from GGG...".to_string()));
+                        let mut auto_switched_league = false;
                         match api.fetch_characters(&cfg.account_name, &cfg.realm, &poesessid).await {
                             Ok(chars) => {
                                 let _ = db.replace_characters(&chars);
                                 let mut g = handle.state.lock();
                                 g.quota = api.limiter().snapshot();
-                                let current_in_league = chars.iter().any(|c| {
+                                g.characters = Arc::new(chars);
+                                // Merge all leagues present on the player's characters (including SSF,
+                                // Private Leagues, Standard, and outdated leagues) and sort by relevance.
+                                rebuild_available_leagues(&mut g);
+
+                                // If this is a fresh setup with zero characters in the default league
+                                // (e.g. SSF or Private League player), automatically select the player's
+                                // highest-relevance league that actually has characters!
+                                let has_chars_in_current = g
+                                    .characters
+                                    .iter()
+                                    .any(|c| c.league.eq_ignore_ascii_case(&g.config.league));
+                                if !has_chars_in_current
+                                    && g.snapshots.is_empty()
+                                    && g.config.tracked_tab_ids.is_empty()
+                                {
+                                    if let Some(best_league) = g.available_leagues.iter().find(|l| {
+                                        g.characters
+                                            .iter()
+                                            .any(|c| c.league.eq_ignore_ascii_case(l))
+                                    }) {
+                                        g.config.league = best_league.clone();
+                                        let _ = save_config(&g.config);
+                                        rebuild_available_leagues(&mut g);
+                                        auto_switched_league = true;
+                                    }
+                                }
+
+                                let current_in_league = g.characters.iter().any(|c| {
                                     c.name == g.config.character_name
                                         && c.league.eq_ignore_ascii_case(&g.config.league)
                                 });
                                 if g.config.character_name.is_empty() || !current_in_league {
-                                    if let Some(best) = chars
+                                    if let Some(best) = g
+                                        .characters
                                         .iter()
                                         .filter(|c| c.league.eq_ignore_ascii_case(&g.config.league))
                                         .max_by_key(|c| c.level)
-                                        .or_else(|| chars.iter().max_by_key(|c| c.level))
+                                        .or_else(|| g.characters.iter().max_by_key(|c| c.level))
                                     {
                                         g.config.character_name = best.name.clone();
                                         let _ = save_config(&g.config);
                                     }
                                 }
-                                let league_count = chars
+                                let league_count = g
+                                    .characters
                                     .iter()
                                     .filter(|c| c.league.eq_ignore_ascii_case(&g.config.league))
                                     .count();
@@ -1023,9 +1175,8 @@ async fn run_tracker_loop(
                                     "Loaded {} characters in {} ({} total)",
                                     league_count,
                                     g.config.league,
-                                    chars.len()
+                                    g.characters.len()
                                 );
-                                g.characters = Arc::new(chars);
                                 g.last_error = None;
                             }
                             Err(err) => {
@@ -1033,6 +1184,11 @@ async fn run_tracker_loop(
                                 g.quota = api.limiter().snapshot();
                                 g.last_error = Some(format!("{err:#}"));
                             }
+                        }
+                        if auto_switched_league {
+                            let _ = handle
+                                .cmd_tx
+                                .send(TrackerCommand::RefreshPrices { force: false });
                         }
                         if !handle.is_stash_sync_running() {
                             set_busy(&handle, None);
@@ -1178,12 +1334,13 @@ async fn run_tracker_loop(
                         handle.request_repaint();
                     }
                     TrackerCommand::SaveSettings { mut config, new_poesessid } => {
-                        let (prev_log, prev_league, prev_account) = {
+                        let (prev_log, prev_league, prev_account, was_bound) = {
                             let g = handle.state.lock();
                             (
                                 g.config.client_log_path.clone(),
                                 g.config.league.clone(),
                                 g.config.account_name.clone(),
+                                g.is_account_bound(),
                             )
                         };
                         let account_changed = !config
@@ -1215,6 +1372,10 @@ async fn run_tracker_loop(
                                 config.auto_price_refresh_mins != g.config.auto_price_refresh_mins;
                             g.config = config.clone();
                             g.poesessid_configured = !poesessid.is_empty();
+                            if !was_bound && g.is_account_bound() {
+                                g.onboarding_jump_to_stash_seq =
+                                    g.onboarding_jump_to_stash_seq.saturating_add(1);
+                            }
                             if snap_interval_changed {
                                 mins_since_auto_stash = 0;
                                 g.next_auto_snapshot_at = (config.auto_snapshot_mins > 0).then(|| {
@@ -1245,6 +1406,7 @@ async fn run_tracker_loop(
                                     Arc::new(db.load_goals(&config.league).unwrap_or_default());
                                 g.last_stash_sync = db.last_stash_sync_time(&config.league);
                                 g.db_stats = db.db_stats(&config.league, Some(&db_p));
+                                rebuild_available_leagues(&mut g);
                             }
                             reload_valuation_from_db(&mut g, &db);
                             g.status_banner = "Settings saved locally.".to_string();
@@ -1554,11 +1716,13 @@ async fn run_tracker_loop(
                                     poesessid = login.poesessid.trim().to_string();
                                     let should_fetch = {
                                         let mut g = handle.state.lock();
+                                        let was_bound = g.is_account_bound();
                                         g.poesessid_configured = !poesessid.is_empty();
                                         g.last_error = None;
+                                        let mut acct_changed = false;
                                         if let Some(acct) = login.account_name {
                                             if !acct.trim().is_empty() {
-                                                let acct_changed = g.config.account_name.trim().is_empty()
+                                                acct_changed = g.config.account_name.trim().is_empty()
                                                     || !g
                                                         .config
                                                         .account_name
@@ -1573,13 +1737,17 @@ async fn run_tracker_loop(
                                                 let _ = save_config(&g.config);
                                             }
                                         }
+                                        if (!was_bound || acct_changed) && g.is_account_bound() {
+                                            g.onboarding_jump_to_stash_seq =
+                                                g.onboarding_jump_to_stash_seq.saturating_add(1);
+                                        }
                                         let acct_disp = if g.config.account_name.is_empty() {
                                             "Path of Exile".to_string()
                                         } else {
                                             g.config.account_name.clone()
                                         };
                                         g.status_banner = format!(
-                                            "Signed in as {acct_disp} — session saved locally (0600)."
+                                            "Signed in as {acct_disp} — select stash tabs to query."
                                         );
                                         !g.config.account_name.trim().is_empty()
                                     };
@@ -1600,6 +1768,55 @@ async fn run_tracker_loop(
                                 g.last_error = Some(msg);
                             }
                         }
+                        handle.request_repaint();
+                    }
+                    TrackerCommand::DisconnectAccount => {
+                        handle.cancel_stash_sync();
+                        poesessid.clear();
+                        let _ = save_poesessid("");
+                        let _ = db.clear_all_data();
+                        let _ = std::fs::remove_file(history_path());
+
+                        let mut fresh_cfg = AppConfig::default();
+                        {
+                            let mut g = handle.state.lock();
+                            if let Some(cur) = g.league_catalog.current_challenge.clone() {
+                                fresh_cfg.league = cur;
+                            }
+                            let _ = save_config(&fresh_cfg);
+                            let db_p = PathBuf::from(&g.db_path);
+                            g.config = fresh_cfg.clone();
+                            g.poesessid_configured = false;
+                            g.characters = Arc::new(Vec::new());
+                            g.stash_tabs = Arc::new(Vec::new());
+                            g.tab_item_counts = Arc::new(HashMap::new());
+                            g.items = Arc::new(Vec::new());
+                            g.category_totals.clear();
+                            g.stash_chaos = 0.0;
+                            g.backpack_chaos = 0.0;
+                            g.total_chaos = 0.0;
+                            g.character_item_count = 0;
+                            g.net_worth_history = Arc::new(Vec::new());
+                            g.snapshots = Arc::new(Vec::new());
+                            g.goals = Arc::new(Vec::new());
+                            g.session_started_at = Utc::now();
+                            g.session_baseline_chaos = 0.0;
+                            g.session_profit_chaos = 0.0;
+                            g.session_elapsed_secs = 0;
+                            g.last_stash_sync = None;
+                            g.busy_message = None;
+                            g.sync_progress = None;
+                            g.last_error = None;
+                            g.db_stats = db.db_stats(&fresh_cfg.league, Some(&db_p));
+                            rebuild_available_leagues(&mut g);
+                            g.account_reset_seq = g.account_reset_seq.saturating_add(1);
+                            g.status_banner =
+                                "Account disconnected — sign in with Path of Exile to begin."
+                                    .to_string();
+                        }
+                        let _ = handle
+                            .cmd_tx
+                            .send(TrackerCommand::RefreshPrices { force: false });
                         handle.request_repaint();
                     }
                 }
@@ -2438,8 +2655,16 @@ fn spawn_goal_details_fetch(handle: &TrackerHandle, goal_id: i64) {
             .find(|it| it.name.eq_ignore_ascii_case(&goal.name) && !it.icon.is_empty())
             .map(|it| it.icon.clone())
             .unwrap_or_default();
+        let price_league = if is_private_league(&goal.league)
+            && g.prices.league.eq_ignore_ascii_case(&goal.league)
+            && g.prices.total_entries > 0
+        {
+            goal.league.clone()
+        } else {
+            resolve_pricing_league(&goal.league, &g.league_catalog)
+        };
         (
-            goal.league.clone(),
+            price_league,
             goal.name.clone(),
             goal.variant.clone(),
             goal.raw_category.clone(),

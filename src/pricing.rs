@@ -79,11 +79,34 @@ struct DenseLine {
 struct IndexStateRoot {
     #[serde(default)]
     economy_leagues: Vec<IndexLeague>,
+    #[serde(default)]
+    old_economy_leagues: Vec<IndexLeague>,
 }
 
 #[derive(Debug, Deserialize)]
 struct IndexLeague {
     name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GggLeagueEntry {
+    #[serde(default)]
+    id: String,
+}
+
+/// Combined official GGG + `poe.ninja` league metadata used to populate every league
+/// available to the player (Trade, HC, SSF, Ruthless, Private, Standard, Outdated)
+/// sorted strictly by gameplay relevance rather than alphabetically.
+#[derive(Debug, Clone, Default)]
+pub struct LeagueCatalog {
+    /// Current active softcore trade challenge league name (e.g. `"Covens"`).
+    pub current_challenge: Option<String>,
+    /// All active official leagues returned by GGG `/leagues?type=main&compact=1`.
+    pub official_active: Vec<String>,
+    /// Economy leagues directly priced by `poe.ninja` (`economyLeagues`).
+    pub ninja_economy: Vec<String>,
+    /// Ended/historical challenge leagues reported by `poe.ninja` (`oldEconomyLeagues`).
+    pub ninja_old_economy: Vec<String>,
 }
 
 impl Default for PriceTable {
@@ -185,7 +208,9 @@ impl PriceTable {
             }
         }
 
-        table.save_cache();
+        if table.total_entries > 0 {
+            table.save_cache();
+        }
         Ok(table)
     }
 
@@ -846,21 +871,379 @@ impl PriceTable {
     }
 }
 
-pub async fn fetch_active_leagues() -> Result<Vec<String>> {
+fn permanent_league_rank(lc: &str) -> Option<u8> {
+    match lc {
+        "standard" => Some(0),
+        "hardcore" => Some(1),
+        "solo self-found" | "ssf standard" => Some(2),
+        "hardcore ssf" | "hc ssf" | "hc ssf standard" | "hardcore solo self-found" => Some(3),
+        "ruthless" | "ruthless standard" => Some(4),
+        "hardcore ruthless" | "hc ruthless" | "hc ruthless standard" => Some(5),
+        "ssf ruthless" | "ssf r" | "ssf ruthless standard" | "ssf r standard" => Some(6),
+        "hardcore ssf ruthless" | "hc ssf ruthless" | "hc ssf r" | "hardcore ssf r" => Some(7),
+        _ => None,
+    }
+}
+
+pub fn is_private_league(name: &str) -> bool {
+    is_private_league_name(name)
+}
+
+fn is_private_league_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    for i in 0..bytes.len().saturating_sub(4) {
+        if bytes[i] == b'('
+            && bytes[i + 1].eq_ignore_ascii_case(&b'p')
+            && bytes[i + 2].eq_ignore_ascii_case(&b'l')
+            && bytes[i + 3].is_ascii_digit()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_hardcore_league(lc: &str) -> bool {
+    lc == "hardcore"
+        || lc.starts_with("hardcore ")
+        || lc.starts_with("hc ")
+        || lc.contains(" hardcore")
+        || lc.contains(" hc ")
+}
+
+fn is_ssf_league(lc: &str) -> bool {
+    lc == "solo self-found"
+        || lc.starts_with("ssf ")
+        || lc.contains(" ssf")
+        || lc.contains("solo self-found")
+}
+
+fn is_ruthless_league(lc: &str) -> bool {
+    lc == "ruthless"
+        || lc.starts_with("ruthless ")
+        || lc.contains(" ruthless")
+        || lc.contains(" r ")
+        || lc.starts_with("ssf r ")
+        || lc.starts_with("hc ssf r ")
+}
+
+fn is_void_league(lc: &str) -> bool {
+    lc == "void" || lc.starts_with("void ") || lc.contains("(void)")
+}
+
+fn current_variation_subrank(lc: &str, cur_lc: &str) -> Option<u8> {
+    if lc == cur_lc {
+        return Some(0);
+    }
+    let suffix = format!(" {cur_lc}");
+    let prefix = format!("{cur_lc} ");
+    if !lc.ends_with(&suffix) && !lc.starts_with(&prefix) && !lc.contains(&suffix) {
+        return None;
+    }
+    let hc = is_hardcore_league(lc);
+    let ssf = is_ssf_league(lc);
+    let ruth = is_ruthless_league(lc);
+    let rank = match (ruth, ssf, hc) {
+        (false, false, false) => 0,
+        (false, false, true) => 1,
+        (false, true, false) => 2,
+        (false, true, true) => 3,
+        (true, false, false) => 4,
+        (true, false, true) => 5,
+        (true, true, false) => 6,
+        (true, true, true) => 7,
+    };
+    Some(rank)
+}
+
+fn detect_current_challenge_name(
+    ninja_economy: &[String],
+    official_active: &[String],
+) -> Option<String> {
+    for l in ninja_economy {
+        let lc = l.trim().to_ascii_lowercase();
+        if !lc.is_empty()
+            && permanent_league_rank(&lc).is_none()
+            && !is_hardcore_league(&lc)
+            && !is_ssf_league(&lc)
+            && !is_ruthless_league(&lc)
+            && !is_private_league_name(l)
+        {
+            return Some(l.trim().to_string());
+        }
+    }
+    for l in official_active {
+        let lc = l.trim().to_ascii_lowercase();
+        if !lc.is_empty()
+            && permanent_league_rank(&lc).is_none()
+            && !is_hardcore_league(&lc)
+            && !is_ssf_league(&lc)
+            && !is_ruthless_league(&lc)
+            && !is_private_league_name(l)
+            && !is_void_league(&lc)
+        {
+            return Some(l.trim().to_string());
+        }
+    }
+    None
+}
+
+/// Fetches both `poe.ninja` economy state and GGG's official active leagues list in parallel
+/// so Trade, Hardcore, SSF, Ruthless, Standard, and outdated classification are all accurate.
+pub async fn fetch_league_catalog() -> Result<LeagueCatalog> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()?;
-    let resp = client
-        .get("https://poe.ninja/poe1/api/data/index-state")
-        .header("User-Agent", crate::app_info::USER_AGENT)
-        .send()
-        .await?;
-    let root: IndexStateRoot = resp.json().await?;
-    let mut leagues: Vec<String> = root.economy_leagues.into_iter().map(|l| l.name).collect();
-    if leagues.is_empty() {
-        leagues.push("Standard".to_string());
+
+    let ninja_fut = async {
+        let resp = client
+            .get("https://poe.ninja/poe1/api/data/index-state")
+            .header("User-Agent", crate::app_info::USER_AGENT)
+            .send()
+            .await?;
+        let root: IndexStateRoot = resp.json().await?;
+        Ok::<IndexStateRoot, anyhow::Error>(root)
+    };
+
+    let ggg_fut = async {
+        let resp = client
+            .get("https://api.pathofexile.com/leagues?type=main&compact=1")
+            .header("User-Agent", crate::app_info::GGG_USER_AGENT)
+            .send()
+            .await?;
+        let list: Vec<GggLeagueEntry> = resp.json().await?;
+        let ids: Vec<String> = list
+            .into_iter()
+            .map(|e| e.id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .collect();
+        Ok::<Vec<String>, anyhow::Error>(ids)
+    };
+
+    let (ninja_res, ggg_res) = tokio::join!(ninja_fut, ggg_fut);
+
+    let (ninja_economy, ninja_old_economy) = match ninja_res {
+        Ok(root) => (
+            root.economy_leagues
+                .into_iter()
+                .map(|l| l.name.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            root.old_economy_leagues
+                .into_iter()
+                .map(|l| l.name.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        ),
+        Err(_) => (Vec::new(), Vec::new()),
+    };
+
+    let official_active = ggg_res.unwrap_or_default();
+
+    if ninja_economy.is_empty() && official_active.is_empty() {
+        anyhow::bail!("Failed reaching both poe.ninja and Path of Exile leagues API");
     }
-    Ok(leagues)
+
+    let current_challenge = detect_current_challenge_name(&ninja_economy, &official_active);
+    Ok(LeagueCatalog {
+        current_challenge,
+        official_active,
+        ninja_economy,
+        ninja_old_economy,
+    })
+}
+
+/// Builds the full deduplicated list of leagues available to the player, sorted strictly by
+/// relevance rather than alphabetically:
+/// 1. Current challenge league & all its variations (Trade -> HC -> SSF -> HC SSF -> Ruthless -> Private Leagues -> other active events)
+/// 2. Standard & permanent variations (`Standard` -> `Hardcore` -> `Solo Self-Found` -> `Hardcore SSF` -> `Ruthless`...)
+/// 3. Outdated / historical / Void leagues (from player's older characters or saved config)
+pub fn build_sorted_league_list(
+    catalog: &LeagueCatalog,
+    player_leagues: &[String],
+    selected_league: &str,
+) -> Vec<String> {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut all: Vec<String> = Vec::new();
+    let mut push_unique = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let lc = trimmed.to_ascii_lowercase();
+        if seen.insert(lc) {
+            all.push(trimmed.to_string());
+        }
+    };
+
+    for l in &catalog.official_active {
+        push_unique(l);
+    }
+    for l in &catalog.ninja_economy {
+        push_unique(l);
+    }
+    for l in player_leagues {
+        push_unique(l);
+    }
+    push_unique(selected_league);
+    drop(push_unique);
+    if all.is_empty() {
+        all.push("Standard".to_string());
+    }
+
+    let cur_lc = catalog
+        .current_challenge
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase());
+    let official_lc: std::collections::HashSet<String> = catalog
+        .official_active
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+    let player_lc: std::collections::HashSet<String> = player_leagues
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+    let old_lc: Vec<String> = catalog
+        .ninja_old_economy
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let relevance_key = |name: &str| -> (u8, u8, u8, String) {
+        let lc = name.trim().to_ascii_lowercase();
+        let owned_bias = if player_lc.contains(&lc) { 0u8 } else { 1u8 };
+
+        // Tier 1 check first for permanent leagues so they never collide with challenge matching
+        if let Some(perm_rank) = permanent_league_rank(&lc) {
+            return (1, perm_rank, owned_bias, lc);
+        }
+
+        // Void is always at the bottom of Outdated
+        if is_void_league(&lc) {
+            return (2, 2, owned_bias, lc);
+        }
+
+        // Tier 0 (sub 8): Active Private Leagues (e.g. "Covens of Umbra BROSF (PL87611)")
+        // Checked before `current_variation_subrank` so private leagues whose custom name happens
+        // to contain the current league word still sort cleanly after official variations.
+        if is_private_league_name(name) {
+            return (0, 8, owned_bias, lc);
+        }
+
+        // Tier 0 (sub 0..=7): Current challenge league & all its official variations
+        if let Some(ref cur) = cur_lc {
+            if let Some(sub) = current_variation_subrank(&lc, cur) {
+                return (0, sub, owned_bias, lc);
+            }
+        }
+
+        // Tier 0 (sub 9): Other active official non-permanent event leagues from GGG API
+        if official_lc.contains(&lc) {
+            return (0, 9, owned_bias, lc);
+        }
+
+        // Tier 2: Outdated / ended historical leagues (from old characters or oldEconomyLeagues)
+        let is_known_old = old_lc
+            .iter()
+            .any(|o| lc == *o || lc.ends_with(&format!(" {o}")));
+        let old_sub = if is_known_old { 0u8 } else { 1u8 };
+        (2, old_sub, owned_bias, lc)
+    };
+
+    all.sort_by_key(|a| relevance_key(a));
+    all
+}
+
+/// Resolves the `poe.ninja` economy league to query for pricing any selected league.
+/// Trade leagues resolve directly to themselves; SSF, Ruthless, and Private Leagues cleanly
+/// map to their corresponding Softcore or Hardcore parent trade league on `poe.ninja`.
+pub fn resolve_pricing_league(selected_league: &str, catalog: &LeagueCatalog) -> String {
+    let trimmed = selected_league.trim();
+    if trimmed.is_empty() {
+        return catalog
+            .current_challenge
+            .clone()
+            .unwrap_or_else(|| "Standard".to_string());
+    }
+    if let Some(exact) = catalog
+        .ninja_economy
+        .iter()
+        .find(|l| l.eq_ignore_ascii_case(trimmed))
+    {
+        return exact.clone();
+    }
+
+    let lc = trimmed.to_ascii_lowercase();
+    let hc = is_hardcore_league(&lc);
+
+    // Permanent non-trade variations map to Standard / Hardcore
+    if permanent_league_rank(&lc).is_some() || is_void_league(&lc) {
+        return if hc {
+            "Hardcore".to_string()
+        } else {
+            "Standard".to_string()
+        };
+    }
+
+    // Current challenge variations (SSF / HC SSF / Ruthless) & Private Leagues map to current trade league
+    if let Some(cur) = &catalog.current_challenge {
+        if hc {
+            let hc_cur = format!("Hardcore {cur}");
+            if let Some(found) = catalog
+                .ninja_economy
+                .iter()
+                .find(|l| l.eq_ignore_ascii_case(&hc_cur))
+            {
+                return found.clone();
+            }
+            return hc_cur;
+        }
+        return cur.clone();
+    }
+
+    // Fallback if catalog wasn't loaded yet: strip SSF/Ruthless prefixes heuristically
+    if trimmed.eq_ignore_ascii_case("Solo Self-Found")
+        || trimmed.eq_ignore_ascii_case("SSF Standard")
+        || trimmed.eq_ignore_ascii_case("Ruthless")
+        || trimmed.eq_ignore_ascii_case("SSF Ruthless")
+    {
+        return "Standard".to_string();
+    }
+    if trimmed.eq_ignore_ascii_case("Hardcore SSF")
+        || trimmed.eq_ignore_ascii_case("Hardcore Ruthless")
+        || trimmed.eq_ignore_ascii_case("Hardcore SSF Ruthless")
+    {
+        return "Hardcore".to_string();
+    }
+    for prefix in [
+        "HC SSF R ",
+        "HC SSF Ruthless ",
+        "Hardcore SSF Ruthless ",
+        "HC Ruthless ",
+        "Hardcore Ruthless ",
+        "HC SSF ",
+        "Hardcore SSF ",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return format!("Hardcore {}", rest.trim());
+        }
+    }
+    for prefix in ["SSF R ", "SSF Ruthless ", "Ruthless ", "SSF "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return rest.trim().to_string();
+        }
+    }
+    if is_private_league_name(trimmed) {
+        return if hc {
+            "Hardcore".to_string()
+        } else {
+            "Standard".to_string()
+        };
+    }
+
+    trimmed.to_string()
 }
 
 /// Normalizes a rolled Path of Exile modifier line or `poe.ninja` range template into a canonical
@@ -1394,5 +1777,93 @@ mod tests {
         assert!(table
             .price_item(&mk_gem("Flame Link", 1, None, false))
             .is_none());
+    }
+
+    #[test]
+    fn sorts_all_leagues_by_relevance_and_maps_pricing_league() {
+        let catalog = LeagueCatalog {
+            current_challenge: Some("Covens".into()),
+            official_active: vec![
+                "Standard".into(),
+                "Hardcore".into(),
+                "Solo Self-Found".into(),
+                "Hardcore SSF".into(),
+                "Ruthless".into(),
+                "Hardcore Ruthless".into(),
+                "SSF Ruthless".into(),
+                "Hardcore SSF Ruthless".into(),
+                "Covens".into(),
+                "Hardcore Covens".into(),
+                "SSF Covens".into(),
+                "HC SSF Covens".into(),
+                "Ruthless Covens".into(),
+                "HC Ruthless Covens".into(),
+                "SSF R Covens".into(),
+                "HC SSF R Covens".into(),
+            ],
+            ninja_economy: vec![
+                "Covens".into(),
+                "Hardcore Covens".into(),
+                "Standard".into(),
+                "Hardcore".into(),
+            ],
+            ninja_old_economy: vec![
+                "Mirage".into(),
+                "Ancestors".into(),
+                "Hardcore Mirage".into(),
+            ],
+        };
+
+        let player_leagues = vec![
+            "Void".to_string(),
+            "Mirage".to_string(),
+            "Covens of Umbra BROSF (PL87611)".to_string(),
+            "SSF Covens".to_string(),
+            "Standard".to_string(),
+        ];
+
+        let sorted = build_sorted_league_list(&catalog, &player_leagues, "SSF Covens");
+        let idx = |name: &str| sorted.iter().position(|s| s == name).unwrap();
+
+        // Current league & all variations (including Private League) come strictly before Standard
+        assert_eq!(sorted[0], "Covens");
+        assert!(idx("Covens") < idx("Hardcore Covens"));
+        assert!(idx("Hardcore Covens") < idx("SSF Covens"));
+        assert!(idx("SSF Covens") < idx("HC SSF Covens"));
+        assert!(idx("HC SSF Covens") < idx("Ruthless Covens"));
+        assert!(idx("Ruthless Covens") < idx("HC SSF R Covens"));
+        assert!(idx("HC SSF R Covens") < idx("Covens of Umbra BROSF (PL87611)"));
+        assert!(idx("Covens of Umbra BROSF (PL87611)") < idx("Standard"));
+
+        // Permanent leagues strictly follow Tier 0 in canonical order
+        assert!(idx("Standard") < idx("Hardcore"));
+        assert!(idx("Hardcore") < idx("Solo Self-Found"));
+        assert!(idx("Solo Self-Found") < idx("Hardcore SSF"));
+        assert!(idx("Hardcore SSF") < idx("Ruthless"));
+        assert!(idx("Ruthless") < idx("Hardcore SSF Ruthless"));
+
+        // Outdated and Void leagues always appear at the very bottom
+        assert!(idx("Hardcore SSF Ruthless") < idx("Mirage"));
+        assert!(idx("Mirage") < idx("Void"));
+
+        // Pricing league mapping works seamlessly for SSF, HC SSF, Ruthless, Private, and Permanent
+        assert_eq!(resolve_pricing_league("Covens", &catalog), "Covens");
+        assert_eq!(resolve_pricing_league("SSF Covens", &catalog), "Covens");
+        assert_eq!(
+            resolve_pricing_league("HC SSF Covens", &catalog),
+            "Hardcore Covens"
+        );
+        assert_eq!(
+            resolve_pricing_league("Covens of Umbra BROSF (PL87611)", &catalog),
+            "Covens"
+        );
+        assert_eq!(
+            resolve_pricing_league("Solo Self-Found", &catalog),
+            "Standard"
+        );
+        assert_eq!(
+            resolve_pricing_league("Hardcore SSF", &catalog),
+            "Hardcore"
+        );
     }
 }

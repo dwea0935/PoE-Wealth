@@ -10,9 +10,80 @@ pub const APP_DEVELOPER: &str = "Dwea";
 pub const APP_CREDIT: &str = "Developed by Dwea";
 pub const APP_LICENSE: &str = env!("CARGO_PKG_LICENSE");
 pub const APP_DESCRIPTION: &str = env!("CARGO_PKG_DESCRIPTION");
+pub const APP_REPO_URL: &str = env!("CARGO_PKG_REPOSITORY");
 pub const BUILD_GIT_SHA: &str = env!("POE_WEALTH_GIT_SHA");
 pub const BUILD_TARGET: &str = env!("POE_WEALTH_TARGET");
 pub const BUILD_DATE: &str = env!("POE_WEALTH_BUILD_DATE");
+
+pub struct ChangelogEntry {
+    pub version: &'static str,
+    pub date: &'static str,
+    pub title: &'static str,
+    pub changes: &'static [&'static str],
+}
+
+pub const CHANGELOG: &[ChangelogEntry] = &[
+    ChangelogEntry {
+        version: "1.1.0",
+        date: "2026-12-06",
+        title: "Full League Support, Guided Onboarding & Credits",
+        changes: &[
+            "Parse all available Path of Exile leagues — including SSF, Hardcore, Ruthless, Private Leagues, Standard, and outdated character leagues — sorted strictly by relevance (Current & variations -> Private -> Standard -> Outdated).",
+            "Automatically map SSF, Ruthless, and Private Leagues to their matching poe.ninja reference trade league so valuation and price trends still work seamlessly.",
+            "Added first-start onboarding flow: opens on Settings with an account-binding prompt when unbound, auto-jumps to Stash tab selection immediately after binding, and glows the top-right Sync Stash button golden (with instant empty-database tooltip) once tabs are picked before the first snapshot.",
+            "Added Disconnect Account in Settings (with confirmation) to revoke the local session and reset local database and settings cleanly back to default state.",
+            "Added interactive v1.1.0 Changelog window, Credits & Attribution window, and direct GitHub repository link.",
+        ],
+    },
+    ChangelogEntry {
+        version: "1.0.0",
+        date: "2026-12-06",
+        title: "Initial Cross-Platform Release (Linux & Windows)",
+        changes: &[
+            "Native Rust (eframe/egui) net-worth overview, asset allocation, live currency rate pairs, and net-worth history graph.",
+            "Stash valuation with quality-aware Skill Gems, Viscera implicit modifiers, endgame maps, 7-day price trends, and hold-to-inspect in-game tooltips (including Divination Cards).",
+            "Full-economy Snapshots separating physical Item Flow from held-item Price Changes with SQLite persistence and Divine/hr tracking.",
+            "Goal tracking with poe.ninja historic prices, poedb.tw details, farming ETA, and native desktop arrival notifications.",
+            "Native Windows x86_64 port with DirectX 12 / Vulkan / WARP renderer, static CRT, embedded WebView2 sign-in, and Win32 notifications.",
+        ],
+    },
+];
+
+pub struct CreditEntry {
+    pub project: &'static str,
+    pub author: &'static str,
+    pub url: &'static str,
+    pub role: &'static str,
+}
+
+pub const CREDITS: &[CreditEntry] = &[
+    CreditEntry {
+        project: "Path of Exile",
+        author: "Grinding Gear Games",
+        url: "https://www.pathofexile.com",
+        role: "Official account stash & character APIs, item icons, and Divination Card artwork (web.poecdn.com).",
+    },
+    CreditEntry {
+        project: "poe.ninja",
+        author: "Rasmus Kromann-Larsen (rasmuskl)",
+        url: "https://poe.ninja",
+        role: "Live league economy pricing, currency exchange rates, and historical price graphs.",
+    },
+    CreditEntry {
+        project: "PoEDB",
+        author: "chuanhsing",
+        url: "https://poedb.tw",
+        role: "Item tooltip metadata and stash-tab UI icons (cdn.poedb.tw).",
+    },
+    CreditEntry {
+        project: "Fontin Typeface",
+        author: "Jos Buivenga (exljbris Font Foundry)",
+        url: "https://www.exljbris.com/fontin.html",
+        role: "Free-to-use serif typeface used for Path of Exile-style headers and tooltips.",
+    },
+];
+
+pub const FAIR_USE_DISCLAIMER: &str = "PoE Wealth is a free, open-source, non-commercial community tool and is not affiliated with or endorsed by Grinding Gear Games, poe.ninja, or PoEDB. All game assets, icons, trademarks, and API data remain the property of their respective owners and are used fairly with local caching and rate-limit compliance.";
 
 /// Standard HTTP User-Agent sent to poe.ninja, PoE CDN, and poedb.tw.
 #[cfg(target_os = "windows")]
@@ -103,7 +174,7 @@ pub fn format_version_banner() -> String {
 pub fn format_help_text() -> String {
     #[cfg(target_os = "windows")]
     let (helper_desc, data_dir) = (
-        "Internal isolated Edge/Chrome Path of Exile sign-in helper",
+        "Internal ephemeral WebView2 Path of Exile sign-in helper",
         "%APPDATA%\\poe-wealth\\",
     );
     #[cfg(not(target_os = "windows"))]
@@ -128,13 +199,6 @@ pub fn format_help_text() -> String {
     )
 }
 
-/// Compact single-line credit badge rendered in Settings / About.
-pub fn about_footer_line() -> String {
-    format!(
-        "{APP_NAME} v{APP_VERSION} ({BUILD_GIT_SHA}) · {APP_CREDIT} · {APP_LICENSE} License"
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,7 +208,11 @@ mod tests {
         assert_eq!(APP_NAME, "PoE Wealth");
         assert_eq!(APP_DEVELOPER, "Dwea");
         assert_eq!(APP_ID, "local.poe.wealth");
-        assert_eq!(APP_VERSION, "1.0.0");
+        assert_eq!(APP_VERSION, "1.1.0");
+        assert!(APP_REPO_URL.contains("PoE-Wealth"));
+        assert!(!CHANGELOG.is_empty());
+        assert_eq!(CHANGELOG[0].version, APP_VERSION);
+        assert!(CREDITS.len() >= 4);
         #[cfg(target_os = "linux")]
         {
             assert_eq!(POE_WEALTH_ELF_NOTE.namesz as usize, NOTE_OWNER.len());
@@ -152,6 +220,5 @@ mod tests {
         }
         assert!(format_version_banner().contains("Developed by Dwea"));
         assert!(format_help_text().contains("--version"));
-        assert!(about_footer_line().contains("v1.0.0"));
     }
 }
