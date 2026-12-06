@@ -1521,13 +1521,13 @@ async fn run_tracker_loop(
                         tokio::spawn(async move {
                             let res = match std::env::current_exe() {
                                 Ok(exe) => {
-                                    match tokio::process::Command::new(exe)
-                                        .arg("--login-window")
+                                    let mut cmd = tokio::process::Command::new(exe);
+                                    cmd.arg("--login-window")
                                         .stdout(std::process::Stdio::piped())
-                                        .stderr(std::process::Stdio::null())
-                                        .output()
-                                        .await
-                                    {
+                                        .stderr(std::process::Stdio::null());
+                                    #[cfg(target_os = "windows")]
+                                    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                                    match cmd.output().await {
                                         Ok(out) => {
                                             let text = String::from_utf8_lossy(&out.stdout);
                                             Ok(parse_login_stdout(&text))

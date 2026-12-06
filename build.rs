@@ -1,8 +1,12 @@
+use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=.git/HEAD");
+    println!("cargo:rerun-if-changed=assets/poe-wealth.rc");
+    println!("cargo:rerun-if-changed=assets/poe-wealth.ico");
+    println!("cargo:rerun-if-changed=assets/poe-wealth.exe.manifest");
     if let Ok(head) = std::fs::read_to_string(".git/HEAD") {
         if let Some(ref_path) = head.trim().strip_prefix("ref: ") {
             println!("cargo:rerun-if-changed=.git/{ref_path}");
@@ -19,7 +23,8 @@ fn main() {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "release".to_string());
 
-    let target = std::env::var("TARGET").unwrap_or_else(|_| "x86_64-unknown-linux-gnu".to_string());
+    let target =
+        std::env::var("TARGET").unwrap_or_else(|_| "x86_64-unknown-linux-gnu".to_string());
 
     let build_date = Command::new("date")
         .args(["-u", "+%Y-%m-%d"])
@@ -34,4 +39,63 @@ fn main() {
     println!("cargo:rustc-env=POE_WEALTH_GIT_SHA={git_sha}");
     println!("cargo:rustc-env=POE_WEALTH_TARGET={target}");
     println!("cargo:rustc-env=POE_WEALTH_BUILD_DATE={build_date}");
+
+    // Embed Win32 PE VERSIONINFO, multi-size icon, and DPIv2/asInvoker manifest on Windows builds
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "windows" {
+        compile_windows_resources();
+    }
+}
+
+fn compile_windows_resources() {
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"));
+    let manifest_dir =
+        PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set"));
+    let assets_dir = manifest_dir.join("assets");
+    let rc_file = assets_dir.join("poe-wealth.rc");
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+
+    if target_env == "gnu" {
+        let res_obj = out_dir.join("poe-wealth-res.o");
+        let windres_candidates = ["x86_64-w64-mingw32-windres", "windres"];
+        let mut compiled = false;
+        for tool in windres_candidates {
+            let status = Command::new(tool)
+                .args(["-I"])
+                .arg(&assets_dir)
+                .args(["-O", "coff", "-i"])
+                .arg(&rc_file)
+                .arg("-o")
+                .arg(&res_obj)
+                .status();
+            if let Ok(st) = status {
+                if st.success() {
+                    println!("cargo:rustc-link-arg={}", res_obj.display());
+                    compiled = true;
+                    break;
+                }
+            }
+        }
+        if !compiled {
+            panic!("Failed compiling Windows PE resource file with windres (install mingw-w64)");
+        }
+    } else if target_env == "msvc" {
+        let res_file = out_dir.join("poe-wealth.res");
+        let rc_candidates = ["rc.exe", "rc", "llvm-rc"];
+        for tool in rc_candidates {
+            let status = Command::new(tool)
+                .arg("/I")
+                .arg(&assets_dir)
+                .arg("/fo")
+                .arg(&res_file)
+                .arg(&rc_file)
+                .status();
+            if let Ok(st) = status {
+                if st.success() {
+                    println!("cargo:rustc-link-arg={}", res_file.display());
+                    break;
+                }
+            }
+        }
+    }
 }

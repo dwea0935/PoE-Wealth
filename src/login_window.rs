@@ -1,13 +1,21 @@
+#[cfg(target_os = "linux")]
 use std::cell::Cell;
 use std::io::Write;
+#[cfg(target_os = "linux")]
 use std::rc::Rc;
 
+#[cfg(target_os = "linux")]
 use gtk4::gdk;
+#[cfg(target_os = "linux")]
 use gtk4::gio;
+#[cfg(target_os = "linux")]
 use gtk4::glib;
+#[cfg(target_os = "linux")]
 use gtk4::prelude::*;
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "linux")]
 use webkit6::prelude::*;
+#[cfg(target_os = "linux")]
 use webkit6::{LoadEvent, NetworkSession, WebView};
 
 pub const AUTH_LINE_PREFIX: &str = "POE_WEALTH_AUTH:";
@@ -62,9 +70,10 @@ fn is_login_or_auth_path(uri: &str) -> bool {
     lower.contains("/login") || lower.contains("/oauth") || lower.contains("/logout")
 }
 
-/// Runs an isolated, ephemeral GTK4 + WebKitGTK login window.
+/// Runs an isolated, ephemeral GTK4 + WebKitGTK login window on Linux.
 /// Never writes cookies to disk; emits a single `POE_WEALTH_AUTH:<json>` line
 /// over the private stdout pipe to the parent `poe-wealth` process and exits.
+#[cfg(target_os = "linux")]
 pub fn run_login_window() -> anyhow::Result<()> {
     let app = gtk4::Application::builder()
         .application_id("local.poe.wealth.login")
@@ -354,6 +363,430 @@ pub fn run_login_window() -> anyhow::Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Windows Native Ephemeral Sign-In Window (Microsoft Edge / Chrome / Brave)
+// Opens an isolated `--app` window with a temporary `--user-data-dir` (wiped on exit)
+// and reads the HttpOnly `POESESSID` cookie + AccountName via localhost-only CDP.
+// Zero external DLL dependencies (no WebView2Loader.dll required).
+// ---------------------------------------------------------------------------
+#[cfg(any(target_os = "windows", test))]
+mod win_cdp {
+    use super::*;
+    use std::io::Read;
+    #[cfg(target_os = "windows")]
+    use std::io::Write;
+    #[cfg(target_os = "windows")]
+    use std::net::TcpStream;
+
+    pub fn ws_encode_masked_text_frame(payload: &[u8], mask_key: [u8; 4]) -> Vec<u8> {
+        let len = payload.len();
+        let mut frame = Vec::with_capacity(len + 14);
+        frame.push(0x81); // FIN | Text opcode
+        if len < 126 {
+            frame.push(0x80 | (len as u8));
+        } else if len <= 0xFFFF {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask_key);
+        for (i, &b) in payload.iter().enumerate() {
+            frame.push(b ^ mask_key[i & 3]);
+        }
+        frame
+    }
+
+    pub fn ws_read_frame<R: Read>(reader: &mut R) -> anyhow::Result<(u8, Vec<u8>)> {
+        let mut hdr = [0u8; 2];
+        reader.read_exact(&mut hdr)?;
+        let opcode = hdr[0] & 0x0F;
+        let masked = (hdr[1] & 0x80) != 0;
+        let len7 = hdr[1] & 0x7F;
+        let payload_len: usize = match len7 {
+            0..=125 => len7 as usize,
+            126 => {
+                let mut ext = [0u8; 2];
+                reader.read_exact(&mut ext)?;
+                u16::from_be_bytes(ext) as usize
+            }
+            127 => {
+                let mut ext = [0u8; 8];
+                reader.read_exact(&mut ext)?;
+                u64::from_be_bytes(ext) as usize
+            }
+            _ => unreachable!(),
+        };
+        if payload_len > 8 * 1024 * 1024 {
+            anyhow::bail!("WebSocket frame exceeds 8 MiB limit");
+        }
+        let mut mask = [0u8; 4];
+        if masked {
+            reader.read_exact(&mut mask)?;
+        }
+        let mut data = vec![0u8; payload_len];
+        reader.read_exact(&mut data)?;
+        if masked {
+            for (i, b) in data.iter_mut().enumerate() {
+                *b ^= mask[i & 3];
+            }
+        }
+        Ok((opcode, data))
+    }
+
+    pub fn extract_ws_path(ws_url: &str) -> Option<&str> {
+        let rest = ws_url.strip_prefix("ws://")?;
+        let slash = rest.find('/')?;
+        Some(&rest[slash..])
+    }
+
+    pub fn extract_dom_probe_from_cdp(msg: &serde_json::Value) -> Option<DomProbe> {
+        let raw_str = msg
+            .get("result")?
+            .get("result")?
+            .get("value")?
+            .as_str()?;
+        serde_json::from_str::<DomProbe>(raw_str).ok()
+    }
+
+    pub fn extract_poesessid_from_cdp(msg: &serde_json::Value) -> Option<String> {
+        let cookies = msg.get("result")?.get("cookies")?.as_array()?;
+        for c in cookies {
+            let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let domain = c
+                .get("domain")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let val = c.get("value").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if name == "POESESSID"
+                && !val.is_empty()
+                && (domain.is_empty() || domain.contains("pathofexile.com"))
+            {
+                return Some(val.to_string());
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "windows")]
+    pub struct LoopbackWs {
+        stream: TcpStream,
+        next_id: u64,
+    }
+
+    #[cfg(target_os = "windows")]
+    impl LoopbackWs {
+        pub fn connect(port: u16, path: &str) -> anyhow::Result<Self> {
+            let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+            stream.set_write_timeout(Some(std::time::Duration::from_secs(3)))?;
+            let req = format!(
+                "GET {path} HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{port}\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Key: cG9lLXdlYWx0aC1sb2dpbg==\r\n\
+                 Sec-WebSocket-Version: 13\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes())?;
+            stream.flush()?;
+
+            // Read HTTP 101 handshake headers byte-by-byte so we never over-read frame bytes
+            let mut hdr_buf = Vec::with_capacity(256);
+            let mut b = [0u8; 1];
+            loop {
+                stream.read_exact(&mut b)?;
+                hdr_buf.push(b[0]);
+                if hdr_buf.ends_with(b"\r\n\r\n") || hdr_buf.len() > 8192 {
+                    break;
+                }
+            }
+            let hdr_str = String::from_utf8_lossy(&hdr_buf);
+            if !hdr_str.contains("101") {
+                anyhow::bail!("CDP WebSocket upgrade failed: {hdr_str}");
+            }
+            Ok(Self { stream, next_id: 1 })
+        }
+
+        pub fn call(
+            &mut self,
+            method: &str,
+            params: serde_json::Value,
+        ) -> anyhow::Result<serde_json::Value> {
+            let id = self.next_id;
+            self.next_id += 1;
+            let req = serde_json::json!({
+                "id": id,
+                "method": method,
+                "params": params,
+            });
+            let body = serde_json::to_vec(&req)?;
+            let mask = [
+                (id & 0xFF) as u8 ^ 0x5A,
+                ((id >> 8) & 0xFF) as u8 ^ 0xA5,
+                0x3C,
+                0xC3,
+            ];
+            let frame = ws_encode_masked_text_frame(&body, mask);
+            self.stream.write_all(&frame)?;
+            self.stream.flush()?;
+
+            for _ in 0..32 {
+                let (opcode, data) = ws_read_frame(&mut self.stream)?;
+                match opcode {
+                    0x1 => {
+                        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&data) {
+                            if val.get("id").and_then(|v| v.as_u64()) == Some(id) {
+                                return Ok(val);
+                            }
+                        }
+                    }
+                    0x8 => anyhow::bail!("CDP WebSocket closed"),
+                    0x9 => {
+                        // Reply to Ping with Pong
+                        let mut pong = Vec::with_capacity(data.len() + 14);
+                        pong.push(0x8A);
+                        pong.push(0x80 | (data.len().min(125) as u8));
+                        pong.extend_from_slice(&[0u8; 4]);
+                        pong.extend_from_slice(&data[..data.len().min(125)]);
+                        let _ = self.stream.write_all(&pong);
+                    }
+                    _ => {}
+                }
+            }
+            anyhow::bail!("Timed out waiting for CDP response id={id}")
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn http_get_localhost_json(port: u16, path: &str) -> anyhow::Result<serde_json::Value> {
+        let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+        stream.set_read_timeout(Some(std::time::Duration::from_millis(1200)))?;
+        stream.set_write_timeout(Some(std::time::Duration::from_millis(1200)))?;
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes())?;
+        stream.flush()?;
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw)?;
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or_else(|| anyhow::anyhow!("Invalid HTTP response from CDP"))?;
+        let body = &raw[split + 4..];
+        Ok(serde_json::from_slice(body)?)
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn find_chromium_browser() -> Option<std::path::PathBuf> {
+        let mut candidates = Vec::new();
+        for env_key in ["ProgramFiles(x86)", "ProgramFiles", "LocalAppData"] {
+            if let Some(root) = std::env::var_os(env_key) {
+                let p = std::path::PathBuf::from(root);
+                candidates.push(p.join("Microsoft").join("Edge").join("Application").join("msedge.exe"));
+                candidates.push(p.join("Google").join("Chrome").join("Application").join("chrome.exe"));
+                candidates.push(
+                    p.join("BraveSoftware")
+                        .join("Brave-Browser")
+                        .join("Application")
+                        .join("brave.exe"),
+                );
+            }
+        }
+        candidates.into_iter().find(|p| p.is_file())
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn run_login_window() -> anyhow::Result<()> {
+    use std::os::windows::process::CommandExt;
+
+    let browser = win_cdp::find_chromium_browser().ok_or_else(|| {
+        anyhow::anyhow!(
+            "No Chromium browser (Microsoft Edge, Chrome, or Brave) found. Paste POESESSID manually in Settings."
+        )
+    })?;
+
+    // Reserve a free ephemeral localhost port for isolated CDP communication
+    let port = {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        listener.local_addr()?.port()
+    };
+
+    struct TempProfileGuard(std::path::PathBuf);
+    impl Drop for TempProfileGuard {
+        fn drop(&mut self) {
+            for _ in 0..6 {
+                if !self.0.exists() || std::fs::remove_dir_all(&self.0).is_ok() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(120));
+            }
+        }
+    }
+
+    let profile_dir = std::env::temp_dir().join(format!(
+        "poe-wealth-login-{}-{}",
+        std::process::id(),
+        port
+    ));
+    std::fs::create_dir_all(&profile_dir)?;
+    let _profile_guard = TempProfileGuard(profile_dir.clone());
+
+    let mut child = std::process::Command::new(&browser)
+        .arg(format!("--app={POE_LOGIN_URL}"))
+        .arg(format!("--user-data-dir={}", profile_dir.display()))
+        .arg(format!("--remote-debugging-port={port}"))
+        .arg("--window-size=980,740")
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg("--disable-extensions")
+        .arg("--disable-sync")
+        .arg("--disable-background-networking")
+        .arg("--new-window")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .spawn()?;
+
+    let mut ever_connected = false;
+    let mut disconnected_ticks = 0u32;
+    let mut navigated_to_account = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+
+        let targets = match win_cdp::http_get_localhost_json(port, "/json/list") {
+            Ok(val) => {
+                ever_connected = true;
+                disconnected_ticks = 0;
+                val
+            }
+            Err(_) => {
+                if ever_connected {
+                    disconnected_ticks += 1;
+                    if disconnected_ticks >= 3 {
+                        break;
+                    }
+                }
+                continue;
+            }
+        };
+
+        let Some(arr) = targets.as_array() else {
+            continue;
+        };
+
+        let page_target = arr.iter().find(|t| {
+            let kind = t.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let url = t.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            kind == "page" && is_poe_host(url) && !is_login_or_auth_path(url)
+        });
+        let Some(target) = page_target else {
+            continue;
+        };
+        let Some(ws_url) = target.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(ws_path) = win_cdp::extract_ws_path(ws_url) else {
+            continue;
+        };
+
+        let Ok(mut ws) = win_cdp::LoopbackWs::connect(port, ws_path) else {
+            continue;
+        };
+        let eval_res = ws.call(
+            "Runtime.evaluate",
+            serde_json::json!({
+                "expression": AUTH_PROBE_JS,
+                "returnByValue": true,
+            }),
+        );
+        let Ok(eval_json) = eval_res else {
+            continue;
+        };
+        let Some(probe) = win_cdp::extract_dom_probe_from_cdp(&eval_json) else {
+            continue;
+        };
+        if !probe.logged_in {
+            continue;
+        }
+
+        let mut sess_opt = ws
+            .call(
+                "Network.getCookies",
+                serde_json::json!({
+                    "urls": ["https://www.pathofexile.com", "https://pathofexile.com"]
+                }),
+            )
+            .ok()
+            .and_then(|v| win_cdp::extract_poesessid_from_cdp(&v));
+
+        if sess_opt.is_none() {
+            sess_opt = ws
+                .call("Storage.getCookies", serde_json::json!({}))
+                .ok()
+                .and_then(|v| win_cdp::extract_poesessid_from_cdp(&v));
+        }
+
+        let Some(poesessid) = sess_opt else {
+            if !navigated_to_account {
+                navigated_to_account = true;
+                let _ = ws.call(
+                    "Page.navigate",
+                    serde_json::json!({ "url": POE_ACCOUNT_URL }),
+                );
+            }
+            continue;
+        };
+
+        let account = probe.account.trim().to_string();
+        if account.is_empty() && !navigated_to_account {
+            navigated_to_account = true;
+            let _ = ws.call(
+                "Page.navigate",
+                serde_json::json!({ "url": POE_ACCOUNT_URL }),
+            );
+            std::thread::sleep(std::time::Duration::from_millis(900));
+            continue;
+        }
+
+        // Gracefully close the isolated browser window before emitting auth result
+        let _ = ws.call("Browser.close", serde_json::json!({}));
+        std::thread::sleep(std::time::Duration::from_millis(180));
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let payload = WebLoginResult {
+            poesessid,
+            account_name: (!account.is_empty()).then_some(account),
+        };
+        if let Ok(json) = serde_json::to_string(&payload) {
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "{AUTH_LINE_PREFIX}{json}");
+            let _ = out.flush();
+        }
+        return Ok(());
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub fn run_login_window() -> anyhow::Result<()> {
+    anyhow::bail!("Interactive sign-in window is not supported on this platform.")
+}
+
 /// Parses a `POE_WEALTH_AUTH:<json>` line from the login subprocess stdout without ever logging secrets.
 pub fn parse_login_stdout(stdout: &str) -> Option<WebLoginResult> {
     stdout
@@ -376,5 +809,47 @@ mod tests {
 
         assert!(parse_login_stdout("cancelled\n").is_none());
         assert!(parse_login_stdout("POE_WEALTH_AUTH:{\"poesessid\":\"   \"}\n").is_none());
+    }
+
+    #[test]
+    fn windows_cdp_websocket_framing_and_cookie_extraction_work() {
+        let payload = br#"{"id":1,"method":"Network.getCookies"}"#;
+        let frame = win_cdp::ws_encode_masked_text_frame(payload, [0x12, 0x34, 0x56, 0x78]);
+        let mut cursor = std::io::Cursor::new(frame);
+        let (opcode, decoded) = win_cdp::ws_read_frame(&mut cursor).unwrap();
+        assert_eq!(opcode, 0x1);
+        assert_eq!(decoded, payload);
+
+        assert_eq!(
+            win_cdp::extract_ws_path("ws://127.0.0.1:51234/devtools/page/ABC123"),
+            Some("/devtools/page/ABC123")
+        );
+
+        let cookie_resp = serde_json::json!({
+            "id": 2,
+            "result": {
+                "cookies": [
+                    {"name": "cf_clearance", "domain": ".pathofexile.com", "value": "ignore"},
+                    {"name": "POESESSID", "domain": ".pathofexile.com", "value": "0123456789abcdef0123456789abcdef"}
+                ]
+            }
+        });
+        assert_eq!(
+            win_cdp::extract_poesessid_from_cdp(&cookie_resp).as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+
+        let dom_resp = serde_json::json!({
+            "id": 1,
+            "result": {
+                "result": {
+                    "type": "string",
+                    "value": "{\"loggedIn\":true,\"account\":\"Exile#4242\"}"
+                }
+            }
+        });
+        let probe = win_cdp::extract_dom_probe_from_cdp(&dom_resp).unwrap();
+        assert!(probe.logged_in);
+        assert_eq!(probe.account, "Exile#4242");
     }
 }

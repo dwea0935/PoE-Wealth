@@ -8318,13 +8318,15 @@ impl PoeWealthApp {
                 self.handle.send(TrackerCommand::LaunchWebLogin);
             }
             ui.add_space(4.0);
+            #[cfg(target_os = "windows")]
+            let login_hint = "Opens a clean ephemeral login window (Steam, Epic, or email). Saves POESESSID locally in your Windows user profile and auto-fills Account Name.";
+            #[cfg(not(target_os = "windows"))]
+            let login_hint = "Opens a clean ephemeral login window (Steam, Epic, or email). Saves POESESSID locally with 0600 permissions and auto-fills Account Name.";
             ui.add(
                 egui::Label::new(
-                    RichText::new(
-                        "Opens a clean ephemeral login window (Steam, Epic, or email). Saves POESESSID locally with 0600 permissions and auto-fills Account Name.",
-                    )
-                    .font(FontId::proportional(10.5))
-                    .color(TEXT_MUTED),
+                    RichText::new(login_hint)
+                        .font(FontId::proportional(10.5))
+                        .color(TEXT_MUTED),
                 )
                 .wrap(),
             );
@@ -10734,7 +10736,7 @@ fn category_color(cat: &str) -> Color32 {
 fn install_crisp_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
-    let load_font = |paths: &[&str]| -> Option<FontData> {
+    let load_font = |paths: &[std::path::PathBuf]| -> Option<FontData> {
         for p in paths {
             if let Ok(bytes) = std::fs::read(p) {
                 return Some(FontData::from_owned(bytes));
@@ -10743,10 +10745,53 @@ fn install_crisp_fonts(ctx: &egui::Context) {
         None
     };
 
-    if let Some(regular) = load_font(&[
-        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
-    ]) {
+    #[cfg(target_os = "windows")]
+    let (reg_paths, semi_paths, mono_paths, mono_bold_paths) = {
+        let win_fonts = std::env::var_os("WINDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+            .join("Fonts");
+        (
+            vec![win_fonts.join("segoeui.ttf"), win_fonts.join("arial.ttf")],
+            vec![
+                win_fonts.join("seguisb.ttf"),
+                win_fonts.join("segoeuib.ttf"),
+                win_fonts.join("arialbd.ttf"),
+            ],
+            vec![
+                win_fonts.join("consola.ttf"),
+                win_fonts.join("CascadiaMono.ttf"),
+                win_fonts.join("lucon.ttf"),
+            ],
+            vec![
+                win_fonts.join("consolab.ttf"),
+                win_fonts.join("consola.ttf"),
+            ],
+        )
+    };
+
+    #[cfg(not(target_os = "windows"))]
+    let (reg_paths, semi_paths, mono_paths, mono_bold_paths) = (
+        vec![
+            std::path::PathBuf::from("/usr/share/fonts/noto/NotoSans-Regular.ttf"),
+            std::path::PathBuf::from("/usr/share/fonts/liberation/LiberationSans-Regular.ttf"),
+        ],
+        vec![
+            std::path::PathBuf::from("/usr/share/fonts/noto/NotoSans-Medium.ttf"),
+            std::path::PathBuf::from("/usr/share/fonts/noto/NotoSans-Bold.ttf"),
+            std::path::PathBuf::from("/usr/share/fonts/liberation/LiberationSans-Bold.ttf"),
+        ],
+        vec![
+            std::path::PathBuf::from("/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf"),
+            std::path::PathBuf::from("/usr/share/fonts/TTF/DejaVuSansMono.ttf"),
+        ],
+        vec![
+            std::path::PathBuf::from("/usr/share/fonts/Adwaita/AdwaitaMono-Bold.ttf"),
+            std::path::PathBuf::from("/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf"),
+        ],
+    );
+
+    if let Some(regular) = load_font(&reg_paths) {
         fonts.font_data.insert("ui_regular".into(), regular.into());
         fonts
             .families
@@ -10755,11 +10800,7 @@ fn install_crisp_fonts(ctx: &egui::Context) {
             .insert(0, "ui_regular".into());
     }
 
-    if let Some(semibold) = load_font(&[
-        "/usr/share/fonts/noto/NotoSans-Medium.ttf",
-        "/usr/share/fonts/noto/NotoSans-Bold.ttf",
-        "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
-    ]) {
+    if let Some(semibold) = load_font(&semi_paths) {
         fonts
             .font_data
             .insert("ui_semibold".into(), semibold.into());
@@ -10778,10 +10819,7 @@ fn install_crisp_fonts(ctx: &egui::Context) {
         );
     }
 
-    if let Some(mono) = load_font(&[
-        "/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf",
-        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-    ]) {
+    if let Some(mono) = load_font(&mono_paths) {
         fonts.font_data.insert("ui_mono".into(), mono.into());
         fonts
             .families
@@ -10790,10 +10828,7 @@ fn install_crisp_fonts(ctx: &egui::Context) {
             .insert(0, "ui_mono".into());
     }
 
-    if let Some(mono_bold) = load_font(&[
-        "/usr/share/fonts/Adwaita/AdwaitaMono-Bold.ttf",
-        "/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf",
-    ]) {
+    if let Some(mono_bold) = load_font(&mono_bold_paths) {
         fonts
             .font_data
             .insert("ui_mono_bold".into(), mono_bold.into());

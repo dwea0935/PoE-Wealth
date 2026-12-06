@@ -106,16 +106,41 @@ impl Default for AppConfig {
 }
 
 pub fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(p) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+            return PathBuf::from(p);
+        }
+        if let (Some(drv), Some(path)) = (std::env::var_os("HOMEDRIVE"), std::env::var_os("HOMEPATH")) {
+            let mut combined = drv;
+            combined.push(path);
+            return PathBuf::from(combined);
+        }
+        std::env::temp_dir()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+    }
 }
 
 pub fn app_data_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join(".config"));
-    base.join("poe-wealth")
+    #[cfg(target_os = "windows")]
+    {
+        let base = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join("AppData").join("Roaming"));
+        base.join("poe-wealth")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join(".config"));
+        base.join("poe-wealth")
+    }
 }
 
 pub fn config_path() -> PathBuf {
@@ -357,6 +382,11 @@ pub fn save_poesessid(raw: &str) -> Result<()> {
 
 /// Reads the user's current `leagueId` from Awakened PoE Trade's local config if present (read-only).
 fn detect_default_league() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join("AppData").join("Roaming"));
+    #[cfg(not(target_os = "windows"))]
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home_dir().join(".config"));
@@ -393,7 +423,24 @@ pub fn parse_library_folders_vdf(vdf_text: &str) -> Vec<PathBuf> {
 }
 
 fn discover_steam_libraries(home: &Path) -> Vec<PathBuf> {
-    let vdf_candidates = [
+    #[cfg(target_os = "windows")]
+    let vdf_candidates: Vec<PathBuf> = {
+        let _ = home;
+        let mut v = Vec::new();
+        for env_key in ["ProgramFiles(x86)", "ProgramFiles"] {
+            if let Some(pf) = std::env::var_os(env_key) {
+                v.push(PathBuf::from(pf).join("Steam").join("steamapps").join("libraryfolders.vdf"));
+            }
+        }
+        for drive in ["C:", "D:", "E:", "F:"] {
+            v.push(PathBuf::from(format!("{drive}\\Program Files (x86)\\Steam\\steamapps\\libraryfolders.vdf")));
+            v.push(PathBuf::from(format!("{drive}\\Steam\\steamapps\\libraryfolders.vdf")));
+            v.push(PathBuf::from(format!("{drive}\\SteamLibrary\\steamapps\\libraryfolders.vdf")));
+        }
+        v
+    };
+    #[cfg(not(target_os = "windows"))]
+    let vdf_candidates: Vec<PathBuf> = vec![
         home.join(".local/share/Steam/steamapps/libraryfolders.vdf"),
         home.join(".steam/steam/steamapps/libraryfolders.vdf"),
         home.join(
@@ -412,11 +459,28 @@ fn discover_steam_libraries(home: &Path) -> Vec<PathBuf> {
         }
     }
 
-    for root in [
+    #[cfg(target_os = "windows")]
+    let default_roots: Vec<PathBuf> = {
+        let mut r = Vec::new();
+        for env_key in ["ProgramFiles(x86)", "ProgramFiles"] {
+            if let Some(pf) = std::env::var_os(env_key) {
+                r.push(PathBuf::from(pf).join("Steam"));
+            }
+        }
+        for drive in ["C:", "D:", "E:", "F:"] {
+            r.push(PathBuf::from(format!("{drive}\\Steam")));
+            r.push(PathBuf::from(format!("{drive}\\SteamLibrary")));
+        }
+        r
+    };
+    #[cfg(not(target_os = "windows"))]
+    let default_roots: Vec<PathBuf> = vec![
         home.join(".local/share/Steam"),
         home.join(".steam/steam"),
         home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
-    ] {
+    ];
+
+    for root in default_roots {
         if !libs.contains(&root) {
             libs.push(root);
         }
@@ -428,11 +492,54 @@ pub fn guess_client_log_path() -> Option<PathBuf> {
     let home = home_dir();
     let mut candidates: Vec<PathBuf> = discover_steam_libraries(&home)
         .into_iter()
-        .map(|lib| lib.join("steamapps/common/Path of Exile/logs/Client.txt"))
+        .map(|lib| {
+            lib.join("steamapps")
+                .join("common")
+                .join("Path of Exile")
+                .join("logs")
+                .join("Client.txt")
+        })
         .collect();
-    candidates.push(home.join(
-        ".wine/drive_c/Program Files (x86)/Grinding Gear Games/Path of Exile/logs/Client.txt",
-    ));
+
+    #[cfg(target_os = "windows")]
+    {
+        for env_key in ["ProgramFiles(x86)", "ProgramFiles"] {
+            if let Some(pf) = std::env::var_os(env_key) {
+                let pf_path = PathBuf::from(pf);
+                candidates.push(
+                    pf_path
+                        .join("Grinding Gear Games")
+                        .join("Path of Exile")
+                        .join("logs")
+                        .join("Client.txt"),
+                );
+                candidates.push(
+                    pf_path
+                        .join("Epic Games")
+                        .join("PathOfExile")
+                        .join("logs")
+                        .join("Client.txt"),
+                );
+            }
+        }
+        for drive in ["C:", "D:", "E:", "F:"] {
+            candidates.push(PathBuf::from(format!(
+                "{drive}\\Grinding Gear Games\\Path of Exile\\logs\\Client.txt"
+            )));
+            candidates.push(PathBuf::from(format!(
+                "{drive}\\Games\\Path of Exile\\logs\\Client.txt"
+            )));
+            candidates.push(PathBuf::from(format!(
+                "{drive}\\Path of Exile\\logs\\Client.txt"
+            )));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        candidates.push(home.join(
+            ".wine/drive_c/Program Files (x86)/Grinding Gear Games/Path of Exile/logs/Client.txt",
+        ));
+    }
 
     let mut best: Option<(PathBuf, SystemTime)> = None;
     for path in candidates {

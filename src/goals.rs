@@ -176,12 +176,48 @@ pub fn format_eta_hours(hours: f64) -> String {
     }
 }
 
-/// Sends a reliable, persistent FreeDesktop notification via GNOME Shell's D-Bus daemon
-/// (`urgency=CRITICAL` + `resident=true` + `desktop-entry=local.poe.wealth`) so alerts
-/// actually break through fullscreen games and background sessions without stealing focus.
+/// Sends a reliable desktop notification with sound without stealing focus from Path of Exile:
+/// - Linux: GNOME/FreeDesktop D-Bus (`urgency=CRITICAL` + `resident=true`) + `canberra-gtk-play`
+/// - Windows: Native Windows 10/11 Action Center Toast notification + system chime (`CREATE_NO_WINDOW`)
 pub fn send_goal_reached_notification(title: &str, body: &str) {
     let title_owned = title.to_string();
     let body_owned = body.to_string();
+
+    #[cfg(target_os = "windows")]
+    tokio::spawn(async move {
+        let esc = |s: &str| {
+            s.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+                .replace('\'', "&apos;")
+        };
+        let t_xml = esc(&title_owned);
+        let b_xml = esc(&body_owned);
+        let ps_script = format!(
+            "$ErrorActionPreference='SilentlyContinue'; \
+             try {{ \
+               [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
+               [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null; \
+               $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
+               $xml.LoadXml('<toast duration=\"long\"><visual><binding template=\"ToastGeneric\"><text>{t_xml}</text><text>{b_xml}</text></binding></visual><audio src=\"ms-winsoundevent:Notification.Default\"/></toast>'); \
+               $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
+               $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('PoE Wealth'); \
+               $notifier.Show($toast); \
+             }} catch {{ \
+               Add-Type -AssemblyName System.Windows.Forms; \
+               [System.Media.SystemSounds]::Exclamation.Play(); \
+             }}"
+        );
+        let mut cmd = tokio::process::Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps_script])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let _ = cmd.status().await;
+    });
+
+    #[cfg(not(target_os = "windows"))]
     tokio::spawn(async move {
         let gdbus_ok = tokio::process::Command::new("gdbus")
             .args([
