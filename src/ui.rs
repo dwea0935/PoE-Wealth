@@ -4304,7 +4304,7 @@ impl PoeWealthApp {
                             "FARMING RATE",
                             &format!("{div_hr:.2} div/hr"),
                             TEXT_PRIMARY,
-                            &format!("{chaos_hr:.0} c/hr  (updates per snapshot)"),
+                            &format!("{chaos_hr:.0} c/hr  (normalized 1h)"),
                         );
                         self.render_currency_rates_card(ui, state, card_w);
                     });
@@ -4339,7 +4339,7 @@ impl PoeWealthApp {
                             "FARMING RATE",
                             &format!("{div_hr:.2} div/hr"),
                             TEXT_PRIMARY,
-                            &format!("{chaos_hr:.0} c/hr  (updates per snapshot)"),
+                            &format!("{chaos_hr:.0} c/hr  (normalized 1h)"),
                         );
                         self.render_currency_rates_card(ui, state, card_w);
                     });
@@ -14917,9 +14917,10 @@ mod tests {
     fn farming_rate_updates_in_lockstep_with_snapshots() {
         let app = make_test_app();
         let mut state = app.handle.state.lock().clone();
-        state.session_profit_chaos = 380.0; // 2.0 div at 190c/div
-        state.session_elapsed_secs = 1800; // 30 minutes between snapshots
-        // Even if session_started_at drifts later, rate is locked to snapshot span (zero tick decay!)
+        state.session_profit_chaos = 760.0; // 4.0 div banked in trailing 60m window at 190c/div
+        state.session_elapsed_secs = 1800; // 30m into session -> normalized over 1h (760 c/hr = 4.0 div/hr)
+        state.hourly_rate_chaos = 760.0;
+        // Even if session_started_at drifts later, rate is locked to snapshot window (zero tick decay!)
         state.session_started_at = Utc::now() - chrono::Duration::hours(5);
 
         assert!((state.session_chaos_per_hour() - 760.0).abs() < 0.01);

@@ -28,6 +28,17 @@ pub struct ChangelogEntry {
 
 pub const CHANGELOG: &[ChangelogEntry] = &[
     ChangelogEntry {
+        version: "1.2.5",
+        date: "2026-12-06",
+        title: "Normalized 1-Hour Divine/hr & Goal ETA, SQLite Schema Upgrade Fix, and Automated Release Provenance",
+        changes: &[
+            "Replaced per-snapshot Divine/hr speed extrapolation with a normalized trailing 60-minute Item Flow window ([last_snapshot - 60m, last_snapshot]) using a 1.0-hour minimum denominator and excluding held-item poe.ninja market repricings (price_deltas), eliminating short-interval spikes (such as +20 div/hr after 3 minutes) while sliding smoothly across multi-hour sessions.",
+            "Aligned Goal Farming ETA calculations with the normalized 1-hour farming rate and added a normalized 60-minute SQLite snapshot fallback so short snapshot gaps never over-extrapolate ETA.",
+            "Fixed SQLite schema upgrade ordering when opening pre-1.2.4 databases (character_gear_events.queued column migration now runs strictly before idx_char_gear_events_queued index creation) and re-anchored active session baselines cleanly when switching leagues in Settings.",
+            "Added automated GitHub Actions release-manifest.json generation, VirusTotal v3 submission/polling support, README checksum/VirusTotal synchronization, and zero-touch poewealth.cc release provenance ingestion.",
+        ],
+    },
+    ChangelogEntry {
         version: "1.2.4",
         date: "2026-12-06",
         title: "Single-Binary Runtime WebKitGTK Discovery, Rate-Limit & Valuation Fixes, and SQLite/UI Performance",
@@ -237,7 +248,7 @@ pub const CODE_SIGNING_SECTIONS: &[PolicySection] = &[
     PolicySection {
         heading: "4. Integrity Verification & Incident Response",
         bullets: &[
-            "Every GitHub Release publishes SHA256SUMS.txt with hashes for both release archives and extracted binaries so anyone can verify downloads.",
+            "Every GitHub Release publishes SHA256SUMS.txt and release-manifest.json with SHA-256 hashes, CI run provenance, and VirusTotal report links for both release archives and extracted binaries so anyone can verify downloads.",
             "Suspected tampering or security issues can be reported via GitHub Security Advisories or SignPath Support (support@signpath.io), triggering immediate token revocation, signing pause, and a public security advisory.",
         ],
     },
@@ -366,12 +377,13 @@ mod tests {
         assert_eq!(APP_NAME, "PoE Wealth");
         assert_eq!(APP_DEVELOPER, "Dwea");
         assert_eq!(APP_ID, "local.poe.wealth");
-        assert_eq!(APP_VERSION, "1.2.4");
+        assert_eq!(APP_VERSION, "1.2.5");
         assert!(APP_REPO_URL.contains("PoE-Wealth"));
         assert!(APP_PRIVACY_URL.ends_with("/PRIVACY.md"));
         assert!(APP_CODE_SIGNING_URL.ends_with("/CODE_SIGNING.md"));
         assert!(!CHANGELOG.is_empty());
         assert_eq!(CHANGELOG[0].version, APP_VERSION);
+        assert!(CHANGELOG.iter().any(|c| c.version == "1.2.4"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.3"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.2"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.1"));

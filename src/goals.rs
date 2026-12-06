@@ -77,7 +77,9 @@ pub struct GoalEtaEstimate {
 }
 
 /// Estimates how long it will take to reach `target_chaos` given your current budget,
-/// using the latest SQLite net-worth snapshots (or active session farming rate as fallback).
+/// preferring the active session's normalized 1-hour `Item Flow` rate and falling back to
+/// a normalized trailing 60-minute window over recent SQLite snapshots (never extrapolating
+/// short sub-hour snapshot gaps into unrealistic spikes).
 pub fn estimate_goal_eta(
     target_chaos: f64,
     current_chaos: f64,
@@ -98,27 +100,51 @@ pub fn estimate_goal_eta(
         };
     }
 
-    // Use the latest up to 8 DB snapshots (finding a span >= 2 minutes for stable slope)
+    if session_chaos_per_hour > 1.0 {
+        let eta_h = (remaining / session_chaos_per_hour).min(9999.0);
+        return GoalEtaEstimate {
+            remaining_chaos: remaining,
+            progress_frac,
+            chaos_per_hour: Some(session_chaos_per_hour),
+            eta_hours: Some(eta_h),
+            basis_label: "Based on normalized 1h farming rate".to_string(),
+        };
+    }
+
+    // Fallback: normalized trailing 60-minute window across recent DB snapshots (`[newest - 60m, newest]`
+    // with a 1.0-hour minimum denominator so short 2-5m snapshot intervals never spike).
     let mut snapshot_rate: Option<(f64, usize)> = None;
     if snapshots.len() >= 2 {
-        let window_start = snapshots.len().saturating_sub(8);
-        let slice = &snapshots[window_start..];
-        let newest = &slice[slice.len() - 1];
-        if let Some((idx, oldest)) = slice
-            .iter()
-            .enumerate()
-            .find(|(_, pt)| newest.timestamp.signed_duration_since(pt.timestamp).num_seconds() >= 120)
-        {
-            let secs = newest
-                .timestamp
-                .signed_duration_since(oldest.timestamp)
-                .num_seconds() as f64;
-            let hours = secs / 3600.0;
-            let delta = newest.total_chaos - oldest.total_chaos;
-            if hours > 0.0 && delta > 0.0 {
-                let used_pts = slice.len() - idx;
-                snapshot_rate = Some((delta / hours, used_pts));
+        let newest = &snapshots[snapshots.len() - 1];
+        let window_start = newest.timestamp - ChronoDuration::seconds(3600);
+        let mut window_chaos = 0.0;
+        let mut used_intervals = 0usize;
+        for pair in snapshots.windows(2) {
+            let prev = &pair[0];
+            let curr = &pair[1];
+            if curr.timestamp <= window_start {
+                continue;
             }
+            let dur_secs = curr
+                .timestamp
+                .signed_duration_since(prev.timestamp)
+                .num_seconds();
+            let weight = if dur_secs <= 0 {
+                1.0
+            } else {
+                let overlap_start = prev.timestamp.max(window_start);
+                let overlap_secs = curr
+                    .timestamp
+                    .signed_duration_since(overlap_start)
+                    .num_seconds()
+                    .max(0) as f64;
+                (overlap_secs / (dur_secs as f64)).clamp(0.0, 1.0)
+            };
+            window_chaos += weight * (curr.total_chaos - prev.total_chaos);
+            used_intervals += 1;
+        }
+        if used_intervals > 0 && window_chaos > 1.0 {
+            snapshot_rate = Some((window_chaos, used_intervals + 1));
         }
     }
 
@@ -129,18 +155,7 @@ pub fn estimate_goal_eta(
             progress_frac,
             chaos_per_hour: Some(c_hr),
             eta_hours: Some(eta_h),
-            basis_label: format!("Based on last {pts} DB snapshots"),
-        };
-    }
-
-    if session_chaos_per_hour > 1.0 {
-        let eta_h = (remaining / session_chaos_per_hour).min(9999.0);
-        return GoalEtaEstimate {
-            remaining_chaos: remaining,
-            progress_frac,
-            chaos_per_hour: Some(session_chaos_per_hour),
-            eta_hours: Some(eta_h),
-            basis_label: "Based on current session runs".to_string(),
+            basis_label: format!("Based on normalized 1h ({pts} DB snapshots)"),
         };
     }
 
@@ -149,7 +164,7 @@ pub fn estimate_goal_eta(
         progress_frac,
         chaos_per_hour: None,
         eta_hours: None,
-        basis_label: "Need 2+ spaced DB snapshots (or completed runs)".to_string(),
+        basis_label: "Need 2+ positive snapshots in the last hour".to_string(),
     }
 }
 
@@ -1084,6 +1099,29 @@ mod tests {
         assert_eq!(format_eta_hours(est.eta_hours.unwrap()), "~3h");
         assert!((est.progress_frac - 0.7).abs() < 0.01);
         assert_eq!(format_eta_hours(0.0), "Can buy now");
+
+        // Short 3-minute snapshot span (+190c) must normalize over 1h (190 c/hr), NOT 3800 c/hr!
+        let short_snaps = vec![
+            NetWorthPoint {
+                timestamp: now - ChronoDuration::minutes(3),
+                total_chaos: 10_000.0,
+                divine_chaos: 190.0,
+                stash_chaos: 10_000.0,
+                backpack_chaos: 0.0,
+                item_count: 10,
+            },
+            NetWorthPoint {
+                timestamp: now,
+                total_chaos: 10_190.0,
+                divine_chaos: 190.0,
+                stash_chaos: 10_190.0,
+                backpack_chaos: 0.0,
+                item_count: 11,
+            },
+        ];
+        let short_est = estimate_goal_eta(12_090.0, 10_190.0, &short_snaps, 0.0);
+        assert!((short_est.chaos_per_hour.unwrap() - 190.0).abs() < 0.1);
+        assert!((short_est.eta_hours.unwrap() - 10.0).abs() < 0.05);
     }
 
     #[test]
