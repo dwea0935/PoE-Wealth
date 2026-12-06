@@ -4413,7 +4413,10 @@ impl PoeWealthApp {
                     let market_shift_chaos = snap.delta_chaos - item_flow_chaos;
                     let price_list_chaos: f64 =
                         snap.price_deltas.iter().map(|d| d.total_chaos).sum();
-                    let shown_price_shift = if snap.price_deltas.is_empty() {
+                    let is_legacy_unrecorded_price_only = snap.price_deltas.is_empty()
+                        && snap.deltas.is_empty()
+                        && snap.duration_secs > 0;
+                    let shown_price_shift = if is_legacy_unrecorded_price_only {
                         market_shift_chaos
                     } else {
                         price_list_chaos
@@ -4614,9 +4617,21 @@ impl PoeWealthApp {
                             if snap.price_deltas.is_empty() {
                                 let empty_msg = if snap.duration_secs == 0 {
                                     "Baseline snapshot — subsequent snapshots record per-item market price changes on all held stacks.".to_string()
-                                } else if market_shift_chaos.abs() >= 1.0 {
+                                } else if is_legacy_unrecorded_price_only
+                                    && market_shift_chaos.abs() >= 1.0
+                                {
                                     format!(
                                         "Net market price shift was {}, but per-item price rows were not yet recorded for this earlier snapshot. All new snapshots track every held item's price change automatically.",
+                                        format_signed_chaos_or_div(
+                                            market_shift_chaos,
+                                            snap.divine_chaos
+                                        )
+                                    )
+                                } else if !snap.deltas.is_empty()
+                                    && market_shift_chaos.abs() >= 1.0
+                                {
+                                    format!(
+                                        "No market price changes on held items for this snapshot (poe.ninja prices did not update between snapshots). The {} difference between total net worth delta and the Item Flow list comes from small stack changes below your minimum item threshold.",
                                         format_signed_chaos_or_div(
                                             market_shift_chaos,
                                             snap.divine_chaos
