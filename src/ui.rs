@@ -144,9 +144,13 @@ struct ScrollFeel {
     offset_y: f32,
     target_y: f32,
     max_y: f32,
-    /// Overscroll tension in `-1.0..=1.0` (`+` = pulling down past top, `-` = pulling up past bottom).
+    /// Target overscroll tension in `-1.0..=1.0` (`+` = pulling down past top, `-` = pulling up past bottom).
+    stretch_target: f32,
+    /// Critically-damped smoothed overscroll stretch chasing `stretch_target` (C1 continuous in & out).
     stretch: f32,
-    last_row_scale: f32,
+    /// Buffered arrival momentum when a fast flick overshoots a boundary while `offset_y` is still gliding there.
+    pending_impact: f32,
+    start_shape_idx: egui::layers::ShapeIdx,
     initialized: bool,
 }
 
@@ -157,38 +161,53 @@ impl Default for ScrollFeel {
             offset_y: 0.0,
             target_y: 0.0,
             max_y: 0.0,
+            stretch_target: 0.0,
             stretch: 0.0,
-            last_row_scale: 1.0,
+            pending_impact: 0.0,
+            start_shape_idx: egui::layers::ShapeIdx(0),
             initialized: false,
         }
     }
 }
 
-struct ScrollStep {
-    override_offset: Option<f32>,
-    row_scale: f32,
+/// Pure post-paint elastic Y-displacement around `pivot_y` (`top` or `bottom` viewport edge).
+/// Translates each leaf shape vertically without changing layout, `content_size`, or font DPI sharpness.
+fn apply_elastic_y_stretch(shape: &mut egui::Shape, pivot_y: f32, scale_delta: f32) {
+    match shape {
+        egui::Shape::Noop => {}
+        egui::Shape::Vec(shapes) => {
+            for s in shapes {
+                apply_elastic_y_stretch(s, pivot_y, scale_delta);
+            }
+        }
+        other => {
+            let vr = other.visual_bounding_rect();
+            if vr.is_finite() && vr.width() > 0.0 && vr.height() > 0.0 {
+                let dy = (vr.center().y - pivot_y) * scale_delta;
+                if dy.abs() > 0.01 {
+                    other.translate(Vec2::new(0.0, dy));
+                }
+            }
+        }
+    }
 }
 
 impl ScrollFeel {
-    fn begin(&mut self, ctx: &egui::Context) -> ScrollStep {
-        self.begin_with_mode(ctx, true)
-    }
+    fn begin(&mut self, ctx: &egui::Context, layer_id: egui::LayerId) -> Option<f32> {
+        self.start_shape_idx = ctx.graphics(|g| {
+            g.get(layer_id)
+                .map(|pl| pl.next_idx())
+                .unwrap_or(egui::layers::ShapeIdx(0))
+        });
 
-    fn begin_fixed(&mut self, ctx: &egui::Context) -> ScrollStep {
-        self.begin_with_mode(ctx, false)
-    }
-
-    fn begin_with_mode(&mut self, ctx: &egui::Context, scales_full_height: bool) -> ScrollStep {
         // Non-scrollable viewports (everything already fits cleanly): never scroll, stretch, or override offset!
         if !self.initialized || self.max_y <= 1.0 {
             self.offset_y = 0.0;
             self.target_y = 0.0;
+            self.stretch_target = 0.0;
             self.stretch = 0.0;
-            self.last_row_scale = 1.0;
-            return ScrollStep {
-                override_offset: None,
-                row_scale: 1.0,
-            };
+            self.pending_impact = 0.0;
+            return None;
         }
 
         let (hover_pos, raw_dy, pointer_down, dt) = ctx.input(|i| {
@@ -196,88 +215,101 @@ impl ScrollFeel {
                 i.pointer.hover_pos(),
                 i.raw_scroll_delta.y,
                 i.pointer.any_down(),
-                i.stable_dt.clamp(0.001, 0.05),
+                // Cap dt to 33ms so waking from 0%-CPU idle never produces a harsh first-frame jump
+                i.stable_dt.clamp(0.001, 0.033),
             )
         });
 
         let hovered = hover_pos.is_some_and(|p| self.last_rect.contains(p));
         let mut animating = false;
 
-        if !pointer_down && hovered && raw_dy.abs() > 0.01 {
-            // Detect boundary overscroll for Android-style 5% edge stretch (strictly when scrollable)
-            let at_top = self.target_y <= 0.5 && raw_dy > 0.0;
-            let at_bot = self.target_y >= self.max_y - 0.5 && raw_dy < 0.0;
+        if !pointer_down && hovered {
+            // Always clear egui's multi-frame smooth_scroll_delta while hovered so ScrollArea never
+            // double-scrolls or fights ScrollFeel's own smooth offset on frames after a fast flick!
+            ctx.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
 
-            if at_top {
-                let impulse = (raw_dy / 110.0).clamp(0.08, 0.42);
-                self.stretch = (self.stretch + impulse).min(1.0);
-                ctx.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
-                animating = true;
-            } else if at_bot {
-                let impulse = ((-raw_dy) / 110.0).clamp(0.08, 0.42);
-                self.stretch = (self.stretch - impulse).max(-1.0);
-                ctx.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
-                animating = true;
-            } else {
-                // Tight damped step: zero runaway inertia, stops dead where you stop scrolling
-                self.target_y = (self.target_y - raw_dy).clamp(0.0, self.max_y);
-                self.stretch *= 0.35;
-                ctx.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
+            if raw_dy.abs() > 0.01 {
+                let unclamped = self.target_y - raw_dy;
+                self.target_y = unclamped.clamp(0.0, self.max_y);
+
+                let at_top = self.offset_y <= 2.0 && raw_dy > 0.0;
+                let at_bot = self.offset_y >= self.max_y - 2.0 && raw_dy < 0.0;
+
+                if at_top || at_bot {
+                    // Asymptotic rubber-band resistance: scrolling really fast saturates smoothly
+                    // toward +/-1.0 instead of slamming or jerking!
+                    let dir = if raw_dy > 0.0 { 1.0_f32 } else { -1.0_f32 };
+                    let headroom = (1.0 - self.stretch_target.abs()).max(0.04);
+                    let impulse = (raw_dy.abs() / 170.0).clamp(0.03, 0.28) * headroom;
+                    self.stretch_target = (self.stretch_target + dir * impulse).clamp(-1.0, 1.0);
+                    self.pending_impact = 0.0;
+                } else if unclamped < -1.0 {
+                    // Fast upward flick while still approaching top: buffer soft arrival impact (no teleport!)
+                    let excess = ((-unclamped) / 240.0).clamp(0.08, 0.55);
+                    self.pending_impact = self.pending_impact.max(excess);
+                } else if unclamped > self.max_y + 1.0 {
+                    // Fast downward flick while still approaching bottom: buffer soft arrival impact (no teleport!)
+                    let excess = ((unclamped - self.max_y) / 240.0).clamp(0.08, 0.55);
+                    self.pending_impact = self.pending_impact.min(-excess);
+                } else {
+                    // Reversing/scrolling freely inside bounds: smoothly bleed any residual tension
+                    self.stretch_target *= 0.25;
+                    self.pending_impact = 0.0;
+                }
                 animating = true;
             }
         }
 
-        // Tight exponential ease (half-life ~20ms, completely settled in ~70ms)
-        let mut override_offset = None;
+        // Tight, smooth scroll travel (zero runaway inertia, zero teleport)
         if !pointer_down {
             let diff = self.target_y - self.offset_y;
-            if diff.abs() > 0.35 {
-                let alpha = 1.0 - (-dt / 0.028).exp();
-                self.offset_y += diff * alpha;
-                override_offset = Some(self.offset_y);
+            if diff.abs() > 0.25 {
+                let alpha = 1.0 - (-dt / 0.030).exp();
+                self.offset_y = (self.offset_y + diff * alpha).clamp(0.0, self.max_y);
                 animating = true;
             } else if diff.abs() > 0.0 {
                 self.offset_y = self.target_y;
-                override_offset = Some(self.offset_y);
+            }
+
+            // Release buffered fast-flick energy softly once offset_y actually arrives at the edge
+            let arrived_at_edge = (self.pending_impact > 0.01 && self.offset_y <= 2.0)
+                || (self.pending_impact < -0.01 && self.offset_y >= self.max_y - 2.0);
+            if arrived_at_edge {
+                let headroom = (1.0 - self.stretch_target.abs()).max(0.04);
+                self.stretch_target =
+                    (self.stretch_target + self.pending_impact * headroom).clamp(-1.0, 1.0);
+                self.pending_impact = 0.0;
+                animating = true;
             }
         }
 
-        // Critically-damped spring back for the 5% edge overscroll stretch (~160ms)
-        if self.stretch.abs() > 0.003 {
-            self.stretch *= (-dt / 0.085).exp();
-            if self.stretch.abs() <= 0.003 {
+        // Two-stage critically-damped elastic stretch (C1 smooth ramp-in AND smooth spring-back)
+        if self.stretch_target.abs() > 0.001 {
+            self.stretch_target *= (-dt / 0.068).exp();
+            if self.stretch_target.abs() <= 0.001 {
+                self.stretch_target = 0.0;
+            }
+        }
+        if (self.stretch_target - self.stretch).abs() > 0.001 || self.stretch.abs() > 0.001 {
+            let tau = if self.stretch_target.abs() > self.stretch.abs() {
+                0.034
+            } else {
+                0.095
+            };
+            let alpha = 1.0 - (-dt / tau).exp();
+            self.stretch += (self.stretch_target - self.stretch) * alpha;
+            if self.stretch.abs() <= 0.002 && self.stretch_target == 0.0 {
                 self.stretch = 0.0;
             } else {
                 animating = true;
             }
         }
 
-        // Exact Android-style 5% maximum vertical elongation
-        let row_scale = if scales_full_height {
-            1.0 + 0.05 * self.stretch.abs()
-        } else {
-            1.0
-        };
-        self.last_row_scale = row_scale;
-
-        // While stretching at the bottom edge, pin cleanly to the exact scaled bottom (zero overshoot!)
-        if !pointer_down && self.stretch < -0.003 {
-            let extra = if scales_full_height {
-                (row_scale - 1.0) * (self.max_y + self.last_rect.height())
-            } else {
-                0.0
-            };
-            override_offset = Some(self.max_y + extra);
-        }
-
         if animating {
             ctx.request_repaint();
         }
 
-        ScrollStep {
-            override_offset,
-            row_scale,
-        }
+        (!pointer_down && (animating || hovered)).then_some(self.offset_y)
     }
 
     fn end<R>(
@@ -288,19 +320,14 @@ impl ScrollFeel {
     ) {
         let pointer_down = ctx.input(|i| i.pointer.any_down());
         self.last_rect = out.inner_rect;
-        // Undo our temporary 5% stretch factor so max_y always reflects true unstretched overflow
-        let unscaled_h = if self.last_row_scale > 1.0001 {
-            out.content_size.y / self.last_row_scale
-        } else {
-            out.content_size.y
-        };
-        self.max_y = (unscaled_h - out.inner_rect.height()).max(0.0);
+        self.max_y = (out.content_size.y - out.inner_rect.height()).max(0.0);
 
         if self.max_y <= 1.0 {
             self.offset_y = 0.0;
             self.target_y = 0.0;
+            self.stretch_target = 0.0;
             self.stretch = 0.0;
-            self.last_row_scale = 1.0;
+            self.pending_impact = 0.0;
             self.initialized = true;
             return;
         }
@@ -308,24 +335,59 @@ impl ScrollFeel {
         if !self.initialized || pointer_down {
             self.offset_y = out.state.offset.y.clamp(0.0, self.max_y);
             self.target_y = self.offset_y;
+            self.stretch_target = 0.0;
+            self.stretch = 0.0;
+            self.pending_impact = 0.0;
             self.initialized = true;
         } else {
             self.target_y = self.target_y.clamp(0.0, self.max_y);
             self.offset_y = self.offset_y.clamp(0.0, self.max_y);
         }
 
-        // Subtle translucent edge tension glow along the pinned boundary during 5% overscroll
+        // Pure post-paint GPU elastic stretch + subtle translucent edge tension glow:
+        // Zero layout mutation, zero 1-frame content_size lag, zero scrollbar jitter!
         let intensity = self.stretch.abs();
-        if intensity > 0.01 && out.inner_rect.width() > 20.0 {
-            let alpha = (intensity * 110.0).clamp(0.0, 110.0) as u8;
+        if intensity > 0.002 && out.inner_rect.width() > 20.0 && out.inner_rect.height() > 20.0 {
+            let layer_id = painter.layer_id();
+            let content_clip = out.inner_rect;
+            let pivot_y = if self.stretch > 0.0 {
+                content_clip.top()
+            } else {
+                content_clip.bottom()
+            };
+            let scale_delta = 0.045 * intensity;
+
+            let start_idx = self.start_shape_idx.0;
+            ctx.graphics_mut(|g| {
+                if let Some(pl) = g.get_mut(layer_id) {
+                    let end_idx = pl.next_idx().0;
+                    for idx in start_idx..end_idx {
+                        pl.mutate_shape(egui::layers::ShapeIdx(idx), |cs| {
+                            // Restrict strictly to scroll body shapes (exclude table headers & scrollbar)
+                            if cs.clip_rect.min.y >= content_clip.min.y - 1.5
+                                && cs.clip_rect.max.y <= content_clip.max.y + 1.5
+                                && cs.clip_rect.max.x <= content_clip.max.x + 1.5
+                            {
+                                let vr = cs.shape.visual_bounding_rect();
+                                if vr.is_finite() && vr.center().x < content_clip.max.x - 1.5 {
+                                    apply_elastic_y_stretch(&mut cs.shape, pivot_y, scale_delta);
+                                    cs.clip_rect = cs.clip_rect.intersect(content_clip);
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+
+            let alpha = (intensity * 85.0).clamp(0.0, 85.0) as u8;
             let glow = Color32::from_rgba_unmultiplied(212, 169, 91, alpha);
-            let h = 2.0 + 2.5 * intensity;
+            let h = 1.5 + 2.0 * intensity;
             let edge_rect = if self.stretch > 0.0 {
-                egui::Rect::from_min_size(out.inner_rect.min, Vec2::new(out.inner_rect.width(), h))
+                egui::Rect::from_min_size(content_clip.min, Vec2::new(content_clip.width(), h))
             } else {
                 egui::Rect::from_min_size(
-                    egui::pos2(out.inner_rect.left(), out.inner_rect.bottom() - h),
-                    Vec2::new(out.inner_rect.width(), h),
+                    egui::pos2(content_clip.left(), content_clip.bottom() - h),
+                    Vec2::new(content_clip.width(), h),
                 )
             };
             painter.rect_filled(edge_rect, CornerRadius::same(1), glow);
@@ -2696,12 +2758,12 @@ impl PoeWealthApp {
         div_rate: f64,
         table_h: f32,
     ) {
-        let step = self
+        let override_offset = self
             .scroll_feels
             .entry("top_holdings")
             .or_default()
-            .begin(ui.ctx());
-        let row_h = 30.0 * step.row_scale;
+            .begin(ui.ctx(), ui.layer_id());
+        let row_h = 30.0;
 
         let mut body_out: Option<egui::scroll_area::ScrollAreaOutput<()>> = None;
         egui::ScrollArea::horizontal()
@@ -2713,7 +2775,7 @@ impl PoeWealthApp {
                     .resizable(false)
                     .max_scroll_height(table_h)
                     .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
-                if let Some(off) = step.override_offset {
+                if let Some(off) = override_offset {
                     tb = tb.vertical_scroll_offset(off);
                 }
                 let out = tb
@@ -3000,16 +3062,16 @@ impl PoeWealthApp {
                 });
                 ui.add_space(8.0);
                 let scroll_h = (list_h - 58.0).max(160.0);
-                let step = self
+                let override_offset = self
                     .scroll_feels
                     .entry("snapshots_list")
                     .or_default()
-                    .begin_fixed(ui.ctx());
+                    .begin(ui.ctx(), ui.layer_id());
                 let mut sa = egui::ScrollArea::vertical()
                     .id_salt("snapshots_scroll")
                     .auto_shrink([false, false])
                     .max_height(scroll_h);
-                if let Some(off) = step.override_offset {
+                if let Some(off) = override_offset {
                     sa = sa.vertical_scroll_offset(off);
                 }
                 let mut delete_snap_id: Option<i64> = None;
@@ -3368,16 +3430,16 @@ impl PoeWealthApp {
                     } else {
                         let diff_h =
                             (list_h - if show_reconcile { 106.0 } else { 88.0 }).max(140.0);
-                        let diff_step = self
+                        let diff_offset = self
                             .scroll_feels
                             .entry("snapshot_diff")
                             .or_default()
-                            .begin_fixed(ui.ctx());
+                            .begin(ui.ctx(), ui.layer_id());
                         let mut sa = egui::ScrollArea::vertical()
                             .id_salt("snapshot_diff_scroll")
                             .auto_shrink([false, false])
                             .max_height(diff_h);
-                        if let Some(off) = diff_step.override_offset {
+                        if let Some(off) = diff_offset {
                             sa = sa.vertical_scroll_offset(off);
                         }
                         let diff_out = sa.show(ui, |ui| {
@@ -3558,24 +3620,24 @@ impl PoeWealthApp {
                         .wrap(),
                     );
                 } else {
-                    let tabs_step = self
+                    let tabs_offset = self
                         .scroll_feels
                         .entry("tracked_tabs")
                         .or_default()
-                        .begin(ui.ctx());
+                        .begin(ui.ctx(), ui.layer_id());
                     let list_h = (avail_h - 122.0).max(150.0);
                     let mut sa = egui::ScrollArea::vertical()
                         .id_salt("we_tracked_tabs_scroll")
                         .auto_shrink([false, false])
                         .max_height(list_h);
-                    if let Some(off) = tabs_step.override_offset {
+                    if let Some(off) = tabs_offset {
                         sa = sa.vertical_scroll_offset(off);
                     }
                     let tabs_out = sa.show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0 * tabs_step.row_scale;
+                        ui.spacing_mut().item_spacing.y = 2.0;
                         let row_w = (ui.available_width() - 6.0).max(120.0);
                         let strip_w = (row_w - 26.0).max(90.0);
-                        let strip_h = 25.0 * tabs_step.row_scale;
+                        let strip_h = 25.0;
 
                         for tab in &playable_tabs {
                             let is_checked = checked_set.contains(tab.id.as_str());
@@ -3970,12 +4032,12 @@ impl PoeWealthApp {
                             (SortColumn::Change7d, "LAST 7 DAYS"),
                         ];
 
-                        let inv_step = self
+                        let inv_offset = self
                             .scroll_feels
                             .entry("inventory_table")
                             .or_default()
-                            .begin(ui.ctx());
-                        let inv_row_h = 30.0 * inv_step.row_scale;
+                            .begin(ui.ctx(), ui.layer_id());
+                        let inv_row_h = 30.0;
                         let table_h = (table_card_h - 68.0).max(160.0);
 
                         let mut inv_out: Option<egui::scroll_area::ScrollAreaOutput<()>> = None;
@@ -3988,7 +4050,7 @@ impl PoeWealthApp {
                                     .resizable(false)
                                     .max_scroll_height(table_h)
                                     .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
-                                if let Some(off) = inv_step.override_offset {
+                                if let Some(off) = inv_offset {
                                     tb = tb.vertical_scroll_offset(off);
                                 }
                                 let out = tb
@@ -4257,17 +4319,17 @@ impl PoeWealthApp {
                                 .wrap(),
                             );
                         } else {
-                            let step = self
+                            let goals_offset = self
                                 .scroll_feels
                                 .entry("goals_list")
                                 .or_default()
-                                .begin_fixed(ui.ctx());
+                                .begin(ui.ctx(), ui.layer_id());
                             let inner_h = (list_card_h - 62.0).max(100.0);
                             let mut sa = egui::ScrollArea::vertical()
                                 .id_salt("goals_list_scroll")
                                 .auto_shrink([false, false])
                                 .max_height(inner_h);
-                            if let Some(off) = step.override_offset {
+                            if let Some(off) = goals_offset {
                                 sa = sa.vertical_scroll_offset(off);
                             }
                             let selected_effective = self
@@ -4284,7 +4346,7 @@ impl PoeWealthApp {
 
                             let mut delete_goal_id: Option<i64> = None;
                             let out = sa.show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 5.0 * step.row_scale;
+                                ui.spacing_mut().item_spacing.y = 5.0;
                                 for goal in &state.goals {
                                     let is_sel = selected_effective == Some(goal.id);
                                     let live_unit = state
@@ -5177,16 +5239,16 @@ impl PoeWealthApp {
                             ui.add_space(6.0);
 
                             let scroll_h = (top_card_h - 30.0 - 24.0 - 6.0).max(110.0);
-                            let tip_step = self
+                            let tip_offset = self
                                 .scroll_feels
                                 .entry("goal_tooltip")
                                 .or_default()
-                                .begin_fixed(ui.ctx());
+                                .begin(ui.ctx(), ui.layer_id());
                             let mut sa = egui::ScrollArea::vertical()
                                 .id_salt("goal_tooltip_scroll")
                                 .auto_shrink([false, false])
                                 .max_height(scroll_h);
-                            if let Some(off) = tip_step.override_offset {
+                            if let Some(off) = tip_offset {
                                 sa = sa.vertical_scroll_offset(off);
                             }
                             let tip_out = sa.show(ui, |ui| {
@@ -8118,8 +8180,10 @@ mod tests {
             offset_y: 0.0,
             target_y: 0.0,
             max_y: 0.0, // Content fits completely inside viewport — non-scrollable!
+            stretch_target: 0.0,
             stretch: 0.0,
-            last_row_scale: 1.0,
+            pending_impact: 0.0,
+            start_shape_idx: egui::layers::ShapeIdx(0),
             initialized: true,
         };
 
@@ -8136,15 +8200,95 @@ mod tests {
             ],
             ..Default::default()
         };
-        let mut step_out: Option<(Option<f32>, f32)> = None;
+        let mut override_offset: Option<f32> = None;
         let _ = ctx.run(raw, |ctx| {
-            let step = feel.begin(ctx);
-            step_out = Some((step.override_offset, step.row_scale));
+            override_offset = feel.begin(ctx, egui::LayerId::background());
         });
-        let (override_offset, row_scale) = step_out.unwrap();
         assert_eq!(override_offset, None, "Non-scrollable viewport must never override scroll offset");
-        assert_eq!(row_scale, 1.0, "Non-scrollable viewport must never stretch");
         assert_eq!(feel.stretch, 0.0, "Non-scrollable viewport stretch must remain 0");
+    }
+
+    #[test]
+    fn scroll_feel_handles_rapid_bottom_overscroll_smoothly_without_teleport() {
+        let ctx = egui::Context::default();
+        let viewport = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), Vec2::new(400.0, 300.0));
+
+        let mut feel = ScrollFeel {
+            last_rect: viewport,
+            offset_y: 250.0,
+            target_y: 250.0,
+            max_y: 500.0, // Still 250px from bottom!
+            stretch_target: 0.0,
+            stretch: 0.0,
+            pending_impact: 0.0,
+            start_shape_idx: egui::layers::ShapeIdx(0),
+            initialized: true,
+        };
+
+        // 1. Massive rapid downward flick while still 250px above bottom must NOT teleport to max_y
+        let mut prev_offset = feel.offset_y;
+        let mut prev_stretch = feel.stretch;
+        for frame in 0..20 {
+            let raw = egui::RawInput {
+                time: Some(frame as f64 * (1.0 / 60.0)),
+                predicted_dt: 1.0 / 60.0,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                events: vec![
+                    egui::Event::PointerMoved(viewport.center()),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: Vec2::new(0.0, -180.0),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                let off = feel.begin(ctx, egui::LayerId::background()).unwrap();
+                assert!(
+                    off <= feel.max_y + 0.01,
+                    "Offset must never overshoot max_y during fast bottom scroll (got {off})"
+                );
+            });
+            if frame == 0 {
+                assert!(
+                    feel.offset_y < 420.0,
+                    "Fast flick must glide smoothly instead of teleporting straight to bottom (offset_y={})",
+                    feel.offset_y
+                );
+            }
+            assert!(
+                feel.offset_y >= prev_offset - 0.01,
+                "Downward scroll offset must move monotonically without jerking back"
+            );
+            assert!(
+                (feel.stretch - prev_stretch).abs() <= 0.25,
+                "Stretch must ramp smoothly without harsh 1-frame step jumps (delta={})",
+                (feel.stretch - prev_stretch).abs()
+            );
+            prev_offset = feel.offset_y;
+            prev_stretch = feel.stretch;
+        }
+        assert!(
+            feel.stretch < -0.05 && feel.stretch >= -1.0,
+            "Continuous bottom overscroll should smoothly build negative elastic stretch (got {})",
+            feel.stretch
+        );
+
+        // 2. Stopping scroll springs stretch smoothly back to 0.0
+        for frame in 20..80 {
+            let raw = egui::RawInput {
+                time: Some(frame as f64 * (1.0 / 60.0)),
+                predicted_dt: 1.0 / 60.0,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                events: vec![egui::Event::PointerMoved(viewport.center())],
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                let _ = feel.begin(ctx, egui::LayerId::background());
+            });
+        }
+        assert_eq!(feel.stretch, 0.0, "Overscroll stretch must spring back cleanly to 0.0");
     }
 
     #[test]
