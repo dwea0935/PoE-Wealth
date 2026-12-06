@@ -2089,7 +2089,10 @@ pub fn build_raw_economy_baseline(
 ) -> HashMap<String, BaselineStack> {
     let mut map: HashMap<String, BaselineStack> = HashMap::new();
     for item in raw_stash_items {
-        if item.source_tab == "Backpack" || item.stack_size == 0 {
+        if item.source_tab == "Backpack"
+            || item.stack_size == 0
+            || crate::poe_api::is_ignored_scroll_item(item)
+        {
             continue;
         }
         let key = format!(
@@ -2329,6 +2332,9 @@ fn recompute_valuation(g: &mut TrackerState, stash_items: &[NormalizedItem]) {
     let mut cat_totals: HashMap<String, f64> = HashMap::new();
 
     for item in stash_items {
+        if crate::poe_api::is_ignored_scroll_item(item) {
+            continue;
+        }
         let Some(m) = g.prices.price_item(item) else {
             continue;
         };

@@ -105,7 +105,10 @@ impl PriceTable {
     pub fn load_cached(league: &str, max_age_mins: i64) -> Option<Self> {
         let path = price_cache_path(league);
         let raw = std::fs::read_to_string(path).ok()?;
-        let table: Self = serde_json::from_str(&raw).ok()?;
+        let mut table: Self = serde_json::from_str(&raw).ok()?;
+        table
+            .by_name
+            .retain(|k, _| !crate::poe_api::is_ignored_scroll_name(k));
         let age = Utc::now().signed_duration_since(table.fetched_at);
         if table.schema_v >= 2
             && !table.currency_icons.is_empty()
@@ -206,7 +209,11 @@ impl PriceTable {
                 let Some(chaos) = line.chaos else {
                     continue;
                 };
-                if !chaos.is_finite() || chaos <= 0.0 || line.name.is_empty() {
+                if !chaos.is_finite()
+                    || chaos <= 0.0
+                    || line.name.is_empty()
+                    || crate::poe_api::is_ignored_scroll_name(&line.name)
+                {
                     continue;
                 }
                 if block.kind == "Currency" && line.name == "Divine Orb" && chaos >= 20.0 {
@@ -321,6 +328,9 @@ impl PriceTable {
     /// Resolves the unit chaos value of a normalized PoE item using category, links, gem level/quality,
     /// corruption, Viscera implicit mod matching, map tier, and unique variant hints (such as Mageblood's flask count).
     pub fn price_item(&self, item: &NormalizedItem) -> Option<PricedMatch> {
+        if crate::poe_api::is_ignored_scroll_item(item) {
+            return None;
+        }
         let name_key = item.display_name.to_ascii_lowercase();
         if name_key == "chaos orb" {
             return Some(PricedMatch {

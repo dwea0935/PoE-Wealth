@@ -475,6 +475,22 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
     })
 }
 
+/// Returns `true` for zero-value basic scrolls and scroll scraps (`Portal Scroll`,
+/// `Scroll of Wisdom`, `Scroll Fragment`) that should be excluded completely from
+/// stash parsing, pricing, and economy snapshots so they never inflate net worth.
+pub fn is_ignored_scroll_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.eq_ignore_ascii_case("Portal Scroll")
+        || trimmed.eq_ignore_ascii_case("Scroll of Wisdom")
+        || trimmed.eq_ignore_ascii_case("Scroll Fragment")
+        || trimmed.eq_ignore_ascii_case("Scroll Scrap")
+}
+
+/// Returns `true` when a normalized item represents a basic scroll or scroll scrap.
+pub fn is_ignored_scroll_item(item: &NormalizedItem) -> bool {
+    is_ignored_scroll_name(&item.display_name) || is_ignored_scroll_name(&item.base_type)
+}
+
 fn parse_stash_response(
     body: &str,
     tab_index: usize,
@@ -511,6 +527,7 @@ fn parse_stash_response(
             arr.iter()
                 .filter_map(parse_raw_item)
                 .map(|raw| normalize_raw_item(raw, resolved_label.clone()))
+                .filter(|item| !is_ignored_scroll_item(item))
                 .collect()
         })
         .unwrap_or_default();
@@ -1507,5 +1524,23 @@ mod tests {
             items[4].tooltip.crafted_mods,
             vec!["-7 to Total Mana Cost of Non-Channelling Skills"]
         );
+    }
+
+    #[test]
+    fn skips_portal_scrolls_wisdom_scrolls_and_scroll_fragments_while_keeping_real_items() {
+        let json = r#"{
+            "tabs": [{"n":"Currency","i":0,"id":"t0","type":"CurrencyStash"}],
+            "items": [
+                {"id":"s1","name":"","typeLine":"Portal Scroll","baseType":"Portal Scroll","stackSize":234,"frameType":5,"ilvl":0,"identified":true,"inventoryId":"Stash1"},
+                {"id":"s2","name":"","typeLine":"Scroll of Wisdom","baseType":"Scroll of Wisdom","stackSize":187,"frameType":5,"ilvl":0,"identified":true,"inventoryId":"Stash1"},
+                {"id":"s3","name":"","typeLine":"Scroll Fragment","baseType":"Scroll Fragment","stackSize":4,"frameType":5,"ilvl":0,"identified":true,"inventoryId":"Stash1"},
+                {"id":"g1","name":"","typeLine":"Portal","baseType":"Portal","frameType":4,"ilvl":0,"identified":true,"inventoryId":"Stash1"},
+                {"id":"c1","name":"","typeLine":"Armourer's Scrap","baseType":"Armourer's Scrap","stackSize":400,"frameType":5,"ilvl":0,"identified":true,"inventoryId":"Stash1"},
+                {"id":"c2","name":"","typeLine":"Chaos Orb","baseType":"Chaos Orb","stackSize":50,"frameType":5,"ilvl":0,"identified":true,"inventoryId":"Stash1"}
+            ]
+        }"#;
+        let (_tabs, items) = parse_stash_response(json, 0, Some("Currency")).unwrap();
+        let names: Vec<&str> = items.iter().map(|i| i.display_name.as_str()).collect();
+        assert_eq!(names, vec!["Portal", "Armourer's Scrap", "Chaos Orb"]);
     }
 }

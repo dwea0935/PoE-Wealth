@@ -245,6 +245,21 @@ impl WealthDb {
             let _ = conn.execute(ddl, []);
         }
 
+        // Purge ignored basic scrolls/scraps from cached tables and rolling baseline
+        // so they neither inflate valuation nor fabricate phantom negative snapshot diffs.
+        for cleanup_sql in [
+            "DELETE FROM stash_items
+              WHERE lower(display_name) IN ('portal scroll', 'scroll of wisdom', 'scroll fragment', 'scroll scrap')
+                 OR lower(base_type)    IN ('portal scroll', 'scroll of wisdom', 'scroll fragment', 'scroll scrap')",
+            "DELETE FROM backpack_items
+              WHERE lower(display_name) IN ('portal scroll', 'scroll of wisdom', 'scroll fragment', 'scroll scrap')
+                 OR lower(base_type)    IN ('portal scroll', 'scroll of wisdom', 'scroll fragment', 'scroll scrap')",
+            "DELETE FROM snapshot_baseline_items
+              WHERE lower(name) IN ('portal scroll', 'scroll of wisdom', 'scroll fragment', 'scroll scrap')",
+        ] {
+            let _ = conn.execute(cleanup_sql, []);
+        }
+
         // One-time seamless migration: seed `economy_snapshots` from legacy `net_worth_snapshots`
         let econ_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM economy_snapshots", [], |r| r.get(0))
@@ -573,10 +588,14 @@ impl WealthDb {
         let mut rows = stmt.query(params![league])?;
         while let Some(r) = rows.next()? {
             let key: String = r.get(0)?;
+            let name: String = r.get(1)?;
+            if crate::poe_api::is_ignored_scroll_name(&name) {
+                continue;
+            }
             out.insert(
                 key,
                 BaselineStack {
-                    name: r.get(1)?,
+                    name,
                     category: r.get(2)?,
                     quantity: r.get::<_, i64>(3)?.max(0) as u32,
                     unit_chaos: r.get(4)?,
