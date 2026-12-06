@@ -28,4 +28,4 @@ install -Dm644 assets/local.poe.wealth.desktop ~/.local/share/applications/local
 ```
 
 ## License
-MIT License — Copyright (c) 2026 Dwea.
+MIT License — Copyright (c) 2026 Dwea (dwea0935).
