@@ -172,6 +172,10 @@ pub struct PoeWealthApp {
     show_poesessid: bool,
     settings_dirty: bool,
     disconnect_confirm: bool,
+    settings_league_open: bool,
+    settings_league_rect: egui::Rect,
+    settings_char_open: bool,
+    settings_char_rect: egui::Rect,
 
     // Onboarding & account-reset sequence trackers synced from TrackerState
     last_onboarding_jump_seq: u64,
@@ -938,6 +942,10 @@ impl PoeWealthApp {
             show_poesessid: false,
             settings_dirty: false,
             disconnect_confirm: false,
+            settings_league_open: false,
+            settings_league_rect: egui::Rect::NOTHING,
+            settings_char_open: false,
+            settings_char_rect: egui::Rect::NOTHING,
             last_onboarding_jump_seq: init_onboard_seq,
             last_account_reset_seq: init_reset_seq,
             changelog_open: false,
@@ -1086,6 +1094,8 @@ impl eframe::App for PoeWealthApp {
             self.selected_goal_id = None;
             self.char_picker_open = false;
             self.rates_picker_open = false;
+            self.settings_league_open = false;
+            self.settings_char_open = false;
             self.switch_tab(NavTab::Settings);
         } else if state.onboarding_jump_to_stash_seq != self.last_onboarding_jump_seq {
             self.last_onboarding_jump_seq = state.onboarding_jump_to_stash_seq;
@@ -1152,6 +1162,17 @@ impl eframe::App for PoeWealthApp {
         }
         if self.active_tab != NavTab::Inventory {
             self.stash_hover_key = None;
+        }
+        if self.active_tab != NavTab::Settings {
+            self.settings_league_open = false;
+            self.settings_char_open = false;
+        } else {
+            if self.settings_league_open {
+                self.render_settings_league_popup(ctx, &state);
+            }
+            if self.settings_char_open {
+                self.render_settings_char_popup(ctx, &state);
+            }
         }
 
         // Interactive Changelog (`v1.1.0`) & Credits modals
@@ -2420,7 +2441,7 @@ impl PoeWealthApp {
         }
     }
 
-    fn render_folder_tabs(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
+    fn render_folder_tabs(&mut self, ui: &mut egui::Ui, _state: &TrackerState) {
         let full_rect = ui.max_rect();
         let shelf_y = full_rect.bottom();
 
@@ -2454,46 +2475,6 @@ impl PoeWealthApp {
                     ui.allocate_exact_size(Vec2::new(tab_w, tab_h), egui::Sense::click_and_drag());
                 slots.push((tab, slot, resp));
             }
-
-            // Right-aligned live Zone / Active Run compact pill (GGG Quota moved into top status bar)
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-
-                // Current Zone compact pill (truncates gracefully on narrow windows)
-                let max_zone_w = (ui.available_width() - 16.0).clamp(60.0, 290.0);
-                if max_zone_w >= 85.0 {
-                    let dot_col = if state.in_safe_zone {
-                        ACCENT_GREEN
-                    } else {
-                        ACCENT_GOLD
-                    };
-                    let zone_text = state.current_zone.clone();
-                    egui::Frame::new()
-                        .fill(BG_CARD_ALT)
-                        .corner_radius(CornerRadius::same(3))
-                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                        .inner_margin(Margin::symmetric(8, 3))
-                        .show(ui, |ui| {
-                            ui.set_max_width(max_zone_w);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                let (dot_r, _) = ui.allocate_exact_size(
-                                    Vec2::splat(7.0),
-                                    egui::Sense::hover(),
-                                );
-                                ui.painter().circle_filled(dot_r.center(), 3.0, dot_col);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(zone_text)
-                                            .font(FontId::proportional(11.0))
-                                            .color(TEXT_SECONDARY),
-                                    )
-                                    .truncate(),
-                                );
-                            });
-                        });
-                }
-            });
         });
 
         let (ptr_pos, primary_down, dt) = ui.ctx().input(|i| {
@@ -3261,6 +3242,8 @@ impl PoeWealthApp {
                         && !self.credits_open
                         && !self.char_picker_open
                         && !self.rates_picker_open
+                        && !self.settings_league_open
+                        && !self.settings_char_open
                         && (btn_resp.hovered() || pointer_in_btn);
                     let halo_a1 = ((34.0 + 36.0 * pulse) + if hovered { 22.0 } else { 0.0 }) as u8;
                     let halo_a2 = ((72.0 + 48.0 * pulse) + if hovered { 28.0 } else { 0.0 }) as u8;
@@ -9202,75 +9185,26 @@ impl PoeWealthApp {
                                 .color(TEXT_PRIMARY),
                         );
                         ui.add_space(4.0);
-                        // When signed in with loaded characters, only display leagues where
-                        // the player actually has at least one character (still sorted strictly
-                        // by relevance!) and show the character count in brackets inside the dropdown only.
-                        let dropdown_leagues: Vec<(String, usize)> = if !state.characters.is_empty()
-                        {
-                            let mut filtered: Vec<(String, usize)> = state
-                                .available_leagues
-                                .iter()
-                                .filter_map(|l| {
-                                    let cnt = state
-                                        .characters
-                                        .iter()
-                                        .filter(|c| c.league.eq_ignore_ascii_case(l))
-                                        .count();
-                                    (cnt > 0).then(|| (l.clone(), cnt))
-                                })
-                                .collect();
-                            if filtered.is_empty() {
-                                filtered = state
-                                    .available_leagues
-                                    .iter()
-                                    .map(|l| (l.clone(), 0))
-                                    .collect();
-                            }
-                            filtered
+                        let trigger_w = (half_w - 4.0).max(80.0);
+                        let selected_league = if self.draft_cfg.league.trim().is_empty() {
+                            "Select league"
                         } else {
-                            state
-                                .available_leagues
-                                .iter()
-                                .map(|l| (l.clone(), 0))
-                                .collect()
+                            self.draft_cfg.league.as_str()
                         };
-
-                        egui::ComboBox::from_id_salt("league_cb")
-                            .selected_text(&self.draft_cfg.league)
-                            .width((half_w - 6.0).max(80.0))
-                            .show_ui(ui, |ui| {
-                                for (l, char_cnt) in &dropdown_leagues {
-                                    let menu_label = if *char_cnt > 0 {
-                                        format!("{l} ({char_cnt})")
-                                    } else {
-                                        l.clone()
-                                    };
-                                    if ui
-                                        .selectable_value(
-                                            &mut self.draft_cfg.league,
-                                            l.clone(),
-                                            menu_label,
-                                        )
-                                        .changed()
-                                    {
-                                        self.settings_dirty = true;
-                                        // Automatically switch character to the highest-level char in the newly selected league
-                                        let in_new_league = state.characters.iter().any(|c| {
-                                            c.name == self.draft_cfg.character_name
-                                                && c.league.eq_ignore_ascii_case(l)
-                                        });
-                                        if !in_new_league {
-                                            self.draft_cfg.character_name = state
-                                                .characters
-                                                .iter()
-                                                .filter(|c| c.league.eq_ignore_ascii_case(l))
-                                                .max_by_key(|c| c.level)
-                                                .map(|c| c.name.clone())
-                                                .unwrap_or_default();
-                                        }
-                                    }
-                                }
-                            });
+                        let (trig_rect, clicked) = Self::render_settings_dropdown_trigger(
+                            ui,
+                            trigger_w,
+                            selected_league,
+                            self.draft_cfg.league.trim().is_empty(),
+                            self.settings_league_open,
+                        );
+                        self.settings_league_rect = trig_rect;
+                        if clicked {
+                            self.settings_league_open = !self.settings_league_open;
+                            if self.settings_league_open {
+                                self.settings_char_open = false;
+                            }
+                        }
                     },
                 );
 
@@ -9284,60 +9218,35 @@ impl PoeWealthApp {
                                 .color(TEXT_PRIMARY),
                         );
                         ui.add_space(4.0);
-                        let mut league_chars: Vec<_> = state
+                        let has_league_chars = state
                             .characters
                             .iter()
-                            .filter(|c| c.league.eq_ignore_ascii_case(&self.draft_cfg.league))
-                            .collect();
-                        league_chars.sort_by(|a, b| {
-                            b.level.cmp(&a.level).then_with(|| a.name.cmp(&b.name))
-                        });
-
-                        let selected_label = if !self.draft_cfg.character_name.is_empty() {
-                            self.draft_cfg.character_name.clone()
-                        } else if state.characters.is_empty() {
-                            "Load characters...".to_string()
-                        } else if league_chars.is_empty() {
-                            format!("No {} characters", self.draft_cfg.league)
-                        } else {
-                            "Select character".to_string()
-                        };
-                        egui::ComboBox::from_id_salt("char_cb")
-                            .selected_text(selected_label)
-                            .width((half_w - 10.0).max(80.0))
-                            .show_ui(ui, |ui| {
-                                if state.characters.is_empty() {
-                                    if ui.button("Load Characters from GGG").clicked() {
-                                        self.handle.send(TrackerCommand::FetchCharacters);
-                                    }
-                                } else if league_chars.is_empty() {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "No characters found in {}",
-                                            self.draft_cfg.league
-                                        ))
-                                        .color(TEXT_MUTED),
-                                    );
-                                } else {
-                                    for ch in &league_chars {
-                                        let lbl = if ch.class.is_empty() {
-                                            format!("{} (Lv {})", ch.name, ch.level)
-                                        } else {
-                                            format!("{} (Lv {} {})", ch.name, ch.level, ch.class)
-                                        };
-                                        if ui
-                                            .selectable_value(
-                                                &mut self.draft_cfg.character_name,
-                                                ch.name.clone(),
-                                                lbl,
-                                            )
-                                            .changed()
-                                        {
-                                            self.settings_dirty = true;
-                                        }
-                                    }
-                                }
-                            });
+                            .any(|c| c.league.eq_ignore_ascii_case(&self.draft_cfg.league));
+                        let (selected_label, is_placeholder) =
+                            if !self.draft_cfg.character_name.is_empty() {
+                                (self.draft_cfg.character_name.clone(), false)
+                            } else if state.characters.is_empty() {
+                                ("Load characters...".to_string(), true)
+                            } else if !has_league_chars {
+                                (format!("No {} characters", self.draft_cfg.league), true)
+                            } else {
+                                ("Select character".to_string(), true)
+                            };
+                        let trigger_w = (half_w - 4.0).max(80.0);
+                        let (trig_rect, clicked) = Self::render_settings_dropdown_trigger(
+                            ui,
+                            trigger_w,
+                            &selected_label,
+                            is_placeholder,
+                            self.settings_char_open,
+                        );
+                        self.settings_char_rect = trig_rect;
+                        if clicked {
+                            self.settings_char_open = !self.settings_char_open;
+                            if self.settings_char_open {
+                                self.settings_league_open = false;
+                            }
+                        }
                     },
                 );
             });
@@ -9489,6 +9398,507 @@ impl PoeWealthApp {
                 });
             }
         });
+    }
+
+    fn render_settings_dropdown_trigger(
+        ui: &mut egui::Ui,
+        width: f32,
+        label: &str,
+        muted: bool,
+        is_open: bool,
+    ) -> (egui::Rect, bool) {
+        let h = 28.0_f32;
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, h), egui::Sense::click());
+        let active = is_open || resp.hovered();
+        let fill = if active {
+            Color32::from_rgb(24, 28, 39)
+        } else {
+            BG_CARD_ALT
+        };
+        let stroke = if is_open {
+            ACCENT_GOLD
+        } else if resp.hovered() {
+            ACCENT_GOLD_DIM
+        } else {
+            BORDER_SUBTLE
+        };
+        let p = ui.painter();
+        p.rect(
+            rect,
+            CornerRadius::same(3),
+            fill,
+            Stroke::new(1.0_f32, stroke),
+            egui::StrokeKind::Inside,
+        );
+
+        let text_col = if muted { TEXT_MUTED } else { TEXT_PRIMARY };
+        let mut job = egui::text::LayoutJob::single_section(
+            label.to_string(),
+            egui::TextFormat {
+                font_id: FontId::proportional(12.0),
+                color: text_col,
+                ..Default::default()
+            },
+        );
+        job.wrap = egui::text::TextWrapping {
+            max_width: (rect.width() - 30.0).max(24.0),
+            max_rows: 1,
+            break_anywhere: true,
+            overflow_character: Some('…'),
+        };
+        let galley = p.layout_job(job);
+        ui.painter_at(rect.shrink2(Vec2::new(6.0, 2.0))).galley(
+            egui::pos2(rect.left() + 9.0, rect.center().y - galley.size().y * 0.5),
+            galley,
+            text_col,
+        );
+
+        // Crisp vector chevron on the right (flips smoothly when open)
+        let cx = rect.right() - 12.0;
+        let cy = rect.center().y;
+        let chev_col = if active { ACCENT_GOLD } else { TEXT_SECONDARY };
+        let (dy_top, dy_bot) = if is_open { (2.0, -2.0) } else { (-2.0, 2.0) };
+        p.line_segment(
+            [egui::pos2(cx - 3.5, cy + dy_top), egui::pos2(cx, cy + dy_bot)],
+            Stroke::new(1.4_f32, chev_col),
+        );
+        p.line_segment(
+            [egui::pos2(cx, cy + dy_bot), egui::pos2(cx + 3.5, cy + dy_top)],
+            Stroke::new(1.4_f32, chev_col),
+        );
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        (rect, resp.clicked())
+    }
+
+    /// Configures the same thin semi-transparent floating scrollbar used by the top-left character dropdown.
+    fn apply_compact_popup_scroll_style(ui: &mut egui::Ui) {
+        let sc = &mut ui.style_mut().spacing.scroll;
+        sc.floating = true;
+        sc.bar_width = 5.0;
+        sc.floating_width = 4.0;
+        sc.floating_allocated_width = 12.0;
+        sc.bar_inner_margin = 5.0;
+        sc.bar_outer_margin = 2.0;
+        sc.handle_min_length = 20.0;
+        sc.foreground_color = true;
+        sc.dormant_background_opacity = 0.0;
+        sc.active_background_opacity = 0.0;
+        sc.interact_background_opacity = 0.25;
+        sc.dormant_handle_opacity = 0.45;
+        sc.active_handle_opacity = 0.72;
+        sc.interact_handle_opacity = 0.96;
+
+        let vis = ui.visuals_mut();
+        vis.extreme_bg_color = Color32::TRANSPARENT;
+        vis.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(148, 160, 180, 72);
+        vis.widgets.inactive.bg_stroke = Stroke::NONE;
+        vis.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(212, 169, 91, 140);
+        vis.widgets.hovered.bg_stroke = Stroke::NONE;
+        vis.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(212, 169, 91, 195);
+        vis.widgets.active.bg_stroke = Stroke::NONE;
+    }
+
+    fn render_settings_league_popup(&mut self, ctx: &egui::Context, state: &TrackerState) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.settings_league_open = false;
+            return;
+        }
+        let trig = self.settings_league_rect;
+        if !trig.is_positive() {
+            self.settings_league_open = false;
+            return;
+        }
+
+        // Show ONLY leagues where the player has >= 1 character when characters are loaded,
+        // sorted strictly by relevance; fall back to available_leagues before login.
+        let dropdown_leagues: Vec<(String, usize)> = if !state.characters.is_empty() {
+            let mut filtered: Vec<(String, usize)> = state
+                .available_leagues
+                .iter()
+                .filter_map(|l| {
+                    let cnt = state
+                        .characters
+                        .iter()
+                        .filter(|c| c.league.eq_ignore_ascii_case(l))
+                        .count();
+                    (cnt > 0).then(|| (l.clone(), cnt))
+                })
+                .collect();
+            if filtered.is_empty() {
+                filtered = state
+                    .available_leagues
+                    .iter()
+                    .map(|l| (l.clone(), 0))
+                    .collect();
+            }
+            filtered
+        } else {
+            state
+                .available_leagues
+                .iter()
+                .map(|l| (l.clone(), 0))
+                .collect()
+        };
+
+        const MAX_VISIBLE: usize = 6;
+        const ROW_H: f32 = 26.0;
+        let popup_w = trig.width().max(180.0);
+        let needs_scroll = dropdown_leagues.len() > MAX_VISIBLE;
+        let visible_rows = dropdown_leagues.len().clamp(1, MAX_VISIBLE);
+        let list_h = visible_rows as f32 * ROW_H;
+        let est_h = list_h + 10.0;
+        let screen = ctx.screen_rect();
+        let anchor_y = if trig.bottom() + 4.0 + est_h <= screen.bottom() - 8.0 {
+            trig.bottom() + 4.0
+        } else {
+            (trig.top() - 4.0 - est_h).max(screen.top() + 8.0)
+        };
+        let anchor = egui::pos2(trig.left(), anchor_y);
+
+        let mut picked: Option<String> = None;
+
+        // Exact same smooth fade-in Area animation as the top-left character picker!
+        let area_resp = egui::Area::new(egui::Id::new("settings_league_floating_popup"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(anchor)
+            .interactable(true)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(15, 19, 27, 250))
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(4))
+                    .shadow(egui::Shadow {
+                        offset: [0, 8],
+                        blur: 22,
+                        spread: 0,
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 165),
+                    })
+                    .inner_margin(Margin::symmetric(5, 5))
+                    .show(ui, |ui| {
+                        ui.set_min_width(popup_w - 10.0);
+                        ui.set_max_width(popup_w - 10.0);
+                        Self::apply_compact_popup_scroll_style(ui);
+
+                        let vis_mode = if needs_scroll {
+                            egui::scroll_area::ScrollBarVisibility::AlwaysVisible
+                        } else {
+                            egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+                        };
+                        egui::ScrollArea::vertical()
+                            .id_salt("settings_league_popup_scroll")
+                            .min_scrolled_height(list_h)
+                            .max_height(list_h)
+                            .auto_shrink([false, false])
+                            .scroll_bar_visibility(vis_mode)
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                let row_w = ui.available_width().max(100.0);
+                                for (l, char_cnt) in &dropdown_leagues {
+                                    let is_cur = l.eq_ignore_ascii_case(&self.draft_cfg.league);
+                                    let (row_r, resp) = ui.allocate_exact_size(
+                                        Vec2::new(row_w, ROW_H),
+                                        egui::Sense::click(),
+                                    );
+                                    if is_cur {
+                                        ui.painter().rect_filled(
+                                            row_r,
+                                            CornerRadius::same(3),
+                                            Color32::from_rgba_unmultiplied(212, 169, 91, 28),
+                                        );
+                                    } else if resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            row_r,
+                                            CornerRadius::same(3),
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 13),
+                                        );
+                                    }
+
+                                    let menu_label = if *char_cnt > 0 {
+                                        format!("{l} ({char_cnt})")
+                                    } else {
+                                        l.clone()
+                                    };
+                                    let col = if is_cur { ACCENT_GOLD } else { TEXT_PRIMARY };
+                                    let font = if is_cur {
+                                        Self::font_semibold(12.0)
+                                    } else {
+                                        FontId::proportional(12.0)
+                                    };
+                                    let mut job = egui::text::LayoutJob::single_section(
+                                        menu_label,
+                                        egui::TextFormat {
+                                            font_id: font,
+                                            color: col,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    job.wrap = egui::text::TextWrapping {
+                                        max_width: (row_r.width() - 16.0).max(40.0),
+                                        max_rows: 1,
+                                        break_anywhere: true,
+                                        overflow_character: Some('…'),
+                                    };
+                                    let galley = ui.painter().layout_job(job);
+                                    ui.painter_at(row_r).galley(
+                                        egui::pos2(
+                                            row_r.left() + 8.0,
+                                            row_r.center().y - galley.size().y * 0.5,
+                                        ),
+                                        galley,
+                                        col,
+                                    );
+                                    if resp.clicked() {
+                                        picked = Some(l.clone());
+                                    }
+                                }
+                            });
+                    });
+            });
+
+        if let Some(chosen) = picked {
+            self.settings_league_open = false;
+            if !chosen.eq_ignore_ascii_case(&self.draft_cfg.league) {
+                self.draft_cfg.league = chosen.clone();
+                self.settings_dirty = true;
+                let in_new_league = state.characters.iter().any(|c| {
+                    c.name == self.draft_cfg.character_name
+                        && c.league.eq_ignore_ascii_case(&chosen)
+                });
+                if !in_new_league {
+                    self.draft_cfg.character_name = state
+                        .characters
+                        .iter()
+                        .filter(|c| c.league.eq_ignore_ascii_case(&chosen))
+                        .max_by_key(|c| c.level)
+                        .map(|c| c.name.clone())
+                        .unwrap_or_default();
+                }
+            }
+        } else {
+            let clicked_outside = ctx.input(|i| {
+                i.pointer.primary_clicked()
+                    && i.pointer.interact_pos().is_some_and(|p| {
+                        !area_resp.response.rect.contains(p) && !trig.contains(p)
+                    })
+            });
+            if clicked_outside {
+                self.settings_league_open = false;
+            }
+        }
+    }
+
+    fn render_settings_char_popup(&mut self, ctx: &egui::Context, state: &TrackerState) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.settings_char_open = false;
+            return;
+        }
+        let trig = self.settings_char_rect;
+        if !trig.is_positive() {
+            self.settings_char_open = false;
+            return;
+        }
+
+        let mut league_chars: Vec<&crate::poe_api::CharacterSummary> = state
+            .characters
+            .iter()
+            .filter(|c| c.league.eq_ignore_ascii_case(&self.draft_cfg.league))
+            .collect();
+        league_chars.sort_by(|a, b| b.level.cmp(&a.level).then_with(|| a.name.cmp(&b.name)));
+
+        const MAX_VISIBLE: usize = 6;
+        const ROW_H: f32 = 26.0;
+        let popup_w = trig.width().max(210.0);
+        let needs_scroll = league_chars.len() > MAX_VISIBLE;
+        let visible_rows = league_chars.len().clamp(1, MAX_VISIBLE);
+        let list_h = visible_rows as f32 * ROW_H;
+        let est_h = list_h + 10.0;
+        let screen = ctx.screen_rect();
+        let anchor_y = if trig.bottom() + 4.0 + est_h <= screen.bottom() - 8.0 {
+            trig.bottom() + 4.0
+        } else {
+            (trig.top() - 4.0 - est_h).max(screen.top() + 8.0)
+        };
+        let anchor = egui::pos2(trig.left(), anchor_y);
+
+        let mut picked_char: Option<String> = None;
+        let mut request_fetch = false;
+
+        // Exact same smooth fade-in Area animation as the top-left character picker,
+        // sized to fit up to 6 characters without spawning a scrollbar!
+        let area_resp = egui::Area::new(egui::Id::new("settings_char_floating_popup"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(anchor)
+            .interactable(true)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(15, 19, 27, 250))
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(4))
+                    .shadow(egui::Shadow {
+                        offset: [0, 8],
+                        blur: 22,
+                        spread: 0,
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 165),
+                    })
+                    .inner_margin(Margin::symmetric(5, 5))
+                    .show(ui, |ui| {
+                        ui.set_min_width(popup_w - 10.0);
+                        ui.set_max_width(popup_w - 10.0);
+                        Self::apply_compact_popup_scroll_style(ui);
+
+                        if league_chars.is_empty() {
+                            let (row_r, resp) = ui.allocate_exact_size(
+                                Vec2::new((popup_w - 10.0).max(100.0), ROW_H),
+                                egui::Sense::click(),
+                            );
+                            if resp.hovered() && state.characters.is_empty() {
+                                ui.painter().rect_filled(
+                                    row_r,
+                                    CornerRadius::same(3),
+                                    Color32::from_rgba_unmultiplied(212, 169, 91, 20),
+                                );
+                            }
+                            let label = if state.characters.is_empty() {
+                                "Load Characters from GGG".to_string()
+                            } else {
+                                format!("No characters in {}", self.draft_cfg.league)
+                            };
+                            ui.painter().text(
+                                egui::pos2(row_r.left() + 8.0, row_r.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                label,
+                                FontId::proportional(11.5),
+                                if state.characters.is_empty() {
+                                    ACCENT_GOLD
+                                } else {
+                                    TEXT_MUTED
+                                },
+                            );
+                            if resp.clicked() && state.characters.is_empty() {
+                                request_fetch = true;
+                            }
+                        } else {
+                            let vis_mode = if needs_scroll {
+                                egui::scroll_area::ScrollBarVisibility::AlwaysVisible
+                            } else {
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+                            };
+                            egui::ScrollArea::vertical()
+                                .id_salt("settings_char_popup_scroll")
+                                .min_scrolled_height(list_h)
+                                .max_height(list_h)
+                                .auto_shrink([false, false])
+                                .scroll_bar_visibility(vis_mode)
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    let row_w = ui.available_width().max(100.0);
+                                    for ch in &league_chars {
+                                        let is_cur = ch.name == self.draft_cfg.character_name;
+                                        let (row_r, resp) = ui.allocate_exact_size(
+                                            Vec2::new(row_w, ROW_H),
+                                            egui::Sense::click(),
+                                        );
+                                        if is_cur {
+                                            ui.painter().rect_filled(
+                                                row_r,
+                                                CornerRadius::same(3),
+                                                Color32::from_rgba_unmultiplied(212, 169, 91, 28),
+                                            );
+                                        } else if resp.hovered() {
+                                            ui.painter().rect_filled(
+                                                row_r,
+                                                CornerRadius::same(3),
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 13),
+                                            );
+                                        }
+
+                                        let meta = if ch.class.is_empty() {
+                                            format!("Lv {}", ch.level)
+                                        } else {
+                                            format!("Lv {} {}", ch.level, ch.class)
+                                        };
+                                        let meta_col = if is_cur {
+                                            TEXT_SECONDARY
+                                        } else {
+                                            TEXT_MUTED
+                                        };
+                                        let meta_galley = ui.painter().layout_no_wrap(
+                                            meta,
+                                            FontId::proportional(10.5),
+                                            meta_col,
+                                        );
+                                        let meta_x = row_r.right() - 8.0 - meta_galley.size().x;
+                                        let name_max_w = (meta_x - row_r.left() - 14.0).max(50.0);
+
+                                        let name_col = if is_cur { ACCENT_GOLD } else { TEXT_PRIMARY };
+                                        let mut name_job = egui::text::LayoutJob::single_section(
+                                            ch.name.clone(),
+                                            egui::TextFormat {
+                                                font_id: if is_cur {
+                                                    Self::font_semibold(12.0)
+                                                } else {
+                                                    FontId::proportional(12.0)
+                                                },
+                                                color: name_col,
+                                                ..Default::default()
+                                            },
+                                        );
+                                        name_job.wrap = egui::text::TextWrapping {
+                                            max_width: name_max_w,
+                                            max_rows: 1,
+                                            break_anywhere: true,
+                                            overflow_character: Some('…'),
+                                        };
+                                        let name_galley = ui.painter().layout_job(name_job);
+
+                                        let p = ui.painter_at(row_r);
+                                        p.galley(
+                                            egui::pos2(
+                                                row_r.left() + 8.0,
+                                                row_r.center().y - name_galley.size().y * 0.5,
+                                            ),
+                                            name_galley,
+                                            name_col,
+                                        );
+                                        p.galley(
+                                            egui::pos2(
+                                                meta_x,
+                                                row_r.center().y - meta_galley.size().y * 0.5,
+                                            ),
+                                            meta_galley,
+                                            meta_col,
+                                        );
+                                        if resp.clicked() {
+                                            picked_char = Some(ch.name.clone());
+                                        }
+                                    }
+                                });
+                        }
+                    });
+            });
+
+        if let Some(chosen) = picked_char {
+            self.settings_char_open = false;
+            if chosen != self.draft_cfg.character_name {
+                self.draft_cfg.character_name = chosen;
+                self.settings_dirty = true;
+            }
+        } else if request_fetch {
+            self.settings_char_open = false;
+            self.handle.send(TrackerCommand::FetchCharacters);
+        } else {
+            let clicked_outside = ctx.input(|i| {
+                i.pointer.primary_clicked()
+                    && i.pointer.interact_pos().is_some_and(|p| {
+                        !area_resp.response.rect.contains(p) && !trig.contains(p)
+                    })
+            });
+            if clicked_outside {
+                self.settings_char_open = false;
+            }
+        }
     }
 
     fn render_settings_tracking_card(
@@ -11904,6 +12314,10 @@ mod tests {
             show_poesessid: false,
             settings_dirty: false,
             disconnect_confirm: false,
+            settings_league_open: false,
+            settings_league_rect: egui::Rect::NOTHING,
+            settings_char_open: false,
+            settings_char_rect: egui::Rect::NOTHING,
             last_onboarding_jump_seq: 0,
             last_account_reset_seq: 0,
             changelog_open: false,
