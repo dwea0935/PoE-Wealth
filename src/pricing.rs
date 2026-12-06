@@ -41,6 +41,8 @@ pub struct PricedMatch {
     pub category: String,
     pub change_7d_pct: Option<f64>,
     pub sparkline: Vec<f32>,
+    /// Matched `poe.ninja` variant template when unambiguous (used for Viscera mod display).
+    pub variant_hint: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -317,7 +319,7 @@ impl PriceTable {
     }
 
     /// Resolves the unit chaos value of a normalized PoE item using category, links, gem level/quality,
-    /// corruption, map tier, and unique variant hints (such as Mageblood's flask count).
+    /// corruption, Viscera implicit mod matching, map tier, and unique variant hints (such as Mageblood's flask count).
     pub fn price_item(&self, item: &NormalizedItem) -> Option<PricedMatch> {
         let name_key = item.display_name.to_ascii_lowercase();
         if name_key == "chaos orb" {
@@ -326,6 +328,7 @@ impl PriceTable {
                 category: "Currency".to_string(),
                 change_7d_pct: Some(0.0),
                 sparkline: vec![0.0; 7],
+                variant_hint: None,
             });
         }
         // 0. Endgame & Special Maps (handled before generic rarity rules so Rare/Magic maps
@@ -339,9 +342,9 @@ impl PriceTable {
 
         let base_key = item.base_type.to_ascii_lowercase();
 
-        // Skip generic unpriced Rare / Magic gear unless it's a valued Cluster Jewel / Base / Map / Unique / Currency
+        // Skip generic unpriced Rare / Magic gear unless it's a valued Cluster Jewel / Base / Map / Unique / Currency / Viscera
         let candidates = self.by_name.get(&name_key).or_else(|| {
-            if item.frame_type == 0 || item.frame_type == 4 || item.frame_type == 5 || item.frame_type == 6 {
+            if matches!(item.frame_type, 0 | 4 | 5 | 6 | 15) {
                 self.by_name.get(&base_key)
             } else {
                 None
@@ -364,46 +367,24 @@ impl PriceTable {
                     category: friendly_category(&best.category),
                     change_7d_pct: best.change_7d_pct,
                     sparkline: best.sparkline.clone(),
+                    variant_hint: None,
                 });
             }
         }
 
-        // 2. Skill Gems (`frame_type == 4`): match `level/quality[c]` variant cleanly!
+        // 1b. Viscera (`frame_type == 15`, Covens of Umbra): match rolled implicit mod(s)
+        //     against `poe.ninja`'s `Viscera` `variant` templates!
+        if item.frame_type == 15 || candidates.iter().any(|e| e.category == "Viscera") {
+            if let Some(m) = self.price_viscera(item, candidates) {
+                return Some(m);
+            }
+        }
+
+        // 2. Skill Gems (`frame_type == 4`): match `level/quality[c]` strictly within `SkillGem`
+        //    (preventing `ImbuedGem` pollution unless the gem is actually imbued).
         if item.frame_type == 4 {
-            let lvl = item.gem_level.unwrap_or(1);
-            let qual = item.gem_quality.unwrap_or(0);
-            let corr = if item.corrupted { "c" } else { "" };
-            let exact_v1 = format!("{lvl}/{qual}{corr}");
-            let exact_v2 = format!("{lvl}{corr}");
-            let gem_rows: Vec<&PriceEntry> = candidates
-                .iter()
-                .filter(|e| e.category == "SkillGem" || e.category == "ImbuedGem")
-                .collect();
-            if !gem_rows.is_empty() {
-                let picked = gem_rows
-                    .iter()
-                    .find(|e| e.variant == exact_v1)
-                    .or_else(|| gem_rows.iter().find(|e| e.variant == exact_v2))
-                    .or_else(|| {
-                        // Fall back to lowest-price matching level or base 1/0 gem to avoid inflating with 21/23c!
-                        gem_rows
-                            .iter()
-                            .filter(|e| e.variant.starts_with(&format!("{lvl}/")) || e.variant == format!("{lvl}"))
-                            .min_by(|a, b| a.chaos.total_cmp(&b.chaos))
-                    })
-                    .or_else(|| {
-                        gem_rows
-                            .iter()
-                            .min_by(|a, b| a.chaos.total_cmp(&b.chaos))
-                    });
-                if let Some(e) = picked {
-                    return Some(PricedMatch {
-                        unit_chaos: e.chaos,
-                        category: "Skill Gem".to_string(),
-                        change_7d_pct: e.change_7d_pct,
-                        sparkline: e.sparkline.clone(),
-                    });
-                }
+            if let Some(m) = self.price_skill_gem(item, candidates) {
+                return Some(m);
             }
         }
 
@@ -422,6 +403,7 @@ impl PriceTable {
                             category: friendly_category(&m.category),
                             change_7d_pct: m.change_7d_pct,
                             sparkline: m.sparkline.clone(),
+                            variant_hint: None,
                         });
                     }
                 }
@@ -453,6 +435,7 @@ impl PriceTable {
                         category: friendly_category(&e.category),
                         change_7d_pct: e.change_7d_pct,
                         sparkline: e.sparkline.clone(),
+                        variant_hint: None,
                     });
                 }
             }
@@ -476,16 +459,22 @@ impl PriceTable {
                         category: "Map".to_string(),
                         change_7d_pct: e.change_7d_pct,
                         sparkline: e.sparkline.clone(),
+                        variant_hint: None,
                     });
                 }
             }
         }
 
         // 5. General stackables/league items (Fossils, Resonators, Essences, Oils, Tattoos, Omens, etc.)
-        //    Explicitly exclude `BaseType` for random Rare/Magic drops so random rares aren't mispriced!
+        //    Explicitly exclude `BaseType`, `ClusterJewel`, `ImbuedGem`, and `Viscera` here.
         let general_rows: Vec<&PriceEntry> = candidates
             .iter()
-            .filter(|e| e.category != "BaseType" && e.category != "ClusterJewel")
+            .filter(|e| {
+                !matches!(
+                    e.category.as_str(),
+                    "BaseType" | "ClusterJewel" | "ImbuedGem" | "Viscera"
+                )
+            })
             .collect();
         if let Some(best) = general_rows
             .iter()
@@ -496,10 +485,202 @@ impl PriceTable {
                 category: friendly_category(&best.category),
                 change_7d_pct: best.change_7d_pct,
                 sparkline: best.sparkline.clone(),
+                variant_hint: None,
             });
         }
 
         None
+    }
+
+    /// Matches a Skill Gem (`frame_type == 4`) strictly against `SkillGem` (or `ImbuedGem` only
+    /// when the gem actually carries an imbued modifier) using exact level/quality/corruption first,
+    /// then quantizing quality downward without ever inflating to a higher tier.
+    fn price_skill_gem(
+        &self,
+        item: &NormalizedItem,
+        candidates: &[PriceEntry],
+    ) -> Option<PricedMatch> {
+        let imbued_lines: Vec<&str> = item
+            .tooltip
+            .properties
+            .iter()
+            .chain(item.tooltip.enchant_mods.iter())
+            .chain(item.tooltip.implicit_mods.iter())
+            .chain(item.tooltip.explicit_mods.iter())
+            .map(String::as_str)
+            .filter(|s| s.to_ascii_lowercase().contains("imbued"))
+            .collect();
+        if !imbued_lines.is_empty() {
+            let imbued_rows: Vec<&PriceEntry> = candidates
+                .iter()
+                .filter(|e| e.category == "ImbuedGem" && !e.variant.is_empty())
+                .collect();
+            if let Some(best) = imbued_rows
+                .iter()
+                .filter(|e| {
+                    let v = e.variant.to_ascii_lowercase();
+                    imbued_lines
+                        .iter()
+                        .any(|line| line.to_ascii_lowercase().contains(&v))
+                })
+                .max_by(|a, b| a.chaos.total_cmp(&b.chaos))
+            {
+                return Some(PricedMatch {
+                    unit_chaos: best.chaos,
+                    category: "Skill Gem".to_string(),
+                    change_7d_pct: best.change_7d_pct,
+                    sparkline: best.sparkline.clone(),
+                    variant_hint: Some(best.variant.clone()),
+                });
+            }
+        }
+
+        let gem_rows: Vec<&PriceEntry> = candidates
+            .iter()
+            .filter(|e| e.category == "SkillGem")
+            .collect();
+        if gem_rows.is_empty() {
+            return None;
+        }
+
+        let lvl = item.gem_level.unwrap_or(1);
+        let qual = item.gem_quality.unwrap_or(0);
+        let corr = item.corrupted;
+        let corr_s = if corr { "c" } else { "" };
+
+        let mut probes: Vec<String> = Vec::with_capacity(10);
+        let mut push_probe = |v: String| {
+            if !probes.contains(&v) {
+                probes.push(v);
+            }
+        };
+
+        // 1. Exact level/quality/corruption match
+        if qual > 0 {
+            push_probe(format!("{lvl}/{qual}{corr_s}"));
+        } else {
+            push_probe(format!("{lvl}{corr_s}"));
+        }
+
+        // 2. Exact level with quality bucketed downward (e.g. 20/22 -> 20/20, 3/20 Enlighten -> 3)
+        if qual >= 23 {
+            push_probe(format!("{lvl}/23{corr_s}"));
+            push_probe(format!("{lvl}/20{corr_s}"));
+        } else if qual >= 20 {
+            push_probe(format!("{lvl}/20{corr_s}"));
+        }
+        push_probe(format!("{lvl}{corr_s}"));
+        if !corr {
+            push_probe(format!("{lvl}"));
+        }
+
+        // 3. Base level 1 with matching quality bucket (e.g. 19/20c -> 1/20, 18/23c -> 1/23c -> 1/20)
+        if qual >= 23 {
+            if corr {
+                push_probe("1/23c".to_string());
+            }
+            push_probe("1/20".to_string());
+        } else if qual >= 20 {
+            push_probe("1/20".to_string());
+        }
+        if corr {
+            push_probe("1c".to_string());
+        }
+        push_probe("1".to_string());
+
+        let picked = probes
+            .iter()
+            .find_map(|p| gem_rows.iter().copied().find(|e| e.variant == *p))
+            .or_else(|| {
+                gem_rows
+                    .iter()
+                    .copied()
+                    .min_by(|a, b| a.chaos.total_cmp(&b.chaos))
+            })?;
+
+        Some(PricedMatch {
+            unit_chaos: picked.chaos,
+            category: "Skill Gem".to_string(),
+            change_7d_pct: picked.change_7d_pct,
+            sparkline: picked.sparkline.clone(),
+            variant_hint: None,
+        })
+    }
+
+    /// Prices a Viscera item (`frame_type == 15`) by normalizing its rolled GGG `implicitMods`
+    /// against `poe.ninja`'s `Viscera` `variant` templates (supporting single-line, `" / "`-joined
+    /// multi-line, and multi-implicit bases such as Coven Queen's Crown).
+    fn price_viscera(
+        &self,
+        item: &NormalizedItem,
+        candidates: &[PriceEntry],
+    ) -> Option<PricedMatch> {
+        let visc_rows: Vec<&PriceEntry> = candidates
+            .iter()
+            .filter(|e| e.category == "Viscera")
+            .collect();
+        if visc_rows.is_empty() {
+            return None;
+        }
+
+        let mods: &[String] = if !item.tooltip.implicit_mods.is_empty() {
+            &item.tooltip.implicit_mods
+        } else {
+            &item.tooltip.explicit_mods
+        };
+
+        let make_match = |e: &PriceEntry, include_hint: bool| PricedMatch {
+            unit_chaos: e.chaos,
+            category: "Viscera".to_string(),
+            change_7d_pct: e.change_7d_pct,
+            sparkline: e.sparkline.clone(),
+            variant_hint: include_hint
+                .then(|| e.variant.clone())
+                .filter(|s| !s.is_empty()),
+        };
+
+        if !mods.is_empty() {
+            let norm_lines: Vec<String> = mods
+                .iter()
+                .map(|m| normalize_poe_mod_template(m))
+                .filter(|s| !s.is_empty())
+                .collect();
+            let full_norm = norm_lines.join(" / ");
+
+            // 1. Exact full match (covers single-line and `" / "`-joined multi-line Viscera 100%)
+            if let Some(exact) = visc_rows
+                .iter()
+                .find(|e| normalize_poe_mod_template(&e.variant) == full_norm)
+            {
+                return Some(make_match(exact, true));
+            }
+
+            // 2. Multi-implicit Viscera (e.g. Coven Queen's Crown): match any individual implicit
+            //    line (or contiguous multi-line template) and pick the highest-value rolled mod.
+            if let Some(best) = visc_rows
+                .iter()
+                .filter(|e| {
+                    let v_norm = normalize_poe_mod_template(&e.variant);
+                    !v_norm.is_empty()
+                        && (norm_lines.iter().any(|l| l == &v_norm)
+                            || (v_norm.contains(" / ") && full_norm.contains(&v_norm)))
+                })
+                .max_by(|a, b| a.chaos.total_cmp(&b.chaos))
+            {
+                return Some(make_match(best, true));
+            }
+        }
+
+        // 3. Unambiguous single-variant Viscera: expose its poe.ninja mod template even before re-sync.
+        if visc_rows.len() == 1 {
+            return Some(make_match(visc_rows[0], true));
+        }
+
+        // 4. Multi-variant Viscera without synced implicit mods yet: conservative floor price.
+        visc_rows
+            .iter()
+            .min_by(|a, b| a.chaos.total_cmp(&b.chaos))
+            .map(|e| make_match(e, false))
     }
 
     /// Resolves exact prices for all Path of Exile map classes:
@@ -529,6 +710,7 @@ impl PriceTable {
                 category: friendly_category(&picked.category),
                 change_7d_pct: picked.change_7d_pct,
                 sparkline: picked.sparkline.clone(),
+                variant_hint: None,
             })
         };
 
@@ -671,6 +853,80 @@ pub async fn fetch_active_leagues() -> Result<Vec<String>> {
     Ok(leagues)
 }
 
+/// Normalizes a rolled Path of Exile modifier line or `poe.ninja` range template into a canonical
+/// `#`-placeholder lowercase form for exact implicit-mod matching (e.g.
+/// `"18% increased Energy Shield"` and `"(15-20)% increased Energy Shield"` both become
+/// `"#% increased energy shield"`, and `"+1 to maximum number of Spectres"` becomes
+/// `"+# to maximum number of spectres"`).
+pub fn normalize_poe_mod_template(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let len = chars.len();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+
+    let consume_number = |start: usize| -> Option<usize> {
+        let mut j = start;
+        let mut saw_digit = false;
+        while j < len && chars[j].is_ascii_digit() {
+            saw_digit = true;
+            j += 1;
+        }
+        if !saw_digit {
+            return None;
+        }
+        if j + 1 < len && chars[j] == '.' && chars[j + 1].is_ascii_digit() {
+            j += 1;
+            while j < len && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+        }
+        Some(j)
+    };
+
+    while i < len {
+        if chars[i] == '(' {
+            let mut j = i + 1;
+            while j < len && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if let Some(after_first) = consume_number(j) {
+                let mut k = after_first;
+                while k < len && chars[k].is_whitespace() {
+                    k += 1;
+                }
+                if k < len && matches!(chars[k], '-' | '\u{2013}' | '\u{2014}') {
+                    k += 1;
+                    while k < len && chars[k].is_whitespace() {
+                        k += 1;
+                    }
+                    if let Some(after_second) = consume_number(k) {
+                        let mut m = after_second;
+                        while m < len && chars[m].is_whitespace() {
+                            m += 1;
+                        }
+                        if m < len && chars[m] == ')' {
+                            out.push('#');
+                            i = m + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(after_num) = consume_number(i) {
+            out.push('#');
+            i = after_num;
+            continue;
+        }
+
+        out.push(chars[i].to_ascii_lowercase());
+        i += 1;
+    }
+
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn friendly_category(raw: &str) -> String {
     match raw {
         "Currency" => "Currency",
@@ -684,6 +940,7 @@ fn friendly_category(raw: &str) -> String {
         "Tattoo" => "Tattoo",
         "Omen" => "Omen",
         "Invitation" => "Invitation",
+        "Viscera" => "Viscera",
         "UniqueAccessory" | "UniqueArmour" | "UniqueWeapon" | "UniqueFlask" | "UniqueJewel"
         | "UniqueMap" | "UniqueRelic" | "ForbiddenJewel" => "Unique",
         "SkillGem" | "ImbuedGem" => "Skill Gem",
@@ -881,5 +1138,251 @@ mod tests {
         assert_eq!(table.price_item(&mk("Blight-ravaged Map (Tier 16)", "Blight-ravaged Map", 2, Some(16), Some("Blight-ravaged"))).unwrap().unit_chaos, 119.0);
         assert_eq!(table.price_item(&mk("Doryani's Machinarium", "Maze Map", 3, Some(16), None)).unwrap().unit_chaos, 190.3);
         assert_eq!(table.price_item(&mk("Hidden Sanctuary", "Sanctuary Map", 9, Some(17), Some("Valdo"))).unwrap().unit_chaos, 52415.0);
+    }
+
+    #[test]
+    fn prices_viscera_by_single_multiline_and_coven_queen_implicit_mods() {
+        assert_eq!(
+            normalize_poe_mod_template("(10-12)% more Maximum Lightning Damage"),
+            "#% more maximum lightning damage"
+        );
+        assert_eq!(
+            normalize_poe_mod_template("18% increased Energy Shield from Equipped Body Armour"),
+            "#% increased energy shield from equipped body armour"
+        );
+        assert_eq!(
+            normalize_poe_mod_template("-(6-4)% to Fire Resistance"),
+            "-#% to fire resistance"
+        );
+        assert_eq!(
+            normalize_poe_mod_template("-5% to Fire Resistance"),
+            "-#% to fire resistance"
+        );
+        assert_eq!(
+            normalize_poe_mod_template("Regenerate 1.8% of Life per second"),
+            "regenerate #% of life per second"
+        );
+
+        let mut table = PriceTable::default();
+        let add = |t: &mut PriceTable, name: &str, variant: &str, chaos: f64| {
+            t.by_name
+                .entry(name.to_ascii_lowercase())
+                .or_default()
+                .push(PriceEntry {
+                    name: name.into(),
+                    category: "Viscera".into(),
+                    variant: variant.into(),
+                    chaos,
+                    change_7d_pct: Some(5.0),
+                    sparkline: vec![0.0; 7],
+                });
+        };
+        add(
+            &mut table,
+            "Greater Gemling Torso",
+            "#% increased Energy Shield from Equipped Body Armour",
+            1905.0,
+        );
+        add(
+            &mut table,
+            "Greater Gemling Torso",
+            "#% increased Evasion Rating from Equipped Body Armour",
+            4.0,
+        );
+        add(
+            &mut table,
+            "Greater Solar Shield",
+            "#% of Cold Damage from Hits taken as Fire Damage / #% of Lightning Damage from Hits taken as Fire Damage",
+            85.0,
+        );
+        add(
+            &mut table,
+            "Coven Queen's Crown",
+            "+# to maximum number of Spectres",
+            110_871.0,
+        );
+        add(
+            &mut table,
+            "Coven Queen's Crown",
+            "#% increased Effect of Chill",
+            4.0,
+        );
+        add(
+            &mut table,
+            "Lesser Pocked Arm",
+            "#% increased Attack Speed",
+            2.0,
+        );
+
+        let mk = |name: &str, imps: Vec<&str>| NormalizedItem {
+            id: "v".into(),
+            display_name: name.into(),
+            base_type: name.into(),
+            stack_size: 1,
+            frame_type: 15,
+            ilvl: 82,
+            corrupted: false,
+            identified: true,
+            links: 0,
+            gem_level: None,
+            gem_quality: None,
+            map_tier: None,
+            map_hint: None,
+            flask_count_hint: None,
+            inventory_id: String::new(),
+            source_tab: "Viscera".into(),
+            tab_id: "v1".into(),
+            icon: String::new(),
+            tooltip: crate::poe_api::ItemTooltipData {
+                implicit_mods: imps.into_iter().map(str::to_string).collect(),
+                ..Default::default()
+            },
+        };
+
+        // Exact ES vs Evasion distinction on Greater Gemling Torso
+        let es = table
+            .price_item(&mk(
+                "Greater Gemling Torso",
+                vec!["18% increased Energy Shield from Equipped Body Armour"],
+            ))
+            .unwrap();
+        assert_eq!(es.category, "Viscera");
+        assert_eq!(es.unit_chaos, 1905.0);
+
+        let eva = table
+            .price_item(&mk(
+                "Greater Gemling Torso",
+                vec!["16% increased Evasion Rating from Equipped Body Armour"],
+            ))
+            .unwrap();
+        assert_eq!(eva.unit_chaos, 4.0);
+
+        // Multi-line `" / "`-joined Viscera mod
+        let solar = table
+            .price_item(&mk(
+                "Greater Solar Shield",
+                vec![
+                    "12% of Cold Damage from Hits taken as Fire Damage",
+                    "14% of Lightning Damage from Hits taken as Fire Damage",
+                ],
+            ))
+            .unwrap();
+        assert_eq!(solar.unit_chaos, 85.0);
+
+        // Multi-implicit Coven Queen's Crown takes highest-value matched mod
+        let crown = table
+            .price_item(&mk(
+                "Coven Queen's Crown",
+                vec![
+                    "15% increased Effect of Chill",
+                    "+1 to maximum number of Spectres",
+                ],
+            ))
+            .unwrap();
+        assert_eq!(crown.unit_chaos, 110_871.0);
+        assert_eq!(
+            crown.variant_hint.as_deref(),
+            Some("+# to maximum number of Spectres")
+        );
+
+        // Pre-sync single-variant Viscera exposes template hint; multi-variant stays conservative without guessing
+        let cached_single = table.price_item(&mk("Lesser Pocked Arm", vec![])).unwrap();
+        assert_eq!(cached_single.unit_chaos, 2.0);
+        assert_eq!(
+            cached_single.variant_hint.as_deref(),
+            Some("#% increased Attack Speed")
+        );
+
+        let cached_multi = table
+            .price_item(&mk("Greater Gemling Torso", vec![]))
+            .unwrap();
+        assert_eq!(cached_multi.unit_chaos, 4.0);
+        assert!(cached_multi.variant_hint.is_none());
+    }
+
+    #[test]
+    fn prices_skill_gems_accurately_by_quality_without_imbued_gem_pollution() {
+        let mut table = PriceTable::default();
+        let add = |t: &mut PriceTable, name: &str, cat: &str, variant: &str, chaos: f64| {
+            t.by_name
+                .entry(name.to_ascii_lowercase())
+                .or_default()
+                .push(PriceEntry {
+                    name: name.into(),
+                    category: cat.into(),
+                    variant: variant.into(),
+                    chaos,
+                    change_7d_pct: Some(0.0),
+                    sparkline: vec![0.0; 7],
+                });
+        };
+        add(&mut table, "Penance Brand of Dissipation", "SkillGem", "21/20c", 1143.0);
+        add(&mut table, "Penance Brand of Dissipation", "SkillGem", "20/20", 190.0);
+        add(&mut table, "Penance Brand of Dissipation", "SkillGem", "20/20c", 62.7);
+        add(&mut table, "Penance Brand of Dissipation", "SkillGem", "1/20", 30.0);
+        add(&mut table, "Penance Brand of Dissipation", "SkillGem", "1", 8.0);
+        // Huge ImbuedGem entry sharing the same gem name must NOT pollute normal SkillGem pricing!
+        add(&mut table, "Penance Brand of Dissipation", "ImbuedGem", "Penance", 2_393_820.0);
+        add(&mut table, "Flame Link", "ImbuedGem", "Penance", 2_393_820.0);
+        add(&mut table, "Enlighten Support", "SkillGem", "4c", 1330.0);
+        add(&mut table, "Enlighten Support", "SkillGem", "3", 190.5);
+        add(&mut table, "Enlighten Support", "SkillGem", "1", 14.0);
+
+        let mk_gem = |name: &str, lvl: u8, qual: Option<u8>, corr: bool| NormalizedItem {
+            id: "g".into(),
+            display_name: name.into(),
+            base_type: name.into(),
+            stack_size: 1,
+            frame_type: 4,
+            ilvl: 0,
+            corrupted: corr,
+            identified: true,
+            links: 0,
+            gem_level: Some(lvl),
+            gem_quality: qual,
+            map_tier: None,
+            map_hint: None,
+            flask_count_hint: None,
+            inventory_id: String::new(),
+            source_tab: "Gems".into(),
+            tab_id: "g1".into(),
+            icon: String::new(),
+            tooltip: crate::poe_api::ItemTooltipData::default(),
+        };
+
+        // 19/20c falls back cleanly to 1/20 (30c) instead of 1/0 (8c) or 20/20 (190c)
+        assert_eq!(
+            table
+                .price_item(&mk_gem("Penance Brand of Dissipation", 19, Some(20), true))
+                .unwrap()
+                .unit_chaos,
+            30.0
+        );
+        assert_eq!(
+            table
+                .price_item(&mk_gem("Penance Brand of Dissipation", 20, Some(20), false))
+                .unwrap()
+                .unit_chaos,
+            190.0
+        );
+        assert_eq!(
+            table
+                .price_item(&mk_gem("Penance Brand of Dissipation", 1, None, false))
+                .unwrap()
+                .unit_chaos,
+            8.0
+        );
+        // Enlighten 3/20 matches "3" (190.5c) rather than dropping to "1" (14c)
+        assert_eq!(
+            table
+                .price_item(&mk_gem("Enlighten Support", 3, Some(20), false))
+                .unwrap()
+                .unit_chaos,
+            190.5
+        );
+        // Non-imbued Flame Link must NOT pick ImbuedGem (2.39M c)!
+        assert!(table
+            .price_item(&mk_gem("Flame Link", 1, None, false))
+            .is_none());
     }
 }

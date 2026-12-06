@@ -78,6 +78,8 @@ struct RawPoeItem {
     requirements: Vec<RawProperty>,
     enchant_mods: Vec<String>,
     implicit_mods: Vec<String>,
+    utility_mods: Vec<String>,
+    mutated_mods: Vec<String>,
     fractured_mods: Vec<String>,
     explicit_mods: Vec<String>,
     crafted_mods: Vec<String>,
@@ -308,6 +310,8 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
     let requirements = parse_props("requirements");
     let enchant_mods = parse_str_arr("enchantMods");
     let implicit_mods = parse_str_arr("implicitMods");
+    let utility_mods = parse_str_arr("utilityMods");
+    let mutated_mods = parse_str_arr("mutatedMods");
     let fractured_mods = parse_str_arr("fracturedMods");
     let explicit_mods = parse_str_arr("explicitMods");
     let crafted_mods = parse_str_arr("craftedMods");
@@ -365,6 +369,8 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
         requirements,
         enchant_mods,
         implicit_mods,
+        utility_mods,
+        mutated_mods,
         fractured_mods,
         explicit_mods,
         crafted_mods,
@@ -806,13 +812,26 @@ fn build_item_tooltip_data(raw: &RawPoeItem) -> ItemTooltipData {
         descr_parts.push(descr);
     }
 
+    let mut implicit_mods = clean_vec(&raw.implicit_mods);
+    if !raw.utility_mods.is_empty() {
+        implicit_mods.extend(clean_vec(&raw.utility_mods));
+    }
+    let mut explicit_mods = clean_vec(&raw.explicit_mods);
+    if !raw.mutated_mods.is_empty() {
+        if raw.frame_type == 15 && implicit_mods.is_empty() {
+            implicit_mods.extend(clean_vec(&raw.mutated_mods));
+        } else {
+            explicit_mods.extend(clean_vec(&raw.mutated_mods));
+        }
+    }
+
     ItemTooltipData {
         properties,
         requirements,
         enchant_mods: clean_vec(&raw.enchant_mods),
-        implicit_mods: clean_vec(&raw.implicit_mods),
+        implicit_mods,
         fractured_mods: clean_vec(&raw.fractured_mods),
-        explicit_mods: clean_vec(&raw.explicit_mods),
+        explicit_mods,
         crafted_mods: clean_vec(&raw.crafted_mods),
         flavour_text: clean_vec(&raw.flavour_text),
         descr_text: descr_parts.join("\n"),
@@ -1037,16 +1056,18 @@ fn extract_properties(props: &[RawProperty]) -> (Option<u8>, Option<u8>, Option<
             "Level" => {
                 let digits: String = first_val
                     .chars()
+                    .skip_while(|c| !c.is_ascii_digit())
                     .take_while(|c| c.is_ascii_digit())
                     .collect();
                 if let Ok(n) = digits.parse::<u8>() {
                     gem_level = Some(n);
                 }
             }
-            "Quality" => {
+            name if name == "Quality" || name.starts_with("Quality") => {
                 let digits: String = first_val
                     .chars()
-                    .filter(|c| c.is_ascii_digit())
+                    .skip_while(|c| !c.is_ascii_digit())
+                    .take_while(|c| c.is_ascii_digit())
                     .collect();
                 if let Ok(n) = digits.parse::<u8>() {
                     gem_quality = Some(n);
@@ -1206,5 +1227,48 @@ mod tests {
         );
         assert_eq!(items[1].tooltip.requirements, vec!["Requires Level 4"]);
         assert_eq!(items[1].tooltip.descr_text, "Right click to drink.");
+    }
+
+    #[test]
+    fn parses_gem_quality_and_viscera_implicit_mods() {
+        let json = r#"{
+            "tabs": [],
+            "items": [
+                {
+                    "id": "gem1",
+                    "name": "",
+                    "typeLine": "Penance Brand of Dissipation",
+                    "baseType": "Penance Brand of Dissipation",
+                    "frameType": 4,
+                    "corrupted": true,
+                    "properties": [
+                        {"name": "Spell, Brand, Lightning", "values": [], "displayMode": 0},
+                        {"name": "Level", "values": [["20 (Max)", 0]], "displayMode": 0},
+                        {"name": "Quality", "values": [["+23%", 1]], "displayMode": 0}
+                    ]
+                },
+                {
+                    "id": "visc1",
+                    "name": "",
+                    "typeLine": "Greater Gemling Torso",
+                    "baseType": "Greater Gemling Torso",
+                    "frameType": 15,
+                    "ilvl": 83,
+                    "properties": [{"name": "Torso", "values": [], "displayMode": 0}],
+                    "implicitMods": ["18% increased Energy Shield from Equipped Body Armour"],
+                    "descrText": "Take this to the Wickerman in a town or hideout to attach it."
+                }
+            ]
+        }"#;
+        let (_, items) = parse_stash_response(json, 0, Some("Viscera")).expect("parse");
+        assert_eq!(items[0].gem_level, Some(20));
+        assert_eq!(items[0].gem_quality, Some(23));
+        assert!(items[0].corrupted);
+        assert_eq!(items[1].frame_type, 15);
+        assert_eq!(
+            items[1].tooltip.implicit_mods,
+            vec!["18% increased Energy Shield from Equipped Body Armour"]
+        );
+        assert!(items[1].tooltip.descr_text.contains("Wickerman"));
     }
 }

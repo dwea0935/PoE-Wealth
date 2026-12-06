@@ -24,7 +24,9 @@ use crate::poe_api::{
     CharacterSummary, ItemTooltipData, NormalizedItem, PoeApiClient, StashTabMeta,
     SYNC_CANCELLED_ERR,
 };
-use crate::pricing::{fetch_active_leagues, format_chaos_or_div, PriceEntry, PriceTable};
+use crate::pricing::{
+    fetch_active_leagues, format_chaos_or_div, PriceEntry, PriceTable, PricedMatch,
+};
 use crate::rate_limit::{GggRateLimiter, QuotaSnapshot};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,6 +59,10 @@ pub struct PricedItemRow {
     pub map_tier: Option<u8>,
     #[serde(default)]
     pub map_hint: Option<String>,
+    /// Compact variant badge / modifier summary shown in the Stash table and used to keep
+    /// distinct gem level/quality variants (e.g. `19/20c`, `1/20`) and Viscera implicit rolls separated.
+    #[serde(default)]
+    pub variant_label: String,
     #[serde(default)]
     pub icon: String,
     #[serde(default)]
@@ -69,9 +75,10 @@ fn default_identified() -> bool {
 
 impl PricedItemRow {
     /// Resolves the canonical PoE visual rarity class (`0` Normal, `1` Magic, `2` Rare,
-    /// `3` Unique/Relic, `4` Gem, `5` Currency/Fragment, `6` Divination Card).
+    /// `3` Unique/Relic, `4` Gem, `5` Currency/Fragment, `6` Divination Card, `15` Viscera).
     pub fn effective_item_class(&self) -> u8 {
         match self.frame_type {
+            15 => 15,
             3 | 9 | 10 => 3,
             4 => 4,
             6 => 6,
@@ -82,6 +89,7 @@ impl PricedItemRow {
                 "Unique" => 3,
                 "Skill Gem" => 4,
                 "Div Card" => 6,
+                "Viscera" => 15,
                 "Currency" | "Fragment" | "Scarab" | "Essence" | "Delve" | "Oil"
                 | "Blight Oil" | "Catalyst" | "Delirium Orb" | "Vial" | "Omen" | "Tattoo"
                 | "Thread" | "Astrolabe" => 5,
@@ -448,6 +456,7 @@ impl TrackerHandle {
                     gem_quality: None,
                     map_tier: None,
                     map_hint: None,
+                    variant_label: String::new(),
                     icon: String::new(),
                     tooltip: ItemTooltipData::default(),
                 },
@@ -471,6 +480,7 @@ impl TrackerHandle {
                     gem_quality: None,
                     map_tier: None,
                     map_hint: None,
+                    variant_label: String::new(),
                     icon: String::new(),
                     tooltip: ItemTooltipData::default(),
                 },
@@ -1651,7 +1661,7 @@ async fn refresh_tracked_stash_flow(
     if cfg.tracked_tab_ids.is_empty() {
         let mut g = handle.state.lock();
         g.status_banner =
-            "No stash tabs checked — select the tabs you want to query in Stash & Bag.".to_string();
+            "No stash tabs checked — select the tabs you want to query in Stash.".to_string();
         drop(g);
         set_sync_status(handle, None, None);
         return;
@@ -1723,7 +1733,7 @@ async fn refresh_tracked_stash_flow(
     if total_targets == 0 {
         let mut g = handle.state.lock();
         g.status_banner =
-            "No stash tabs checked — select the tabs you want to query in Stash & Bag.".to_string();
+            "No stash tabs checked — select the tabs you want to query in Stash.".to_string();
         drop(g);
         set_sync_status(handle, None, None);
         return;
@@ -2191,10 +2201,43 @@ pub fn diff_economy_snapshots(
     deltas
 }
 
+fn compute_item_variant_label(item: &NormalizedItem, matched: &PricedMatch) -> String {
+    if item.frame_type == 4 {
+        let lvl = item.gem_level.unwrap_or(1);
+        let qual = item.gem_quality.unwrap_or(0);
+        let corr = if item.corrupted { "c" } else { "" };
+        if let Some(ref imbued) = matched.variant_hint {
+            if !imbued.is_empty() {
+                return format!("{lvl}/{qual}{corr} ({imbued})");
+            }
+        }
+        return format!("{lvl}/{qual}{corr}");
+    }
+    if item.frame_type == 15 || matched.category == "Viscera" {
+        if !item.tooltip.implicit_mods.is_empty() {
+            return item.tooltip.implicit_mods.join(" / ");
+        }
+        if let Some(ref hint) = matched.variant_hint {
+            return hint.clone();
+        }
+        return String::new();
+    }
+    if matches!(item.frame_type, 3 | 9) {
+        if let Some(flasks) = item.flask_count_hint {
+            return format!("{flasks} Flasks");
+        }
+        if item.links >= 5 {
+            return format!("{}L", item.links);
+        }
+    }
+    String::new()
+}
+
 fn recompute_valuation(g: &mut TrackerState, stash_items: &[NormalizedItem]) {
     let min_c = g.config.min_item_chaos.max(0.0);
 
-    let mut grouped: HashMap<(String, String, String, String), PricedItemRow> = HashMap::new();
+    let mut grouped: HashMap<(String, String, String, String, String), PricedItemRow> =
+        HashMap::new();
     let mut stash_chaos = 0.0f64;
     let mut cat_totals: HashMap<String, f64> = HashMap::new();
 
@@ -2209,11 +2252,13 @@ fn recompute_valuation(g: &mut TrackerState, stash_items: &[NormalizedItem]) {
         stash_chaos += row_chaos;
         *cat_totals.entry(m.category.clone()).or_insert(0.0) += row_chaos;
 
+        let variant_label = compute_item_variant_label(item, &m);
         let key = (
             item.display_name.clone(),
             item.source_tab.clone(),
             item.tab_id.clone(),
             m.category.clone(),
+            variant_label.clone(),
         );
         let entry = grouped.entry(key).or_insert_with(|| PricedItemRow {
             name: item.display_name.clone(),
@@ -2235,6 +2280,7 @@ fn recompute_valuation(g: &mut TrackerState, stash_items: &[NormalizedItem]) {
             gem_quality: item.gem_quality,
             map_tier: item.map_tier,
             map_hint: item.map_hint.clone(),
+            variant_label,
             icon: item.icon.clone(),
             tooltip: item.tooltip.clone(),
         });
@@ -2352,6 +2398,7 @@ mod tests {
             gem_quality: None,
             map_tier: None,
             map_hint: None,
+            variant_label: String::new(),
             icon: String::new(),
             tooltip: ItemTooltipData::default(),
         };
@@ -2584,5 +2631,138 @@ mod tests {
         assert_eq!(deltas[0].quantity, 41);
         assert_eq!(deltas[1].name, "Divine Orb");
         assert_eq!(deltas[1].quantity, -1);
+    }
+
+    #[test]
+    fn recompute_valuation_separates_gem_qualities_and_viscera_implicit_mods() {
+        let handle = TrackerHandle::dummy_for_test();
+        let mut g = handle.state.lock().clone();
+        g.config.min_item_chaos = 1.0;
+        g.prices.by_name.insert(
+            "penance brand of dissipation".into(),
+            vec![
+                PriceEntry {
+                    name: "Penance Brand of Dissipation".into(),
+                    category: "SkillGem".into(),
+                    variant: "20/20".into(),
+                    chaos: 190.0,
+                    change_7d_pct: None,
+                    sparkline: Vec::new(),
+                },
+                PriceEntry {
+                    name: "Penance Brand of Dissipation".into(),
+                    category: "SkillGem".into(),
+                    variant: "1/20".into(),
+                    chaos: 30.0,
+                    change_7d_pct: None,
+                    sparkline: Vec::new(),
+                },
+                PriceEntry {
+                    name: "Penance Brand of Dissipation".into(),
+                    category: "SkillGem".into(),
+                    variant: "1".into(),
+                    chaos: 8.0,
+                    change_7d_pct: None,
+                    sparkline: Vec::new(),
+                },
+            ],
+        );
+        g.prices.by_name.insert(
+            "greater gemling torso".into(),
+            vec![
+                PriceEntry {
+                    name: "Greater Gemling Torso".into(),
+                    category: "Viscera".into(),
+                    variant: "#% increased Energy Shield from Equipped Body Armour".into(),
+                    chaos: 1905.0,
+                    change_7d_pct: None,
+                    sparkline: Vec::new(),
+                },
+                PriceEntry {
+                    name: "Greater Gemling Torso".into(),
+                    category: "Viscera".into(),
+                    variant: "#% increased Evasion Rating from Equipped Body Armour".into(),
+                    chaos: 4.0,
+                    change_7d_pct: None,
+                    sparkline: Vec::new(),
+                },
+            ],
+        );
+
+        let mk_item = |name: &str,
+                       frame_type: u8,
+                       lvl: Option<u8>,
+                       qual: Option<u8>,
+                       corr: bool,
+                       imps: Vec<&str>,
+                       tab: &str| NormalizedItem {
+            id: "x".into(),
+            display_name: name.into(),
+            base_type: name.into(),
+            stack_size: 1,
+            frame_type,
+            ilvl: 82,
+            corrupted: corr,
+            identified: true,
+            links: 0,
+            gem_level: lvl,
+            gem_quality: qual,
+            map_tier: None,
+            map_hint: None,
+            flask_count_hint: None,
+            inventory_id: String::new(),
+            source_tab: tab.into(),
+            tab_id: tab.into(),
+            icon: String::new(),
+            tooltip: ItemTooltipData {
+                implicit_mods: imps.into_iter().map(str::to_string).collect(),
+                ..Default::default()
+            },
+        };
+
+        let items = vec![
+            mk_item("Penance Brand of Dissipation", 4, Some(20), Some(20), false, vec![], "Gems"),
+            mk_item("Penance Brand of Dissipation", 4, Some(19), Some(20), true, vec![], "Gems"),
+            mk_item("Penance Brand of Dissipation", 4, Some(1), None, false, vec![], "Gems"),
+            mk_item(
+                "Greater Gemling Torso",
+                15,
+                None,
+                None,
+                false,
+                vec!["18% increased Energy Shield from Equipped Body Armour"],
+                "Viscera",
+            ),
+            mk_item(
+                "Greater Gemling Torso",
+                15,
+                None,
+                None,
+                false,
+                vec!["16% increased Evasion Rating from Equipped Body Armour"],
+                "Viscera",
+            ),
+        ];
+
+        recompute_valuation(&mut g, &items);
+        assert_eq!(g.items.len(), 5, "distinct gem qualities and Viscera mods must stay separate");
+        assert_eq!(g.items[0].name, "Greater Gemling Torso");
+        assert_eq!(g.items[0].unit_chaos, 1905.0);
+        assert_eq!(
+            g.items[0].variant_label,
+            "18% increased Energy Shield from Equipped Body Armour"
+        );
+        assert_eq!(g.items[0].effective_item_class(), 15);
+
+        let gem_variants: Vec<(&str, f64)> = g
+            .items
+            .iter()
+            .filter(|r| r.category == "Skill Gem")
+            .map(|r| (r.variant_label.as_str(), r.unit_chaos))
+            .collect();
+        assert_eq!(
+            gem_variants,
+            vec![("20/20", 190.0), ("19/20c", 30.0), ("1/0", 8.0)]
+        );
     }
 }

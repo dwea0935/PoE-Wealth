@@ -922,9 +922,12 @@ pub fn canonical_item_class(raw_cat: &str, reported_class: Option<u8>) -> u8 {
     if cat == "DivinationCard" {
         return 6;
     }
+    if cat == "Viscera" {
+        return 15;
+    }
     if matches!(
         cat,
-        "ValdoMap" | "ClusterJewel" | "IncursionTemple" | "Beast" | "Viscera"
+        "ValdoMap" | "ClusterJewel" | "IncursionTemple" | "Beast"
     ) {
         return 2;
     }
@@ -940,6 +943,7 @@ pub fn canonical_item_class(raw_cat: &str, reported_class: Option<u8>) -> u8 {
         return 5;
     }
     match reported_class {
+        Some(15) => 15,
         Some(c @ 0..=6) => c,
         Some(9 | 10) => 3,
         _ => 5,
@@ -1069,9 +1073,11 @@ mod tests {
         // Skill Gems & Imbued Gems -> Gem (`4`)
         assert_eq!(canonical_item_class("SkillGem", None), 4);
         assert_eq!(canonical_item_class("ImbuedGem", Some(5)), 4);
-        // Divination Cards -> DivCard (`6`)
+        // Divination Cards -> DivCard (`6`), Viscera -> Viscera (`15`)
         assert_eq!(canonical_item_class("DivinationCard", None), 6);
-        // Valdo's Maps, Cluster Jewels, Beasts, Viscera -> Rare (`2`)
+        assert_eq!(canonical_item_class("Viscera", None), 15);
+        assert_eq!(canonical_item_class("Viscera", Some(15)), 15);
+        // Valdo's Maps, Cluster Jewels, Beasts -> Rare (`2`)
         assert_eq!(canonical_item_class("ValdoMap", None), 2);
         assert_eq!(canonical_item_class("ClusterJewel", None), 2);
         // Standard Maps / Blighted / Invitations -> Normal (`0`) unless reported Magic/Rare/Unique

@@ -4297,7 +4297,15 @@ impl PoeWealthApp {
                     if self.filter_tab != "All" && r.source_tab != self.filter_tab {
                         return false;
                     }
-                    if !q.is_empty() && !r.name.to_ascii_lowercase().contains(&q) {
+                    if !q.is_empty()
+                        && !r.name.to_ascii_lowercase().contains(&q)
+                        && !r.variant_label.to_ascii_lowercase().contains(&q)
+                        && !r
+                            .tooltip
+                            .implicit_mods
+                            .iter()
+                            .any(|m| m.to_ascii_lowercase().contains(&q))
+                    {
                         return false;
                     }
                     if self.filter_category != "All" && r.category != self.filter_category {
@@ -4358,7 +4366,7 @@ impl PoeWealthApp {
                                 // Vertically centered, wider search input locked to the exact same 28px centerline
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.search_query)
-                                        .hint_text("Filter item name...")
+                                        .hint_text("Filter item, gem Q, or Viscera mod...")
                                         .margin(Margin::symmetric(8, 5))
                                         .desired_width(search_w)
                                         .min_size(Vec2::new(search_w, bar_h))
@@ -4592,26 +4600,190 @@ impl PoeWealthApp {
                                                     Vec2::new(28.0, inv_row_h),
                                                 );
                                                 ui.add_space(6.0);
-                                                let lbl_resp = ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(&row.name)
-                                                            .font(FontId::proportional(12.5))
-                                                            .color(TEXT_PRIMARY),
-                                                    )
-                                                    .truncate(),
-                                                );
-                                                item_hit = icon_r
-                                                    .union(lbl_resp.rect.expand2(Vec2::new(2.0, 5.0)));
+
+                                                let is_viscera = row.frame_type == 15
+                                                    || row.category == "Viscera";
+                                                let has_variant = !row.variant_label.is_empty();
+
+                                                if is_viscera && has_variant {
+                                                    let mut job = egui::text::LayoutJob::default();
+                                                    job.append(
+                                                        &row.name,
+                                                        0.0,
+                                                        egui::TextFormat {
+                                                            font_id: FontId::proportional(12.5),
+                                                            color: TEXT_PRIMARY,
+                                                            ..Default::default()
+                                                        },
+                                                    );
+                                                    job.append(
+                                                        "  -  ",
+                                                        0.0,
+                                                        egui::TextFormat {
+                                                            font_id: FontId::proportional(11.0),
+                                                            color: TEXT_MUTED,
+                                                            ..Default::default()
+                                                        },
+                                                    );
+                                                    job.append(
+                                                        &row.variant_label,
+                                                        0.0,
+                                                        egui::TextFormat {
+                                                            font_id: FontId::proportional(11.2),
+                                                            color: Color32::from_rgb(146, 162, 228),
+                                                            ..Default::default()
+                                                        },
+                                                    );
+                                                    let lbl_resp =
+                                                        ui.add(egui::Label::new(job).truncate());
+                                                    item_hit = icon_r.union(
+                                                        lbl_resp.rect.expand2(Vec2::new(2.0, 5.0)),
+                                                    );
+                                                } else if has_variant {
+                                                    let (pill_fg, pill_bg, pill_stroke) =
+                                                        if row.frame_type == 4 {
+                                                            let q = row.gem_quality.unwrap_or(0);
+                                                            let base_fg = if q >= 20 {
+                                                                Color32::from_rgb(64, 210, 198)
+                                                            } else if q > 0 {
+                                                                Color32::from_rgb(146, 196, 196)
+                                                            } else {
+                                                                Color32::from_rgb(146, 154, 170)
+                                                            };
+                                                            let base_bg = if q >= 20 {
+                                                                Color32::from_rgba_unmultiplied(
+                                                                    20, 82, 78, 95,
+                                                                )
+                                                            } else if q > 0 {
+                                                                Color32::from_rgba_unmultiplied(
+                                                                    28, 50, 56, 95,
+                                                                )
+                                                            } else {
+                                                                Color32::from_rgba_unmultiplied(
+                                                                    36, 40, 52, 105,
+                                                                )
+                                                            };
+                                                            let stroke = if row.corrupted {
+                                                                Color32::from_rgba_unmultiplied(
+                                                                    196, 76, 80, 150,
+                                                                )
+                                                            } else if q >= 20 {
+                                                                Color32::from_rgba_unmultiplied(
+                                                                    52, 168, 158, 125,
+                                                                )
+                                                            } else {
+                                                                Color32::from_rgba_unmultiplied(
+                                                                    78, 88, 108, 110,
+                                                                )
+                                                            };
+                                                            (base_fg, base_bg, stroke)
+                                                        } else {
+                                                            (
+                                                                ACCENT_GOLD,
+                                                                Color32::from_rgba_unmultiplied(
+                                                                    196, 162, 74, 28,
+                                                                ),
+                                                                Color32::from_rgba_unmultiplied(
+                                                                    196, 162, 74, 96,
+                                                                ),
+                                                            )
+                                                        };
+
+                                                    let pill_galley = ui.painter().layout_no_wrap(
+                                                        row.variant_label.clone(),
+                                                        Self::font_mono(10.5),
+                                                        pill_fg,
+                                                    );
+                                                    let pill_w =
+                                                        (pill_galley.size().x + 10.0).ceil();
+                                                    let pill_h = 17.0;
+                                                    let name_galley = ui.painter().layout_no_wrap(
+                                                        row.name.clone(),
+                                                        FontId::proportional(12.5),
+                                                        TEXT_PRIMARY,
+                                                    );
+                                                    let avail = ui.available_width().max(40.0);
+                                                    let name_w = (name_galley.size().x + 2.0)
+                                                        .min((avail - pill_w - 8.0).max(36.0));
+
+                                                    let lbl_resp = ui
+                                                        .allocate_ui_with_layout(
+                                                            Vec2::new(name_w, inv_row_h),
+                                                            egui::Layout::left_to_right(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(&row.name)
+                                                                            .font(
+                                                                                FontId::proportional(
+                                                                                    12.5,
+                                                                                ),
+                                                                            )
+                                                                            .color(TEXT_PRIMARY),
+                                                                    )
+                                                                    .truncate(),
+                                                                )
+                                                            },
+                                                        )
+                                                        .inner;
+
+                                                    ui.add_space(6.0);
+                                                    let (pill_rect, _) = ui.allocate_exact_size(
+                                                        Vec2::new(pill_w, pill_h),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    ui.painter().rect(
+                                                        pill_rect,
+                                                        CornerRadius::same(3),
+                                                        pill_bg,
+                                                        Stroke::new(1.0_f32, pill_stroke),
+                                                        egui::StrokeKind::Inside,
+                                                    );
+                                                    ui.painter().galley(
+                                                        egui::pos2(
+                                                            pill_rect.center().x
+                                                                - pill_galley.size().x * 0.5,
+                                                            pill_rect.center().y
+                                                                - pill_galley.size().y * 0.5,
+                                                        ),
+                                                        pill_galley,
+                                                        pill_fg,
+                                                    );
+                                                    item_hit = icon_r
+                                                        .union(
+                                                            lbl_resp
+                                                                .rect
+                                                                .expand2(Vec2::new(2.0, 5.0)),
+                                                        )
+                                                        .union(
+                                                            pill_rect.expand2(Vec2::new(2.0, 4.0)),
+                                                        );
+                                                } else {
+                                                    let lbl_resp = ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&row.name)
+                                                                .font(FontId::proportional(12.5))
+                                                                .color(TEXT_PRIMARY),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                    item_hit = icon_r.union(
+                                                        lbl_resp.rect.expand2(Vec2::new(2.0, 5.0)),
+                                                    );
+                                                }
                                             });
                                             if !is_scrolling {
                                                 if let Some(pos) = hover_pos {
                                                     if item_hit.intersect(item_clip).contains(pos) {
                                                         let hkey = format!(
-                                                            "{}|{}|{}|{}",
+                                                            "{}|{}|{}|{}|{}",
                                                             row.tab_id,
                                                             row.source_tab,
                                                             row.name,
-                                                            row.category
+                                                            row.category,
+                                                            row.variant_label
                                                         );
                                                         hovered_stash_item =
                                                             Some((hkey, (*row).clone(), pos));
@@ -4816,15 +4988,19 @@ impl PoeWealthApp {
             Vec::new()
         };
         if properties.is_empty() {
+            if item_class == 15 {
+                properties.push("Viscera".to_string());
+            }
             if matches!(item_class, 5 | 6) || row.quantity > 1 {
                 properties.push(format!("Stack Size: {}", row.quantity));
             }
             if let Some(lv) = row.gem_level {
+                properties.push(format!("Level: {lv}"));
                 let q = row.gem_quality.unwrap_or(0);
                 if q > 0 {
-                    properties.push(format!("Gem Level {lv}, Quality +{q}%"));
+                    properties.push(format!("Quality: +{q}%"));
                 } else {
-                    properties.push(format!("Gem Level {lv}"));
+                    properties.push("Quality: 0%".to_string());
                 }
             }
             if let Some(tier) = row.map_tier {
@@ -4839,6 +5015,15 @@ impl PoeWealthApp {
             if row.ilvl > 0 && !matches!(item_class, 4..=6) {
                 properties.push(format!("Item Level: {}", row.ilvl));
             }
+        } else if item_class == 4 {
+            if let Some(q) = row.gem_quality.filter(|&q| q > 0) {
+                if !properties
+                    .iter()
+                    .any(|p| p.to_ascii_lowercase().starts_with("quality"))
+                {
+                    properties.push(format!("Quality: +{q}%"));
+                }
+            }
         }
 
         let requirements: Vec<String> = if !row.tooltip.requirements.is_empty() {
@@ -4849,12 +5034,19 @@ impl PoeWealthApp {
             Vec::new()
         };
         let enchant_mods = &row.tooltip.enchant_mods;
-        let implicit_mods: &[String] = if !row.tooltip.implicit_mods.is_empty() {
-            &row.tooltip.implicit_mods
+        let implicit_mods: Vec<String> = if !row.tooltip.implicit_mods.is_empty() {
+            row.tooltip.implicit_mods.clone()
+        } else if item_class == 15 && !row.variant_label.is_empty() {
+            row.variant_label
+                .split(" / ")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
         } else if let Some(g) = goal_fallback {
-            &g.implicit_mods
+            g.implicit_mods.clone()
         } else {
-            &[]
+            Vec::new()
         };
         let fractured_mods = &row.tooltip.fractured_mods;
         let explicit_mods: &[String] = if !row.tooltip.explicit_mods.is_empty() {
@@ -4872,12 +5064,20 @@ impl PoeWealthApp {
         } else {
             Vec::new()
         };
-        let descr_text: &str = if !row.tooltip.descr_text.is_empty() {
-            row.tooltip.descr_text.as_str()
+        let descr_text: String = if !row.tooltip.descr_text.is_empty() {
+            row.tooltip.descr_text.clone()
+        } else if item_class == 15 && row.tooltip.implicit_mods.is_empty() {
+            if !row.variant_label.is_empty() {
+                "Mod template from poe.ninja — Sync Stash to inspect exact rolled values."
+                    .to_string()
+            } else {
+                "Multiple possible implicit mods — Sync Stash to inspect this item's rolled mod."
+                    .to_string()
+            }
         } else if let Some(g) = goal_fallback.filter(|g| !g.description.is_empty()) {
-            g.description.as_str()
+            g.description.clone()
         } else {
-            ""
+            String::new()
         };
 
         let paint_sep = |ui: &mut egui::Ui, icons: &mut IconCache| {
@@ -5028,7 +5228,7 @@ impl PoeWealthApp {
                                 if has_section {
                                     paint_sep(ui, &mut self.icons);
                                 }
-                                for m in implicit_mods {
+                                for m in &implicit_mods {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(m)
@@ -5130,7 +5330,7 @@ impl PoeWealthApp {
                                 }
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(descr_text)
+                                        RichText::new(&descr_text)
                                             .font(Self::font_poe_italic(11.5))
                                             .color(Color32::from_rgb(154, 154, 162)),
                                     )
@@ -7940,6 +8140,12 @@ fn poe_rarity_palette(item_class: u8) -> (Color32, Color32, Color32) {
             Color32::from_rgb(56, 108, 138),
             Color32::from_rgb(16, 28, 38),
         ),
+        // Viscera (Covens of Umbra crimson-sanguine)
+        15 => (
+            Color32::from_rgb(228, 134, 142),
+            Color32::from_rgb(148, 62, 74),
+            Color32::from_rgb(38, 14, 20),
+        ),
         // Currency / Fragment / Stackable (PoE antique currency gold)
         _ => (
             Color32::from_rgb(206, 184, 134),
@@ -8644,6 +8850,7 @@ fn category_color(cat: &str) -> Color32 {
         "Fragment" | "Scarab" => Color32::from_rgb(156, 130, 214),
         "Div Card" => Color32::from_rgb(122, 178, 196),
         "Skill Gem" => Color32::from_rgb(76, 166, 158),
+        "Viscera" => Color32::from_rgb(204, 102, 114),
         _ => Color32::from_rgb(112, 124, 146),
     }
 }
@@ -8987,13 +9194,13 @@ mod tests {
                     }
                 }
 
-                // 3. Verify Stash & Bag search bar and Category dropdown boxes & labels share exact vertical alignment
+                // 3. Verify Stash search bar and Category dropdown boxes & labels share exact vertical alignment
                 if tab == NavTab::Inventory {
                     let search_r = text_rects
                         .iter()
-                        .find(|(s, _)| s.contains("Filter item name"))
+                        .find(|(s, _)| s.contains("Filter item"))
                         .map(|(_, r)| *r)
-                        .expect("Filter item name hint should be visible");
+                        .expect("Filter item hint should be visible");
                     let cat_r = text_rects
                         .iter()
                         .find(|(s, _)| s.contains("Category: All"))
@@ -9788,6 +9995,7 @@ mod tests {
                 gem_quality: None,
                 map_tier: None,
                 map_hint: None,
+                variant_label: String::new(),
                 icon: String::new(),
                 tooltip: crate::poe_api::ItemTooltipData::default(),
             });
@@ -10245,5 +10453,223 @@ mod tests {
             "Sync progress bar should glide smoothly toward 0.50 rather than snapping; got {}",
             app.sync_bar_frac
         );
+    }
+
+    #[test]
+    fn stash_displays_gem_quality_badges_and_viscera_implicit_mods_in_table_and_tooltip() {
+        let ctx = egui::Context::default();
+        install_crisp_fonts(&ctx);
+        apply_obsidian_theme(&ctx);
+        let mut app = make_test_app();
+        app.active_tab = NavTab::Inventory;
+
+        let mut state = app.handle.state.lock().clone();
+        state.items = vec![
+            PricedItemRow {
+                name: "Penance Brand of Dissipation".to_string(),
+                base_type: "Penance Brand of Dissipation".to_string(),
+                category: "Skill Gem".to_string(),
+                source_tab: "Gems".to_string(),
+                tab_id: "g1".to_string(),
+                quantity: 1,
+                unit_chaos: 30.0,
+                total_chaos: 30.0,
+                change_7d_pct: Some(4.0),
+                sparkline: vec![0.0, 2.0, 4.0],
+                frame_type: 4,
+                links: 0,
+                ilvl: 0,
+                corrupted: true,
+                identified: true,
+                gem_level: Some(19),
+                gem_quality: Some(20),
+                map_tier: None,
+                map_hint: None,
+                variant_label: "19/20c".to_string(),
+                icon: String::new(),
+                tooltip: crate::poe_api::ItemTooltipData::default(),
+            },
+            PricedItemRow {
+                name: "Greater Gemling Torso".to_string(),
+                base_type: "Greater Gemling Torso".to_string(),
+                category: "Viscera".to_string(),
+                source_tab: "Viscera".to_string(),
+                tab_id: "v1".to_string(),
+                quantity: 1,
+                unit_chaos: 1905.0,
+                total_chaos: 1905.0,
+                change_7d_pct: Some(12.0),
+                sparkline: vec![0.0, 6.0, 12.0],
+                frame_type: 15,
+                links: 0,
+                ilvl: 82,
+                corrupted: false,
+                identified: true,
+                gem_level: None,
+                gem_quality: None,
+                map_tier: None,
+                map_hint: None,
+                variant_label: "18% increased Energy Shield from Equipped Body Armour".to_string(),
+                icon: String::new(),
+                tooltip: crate::poe_api::ItemTooltipData {
+                    properties: vec!["Torso".to_string(), "Item Level: 82".to_string()],
+                    implicit_mods: vec![
+                        "18% increased Energy Shield from Equipped Body Armour".to_string(),
+                    ],
+                    descr_text: "Take this to the Wickerman in a town or hideout to attach it."
+                        .to_string(),
+                    ..Default::default()
+                },
+            },
+        ];
+
+        let size = Vec2::new(1360.0, 760.0);
+        let collect_texts = |shapes: &[egui::epaint::ClippedShape]| -> Vec<String> {
+            shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let out1 = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_inventory(ui, &state);
+                });
+            },
+        );
+        let texts1 = collect_texts(&out1.shapes);
+        assert!(
+            texts1.iter().any(|t| t == "19/20c"),
+            "Gem quality badge `19/20c` must render in Stash table; saw: {:?}",
+            texts1
+        );
+        assert!(
+            texts1
+                .iter()
+                .any(|t| t.contains("Greater Gemling Torso") && t.contains("Energy Shield")),
+            "Viscera implicit mod description must render inline beside its name; saw: {:?}",
+            texts1
+        );
+
+        // Hover Viscera row for 3.5s -> tooltip must display exact implicit mod & Wickerman description
+        let visc_pos = out1
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.text().contains("Greater Gemling Torso") => {
+                    Some(cs.shape.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("Viscera row visible");
+
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events: vec![egui::Event::PointerMoved(visc_pos)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_inventory(ui, &state);
+                });
+            },
+        );
+        app.stash_hover_since = Instant::now() - Duration::from_millis(3500);
+        let mut tip_texts = Vec::new();
+        for _ in 0..2 {
+            let out_tip = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    events: vec![egui::Event::PointerMoved(visc_pos)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.render_inventory(ui, &state);
+                    });
+                },
+            );
+            tip_texts = collect_texts(&out_tip.shapes);
+        }
+        assert!(
+            tip_texts
+                .iter()
+                .any(|t| t.contains("18% increased Energy Shield from Equipped Body Armour"))
+                && tip_texts.iter().any(|t| t.contains("Wickerman")),
+            "Viscera 3s hover tooltip must render full implicit mod & description; saw: {:?}",
+            tip_texts
+        );
+
+        // Searching by Viscera mod text must filter cleanly to that Viscera row
+        app.search_query = "energy shield".to_string();
+        let out_search = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_inventory(ui, &state);
+                });
+            },
+        );
+        let search_texts = collect_texts(&out_search.shapes);
+        assert!(
+            search_texts.iter().any(|t| t.contains("1 Items Selected")),
+            "Searching by Viscera implicit mod must match cleanly; saw: {:?}",
+            search_texts
+        );
+
+        // Verify zero text overlap at minimum window size (1024x640) with gem pill + Viscera mod row
+        app.search_query.clear();
+        let min_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1024.0, 640.0),
+                )),
+                events: vec![egui::Event::PointerMoved(egui::pos2(0.0, 0.0))],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_inventory(ui, &state);
+                });
+            },
+        );
+        let min_rects: Vec<(String, egui::Rect)> = min_out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) => {
+                    let txt = t.galley.text().trim().to_string();
+                    let r = cs.shape.visual_bounding_rect().intersect(cs.clip_rect);
+                    (!txt.is_empty() && r.width() > 1.0 && r.height() > 1.0).then_some((txt, r))
+                }
+                _ => None,
+            })
+            .collect();
+        for i in 0..min_rects.len() {
+            for j in (i + 1)..min_rects.len() {
+                let ov = min_rects[i].1.intersect(min_rects[j].1);
+                assert!(
+                    ov.width() <= 2.0 || ov.height() <= 2.0,
+                    "Text overlap at 1024x640 between {:?} ({:?}) and {:?} ({:?})",
+                    min_rects[i].0,
+                    min_rects[i].1,
+                    min_rects[j].0,
+                    min_rects[j].1
+                );
+            }
+        }
     }
 }
