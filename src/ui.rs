@@ -11356,7 +11356,7 @@ mod tests {
             collect_texts(&cs.shape, &mut popup_texts);
         }
         assert!(
-            popup_texts.iter().any(|s| s.contains("DweatideBrand")),
+            popup_texts.iter().any(|s| s.contains("StormBrandExile")),
             "Borderless character popup should list league characters cleanly; saw: {:?}",
             popup_texts
         );

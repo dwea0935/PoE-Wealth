@@ -356,13 +356,13 @@ impl TrackerHandle {
             available_leagues: vec!["Covens".to_string(), "Standard".to_string()],
             characters: Arc::new(vec![
                 CharacterSummary {
-                    name: "DweatideBrand".to_string(),
+                    name: "StormBrandExile".to_string(),
                     league: "Covens".to_string(),
                     class: "Elementalist".to_string(),
                     level: 97,
                 },
                 CharacterSummary {
-                    name: "DelveExile".to_string(),
+                    name: "MappingExile".to_string(),
                     league: "Covens".to_string(),
                     class: "Juggernaut".to_string(),
                     level: 100,

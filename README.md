@@ -12,12 +12,19 @@ Standalone native Rust (`eframe`/`egui`) net-worth, stash valuation, economy sna
 - **Native Frameless Wayland UI:** Custom window chrome, drag-and-drop reorderable tabs with persisted layout, smooth overscroll physics, and on-demand rendering (`0%` idle CPU/GPU overhead).
 - **In-App Path of Exile Sign-In:** Launches an isolated ephemeral GTK4 + WebKitGTK login window (`--login-window`) supporting Steam, Epic, and email/2FA login, storing `POESESSID` isolated in `~/.config/poe-wealth/session.key` (`0600`).
 
-## Build & CLI
+## Build, Install & CLI
 ```bash
 cargo build --release
 ./target/release/poe-wealth --version
 ./target/release/poe-wealth --help
 ./target/release/poe-wealth
+```
+
+### Optional Desktop Entry Install (Linux / GNOME Wayland)
+```bash
+install -Dm755 target/release/poe-wealth ~/.local/bin/poe-wealth
+install -Dm644 assets/local.poe.wealth.svg ~/.local/share/icons/hicolor/scalable/apps/local.poe.wealth.svg
+install -Dm644 assets/local.poe.wealth.desktop ~/.local/share/applications/local.poe.wealth.desktop
 ```
 
 ## License
