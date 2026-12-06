@@ -59,6 +59,12 @@ install -Dm644 assets/local.poe.wealth.desktop ~/.local/share/applications/local
 
 </details>
 
+### Uninstall
+PoE Wealth is a standalone portable binary and modifies no Windows registry keys or system services:
+- **In-App Data Wipe:** Click **Disconnect Account** in the **Settings** tab to wipe `session.key`, local SQLite tables, and settings.
+- **Windows:** Delete the extracted `poe-wealth-windows-x86_64` folder (containing `poe-wealth.exe`) and optionally remove `%APPDATA%\poe-wealth\`.
+- **Linux:** Delete the extracted binary (or, if installed via the desktop entry above, run `rm -f ~/.local/bin/poe-wealth ~/.local/share/icons/hicolor/scalable/apps/local.poe.wealth.svg ~/.local/share/applications/local.poe.wealth.desktop`) and optionally remove `~/.config/poe-wealth/`.
+
 ## Data Sources & Credits
 - **[Path of Exile](https://www.pathofexile.com)** (Grinding Gear Games) — official account stash/character APIs, item icons, and Divination Card artwork (`web.poecdn.com`).
 - **[poe.ninja](https://poe.ninja)** ([rasmuskl](https://github.com/rasmuskl) / Rasmus Kromann-Larsen) — live league economy pricing, currency rates, and historical price data.
@@ -70,9 +76,9 @@ install -Dm644 assets/local.poe.wealth.desktop ~/.local/share/applications/local
 
 *PoE Wealth is a free, open-source, non-commercial community tool and is not affiliated with or endorsed by Grinding Gear Games, poe.ninja, PoEDB, or Awakened PoE Trade; all game assets, trademarks, and API data remain the property of their respective owners and are used fairly with local caching and rate-limit compliance.*
 
-## Privacy & Code Signing
-- **Privacy Policy** ([`PRIVACY.md`](PRIVACY.md) · [poewealth.cc/privacy](https://poewealth.cc/privacy)): PoE Wealth collects zero telemetry or analytics, runs no developer backend, and keeps all data and credentials strictly local on your device.
-- **Code Signing Policy** ([`CODE_SIGNING.md`](CODE_SIGNING.md) · [poewealth.cc/code-signing](https://poewealth.cc/code-signing)): Free Windows code signing policy prepared for [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+## Privacy & Code Signing Policy
+- **Privacy Policy** ([`PRIVACY.md`](PRIVACY.md) · [poewealth.cc/privacy](https://poewealth.cc/privacy)): This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. Zero telemetry or analytics; all data and credentials remain local on your device.
+- **Code Signing Policy** ([`CODE_SIGNING.md`](CODE_SIGNING.md) · [poewealth.cc/code-signing](https://poewealth.cc/code-signing)): Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org) (onboarding prepared for Windows releases).
 
 ## License
 MIT License — Copyright (c) 2026 Dwea (dwea0935).

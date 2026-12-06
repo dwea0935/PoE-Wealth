@@ -2,7 +2,7 @@
 
 ## Attribution & Status
 
-- **Code Signing Provider:** Free code signing on Windows is provided by [SignPath.io](https://signpath.io), using a certificate by [SignPath Foundation](https://signpath.org).
+- **Code Signing Provider:** Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org) (for official Windows releases).
 - **Publisher Name:** Because open-source certificates are issued to the SignPath Foundation, Windows SmartScreen and file properties will display **SignPath Foundation** as the signer, attesting that the executable was compiled directly from this public repository.
 - **Current Status:** Policy published for SignPath Foundation open-source code signing onboarding. Automated Authenticode signing will activate on official Windows release builds once onboarding is approved and enabled in [`.github/workflows/build.yml`](.github/workflows/build.yml).
 
@@ -37,7 +37,7 @@ Operational safeguards:
 
 ## Privacy Policy
 
-PoE Wealth collects **zero telemetry or analytics**, runs **no developer backend server**, and stores all user data strictly locally. See the complete **Privacy Policy** in [`PRIVACY.md`](PRIVACY.md) or at [poewealth.cc/privacy](https://poewealth.cc/privacy).
+This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. PoE Wealth collects **zero telemetry or analytics**, runs **no developer backend server**, and stores all user data strictly locally. See the complete **Privacy Policy** (including third-party API privacy policies) in [`PRIVACY.md`](PRIVACY.md) or at [poewealth.cc/privacy](https://poewealth.cc/privacy).
 
 ## Integrity Verification & Incident Response
 

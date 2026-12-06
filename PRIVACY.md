@@ -7,7 +7,7 @@
 
 ## Summary
 
-PoE Wealth is a free, open-source, local-first desktop application. It collects **zero telemetry, analytics, crash reports, or usage tracking**, operates **no developer-owned servers**, and never shares your Path of Exile credentials or account data with any third party.
+PoE Wealth is a free, open-source, local-first desktop application. This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. It collects **zero telemetry, analytics, crash reports, or usage tracking**, operates **no developer-owned servers**, and never shares your Path of Exile credentials or account data with any third party.
 
 ## 1. Data Stored Locally on Your Device
 
@@ -18,7 +18,7 @@ All application state and cached economy data remain strictly on your local comp
 
 Files stored in this directory:
 
-- **`poe-wealth.db`** — Local SQLite 3 database storing your synced stash snapshots, item valuations, economy deltas, goals, and cached market prices.
+- **`poe-wealth.db`** — Local SQLite 3 database storing your synced stash snapshots, item valuations, equipped character gear/gem price estimates and upgrade history, economy deltas, goals, and cached market prices.
 - **`config.json` & `config.ini`** — Selected league, character, tracked stash tabs, user preferences, tab order, and window geometry.
 - **`session.key`** — Your Path of Exile session token (`POESESSID`), isolated from `config.json`, stored with owner-only (`0600`) file permissions on Linux and inside your private Windows user profile directory on Windows. It is never written to logs and is only sent over HTTPS to official `www.pathofexile.com` endpoints.
 - **`icons/`** — Locally cached item, currency, and UI icon assets to minimize repeat downloads.
@@ -29,11 +29,11 @@ When you use **Sign in with Path of Exile**, PoE Wealth opens an isolated, ephem
 
 ## 2. Outbound Network Requests
 
-PoE Wealth connects only to the following public or official services when you sign in, sync your stash, refresh market prices, or view item tooltips:
+PoE Wealth connects only to the following public or official services when you sign in, sync your stash or character, run gear/gem price estimates, refresh market prices, or view item tooltips:
 
-- **Grinding Gear Games** (`https://www.pathofexile.com`, `https://pathofexile.com`, `https://api.pathofexile.com`) — Official Path of Exile login, league list, character list, and your own stash tabs. Your `POESESSID` cookie is sent **exclusively** to `pathofexile.com` endpoints, and PoE Wealth respects `X-Rate-Limit-*` response headers.
-- **poe.ninja** (`https://poe.ninja`) — Public, unauthenticated league economy pricing, currency rates, and historical item prices. No account credentials, account names, or character names are sent.
-- **PoEDB** (`https://poedb.tw`, `https://cdn.poedb.tw`) — Public, unauthenticated item tooltip details and stash-tab UI icons.
+- **Grinding Gear Games** (`https://www.pathofexile.com`, `https://pathofexile.com`, `https://api.pathofexile.com`) — Official Path of Exile login, league list, character list, equipped gear/gems/passive jewels, your own stash tabs, and public Trade API price checks (`/api/trade/*`). Your `POESESSID` cookie is sent **exclusively** to `pathofexile.com` endpoints, and PoE Wealth respects `X-Rate-Limit-*` response headers. See [Grinding Gear Games Terms of Use & Privacy Policy](https://www.pathofexile.com/legal/terms-of-use-and-privacy-policy).
+- **poe.ninja** (`https://poe.ninja`) — Public, unauthenticated league economy pricing, currency rates, and historical item prices. No account credentials, account names, or character names are sent. See [poe.ninja Privacy Policy](https://poe.ninja/privacy).
+- **PoEDB** (`https://poedb.tw`, `https://cdn.poedb.tw`) — Public, unauthenticated item tooltip details and stash-tab UI icons. See [PoEDB Privacy Policy](https://poedb.tw/us/privacy).
 - **Path of Exile CDN & Community Wiki** (`https://web.poecdn.com`, `https://www.poewiki.net`) — Public, unauthenticated item icons and Divination Card artwork/frames, cached locally after download.
 
 External documentation or repository links (such as GitHub, Credits links, or this Privacy Policy) open in your default web browser only when you explicitly click them.

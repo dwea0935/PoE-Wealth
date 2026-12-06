@@ -194,6 +194,10 @@ jobs:
           ${WIN_BIN_SHA}  poe-wealth.exe
           ${LIN_BIN_SHA}  poe-wealth
           \`\`\`
+
+          ### Code Signing Policy & Privacy
+          - [Code Signing Policy](https://poewealth.cc/code-signing) ([CODE_SIGNING.md](https://github.com/dwea0935/PoE-Wealth/blob/main/CODE_SIGNING.md)) — Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org) (Windows release onboarding).
+          - [Privacy Policy](https://poewealth.cc/privacy) ([PRIVACY.md](https://github.com/dwea0935/PoE-Wealth/blob/main/PRIVACY.md)) — Zero telemetry; local-only SQLite storage.
           EOF
 
       - name: Create or update GitHub Release
