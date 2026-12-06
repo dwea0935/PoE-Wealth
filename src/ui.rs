@@ -206,9 +206,9 @@ impl<K: PartialEq> Default for PanelDissolve<K> {
 }
 
 impl<K: PartialEq> PanelDissolve<K> {
-    const DURATION_SECS: f32 = 0.165;
+    const DURATION_SECS: f32 = 0.24;
 
-    /// Records the active key and begins a 165ms cross-dissolve strictly when switching from a
+    /// Records the active key and begins a staged 240ms dissolve strictly when switching from a
     /// previously displayed item/tab/snapshot to a different one.
     fn sync_key(&mut self, key: K) {
         match &self.last_key {
@@ -233,14 +233,26 @@ impl<K: PartialEq> PanelDissolve<K> {
         let t = self.progress();
         if t < 1.0 {
             ctx.request_repaint();
-            1.0 - (1.0 - t).powi(2)
+            1.0 - (1.0 - t).powi(3)
         } else {
             1.0
         }
     }
 
-    /// Captures full-opacity content snapshots and applies the complementary cross-dissolve
-    /// (`out_alpha + in_alpha ≈ 1.0`) across each `(start_idx, end_idx, clip_rect)` card slot.
+    /// Staged exhale -> brief ~4-frame breath -> velvety cubic ease-out bloom curves:
+    /// old content clears smoothly (`0..100ms`) before new content peaks (`62..240ms`), avoiding
+    /// harsh 50/50 text collision while keeping stationary card frames rock-solid.
+    fn dissolve_alphas(t: f32) -> (f32, f32) {
+        let t = t.clamp(0.0, 1.0);
+        let out_u = (1.0 - t / 0.42).clamp(0.0, 1.0);
+        let out_alpha = out_u * out_u;
+        let in_u = ((t - 0.26) / 0.74).clamp(0.0, 1.0);
+        let in_alpha = 1.0 - (1.0 - in_u).powi(3);
+        (out_alpha, in_alpha)
+    }
+
+    /// Captures full-opacity content snapshots and applies the staged dissolve across each
+    /// `(start_idx, end_idx, clip_rect)` card content slot.
     fn apply(
         &mut self,
         ctx: &egui::Context,
@@ -291,11 +303,7 @@ impl<K: PartialEq> PanelDissolve<K> {
             });
         }
 
-        // Complementary smoothstep diffusion curves: zero brightness dip on shared card headings,
-        // silky optical dissolve on changing icons, tooltips, charts, and rows.
-        let ease = t * t * (3.0 - 2.0 * t);
-        let out_alpha = (1.0 - ease).powf(1.15);
-        let in_alpha = ease.powf(0.95);
+        let (out_alpha, in_alpha) = Self::dissolve_alphas(t);
 
         ctx.graphics_mut(|g| {
             if let Some(pl) = g.get_mut(layer_id) {
@@ -3717,11 +3725,10 @@ impl PoeWealthApp {
                 }
             });
 
-            // Right Card: Full-Economy Item Diff Breakdown (stationary card frame, 165ms inner cross-dissolve)
+            // Right Card: Full-Economy Item Diff Breakdown (stationary card & eyebrow, 240ms inner dissolve)
             let mut snap_slots: Vec<(egui::layers::ShapeIdx, egui::layers::ShapeIdx, egui::Rect)> =
-                Vec::with_capacity(1);
+                Vec::with_capacity(2);
             column_card(ui, right_w, list_h, |ui| {
-                let s0 = next_shape_idx(ui.ctx(), ui.layer_id());
                 let c0 = ui.clip_rect();
                 if let Some(snap) = selected_id
                     .and_then(|id| state.snapshots.iter().find(|s| s.id == id))
@@ -3755,6 +3762,7 @@ impl PoeWealthApp {
                                     self.handle.send(TrackerCommand::DeleteSnapshot(snap.id));
                                 }
                                 ui.add_space(8.0);
+                                let ds = next_shape_idx(ui.ctx(), ui.layer_id());
                                 ui.label(
                                     RichText::new(format_signed_chaos_or_div(
                                         snap.delta_chaos,
@@ -3769,9 +3777,12 @@ impl PoeWealthApp {
                                         TEXT_MUTED
                                     }),
                                 );
+                                let de = next_shape_idx(ui.ctx(), ui.layer_id());
+                                snap_slots.push((ds, de, c0));
                             },
                         );
                     });
+                    let s0 = next_shape_idx(ui.ctx(), ui.layer_id());
                     ui.add_space(4.0);
                     let local_t = snap.timestamp.with_timezone(&Local);
                     let span_lbl = if snap.duration_secs == 0 {
@@ -3925,9 +3936,9 @@ impl PoeWealthApp {
                             .or_default()
                             .end(ui.ctx(), &diff_out, ui.painter());
                     }
+                    let e0 = next_shape_idx(ui.ctx(), ui.layer_id());
+                    snap_slots.push((s0, e0, c0));
                 }
-                let e0 = next_shape_idx(ui.ctx(), ui.layer_id());
-                snap_slots.push((s0, e0, c0));
             });
             self.snap_dissolve
                 .apply(ui.ctx(), ui.layer_id(), &snap_slots);
@@ -4710,7 +4721,7 @@ impl PoeWealthApp {
                 self.goal_top_h_smooth = Some(target_top_card_h);
             } else {
                 let dt = ui.ctx().input(|i| i.stable_dt.clamp(0.001, 0.033));
-                let alpha = 1.0 - (-dt / 0.042).exp();
+                let alpha = 1.0 - (-dt / 0.058).exp();
                 let next_h = (cur_h + diff * alpha).clamp(min_top_h, max_top_h);
                 self.goal_top_h_smooth = Some(next_h);
                 ui.ctx().request_repaint();
@@ -5186,9 +5197,8 @@ impl PoeWealthApp {
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = split_gap;
 
-                        // Top-Left Card: Vertically stacked Goal Tracking
+                        // Top-Left Card: Vertically stacked Goal Tracking (header strip stays rock-solid; content dissolves)
                         column_card(ui, top_left_w, top_card_h, |ui| {
-                            let s0 = next_shape_idx(ui.ctx(), ui.layer_id());
                             let c0 = ui.clip_rect();
                             ui.spacing_mut().item_spacing.y = 0.0;
                             let inner_w = ui.available_width();
@@ -5350,6 +5360,7 @@ impl PoeWealthApp {
                             );
 
                             ui.add_space(10.0);
+                            let s0 = next_shape_idx(ui.ctx(), ui.layer_id());
 
                             // Stack 1: Icon + Name + Properties (left) <-> "Can buy now" / Estimated Farming Time (right)
                             ui.allocate_ui_with_layout(
@@ -5679,9 +5690,8 @@ impl PoeWealthApp {
                             goal_slots.push((s0, e0, c0));
                         });
 
-                        // Top-Right Card: Authentic Path of Exile Item Tooltip (Fontin SmallCaps, exact same height!)
+                        // Top-Right Card: Authentic Path of Exile Item Tooltip (eyebrow & Copy Name stay solid; tooltip dissolves)
                         column_card(ui, top_right_w, top_card_h, |ui| {
-                            let s1 = next_shape_idx(ui.ctx(), ui.layer_id());
                             let c1 = ui.clip_rect();
                             ui.spacing_mut().item_spacing.y = 0.0;
                             let tip_inner_w = ui.available_width();
@@ -5763,6 +5773,7 @@ impl PoeWealthApp {
                                 },
                             );
                             ui.add_space(6.0);
+                            let s1 = next_shape_idx(ui.ctx(), ui.layer_id());
 
                             let scroll_h = (top_card_h - 30.0 - 24.0 - 6.0).max(110.0);
                             let tip_offset = self
@@ -5805,9 +5816,8 @@ impl PoeWealthApp {
 
                     ui.add_space(split_gap);
 
-                    // BOTTOM ROW: Compact Historic Price Chart spanning cleanly underneath both top cards
+                    // BOTTOM ROW: Compact Historic Price Chart (eyebrow & unit toggle stay solid; stats & curve dissolve)
                     column_card(ui, right_w, bottom_h, |ui| {
-                        let s2 = next_shape_idx(ui.ctx(), ui.layer_id());
                         let c2 = ui.clip_rect();
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.horizontal(|ui| {
@@ -5842,6 +5852,7 @@ impl PoeWealthApp {
                             );
                         });
                         ui.add_space(6.0);
+                        let s2 = next_shape_idx(ui.ctx(), ui.layer_id());
 
                         let (low_c, high_c, span_pct) = if goal.history.is_empty() {
                             (unit_chaos, unit_chaos, change_7d)
@@ -9550,6 +9561,15 @@ mod tests {
             dissolve.selection_blend(&ctx) < 1.0,
             "Newly clicked card border must smoothly blend blue -> gold"
         );
+        // Verify staged exhale -> breath -> bloom curves avoid 50/50 text collision
+        let (out0, in0) = PanelDissolve::<i64>::dissolve_alphas(0.0);
+        let (out_early, in_early) = PanelDissolve::<i64>::dissolve_alphas(0.20);
+        let (out_mid, in_mid) = PanelDissolve::<i64>::dissolve_alphas(0.50);
+        let (out1, in1) = PanelDissolve::<i64>::dissolve_alphas(1.0);
+        assert_eq!((out0, in0), (1.0, 0.0));
+        assert!(out_early > 0.1 && in_early == 0.0, "New content must wait a few frames while old exhales");
+        assert!(out_mid == 0.0 && in_mid > 0.5, "Old content must finish clearing before new peaks");
+        assert_eq!((out1, in1), (0.0, 1.0));
 
         let now = Utc::now();
         assert_eq!(format_relative_age(now - chrono::Duration::seconds(20), now), "just now");

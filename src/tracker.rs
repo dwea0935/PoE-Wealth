@@ -691,17 +691,17 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
 
     if !stash_items.is_empty() || !backpack_items.is_empty() {
         recompute_valuation(&mut init_state, &stash_items, &backpack_items);
-        // Seed the rolling baseline immediately from cached SQLite stash if empty so the
-        // very first snapshot after launch/upgrade computes full item-level economy diffs!
-        if db
+        // Seed or migrate the rolling baseline directly from raw SQLite `stash_items` so
+        // temporary poe.ninja delistings or min_item_chaos dips never fabricate phantom losses!
+        let existing_base = db
             .load_snapshot_baseline(&init_state.config.league)
-            .map(|b| b.is_empty())
-            .unwrap_or(true)
-            && !init_state.items.is_empty()
+            .unwrap_or_default();
+        if (existing_base.is_empty() || is_legacy_baseline(&existing_base))
+            && !stash_items.is_empty()
         {
             let _ = db.replace_snapshot_baseline(
                 &init_state.config.league,
-                &build_economy_baseline(&init_state.items),
+                &build_raw_economy_baseline(&stash_items, &init_state.prices),
             );
         }
     } else if let Some(last_pt) = init_state.net_worth_history.last() {
@@ -1211,6 +1211,17 @@ async fn run_tracker_loop(
                         g.config.sync_all_tabs = false;
                         let _ = save_config(&g.config);
                         reload_valuation_from_db(&mut g, &db);
+                        // Re-align the rolling economy baseline strictly to the newly checked tabs
+                        // so unchecking/rechecking tabs never creates fake item losses or gains!
+                        let allowed: HashSet<String> =
+                            g.config.tracked_tab_ids.iter().cloned().collect();
+                        let raw_stash = db
+                            .load_stash_items_for_tabs(&g.config.league, Some(&allowed))
+                            .unwrap_or_default();
+                        let _ = db.replace_snapshot_baseline(
+                            &g.config.league,
+                            &build_raw_economy_baseline(&raw_stash, &g.prices),
+                        );
                         let playable_cnt = g
                             .stash_tabs
                             .iter()
@@ -1633,8 +1644,12 @@ async fn refresh_tracked_stash_flow(
             .map(|t| t.index)
             .unwrap_or(0);
         let stored = db.load_snapshot_baseline(&cfg.league).unwrap_or_default();
-        let baseline = if stored.is_empty() {
-            build_economy_baseline(&g.items)
+        let baseline = if stored.is_empty() || is_legacy_baseline(&stored) {
+            let allowed: HashSet<String> = cfg.tracked_tab_ids.iter().cloned().collect();
+            let raw_stash = db
+                .load_stash_items_for_tabs(&cfg.league, Some(&allowed))
+                .unwrap_or_default();
+            build_raw_economy_baseline(&raw_stash, &g.prices)
         } else {
             stored
         };
@@ -1848,7 +1863,13 @@ async fn refresh_tracked_stash_flow(
             g.last_error = None;
             reload_valuation_from_db(&mut g, db);
 
-            let curr_base = build_economy_baseline(&g.items);
+            // Build current baseline from raw SQLite stash stacks (never price-filtered!) so
+            // poe.ninja delistings or threshold dips on untouched items stay at dq == 0.
+            let allowed: HashSet<String> = g.config.tracked_tab_ids.iter().cloned().collect();
+            let curr_raw_stash = db
+                .load_stash_items_for_tabs(&cfg.league, Some(&allowed))
+                .unwrap_or_default();
+            let curr_base = build_raw_economy_baseline(&curr_raw_stash, &g.prices);
             let deltas = if prev_baseline.is_empty() {
                 Vec::new()
             } else {
@@ -2031,8 +2052,70 @@ fn recompute_session_from_snapshots(g: &mut TrackerState) {
     }
 }
 
+fn fallback_raw_category(item: &NormalizedItem) -> &'static str {
+    match item.frame_type {
+        6 => "Div Card",
+        3 => "Unique",
+        4 => "Skill Gem",
+        5 => "Currency",
+        _ => "Item",
+    }
+}
+
+/// Detects legacy price-filtered baseline keys (`name|Category`) predating canonical raw keys (`name|ftN`).
+fn is_legacy_baseline(map: &HashMap<String, BaselineStack>) -> bool {
+    !map.is_empty() && map.keys().any(|k| !k.contains("|ft"))
+}
+
+/// Builds a price-independent canonical economy baseline directly from raw SQLite `stash_items`
+/// across the checked tabs (never filtered by `min_item_chaos` or transient `poe.ninja` delistings).
+///
+/// Keying by `(display_name_lower, frame_type)` ensures that if a low-volume Divination Card or
+/// Essence temporarily drops out of `poe.ninja` or dips below `min_item_chaos`, its stack count
+/// still matches (`dq == 0`) instead of fabricating a phantom loss or gain.
+pub fn build_raw_economy_baseline(
+    raw_stash_items: &[NormalizedItem],
+    prices: &PriceTable,
+) -> HashMap<String, BaselineStack> {
+    let mut map: HashMap<String, BaselineStack> = HashMap::new();
+    for item in raw_stash_items {
+        if item.source_tab == "Backpack" || item.stack_size == 0 {
+            continue;
+        }
+        let key = format!(
+            "{}|ft{}",
+            item.display_name.to_ascii_lowercase(),
+            item.frame_type
+        );
+        let (category, unit_chaos) = match prices.price_item(item) {
+            Some(m) => (m.category, m.unit_chaos),
+            None => (fallback_raw_category(item).to_string(), 0.0),
+        };
+        map.entry(key)
+            .and_modify(|e| {
+                e.quantity = e.quantity.saturating_add(item.stack_size);
+                if e.icon.is_empty() && !item.icon.is_empty() {
+                    e.icon = item.icon.clone();
+                }
+                if unit_chaos > 0.0 {
+                    e.unit_chaos = unit_chaos;
+                    e.category = category.clone();
+                }
+            })
+            .or_insert_with(|| BaselineStack {
+                name: item.display_name.clone(),
+                category,
+                quantity: item.stack_size,
+                unit_chaos,
+                icon: item.icon.clone(),
+            });
+    }
+    map
+}
+
 /// Aggregates canonical full-economy stacks (excluding temporary Backpack items to prevent
 /// stash-to-bag transfer double-counting) into a compact `(name|category) -> BaselineStack` map.
+#[cfg(test)]
 pub fn build_economy_baseline(items: &[PricedItemRow]) -> HashMap<String, BaselineStack> {
     let mut map: HashMap<String, BaselineStack> = HashMap::new();
     for row in items {
@@ -2447,5 +2530,101 @@ mod tests {
         assert_eq!(st.session_profit_chaos, 0.0);
         assert_eq!(st.session_elapsed_secs, 0);
         assert_eq!(st.session_div_per_hour(), 0.0);
+    }
+
+    #[test]
+    fn raw_economy_baseline_ignores_poe_ninja_delisting_and_threshold_dips() {
+        let mk_raw = |name: &str, qty: u32, frame_type: u8, tab: &str| NormalizedItem {
+            id: format!("{name}-{tab}"),
+            display_name: name.into(),
+            base_type: name.into(),
+            stack_size: qty,
+            frame_type,
+            ilvl: 0,
+            corrupted: false,
+            identified: true,
+            links: 0,
+            gem_level: None,
+            gem_quality: None,
+            map_tier: None,
+            map_hint: None,
+            flask_count_hint: None,
+            inventory_id: String::new(),
+            source_tab: tab.into(),
+            tab_id: tab.into(),
+            icon: String::new(),
+        };
+
+        let mut prev_prices = PriceTable::default();
+        prev_prices.divine_chaos = 190.0;
+        for (name, cat, chaos) in [
+            ("Loyalty", "DivinationCard", 1.94),
+            ("The Master Artisan", "DivinationCard", 2.90),
+            ("Chaos Orb", "Currency", 1.0),
+            ("Divine Orb", "Currency", 190.0),
+        ] {
+            prev_prices.by_name.insert(
+                name.to_ascii_lowercase(),
+                vec![PriceEntry {
+                    name: name.into(),
+                    category: cat.into(),
+                    variant: String::new(),
+                    chaos,
+                    change_7d_pct: None,
+                    sparkline: Vec::new(),
+                }],
+            );
+        }
+
+        // Next price tick: poe.ninja drops low-volume `Loyalty` completely, and `The Master Artisan`
+        // dips to 0.33c (below min_item_chaos = 1.0c). Neither card stack was touched in stash!
+        let mut curr_prices = PriceTable::default();
+        curr_prices.divine_chaos = 190.0;
+        for (name, cat, chaos) in [
+            ("The Master Artisan", "DivinationCard", 0.33),
+            ("Chaos Orb", "Currency", 1.0),
+            ("Divine Orb", "Currency", 190.0),
+        ] {
+            curr_prices.by_name.insert(
+                name.to_ascii_lowercase(),
+                vec![PriceEntry {
+                    name: name.into(),
+                    category: cat.into(),
+                    variant: String::new(),
+                    chaos,
+                    change_7d_pct: None,
+                    sparkline: Vec::new(),
+                }],
+            );
+        }
+
+        let prev_raw = vec![
+            mk_raw("Loyalty", 8, 6, "Cards"),
+            mk_raw("The Master Artisan", 1, 6, "Cards"),
+            mk_raw("Chaos Orb", 100, 5, "Currency"),
+            mk_raw("Divine Orb", 5, 5, "Currency"),
+        ];
+        // User farmed +41 Chaos and spent -1 Divine; untouched Divination Cards remain 8 & 1!
+        let curr_raw = vec![
+            mk_raw("Loyalty", 8, 6, "Cards"),
+            mk_raw("The Master Artisan", 1, 6, "Cards"),
+            mk_raw("Chaos Orb", 141, 5, "Currency"),
+            mk_raw("Divine Orb", 4, 5, "Currency"),
+        ];
+
+        let prev_base = build_raw_economy_baseline(&prev_raw, &prev_prices);
+        let curr_base = build_raw_economy_baseline(&curr_raw, &curr_prices);
+        let deltas = diff_economy_snapshots(&prev_base, &curr_base, 1.0);
+
+        assert!(
+            !deltas.iter().any(|d| d.name == "Loyalty" || d.name == "The Master Artisan"),
+            "Untouched Divination Cards must NEVER show up as lost when delisted or below threshold; got: {:?}",
+            deltas
+        );
+        assert_eq!(deltas.len(), 2);
+        assert_eq!(deltas[0].name, "Chaos Orb");
+        assert_eq!(deltas[0].quantity, 41);
+        assert_eq!(deltas[1].name, "Divine Orb");
+        assert_eq!(deltas[1].quantity, -1);
     }
 }
