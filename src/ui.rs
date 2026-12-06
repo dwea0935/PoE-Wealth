@@ -1219,16 +1219,23 @@ impl PoeWealthApp {
                         ui.set_min_width(popup_w);
                         ui.set_max_width(popup_w);
 
-                        // Configure thin semi-transparent scrollbar (no track box, zero borders)
+                        // Configure thin semi-transparent scrollbar in its own dedicated right gutter (zero text overlap)
                         {
                             let sc = &mut ui.style_mut().spacing.scroll;
                             sc.floating = true;
-                            sc.bar_width = 4.0;
+                            sc.bar_width = 5.0;
                             sc.floating_width = 4.0;
-                            sc.floating_allocated_width = 0.0;
-                            sc.bar_inner_margin = 2.0;
+                            sc.floating_allocated_width = 12.0;
+                            sc.bar_inner_margin = 5.0;
                             sc.bar_outer_margin = 2.0;
+                            sc.handle_min_length = 20.0;
                             sc.foreground_color = true;
+                            sc.dormant_background_opacity = 0.0;
+                            sc.active_background_opacity = 0.0;
+                            sc.interact_background_opacity = 0.25;
+                            sc.dormant_handle_opacity = 0.45;
+                            sc.active_handle_opacity = 0.72;
+                            sc.interact_handle_opacity = 0.96;
 
                             let vis = ui.visuals_mut();
                             vis.extreme_bg_color = Color32::TRANSPARENT;
@@ -1276,7 +1283,7 @@ impl PoeWealthApp {
                             }
                         } else {
                             let vis_mode = if needs_scroll {
-                                egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+                                egui::scroll_area::ScrollBarVisibility::AlwaysVisible
                             } else {
                                 egui::scroll_area::ScrollBarVisibility::AlwaysHidden
                             };
@@ -1288,10 +1295,11 @@ impl PoeWealthApp {
                                 .scroll_bar_visibility(vis_mode)
                                 .show(ui, |ui| {
                                     ui.spacing_mut().item_spacing.y = 0.0;
+                                    let row_w = ui.available_width().max(100.0);
                                     for ch in &league_chars {
                                         let is_cur = ch.name == state.config.character_name;
                                         let (row_r, resp) = ui.allocate_exact_size(
-                                            Vec2::new(popup_w, ROW_H),
+                                            Vec2::new(row_w, ROW_H),
                                             egui::Sense::click(),
                                         );
                                         if is_cur {
@@ -1646,16 +1654,23 @@ impl PoeWealthApp {
                         ui.set_min_width(popup_w);
                         ui.set_max_width(popup_w);
 
-                        // Identical thin semi-transparent scrollbar as the top-left Character Picker
+                        // Identical thin semi-transparent scrollbar in its own dedicated right gutter (zero text overlap)
                         {
                             let sc = &mut ui.style_mut().spacing.scroll;
                             sc.floating = true;
-                            sc.bar_width = 4.0;
+                            sc.bar_width = 5.0;
                             sc.floating_width = 4.0;
-                            sc.floating_allocated_width = 0.0;
-                            sc.bar_inner_margin = 2.0;
+                            sc.floating_allocated_width = 12.0;
+                            sc.bar_inner_margin = 5.0;
                             sc.bar_outer_margin = 2.0;
+                            sc.handle_min_length = 20.0;
                             sc.foreground_color = true;
+                            sc.dormant_background_opacity = 0.0;
+                            sc.active_background_opacity = 0.0;
+                            sc.interact_background_opacity = 0.25;
+                            sc.dormant_handle_opacity = 0.45;
+                            sc.active_handle_opacity = 0.72;
+                            sc.interact_handle_opacity = 0.96;
 
                             let vis = ui.visuals_mut();
                             vis.extreme_bg_color = Color32::TRANSPARENT;
@@ -1684,7 +1699,7 @@ impl PoeWealthApp {
                             );
                         } else {
                             let vis_mode = if needs_scroll {
-                                egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+                                egui::scroll_area::ScrollBarVisibility::AlwaysVisible
                             } else {
                                 egui::scroll_area::ScrollBarVisibility::AlwaysHidden
                             };
@@ -1696,6 +1711,7 @@ impl PoeWealthApp {
                                 .scroll_bar_visibility(vis_mode)
                                 .show(ui, |ui| {
                                     ui.spacing_mut().item_spacing.y = 0.0;
+                                    let row_w = ui.available_width().max(120.0);
                                     for (pos_i, &cat_idx) in match_indices.iter().enumerate() {
                                         let Some(entry) = self.goal_search_index.get(cat_idx)
                                         else {
@@ -1703,7 +1719,7 @@ impl PoeWealthApp {
                                         };
                                         let is_hi = pos_i == highlight_pos;
                                         let (row_r, resp) = ui.allocate_exact_size(
-                                            Vec2::new(popup_w, ROW_H),
+                                            Vec2::new(row_w, ROW_H),
                                             egui::Sense::click(),
                                         );
                                         if resp.hovered() {
@@ -4529,6 +4545,7 @@ impl PoeWealthApp {
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
+                                                    ui.add_space(2.0);
                                                     let is_spent = item.quantity < 0;
                                                     ui.label(
                                                         RichText::new(format_signed_chaos_or_div(
@@ -4635,6 +4652,7 @@ impl PoeWealthApp {
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
+                                                    ui.add_space(2.0);
                                                     let is_drop = item.total_chaos < 0.0;
                                                     ui.label(
                                                         RichText::new(format_signed_chaos_or_div(
@@ -4844,8 +4862,8 @@ impl PoeWealthApp {
                     }
                     let tabs_out = sa.show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
-                        let row_w = (ui.available_width() - 6.0).max(120.0);
-                        let strip_w = (row_w - 26.0).max(90.0);
+                        let row_w = (ui.available_width() - 2.0).max(110.0);
+                        let strip_w = (row_w - 26.0).max(86.0);
                         let strip_h = 25.0;
 
                         for tab in &playable_tabs {
@@ -5086,9 +5104,9 @@ impl PoeWealthApp {
                         let inner_w = ui.available_width();
                         let wide_bar = inner_w >= 640.0;
                         let search_w = if wide_bar {
-                            ((inner_w - 430.0).clamp(210.0, 380.0)).min((inner_w * 0.40).max(180.0))
+                            ((inner_w - 430.0).clamp(220.0, 390.0)).min((inner_w * 0.42).max(196.0))
                         } else {
-                            (inner_w * 0.36).clamp(150.0, 240.0)
+                            (inner_w * 0.38).clamp(172.0, 250.0)
                         };
 
                         let bar_h = 28.0;
@@ -5099,14 +5117,14 @@ impl PoeWealthApp {
                                 ui.spacing_mut().interact_size.y = bar_h;
                                 ui.spacing_mut().item_spacing.x = 8.0;
 
-                                // Vertically centered, wider search input locked to the exact same 28px centerline
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.search_query)
-                                        .hint_text("Filter item, gem Q, or Viscera mod...")
-                                        .margin(Margin::symmetric(8, 5))
-                                        .desired_width(search_w)
-                                        .min_size(Vec2::new(search_w, bar_h))
-                                        .vertical_align(egui::Align::Center),
+                                // Unified search box with inline Backspace (erase 1 char) & Clear (erase all) buttons
+                                render_search_input_with_actions(
+                                    ui,
+                                    "stash_search_input",
+                                    &mut self.search_query,
+                                    "Filter item, gem Q, or Viscera mod...",
+                                    search_w,
+                                    bar_h,
                                 );
 
                                 egui::ComboBox::from_id_salt("filter_cat_cb")
@@ -6749,21 +6767,23 @@ impl PoeWealthApp {
                         ui.add_space(6.0);
 
                         let search_w = ui.available_width();
-                        let edit_resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.goal_search_query)
-                                .hint_text("Search item (e.g. Mageblood)...")
-                                .margin(Margin::symmetric(8, 5))
-                                .desired_width(search_w)
-                                .min_size(Vec2::new(search_w, 28.0))
-                                .vertical_align(egui::Align::Center),
+                        let search_out = render_search_input_with_actions(
+                            ui,
+                            "goal_search_input",
+                            &mut self.goal_search_query,
+                            "Search item (e.g. Mageblood)...",
+                            search_w,
+                            28.0,
                         );
 
-                        self.goal_search_input_rect = edit_resp.rect;
-                        self.goal_search_anchor =
-                            egui::pos2(edit_resp.rect.left(), edit_resp.rect.bottom() + 4.0);
-                        self.goal_search_width = edit_resp.rect.width().max(264.0);
+                        self.goal_search_input_rect = search_out.outer_rect;
+                        self.goal_search_anchor = egui::pos2(
+                            search_out.outer_rect.left(),
+                            search_out.outer_rect.bottom() + 4.0,
+                        );
+                        self.goal_search_width = search_out.outer_rect.width().max(264.0);
 
-                        if edit_resp.changed() {
+                        if search_out.changed {
                             self.update_goal_search_matches();
                             self.goal_search_open = !self.goal_search_query.trim().is_empty();
                             if !self.goal_search_open {
@@ -6771,7 +6791,7 @@ impl PoeWealthApp {
                             } else {
                                 ui.ctx().request_repaint();
                             }
-                        } else if edit_resp.has_focus() && !self.goal_search_query.trim().is_empty()
+                        } else if search_out.has_focus && !self.goal_search_query.trim().is_empty()
                         {
                             self.update_goal_search_matches();
                             self.goal_search_open = true;
@@ -9402,6 +9422,287 @@ fn format_signed_chaos_or_div(chaos: f64, divine_chaos: f64) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
+struct SearchInputOutput {
+    outer_rect: egui::Rect,
+    changed: bool,
+    has_focus: bool,
+    backspace_rect: egui::Rect,
+    clear_rect: egui::Rect,
+}
+
+/// Crisp vector backspace icon (tapered left-pointing silhouette with a delicate inner `x`).
+fn paint_backspace_icon(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
+    let c = rect.center();
+    let pts = vec![
+        egui::pos2(c.x - 6.0, c.y),
+        egui::pos2(c.x - 2.1, c.y - 4.1),
+        egui::pos2(c.x + 5.7, c.y - 4.1),
+        egui::pos2(c.x + 5.7, c.y + 4.1),
+        egui::pos2(c.x - 2.1, c.y + 4.1),
+    ];
+    painter.add(egui::Shape::closed_line(pts, Stroke::new(1.3_f32, color)));
+    let ix = c.x + 1.7;
+    let iy = c.y;
+    let r = 1.9_f32;
+    let st = Stroke::new(1.25_f32, color);
+    painter.line_segment(
+        [egui::pos2(ix - r, iy - r), egui::pos2(ix + r, iy + r)],
+        st,
+    );
+    painter.line_segment(
+        [egui::pos2(ix - r, iy + r), egui::pos2(ix + r, iy - r)],
+        st,
+    );
+}
+
+/// Crisp vector clear-all `x` icon.
+fn paint_clear_x_icon(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
+    let c = rect.center();
+    let r = 3.7_f32;
+    let st = Stroke::new(1.45_f32, color);
+    painter.line_segment(
+        [egui::pos2(c.x - r, c.y - r), egui::pos2(c.x + r, c.y + r)],
+        st,
+    );
+    painter.line_segment(
+        [egui::pos2(c.x - r, c.y + r), egui::pos2(c.x + r, c.y - r)],
+        st,
+    );
+}
+
+/// Unified obsidian search input box with inline, smoothly-animated vector Backspace
+/// (erase one character) and Clear (`x`, erase full query) buttons.
+fn render_search_input_with_actions(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    query: &mut String,
+    hint: &str,
+    total_w: f32,
+    height: f32,
+) -> SearchInputOutput {
+    let edit_id = ui.make_persistent_id(id_salt);
+    let btn_sz = Vec2::new(22.0, (height - 6.0).max(20.0));
+    let left_pad = 8.0_f32;
+    let right_pad = 3.0_f32;
+    let divider_w = 5.0_f32;
+    let btn_gap = 2.0_f32;
+    let actions_w = divider_w + btn_sz.x + btn_gap + btn_sz.x;
+    let text_w = (total_w - left_pad - right_pad - actions_w - 4.0).max(40.0);
+
+    let mut changed = false;
+    let mut has_focus = false;
+    let mut outer_hovered = false;
+    let mut backspace_rect = egui::Rect::NOTHING;
+    let mut clear_rect = egui::Rect::NOTHING;
+
+    let frame_resp = egui::Frame::new()
+        .fill(BG_INPUT)
+        .corner_radius(CornerRadius::same(3))
+        .stroke(Stroke::NONE)
+        .inner_margin(Margin {
+            left: left_pad as i8,
+            right: right_pad as i8,
+            top: 0,
+            bottom: 0,
+        })
+        .show(ui, |ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new((total_w - left_pad - right_pad).max(60.0), height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.spacing_mut().interact_size.y = height;
+
+                    let edit_resp = ui.add(
+                        egui::TextEdit::singleline(query)
+                            .id(edit_id)
+                            .frame(false)
+                            .hint_text(hint)
+                            .margin(Margin::symmetric(0, 5))
+                            .desired_width(text_w)
+                            .min_size(Vec2::new(text_w, height))
+                            .vertical_align(egui::Align::Center),
+                    );
+                    if edit_resp.changed() {
+                        changed = true;
+                    }
+                    has_focus = edit_resp.has_focus();
+                    outer_hovered |= edit_resp.hovered();
+
+                    ui.add_space(4.0);
+
+                    let has_text = !query.is_empty();
+                    // Delicate hairline separator between input text and action buttons
+                    let (div_r, _) = ui.allocate_exact_size(
+                        Vec2::new(divider_w, height),
+                        egui::Sense::hover(),
+                    );
+                    let div_alpha = if has_text { 155 } else { 70 };
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(div_r.center().x, div_r.center().y - 7.0),
+                            egui::pos2(div_r.center().x, div_r.center().y + 7.0),
+                        ],
+                        Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(
+                                BORDER_STRONG.r(),
+                                BORDER_STRONG.g(),
+                                BORDER_STRONG.b(),
+                                div_alpha,
+                            ),
+                        ),
+                    );
+
+                    // Helper to paint an inline action icon button with smooth cubic hover transition
+                    let paint_action_btn =
+                        |ui: &mut egui::Ui,
+                         anim_key: &str,
+                         enabled: bool,
+                         accent: Color32,
+                         tip: &str,
+                         draw_icon: &dyn Fn(&egui::Painter, egui::Rect, Color32)|
+                         -> (egui::Rect, bool, bool) {
+                            let sense = if enabled {
+                                egui::Sense::click()
+                            } else {
+                                egui::Sense::hover()
+                            };
+                            let (r, resp) = ui.allocate_exact_size(btn_sz, sense);
+                            let hovered = enabled && (resp.hovered() || resp.is_pointer_button_down_on());
+                            let raw_t = ui.ctx().animate_bool_with_time(
+                                ui.make_persistent_id((id_salt, anim_key)),
+                                hovered,
+                                0.15,
+                            );
+                            let ease = raw_t * raw_t * (3.0 - 2.0 * raw_t);
+                            if ease > 0.002 {
+                                let fill_a = if resp.is_pointer_button_down_on() {
+                                    48.0
+                                } else {
+                                    26.0 * ease
+                                } as u8;
+                                let stroke_a = (130.0 * ease) as u8;
+                                ui.painter().rect(
+                                    r,
+                                    CornerRadius::same(3),
+                                    Color32::from_rgba_unmultiplied(
+                                        accent.r(),
+                                        accent.g(),
+                                        accent.b(),
+                                        fill_a,
+                                    ),
+                                    Stroke::new(
+                                        1.0_f32,
+                                        Color32::from_rgba_unmultiplied(
+                                            accent.r(),
+                                            accent.g(),
+                                            accent.b(),
+                                            stroke_a,
+                                        ),
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            let icon_col = if !enabled {
+                                Color32::from_rgba_unmultiplied(
+                                    TEXT_MUTED.r(),
+                                    TEXT_MUTED.g(),
+                                    TEXT_MUTED.b(),
+                                    88,
+                                )
+                            } else {
+                                lerp_color(TEXT_SECONDARY, accent, ease)
+                            };
+                            draw_icon(ui.painter(), r, icon_col);
+                            let resp = if enabled {
+                                resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(tip)
+                            } else {
+                                resp
+                            };
+                            (r, enabled && resp.clicked(), resp.hovered())
+                        };
+
+                    let (bs_r, bs_clicked, bs_hov) = paint_action_btn(
+                        ui,
+                        "backspace",
+                        has_text,
+                        ACCENT_GOLD,
+                        "Erase one character",
+                        &paint_backspace_icon,
+                    );
+                    backspace_rect = bs_r;
+                    outer_hovered |= bs_hov;
+
+                    ui.add_space(btn_gap);
+
+                    let (cl_r, cl_clicked, cl_hov) = paint_action_btn(
+                        ui,
+                        "clear",
+                        has_text,
+                        ACCENT_RED,
+                        "Clear search query",
+                        &paint_clear_x_icon,
+                    );
+                    clear_rect = cl_r;
+                    outer_hovered |= cl_hov;
+
+                    if bs_clicked && !query.is_empty() {
+                        query.pop();
+                        changed = true;
+                        has_focus = true;
+                        ui.ctx().memory_mut(|m| m.request_focus(edit_id));
+                        let new_len = query.chars().count();
+                        if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), edit_id) {
+                            st.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+                                egui::text::CCursor::new(new_len),
+                            )));
+                            st.store(ui.ctx(), edit_id);
+                        }
+                    } else if cl_clicked && !query.is_empty() {
+                        query.clear();
+                        changed = true;
+                        has_focus = true;
+                        ui.ctx().memory_mut(|m| m.request_focus(edit_id));
+                        if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), edit_id) {
+                            st.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+                                egui::text::CCursor::new(0),
+                            )));
+                            st.store(ui.ctx(), edit_id);
+                        }
+                    }
+                },
+            );
+        });
+
+    let outer_rect = frame_resp.response.rect;
+    outer_hovered |= frame_resp.response.hovered();
+    let border_col = if has_focus {
+        ACCENT_GOLD
+    } else if outer_hovered {
+        BORDER_STRONG
+    } else {
+        BORDER_SUBTLE
+    };
+    ui.painter().rect_stroke(
+        outer_rect,
+        CornerRadius::same(3),
+        Stroke::new(1.0_f32, border_col),
+        egui::StrokeKind::Inside,
+    );
+
+    SearchInputOutput {
+        outer_rect,
+        changed,
+        has_focus,
+        backspace_rect,
+        clear_rect,
+    }
+}
+
 /// Crisp vector notification bell toggle button (zero emoji):
 /// golden filled bell + sound arcs when armed; muted outline bell + mute slash when off.
 fn paint_bell_button(painter: &egui::Painter, rect: egui::Rect, active: bool, hovered: bool) {
@@ -10563,6 +10864,23 @@ fn apply_obsidian_theme(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
     style.spacing.button_padding = Vec2::new(10.0, 5.0);
+    // Dedicated scrollbar gutter everywhere: sleek thin thumb that never overlaps text or numbers
+    style.spacing.scroll = egui::style::ScrollStyle {
+        floating: true,
+        bar_width: 6.0,
+        floating_width: 4.0,
+        floating_allocated_width: 14.0,
+        bar_inner_margin: 6.0,
+        bar_outer_margin: 2.0,
+        handle_min_length: 24.0,
+        foreground_color: true,
+        dormant_background_opacity: 0.0,
+        active_background_opacity: 0.0,
+        interact_background_opacity: 0.32,
+        dormant_handle_opacity: 0.32,
+        active_handle_opacity: 0.65,
+        interact_handle_opacity: 0.95,
+    };
     // Disable accidental text highlighting/selection on static labels (inputs remain selectable)
     style.interaction.selectable_labels = false;
     ctx.set_style(style);
@@ -12861,5 +13179,268 @@ mod tests {
             "Price Changes sub-tab must display exact chaos before -> now unit prices for Divine Orb; saw: {:?}",
             texts_sn
         );
+    }
+
+    #[test]
+    fn scrollbars_never_overlap_text_and_search_action_buttons_work_in_goals_and_stash() {
+        let ctx = egui::Context::default();
+        install_crisp_fonts(&ctx);
+        apply_obsidian_theme(&ctx);
+        let mut app = make_test_app();
+        let mut state = app.handle.state.lock().clone();
+
+        // 1. Verify Goals Search Dropdown scrollbar never overlaps row price text when scrollable
+        for i in 0..14 {
+            let name = format!("Mana-Infused Staff #{i}");
+            state
+                .prices
+                .by_name
+                .entry(name.to_ascii_lowercase())
+                .or_default()
+                .push(crate::pricing::PriceEntry {
+                    name,
+                    category: "ImbuedGem".to_string(),
+                    variant: "Elemental Focus".to_string(),
+                    chaos: 12_000.0 - (i as f64) * 300.0,
+                    change_7d_pct: Some(2.0),
+                    sparkline: vec![1.0, 2.0],
+                });
+            state.prices.total_entries += 1;
+        }
+        app.ensure_goal_search_index(&state.prices);
+        app.goal_search_query = "mana".to_string();
+        app.update_goal_search_matches();
+        assert!(app.goal_search_matches.len() >= 10);
+        app.goal_search_open = true;
+        app.goal_search_anchor = egui::pos2(24.0, 140.0);
+        app.goal_search_width = 276.0;
+
+        let mut last_popup_out = None;
+        for frame in 0..4 {
+            let out = ctx.run(
+                egui::RawInput {
+                    time: Some(frame as f64 * 0.1),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(1280.0, 760.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.render_goal_search_popup(ctx, &state);
+                },
+            );
+            last_popup_out = Some(out);
+        }
+        let popup_out = last_popup_out.unwrap();
+        let bar_rects: Vec<egui::Rect> = popup_out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Rect(rs)
+                    if rs.rect.width() >= 3.0
+                        && rs.rect.width() <= 7.0
+                        && rs.rect.height() >= 20.0
+                        && rs.fill.a() > 0 =>
+                {
+                    Some(rs.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !bar_rects.is_empty(),
+            "Scrollable Goals dropdown must paint a visible vertical scrollbar handle"
+        );
+        let bar_left = bar_rects
+            .iter()
+            .map(|r| r.left())
+            .fold(f32::INFINITY, f32::min);
+        for cs in &popup_out.shapes {
+            if let egui::Shape::Text(t) = &cs.shape {
+                let r = cs.shape.visual_bounding_rect();
+                assert!(
+                    r.right() <= bar_left - 2.0,
+                    "Goals dropdown text {:?} (right={:.1}) overlaps scrollbar (left={:.1})",
+                    t.galley.text(),
+                    r.right(),
+                    bar_left
+                );
+            }
+        }
+
+        // 2. Verify Snapshots Price Changes scrollbar never overlaps right-aligned chaos deltas
+        let last_snap = state.snapshots.last_mut().unwrap();
+        last_snap.price_deltas = (0..26)
+            .map(|i| crate::tracker::SnapshotPriceDelta {
+                name: format!("Support Gem #{i}"),
+                category: "SkillGem".to_string(),
+                quantity: 2,
+                prev_unit_chaos: 15.0 + i as f64,
+                curr_unit_chaos: 19.2 + i as f64,
+                total_chaos: 8.4 + i as f64 * 0.5,
+                icon: String::new(),
+            })
+            .collect();
+        app.snapshot_diff_tab = SnapshotDiffTab::PriceChanges;
+
+        let mut last_snap_out = None;
+        for frame in 0..8 {
+            let out = ctx.run(
+                egui::RawInput {
+                    time: Some(1.0 + frame as f64 * 0.1),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(1280.0, 640.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.render_snapshots(ui, &state);
+                    });
+                },
+            );
+            last_snap_out = Some(out);
+        }
+        let snap_out = last_snap_out.unwrap();
+        let snap_bars: Vec<egui::Rect> = snap_out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Rect(rs)
+                    if rs.rect.left() > 900.0
+                        && rs.rect.width() >= 3.0
+                        && rs.rect.width() <= 7.5
+                        && rs.rect.height() >= 24.0
+                        && rs.fill.a() > 0 =>
+                {
+                    Some(rs.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !snap_bars.is_empty(),
+            "Overflowing Price Changes panel must render a vertical scrollbar"
+        );
+        let snap_bar_rect = snap_bars
+            .iter()
+            .copied()
+            .reduce(|a, b| a.union(b))
+            .unwrap();
+        let mut checked_price_rows = 0usize;
+        for cs in &snap_out.shapes {
+            if let egui::Shape::Text(t) = &cs.shape {
+                let r = cs.shape.visual_bounding_rect();
+                if r.bottom() > snap_bar_rect.top()
+                    && r.top() < snap_bar_rect.bottom()
+                    && r.left() > 600.0
+                {
+                    if t.galley.text().contains('c') || t.galley.text().contains("div") {
+                        checked_price_rows += 1;
+                    }
+                    assert!(
+                        r.right() <= snap_bar_rect.left() - 2.0,
+                        "Snapshots Price Changes text {:?} (right={:.1}) overlaps scrollbar (left={:.1})",
+                        t.galley.text(),
+                        r.right(),
+                        snap_bar_rect.left()
+                    );
+                }
+            }
+        }
+        assert!(
+            checked_price_rows >= 5,
+            "Expected multiple price-change rows inside scroll area, checked only {checked_price_rows}"
+        );
+
+        // 3. Verify Backspace (erase 1 char) and Clear (erase all) buttons work cleanly on both search bars
+        let click_at = |ctx: &egui::Context, pos: egui::Pos2, t: f64, f: &mut dyn FnMut(&egui::Context)| {
+            let events = vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(t),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(600.0, 200.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| f(ctx),
+            );
+            let events_up = vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(t + 0.05),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(600.0, 200.0),
+                    )),
+                    events: events_up,
+                    ..Default::default()
+                },
+                |ctx| f(ctx),
+            );
+        };
+
+        let mut query = "Mageblood".to_string();
+        let mut last_io: Option<SearchInputOutput> = None;
+        let run_bar = |ctx: &egui::Context, q: &mut String, out_slot: &mut Option<SearchInputOutput>| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                *out_slot = Some(render_search_input_with_actions(
+                    ui,
+                    "test_search_bar",
+                    q,
+                    "Search...",
+                    280.0,
+                    28.0,
+                ));
+            });
+        };
+        let _ = ctx.run(
+            egui::RawInput {
+                time: Some(3.0),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(600.0, 200.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| run_bar(ctx, &mut query, &mut last_io),
+        );
+        let io = last_io.unwrap();
+        assert!(io.outer_rect.contains(io.backspace_rect.center()));
+        assert!(io.outer_rect.contains(io.clear_rect.center()));
+        assert!(io.backspace_rect.right() < io.clear_rect.left());
+
+        // Click backspace once: "Mageblood" -> "Magebloo"
+        click_at(&ctx, io.backspace_rect.center(), 3.2, &mut |ctx| {
+            run_bar(ctx, &mut query, &mut last_io);
+        });
+        assert_eq!(query, "Magebloo");
+
+        // Click clear once: "Magebloo" -> ""
+        click_at(&ctx, io.clear_rect.center(), 3.4, &mut |ctx| {
+            run_bar(ctx, &mut query, &mut last_io);
+        });
+        assert_eq!(query, "");
     }
 }
