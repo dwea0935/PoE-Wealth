@@ -44,6 +44,31 @@ impl ZoneParserState {
     }
 }
 
+#[cfg(unix)]
+fn metadata_file_id(meta: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+fn drain_complete_utf8_lines(
+    partial: &mut Vec<u8>,
+    parser: &mut ZoneParserState,
+    is_live: bool,
+    event_tx: &mpsc::UnboundedSender<ZoneEvent>,
+) {
+    if let Some(last_nl) = partial.iter().rposition(|&b| b == b'\n') {
+        let complete = String::from_utf8_lossy(&partial[..=last_nl]);
+        for ln in complete.lines() {
+            if let Some(ev) = parser.parse_line(ln.trim(), is_live) {
+                let _ = event_tx.send(ev);
+            }
+        }
+        partial.drain(..=last_nl);
+    } else if partial.len() > 1024 * 1024 {
+        partial.clear();
+    }
+}
+
 pub fn spawn_client_log_watcher(
     path: PathBuf,
     event_tx: mpsc::UnboundedSender<ZoneEvent>,
@@ -51,30 +76,37 @@ pub fn spawn_client_log_watcher(
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
 
     tokio::spawn(async move {
-        let Ok(mut file) = tokio::fs::File::open(&path).await else {
-            return;
-        };
-        let Ok(meta) = file.metadata().await else {
-            return;
-        };
-        let mut offset = meta.len();
         let mut parser = ZoneParserState::default();
+        let mut file_opt: Option<tokio::fs::File> = None;
+        let mut offset: u64 = 0;
+        #[cfg(unix)]
+        let mut file_id: Option<(u64, u64)> = None;
 
-        // Inspect last 512 KB of Client.txt to initialize current zone cleanly
-        let tail_start = offset.saturating_sub(512 * 1024);
-        if file.seek(SeekFrom::Start(tail_start)).await.is_ok() {
-            let mut tail_bytes = Vec::new();
-            if file.read_to_end(&mut tail_bytes).await.is_ok() {
-                let text = String::from_utf8_lossy(&tail_bytes);
-                let mut last_ev = None;
-                for ln in text.lines() {
-                    if let Some(ev) = parser.parse_line(ln.trim(), false) {
-                        last_ev = Some(ev);
+        // If Client.txt already exists at startup, inspect its last 512 KB to initialize current zone.
+        if let Ok(mut f) = tokio::fs::File::open(&path).await {
+            if let Ok(meta) = f.metadata().await {
+                offset = meta.len();
+                #[cfg(unix)]
+                {
+                    file_id = Some(metadata_file_id(&meta));
+                }
+                let tail_start = offset.saturating_sub(512 * 1024);
+                if f.seek(SeekFrom::Start(tail_start)).await.is_ok() {
+                    let mut tail_bytes = Vec::new();
+                    if f.read_to_end(&mut tail_bytes).await.is_ok() {
+                        let text = String::from_utf8_lossy(&tail_bytes);
+                        let mut last_ev = None;
+                        for ln in text.lines() {
+                            if let Some(ev) = parser.parse_line(ln.trim(), false) {
+                                last_ev = Some(ev);
+                            }
+                        }
+                        if let Some(ev) = last_ev {
+                            let _ = event_tx.send(ev);
+                        }
                     }
                 }
-                if let Some(ev) = last_ev {
-                    let _ = event_tx.send(ev);
-                }
+                file_opt = Some(f);
             }
         }
 
@@ -86,15 +118,23 @@ pub fn spawn_client_log_watcher(
                 }
             })
             .ok();
+        let watch_target = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| path.clone());
+        let mut watched_ok = false;
         if let Some(w) = watcher.as_mut() {
-            let _ = w.watch(&path, RecursiveMode::NonRecursive);
+            watched_ok = w.watch(&watch_target, RecursiveMode::NonRecursive).is_ok()
+                || w.watch(&path, RecursiveMode::NonRecursive).is_ok();
         }
-        let fallback_ms = if watcher.is_some() { 5_000 } else { 1_000 };
+        let fallback_ms = if watched_ok { 5_000 } else { 1_000 };
         let mut fallback_tick = tokio::time::interval(Duration::from_millis(fallback_ms));
+        fallback_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let _keep_watcher_alive = watcher;
 
         let mut buf = vec![0u8; 32 * 1024];
-        let mut partial = String::new();
+        let mut partial: Vec<u8> = Vec::new();
 
         loop {
             tokio::select! {
@@ -105,18 +145,43 @@ pub fn spawn_client_log_watcher(
 
             while notify_rx.try_recv().is_ok() {}
 
-            if let Ok(m) = file.metadata().await {
-                let len = m.len();
-                if len == offset {
-                    continue;
-                }
-                if len < offset {
-                    offset = 0;
-                    partial.clear();
+            let Ok(path_meta) = tokio::fs::metadata(&path).await else {
+                continue;
+            };
+
+            let mut need_reopen = file_opt.is_none();
+            #[cfg(unix)]
+            {
+                if Some(metadata_file_id(&path_meta)) != file_id {
+                    need_reopen = true;
                 }
             }
+            if path_meta.len() < offset {
+                need_reopen = true;
+            }
 
+            if need_reopen {
+                match tokio::fs::File::open(&path).await {
+                    Ok(f) => {
+                        #[cfg(unix)]
+                        {
+                            file_id = Some(metadata_file_id(&path_meta));
+                        }
+                        offset = path_meta.len().saturating_sub(512 * 1024);
+                        partial.clear();
+                        file_opt = Some(f);
+                    }
+                    Err(_) => continue,
+                }
+            } else if path_meta.len() == offset {
+                continue;
+            }
+
+            let Some(file) = file_opt.as_mut() else {
+                continue;
+            };
             if file.seek(SeekFrom::Start(offset)).await.is_err() {
+                file_opt = None;
                 continue;
             }
 
@@ -125,16 +190,8 @@ pub fn spawn_client_log_watcher(
                     Ok(0) => break,
                     Ok(n) => {
                         offset += n as u64;
-                        partial.push_str(&String::from_utf8_lossy(&buf[..n]));
-                        if let Some(last_nl) = partial.rfind('\n') {
-                            let complete = &partial[..=last_nl];
-                            for ln in complete.lines() {
-                                if let Some(ev) = parser.parse_line(ln.trim(), true) {
-                                    let _ = event_tx.send(ev);
-                                }
-                            }
-                            partial.drain(..=last_nl);
-                        }
+                        partial.extend_from_slice(&buf[..n]);
+                        drain_complete_utf8_lines(&mut partial, &mut parser, true, &event_tx);
                     }
                     Err(_) => break,
                 }
@@ -261,5 +318,29 @@ mod tests {
             )
             .unwrap();
         assert!(ev4.is_safe_zone);
+    }
+
+    #[test]
+    fn preserves_multibyte_utf8_across_chunk_boundaries() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut parser = ZoneParserState::default();
+        let mut partial = Vec::new();
+
+        // Split multi-byte UTF-8 zone name ("Château Hideout", 'â' = [0xC3, 0xA2]) mid-codepoint!
+        let line = "2026/12/04 18:00:00 [INFO Client 1] : You have entered Château Hideout.\n";
+        let bytes = line.as_bytes();
+        let split_at = line.find('â').unwrap() + 1;
+        assert!(!line.is_char_boundary(split_at));
+
+        partial.extend_from_slice(&bytes[..split_at]);
+        drain_complete_utf8_lines(&mut partial, &mut parser, true, &tx);
+        assert!(rx.try_recv().is_err());
+
+        partial.extend_from_slice(&bytes[split_at..]);
+        drain_complete_utf8_lines(&mut partial, &mut parser, true, &tx);
+        let ev = rx.try_recv().expect("zone event");
+        assert_eq!(ev.zone_name, "Château Hideout");
+        assert!(ev.is_safe_zone);
+        assert!(partial.is_empty());
     }
 }

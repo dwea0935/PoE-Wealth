@@ -4,7 +4,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -16,17 +16,16 @@ use crate::config::{
 };
 use crate::db::{CharacterGearEvent, PendingGearUpgrade, WealthDb};
 use crate::goals::{
-    build_history_from_sparkline, fetch_goal_item_details, send_goal_reached_notification,
-    GoalDetailsPayload, TrackedGoal,
+    build_history_from_sparkline, send_goal_reached_notification, GoalDetailsPayload, TrackedGoal,
 };
-use crate::login_window::{parse_login_stdout, WebLoginResult};
+use crate::login_window::{spawn_and_await_login_window, WebLoginResult};
 use crate::poe_api::{
     CharacterGearSnapshot, CharacterSummary, ItemTooltipData, NormalizedItem, PoeApiClient,
     StashTabMeta, SYNC_CANCELLED_ERR,
 };
 use crate::pricing::{
-    build_sorted_league_list, fetch_league_catalog, format_chaos_or_div, is_private_league,
-    resolve_pricing_league, LeagueCatalog, PriceEntry, PriceTable, PricedMatch,
+    build_sorted_league_list, format_chaos_or_div, is_private_league, resolve_pricing_league,
+    LeagueCatalog, PriceEntry, PriceTable, PricedMatch,
 };
 use crate::rate_limit::{GggRateLimiter, QuotaSnapshot};
 use crate::trade_pricing::{
@@ -262,7 +261,7 @@ pub struct TrackerState {
     pub tab_item_counts: Arc<HashMap<String, usize>>,
     pub prices: Arc<PriceTable>,
     pub items: Arc<Vec<PricedItemRow>>,
-    pub category_totals: Vec<(String, f64)>,
+    pub category_totals: Arc<Vec<(String, f64)>>,
     pub stash_chaos: f64,
     pub backpack_chaos: f64,
     pub total_chaos: f64,
@@ -308,8 +307,14 @@ impl TrackerState {
             && self.snapshots.is_empty()
     }
 
+    pub fn is_trade_query_active(&self) -> bool {
+        self.character_unique_estimating
+            || self.character_unique_estimates.iter().any(|e| e.checking)
+            || self.character_gem_estimates.iter().any(|e| e.checking)
+    }
+
     pub fn divine_chaos(&self) -> f64 {
-        self.prices.divine_chaos.max(20.0)
+        self.prices.divine_chaos.max(1.0)
     }
 
     /// Farming rate in Divine/hr — locked strictly to completed snapshot intervals
@@ -432,6 +437,7 @@ pub struct TrackerHandle {
     sync_cancel: Arc<AtomicBool>,
     sync_running: Arc<AtomicBool>,
     unique_est_cancel: Arc<AtomicBool>,
+    account_epoch: Arc<AtomicU64>,
 }
 
 impl TrackerHandle {
@@ -463,6 +469,14 @@ impl TrackerHandle {
         self.request_repaint();
     }
 
+    pub fn current_epoch(&self) -> u64 {
+        self.account_epoch.load(Ordering::SeqCst)
+    }
+
+    pub fn bump_epoch(&self) -> u64 {
+        self.account_epoch.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
     #[cfg(test)]
     pub fn dummy_for_test() -> Self {
         let (cmd_tx, _rx) = mpsc::unbounded_channel();
@@ -470,8 +484,10 @@ impl TrackerHandle {
         let trade_search_limiter = GggRateLimiter::new_trade_search();
         let trade_fetch_limiter = GggRateLimiter::new_trade_fetch();
         let now = Utc::now();
-        let mut test_cfg = AppConfig::default();
-        test_cfg.tracked_tab_ids = vec!["t1".to_string(), "t2".to_string()];
+        let test_cfg = AppConfig {
+            tracked_tab_ids: vec!["t1".to_string(), "t2".to_string()],
+            ..AppConfig::default()
+        };
         let mut test_tab_counts = HashMap::new();
         test_tab_counts.insert("t1".to_string(), 1);
         test_tab_counts.insert("t2".to_string(), 1);
@@ -813,7 +829,7 @@ impl TrackerHandle {
                     tooltip: ItemTooltipData::default(),
                 },
             ]),
-            category_totals: vec![
+            category_totals: Arc::new(vec![
                 ("Currency".to_string(), 17900.0),
                 ("Delve".to_string(), 8230.0),
                 ("Skill Gem".to_string(), 2038.0),
@@ -821,7 +837,7 @@ impl TrackerHandle {
                 ("Blight Oil".to_string(), 1605.0),
                 ("Thread".to_string(), 830.0),
                 ("Div Card".to_string(), 695.0),
-            ],
+            ]),
             stash_chaos: 24320.0,
             backpack_chaos: 380.0,
             total_chaos: 24320.0,
@@ -996,6 +1012,7 @@ impl TrackerHandle {
             sync_cancel: Arc::new(AtomicBool::new(false)),
             sync_running: Arc::new(AtomicBool::new(false)),
             unique_est_cancel: Arc::new(AtomicBool::new(false)),
+            account_epoch: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -1538,10 +1555,14 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         .maintain_snapshots(&config.league, Utc::now(), Some(&db_file), false)
         .unwrap_or_else(|_| db.db_stats(&config.league, Some(&db_file)));
 
-    let cached_prices = PriceTable::load_cached(&config.league, 60).unwrap_or_else(|| PriceTable {
-        league: config.league.clone(),
-        ..PriceTable::default()
-    });
+    let init_catalog = LeagueCatalog::default();
+    let fallback_init_league = resolve_pricing_league(&config.league, &init_catalog);
+    let cached_prices = PriceTable::load_cached(&config.league, 60)
+        .or_else(|| PriceTable::load_cached(&fallback_init_league, 60))
+        .unwrap_or_else(|| PriceTable {
+            league: config.league.clone(),
+            ..PriceTable::default()
+        });
     let characters = db.load_characters().unwrap_or_default();
     let stash_tabs = db.load_stash_tabs(&config.league).unwrap_or_default();
     let tab_item_counts = db.load_tab_item_counts(&config.league).unwrap_or_default();
@@ -1558,13 +1579,15 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
     let stale_goal_ids: Vec<i64> = goals
         .iter()
         .filter(|g| {
-            g.history.len() <= 5
+            let is_currency_or_card = matches!(g.effective_item_class(), 5 | 6);
+            g.history.is_empty()
                 || g.icon.is_empty()
-                || g.properties.is_empty()
+                || (!is_currency_or_card && g.properties.is_empty())
                 || g.last_unit_chaos <= 0.0
                 || (g.implicit_mods.is_empty()
                     && g.explicit_mods.is_empty()
-                    && g.description.is_empty())
+                    && g.description.is_empty()
+                    && g.flavour_text.is_empty())
         })
         .map(|g| g.id)
         .collect();
@@ -1594,7 +1617,6 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         detect_active_session_anchor(&snapshots, now_init);
 
     let init_char_leagues: Vec<String> = characters.iter().map(|c| c.league.clone()).collect();
-    let init_catalog = LeagueCatalog::default();
     let init_available_leagues =
         build_sorted_league_list(&init_catalog, &init_char_leagues, &config.league);
 
@@ -1635,7 +1657,7 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         tab_item_counts: Arc::new(tab_item_counts),
         prices: Arc::new(cached_prices),
         items: Arc::new(Vec::new()),
-        category_totals: Vec::new(),
+        category_totals: Arc::new(Vec::new()),
         stash_chaos: 0.0,
         backpack_chaos: 0.0,
         total_chaos: 0.0,
@@ -1677,16 +1699,18 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
 
     if !stash_items.is_empty() {
         recompute_valuation(&mut init_state, &stash_items);
-        // Seed or migrate the rolling baseline directly from raw SQLite `stash_items` so
-        // temporary poe.ninja delistings or min_item_chaos dips never fabricate phantom losses!
-        let existing_base = db
-            .load_snapshot_baseline(&init_state.config.league)
-            .unwrap_or_default();
-        if existing_base.is_empty() || is_legacy_baseline(&existing_base) {
-            let _ = db.replace_snapshot_baseline(
-                &init_state.config.league,
-                &build_raw_economy_baseline(&stash_items, &init_state.prices),
-            );
+        // Only seed/migrate the rolling baseline when non-empty prices are loaded so cold-cache
+        // startups never write `unit_chaos = 0.0` across `snapshot_baseline_items`.
+        if init_state.prices.total_entries > 0 {
+            let existing_base = db
+                .load_snapshot_baseline(&init_state.config.league)
+                .unwrap_or_default();
+            if existing_base.is_empty() || is_legacy_baseline(&existing_base) {
+                let _ = db.replace_snapshot_baseline(
+                    &init_state.config.league,
+                    &build_raw_economy_baseline(&stash_items, &init_state.prices),
+                );
+            }
         }
     } else if let Some(last_pt) = init_state.net_worth_history.last() {
         init_state.stash_chaos = last_pt.stash_chaos;
@@ -1705,6 +1729,7 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
     let sync_cancel = Arc::new(AtomicBool::new(false));
     let sync_running = Arc::new(AtomicBool::new(false));
     let unique_est_cancel = Arc::new(AtomicBool::new(false));
+    let account_epoch = Arc::new(AtomicU64::new(0));
 
     let handle = TrackerHandle {
         state: Arc::clone(&state),
@@ -1716,6 +1741,7 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         sync_cancel: Arc::clone(&sync_cancel),
         sync_running: Arc::clone(&sync_running),
         unique_est_cancel: Arc::clone(&unique_est_cancel),
+        account_epoch: Arc::clone(&account_epoch),
     };
 
     let worker_handle = handle.clone();
@@ -1877,6 +1903,17 @@ fn reload_valuation_from_db(g: &mut TrackerState, db: &WealthDb) {
         .load_stash_items_for_tabs(&g.config.league, Some(&allowed))
         .unwrap_or_default();
     recompute_valuation(g, &stash);
+    if !stash.is_empty() && g.prices.total_entries > 0 {
+        let existing_base = db
+            .load_snapshot_baseline(&g.config.league)
+            .unwrap_or_default();
+        if existing_base.is_empty() || is_legacy_baseline(&existing_base) {
+            let _ = db.replace_snapshot_baseline(
+                &g.config.league,
+                &build_raw_economy_baseline(&stash, &g.prices),
+            );
+        }
+    }
     check_and_fire_goal_notifications(g, db);
 }
 
@@ -1950,10 +1987,20 @@ async fn run_tracker_loop(
         ));
     }
 
-    let mut auto_stash_tick = tokio::time::interval(Duration::from_secs(60));
+    let mut auto_stash_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(60),
+        Duration::from_secs(60),
+    );
+    auto_stash_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut mins_since_auto_stash: u32 = 0;
     let mut mins_since_price_refresh: u32 = 0;
     let mut login_in_flight = false;
+    let http_pool = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .user_agent(crate::app_info::USER_AGENT)
+        .build()
+        .unwrap_or_default();
     let trade_client = TradePriceClient::with_limiters(
         handle.trade_search_limiter.clone(),
         handle.trade_fetch_limiter.clone(),
@@ -1980,8 +2027,10 @@ async fn run_tracker_loop(
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
                     TrackerCommand::FetchLeagues => {
-                        if let Ok(catalog) = fetch_league_catalog().await {
-                            let need_price_refresh = {
+                        if let Ok(catalog) =
+                            crate::pricing::fetch_league_catalog_with_client(&http_pool).await
+                        {
+                            let (need_price_refresh, resolved_for_rolls) = {
                                 let mut g = handle.state.lock();
                                 g.league_catalog = catalog;
                                 if !g.is_account_bound() && g.config.league.trim().is_empty() {
@@ -1992,14 +2041,26 @@ async fn run_tracker_loop(
                                 rebuild_available_leagues(&mut g);
                                 let resolved =
                                     resolve_pricing_league(&g.config.league, &g.league_catalog);
-                                g.prices.total_entries == 0
-                                    || !g.prices.league.eq_ignore_ascii_case(&resolved)
+                                let need_prices = g.prices.total_entries == 0
+                                    || !g.prices.league.eq_ignore_ascii_case(&resolved);
+                                (need_prices, resolved)
                             };
                             handle.request_repaint();
                             if need_price_refresh {
                                 let _ = handle
                                     .cmd_tx
                                     .send(TrackerCommand::RefreshPrices { force: false });
+                            }
+                            if unique_rolls.by_name.is_empty() && !UniqueRollIndex::is_cache_fresh() {
+                                if let Some(ref tc) = trade_client {
+                                    let tc_c = tc.clone();
+                                    let tx_c = handle.cmd_tx.clone();
+                                    tokio::spawn(async move {
+                                        let idx =
+                                            tc_c.load_or_fetch_unique_rolls(&resolved_for_rolls).await;
+                                        let _ = tx_c.send(TrackerCommand::UniqueRollsLoaded(idx));
+                                    });
+                                }
                             }
                         }
                     }
@@ -2067,7 +2128,9 @@ async fn run_tracker_loop(
                                 &handle,
                                 Some(format!("Fetching poe.ninja prices for {league}...")),
                             );
-                            if let Ok(pl_table) = PriceTable::fetch_live(&league).await {
+                            if let Ok(pl_table) =
+                                PriceTable::fetch_live_with_client(&http_pool, &league).await
+                            {
                                 if pl_table.total_entries > 0 {
                                     live_result = Some(Ok(pl_table));
                                 }
@@ -2082,7 +2145,11 @@ async fn run_tracker_loop(
                                         "Fetching poe.ninja prices for {fallback_price_league}..."
                                     )),
                                 );
-                                PriceTable::fetch_live(&fallback_price_league).await
+                                PriceTable::fetch_live_with_client(
+                                    &http_pool,
+                                    &fallback_price_league,
+                                )
+                                .await
                             }
                         };
 
@@ -2192,6 +2259,7 @@ async fn run_tracker_loop(
                             }
                         }
                         if auto_switched_league {
+                            handle.bump_epoch();
                             let _ = handle
                                 .cmd_tx
                                 .send(TrackerCommand::RefreshPrices { force: false });
@@ -2433,6 +2501,9 @@ async fn run_tracker_loop(
                             }
                         }
                         if config.league != prev_league || account_changed {
+                            handle.bump_epoch();
+                            handle.cancel_stash_sync();
+                            handle.cancel_unique_estimates();
                             if config.league != prev_league {
                                 let _ = handle
                                     .cmd_tx
@@ -2678,30 +2749,13 @@ async fn run_tracker_loop(
                     TrackerCommand::ToggleCharacterItemMod { item_id, mod_id } => {
                         {
                             let mut g = handle.state.lock();
-                            let mut updated_row = {
-                                let list = Arc::make_mut(&mut g.character_unique_estimates);
-                                list.iter_mut().find(|r| r.item_id == item_id).and_then(|row| {
-                                    if let Some(m) = row.mods.iter_mut().find(|m| m.id == mod_id) {
-                                        m.selected = !m.selected;
-                                        row.user_customized = true;
-                                        Some(row.clone())
-                                    } else {
-                                        None
-                                    }
-                                })
-                            };
-                            if updated_row.is_none() {
-                                let list = Arc::make_mut(&mut g.character_gem_estimates);
-                                updated_row = list.iter_mut().find(|r| r.item_id == item_id).and_then(|row| {
-                                    if let Some(m) = row.mods.iter_mut().find(|m| m.id == mod_id) {
-                                        m.selected = !m.selected;
-                                        row.user_customized = true;
-                                        Some(row.clone())
-                                    } else {
-                                        None
-                                    }
+                            let updated_row =
+                                mutate_character_estimate_row(&mut g, &item_id, false, |row| {
+                                    let m = row.mods.iter_mut().find(|m| m.id == mod_id)?;
+                                    m.selected = !m.selected;
+                                    row.user_customized = true;
+                                    Some(row.clone())
                                 });
-                            }
                             if let Some(ref row) = updated_row {
                                 persist_gear_row_prefs(&g, &db, row);
                             }
@@ -2711,32 +2765,16 @@ async fn run_tracker_loop(
                     TrackerCommand::ToggleCharacterItemModExact { item_id, mod_id } => {
                         {
                             let mut g = handle.state.lock();
-                            let mut updated_row = {
-                                let list = Arc::make_mut(&mut g.character_unique_estimates);
-                                list.iter_mut().find(|r| r.item_id == item_id).and_then(|row| {
-                                    if let Some(m) = row.mods.iter_mut().find(|m| m.id == mod_id) {
-                                        if m.has_exact_toggle() {
-                                            m.exact_roll = !m.exact_roll;
-                                            row.user_customized = true;
-                                            return Some(row.clone());
-                                        }
+                            let updated_row =
+                                mutate_character_estimate_row(&mut g, &item_id, false, |row| {
+                                    let m = row.mods.iter_mut().find(|m| m.id == mod_id)?;
+                                    if !m.has_exact_toggle() {
+                                        return None;
                                     }
-                                    None
-                                })
-                            };
-                            if updated_row.is_none() {
-                                let list = Arc::make_mut(&mut g.character_gem_estimates);
-                                updated_row = list.iter_mut().find(|r| r.item_id == item_id).and_then(|row| {
-                                    if let Some(m) = row.mods.iter_mut().find(|m| m.id == mod_id) {
-                                        if m.has_exact_toggle() {
-                                            m.exact_roll = !m.exact_roll;
-                                            row.user_customized = true;
-                                            return Some(row.clone());
-                                        }
-                                    }
-                                    None
+                                    m.exact_roll = !m.exact_roll;
+                                    row.user_customized = true;
+                                    Some(row.clone())
                                 });
-                            }
                             if let Some(ref row) = updated_row {
                                 persist_gear_row_prefs(&g, &db, row);
                             }
@@ -2746,30 +2784,16 @@ async fn run_tracker_loop(
                     TrackerCommand::SetCharacterItemAllExact { item_id, exact } => {
                         {
                             let mut g = handle.state.lock();
-                            let mut updated_row = {
-                                let list = Arc::make_mut(&mut g.character_unique_estimates);
-                                list.iter_mut().find(|r| r.item_id == item_id).map(|row| {
+                            let updated_row =
+                                mutate_character_estimate_row(&mut g, &item_id, false, |row| {
                                     for m in &mut row.mods {
                                         if m.has_exact_toggle() {
                                             m.exact_roll = exact;
                                         }
                                     }
                                     row.user_customized = true;
-                                    row.clone()
-                                })
-                            };
-                            if updated_row.is_none() {
-                                let list = Arc::make_mut(&mut g.character_gem_estimates);
-                                updated_row = list.iter_mut().find(|r| r.item_id == item_id).map(|row| {
-                                    for m in &mut row.mods {
-                                        if m.has_exact_toggle() {
-                                            m.exact_roll = exact;
-                                        }
-                                    }
-                                    row.user_customized = true;
-                                    row.clone()
+                                    Some(row.clone())
                                 });
-                            }
                             if let Some(ref row) = updated_row {
                                 persist_gear_row_prefs(&g, &db, row);
                             }
@@ -2808,14 +2832,12 @@ async fn run_tracker_loop(
                             let pending = Arc::make_mut(&mut g.pending_gear_upgrades);
                             pending.retain(|u| u.item_id != item_id);
 
-                            let mut status_msg: Option<String> = None;
-                            {
-                                let list = Arc::make_mut(&mut g.character_unique_estimates);
-                                if let Some(row) = list.iter_mut().find(|r| r.item_id == item_id) {
+                            let status_msg =
+                                mutate_character_estimate_row(&mut g, &item_id, true, |row| {
                                     row.paid_amount = clean_amt;
                                     row.paid_currency = Some(currency.clone());
                                     row.paid_chaos = paid_chaos;
-                                    status_msg = Some(match currency.as_str() {
+                                    Some(match currency.as_str() {
                                         "divine" | "chaos" => {
                                             let disp = row
                                                 .formatted_paid()
@@ -2826,30 +2848,8 @@ async fn run_tracker_loop(
                                             format!("Marked {} as Self-Found / Crafted.", row.name)
                                         }
                                         _ => format!("Skipped cost prompt for {}.", row.name),
-                                    });
-                                }
-                            }
-                            if status_msg.is_none() {
-                                let list = Arc::make_mut(&mut g.character_gem_estimates);
-                                if let Some(row) = list.iter_mut().find(|r| r.item_id == item_id) {
-                                    row.paid_amount = clean_amt;
-                                    row.paid_currency = Some(currency.clone());
-                                    row.paid_chaos = paid_chaos;
-                                    status_msg = Some(match currency.as_str() {
-                                        "divine" | "chaos" => {
-                                            let disp = row
-                                                .formatted_paid()
-                                                .unwrap_or_else(|| "recorded".to_string());
-                                            format!("Recorded cost for {}: {disp}.", row.name)
-                                        }
-                                        "self_found" => {
-                                            format!("Marked {} as Self-Found / Crafted.", row.name)
-                                        }
-                                        _ => format!("Skipped cost prompt for {}.", row.name),
-                                    });
-                                    sort_gem_estimates(list);
-                                }
-                            }
+                                    })
+                                });
                             if let Some(msg) = status_msg {
                                 g.status_banner = msg;
                             }
@@ -2872,9 +2872,8 @@ async fn run_tracker_loop(
                     } => {
                         {
                             let mut g = handle.state.lock();
-                            let mut updated_row = {
-                                let list = Arc::make_mut(&mut g.character_unique_estimates);
-                                list.iter_mut().find(|r| r.item_id == item_id).map(|row| {
+                            let updated_row =
+                                mutate_character_estimate_row(&mut g, &item_id, false, |row| {
                                     if let Some(v) = include_non_corrupted {
                                         row.include_non_corrupted = v;
                                     }
@@ -2882,22 +2881,8 @@ async fn run_tracker_loop(
                                         row.match_base_type = v;
                                     }
                                     row.user_customized = true;
-                                    row.clone()
-                                })
-                            };
-                            if updated_row.is_none() {
-                                let list = Arc::make_mut(&mut g.character_gem_estimates);
-                                updated_row = list.iter_mut().find(|r| r.item_id == item_id).map(|row| {
-                                    if let Some(v) = include_non_corrupted {
-                                        row.include_non_corrupted = v;
-                                    }
-                                    if let Some(v) = match_base_type {
-                                        row.match_base_type = v;
-                                    }
-                                    row.user_customized = true;
-                                    row.clone()
+                                    Some(row.clone())
                                 });
-                            }
                             if let Some(ref row) = updated_row {
                                 persist_gear_row_prefs(&g, &db, row);
                             }
@@ -2921,11 +2906,11 @@ async fn run_tracker_loop(
                                 let prices = g.prices.clone();
                                 let ch_name = g.config.character_name.clone();
                                 let found_item = find_character_item_by_id(&snap, &item_id);
-                                let found_row_snap = {
-                                    let list = Arc::make_mut(&mut g.character_unique_estimates);
-                                    if let Some(row) =
-                                        list.iter_mut().find(|r| r.item_id == item_id)
-                                    {
+                                let found_row_snap = mutate_character_estimate_row(
+                                    &mut g,
+                                    &item_id,
+                                    false,
+                                    |row| {
                                         if row.checking {
                                             Some(Err(()))
                                         } else {
@@ -2933,22 +2918,8 @@ async fn run_tracker_loop(
                                             row.error = None;
                                             Some(Ok(row.clone()))
                                         }
-                                    } else {
-                                        None
-                                    }
-                                }
-                                .or_else(|| {
-                                    let list = Arc::make_mut(&mut g.character_gem_estimates);
-                                    list.iter_mut().find(|r| r.item_id == item_id).map(|row| {
-                                        if row.checking {
-                                            Err(())
-                                        } else {
-                                            row.checking = true;
-                                            row.error = None;
-                                            Ok(row.clone())
-                                        }
-                                    })
-                                });
+                                    },
+                                );
                                 if let (Some(it), Some(Ok(row_snap))) = (found_item, found_row_snap)
                                 {
                                     let mods = row_snap.mods.clone();
@@ -3048,34 +3019,24 @@ async fn run_tracker_loop(
                                     apply_gear_costs(&mut estimates, &saved_costs);
                                 }
                                 merge_previous_estimates(&mut estimates, &prev, true);
-                                let mut queue: Vec<(
-                                    crate::poe_api::CharacterItem,
-                                    Vec<crate::trade_pricing::CheckableQueryMod>,
-                                    bool,
-                                    bool,
-                                    bool,
-                                )> = Vec::new();
+                                let mut queue = Vec::new();
                                 for est in &mut estimates {
-                                    // Query ALL active gear one-by-one using persisted/auto-guessed checkboxes,
-                                    // skipping only authoritative poe.ninja no-brainers unless customized by user!
                                     let skip_nobrainer = est.is_unique()
                                         && est.is_ninja_nobrainer
                                         && est.ninja_chaos.is_some()
                                         && !est.user_customized;
                                     if !skip_nobrainer {
-                                        let found = snap
-                                            .equipped
-                                            .iter()
-                                            .chain(snap.passive_jewels.iter())
-                                            .find(|i| i.id == est.item_id)
-                                            .cloned();
-                                        if let Some(it) = found {
+                                        if let Some(it) =
+                                            find_character_item_by_id(&snap, &est.item_id)
+                                        {
                                             est.checking = true;
                                             est.error = None;
                                             let allow_relax =
                                                 est.is_unique() && !est.user_customized;
+                                            let label = it.name.clone();
                                             queue.push((
                                                 it,
+                                                label,
                                                 est.mods.clone(),
                                                 est.include_non_corrupted,
                                                 est.match_base_type,
@@ -3111,64 +3072,15 @@ async fn run_tracker_loop(
                         };
                         handle.request_repaint();
                         if let Some((ch_name, trade_league, prices, queue)) = prep {
-                            let h_batch = handle.clone();
-                            let tx = handle.cmd_tx.clone();
-                            let cancel = Arc::clone(&handle.unique_est_cancel);
-                            let total = queue.len();
-                            let item_ids: Vec<String> =
-                                queue.iter().map(|(it, _, _, _, _)| it.id.clone()).collect();
-                            tokio::spawn(async move {
-                                let mut cancelled = false;
-                                for (idx, (item, mods, non_corr, match_base, allow_relax)) in
-                                    queue.into_iter().enumerate()
-                                {
-                                    if cancel.load(Ordering::Relaxed) {
-                                        cancelled = true;
-                                        break;
-                                    }
-                                    {
-                                        let mut g = h_batch.state.lock();
-                                        g.trade_busy_message = Some(format!(
-                                            "Checking Trade ({}/{}): {}...",
-                                            idx + 1,
-                                            total,
-                                            item.name
-                                        ));
-                                    }
-                                    h_batch.request_repaint();
-                                    let res = tc
-                                        .estimate_item_from_selection(
-                                            &trade_league,
-                                            &item,
-                                            &mods,
-                                            non_corr,
-                                            match_base,
-                                            allow_relax,
-                                            &prices,
-                                            Some(cancel.as_ref()),
-                                        )
-                                        .await
-                                        .map_err(|e| format!("{e:#}"));
-                                    if cancel.load(Ordering::Relaxed) {
-                                        cancelled = true;
-                                        break;
-                                    }
-                                    let _ = tx.send(
-                                        TrackerCommand::CharacterUniqueEstimateUpdated {
-                                            character_name: ch_name.clone(),
-                                            item_id: item.id.clone(),
-                                            progress: Some((idx + 1, total)),
-                                            outcome: res,
-                                        },
-                                    );
-                                }
-                                let _ = tx.send(TrackerCommand::CharacterUniqueEstimateFinished {
-                                    character_name: ch_name,
-                                    item_ids,
-                                    cancelled,
-                                    is_gems: false,
-                                });
-                            });
+                            spawn_batch_character_estimates(
+                                &handle,
+                                tc,
+                                ch_name,
+                                trade_league,
+                                prices,
+                                queue,
+                                false,
+                            );
                         }
                     }
                     TrackerCommand::EstimateCharacterGems { weapon_set_two } => {
@@ -3202,17 +3114,8 @@ async fn run_tracker_loop(
                                 }
                                 merge_previous_estimates(&mut estimates, &prev, true);
                                 sort_gem_estimates(&mut estimates);
-                                let mut queue: Vec<(
-                                    crate::poe_api::CharacterItem,
-                                    String,
-                                    Vec<crate::trade_pricing::CheckableQueryMod>,
-                                    bool,
-                                    bool,
-                                )> = Vec::new();
+                                let mut queue = Vec::new();
                                 for est in &mut estimates {
-                                    // Exact poe.ninja SkillGem matches (20/20, 21/20, Awakened 5/20,
-                                    // Enlighten 4, etc.) are already authoritative unless user-customized
-                                    // or Imbued; query everything else sequentially through the rate limiter.
                                     let skip_nobrainer = est.is_ninja_nobrainer
                                         && est.ninja_chaos.is_some()
                                         && !est.user_customized;
@@ -3228,6 +3131,7 @@ async fn run_tracker_loop(
                                                 est.mods.clone(),
                                                 est.include_non_corrupted,
                                                 est.match_base_type,
+                                                false,
                                             ));
                                         }
                                     }
@@ -3259,64 +3163,15 @@ async fn run_tracker_loop(
                         };
                         handle.request_repaint();
                         if let Some((ch_name, trade_league, prices, queue)) = prep {
-                            let h_batch = handle.clone();
-                            let tx = handle.cmd_tx.clone();
-                            let cancel = Arc::clone(&handle.unique_est_cancel);
-                            let total = queue.len();
-                            let item_ids: Vec<String> =
-                                queue.iter().map(|(it, _, _, _, _)| it.id.clone()).collect();
-                            tokio::spawn(async move {
-                                let mut cancelled = false;
-                                for (idx, (item, display_name, mods, non_corr, match_base)) in
-                                    queue.into_iter().enumerate()
-                                {
-                                    if cancel.load(Ordering::Relaxed) {
-                                        cancelled = true;
-                                        break;
-                                    }
-                                    {
-                                        let mut g = h_batch.state.lock();
-                                        g.trade_busy_message = Some(format!(
-                                            "Checking Trade ({}/{}): {}...",
-                                            idx + 1,
-                                            total,
-                                            display_name
-                                        ));
-                                    }
-                                    h_batch.request_repaint();
-                                    let res = tc
-                                        .estimate_item_from_selection(
-                                            &trade_league,
-                                            &item,
-                                            &mods,
-                                            non_corr,
-                                            match_base,
-                                            false,
-                                            &prices,
-                                            Some(cancel.as_ref()),
-                                        )
-                                        .await
-                                        .map_err(|e| format!("{e:#}"));
-                                    if cancel.load(Ordering::Relaxed) {
-                                        cancelled = true;
-                                        break;
-                                    }
-                                    let _ = tx.send(
-                                        TrackerCommand::CharacterUniqueEstimateUpdated {
-                                            character_name: ch_name.clone(),
-                                            item_id: item.id.clone(),
-                                            progress: Some((idx + 1, total)),
-                                            outcome: res,
-                                        },
-                                    );
-                                }
-                                let _ = tx.send(TrackerCommand::CharacterUniqueEstimateFinished {
-                                    character_name: ch_name,
-                                    item_ids,
-                                    cancelled,
-                                    is_gems: true,
-                                });
-                            });
+                            spawn_batch_character_estimates(
+                                &handle,
+                                tc,
+                                ch_name,
+                                trade_league,
+                                prices,
+                                queue,
+                                true,
+                            );
                         }
                     }
                     TrackerCommand::CharacterUniqueEstimateUpdated {
@@ -3340,14 +3195,11 @@ async fn run_tracker_loop(
                                     .map(|s| s.league.clone())
                                     .filter(|l| !l.trim().is_empty())
                                     .unwrap_or_else(|| g.config.league.clone());
-                                let mut applied_in_gear = false;
-                                let mut rate_err: Option<String> = None;
-                                {
-                                    let list = Arc::make_mut(&mut g.character_unique_estimates);
-                                    if let Some(row) =
-                                        list.iter_mut().find(|r| r.item_id == item_id)
-                                    {
-                                        applied_in_gear = true;
+                                let rate_err = mutate_character_estimate_row(
+                                    &mut g,
+                                    &item_id,
+                                    true,
+                                    |row| {
                                         row.checking = false;
                                         match &outcome {
                                             Ok(out) => {
@@ -3374,6 +3226,7 @@ async fn run_tracker_loop(
                                                     out.query_url.as_deref(),
                                                     &out.note,
                                                 );
+                                                None
                                             }
                                             Err(err) => {
                                                 row.error = Some(err.clone());
@@ -3386,62 +3239,14 @@ async fn run_tracker_loop(
                                                 if err.contains("429")
                                                     || err.contains("rate limit")
                                                 {
-                                                    rate_err = Some(err.clone());
+                                                    Some(err.clone())
+                                                } else {
+                                                    None
                                                 }
                                             }
                                         }
-                                    }
-                                }
-                                if !applied_in_gear {
-                                    let list = Arc::make_mut(&mut g.character_gem_estimates);
-                                    if let Some(row) =
-                                        list.iter_mut().find(|r| r.item_id == item_id)
-                                    {
-                                        row.checking = false;
-                                        match &outcome {
-                                            Ok(out) => {
-                                                let had_saved = row.trade_chaos.is_some();
-                                                if out.trade_chaos.is_some() || !had_saved {
-                                                    row.trade_chaos = out.trade_chaos;
-                                                    row.trade_listing_count = out.listing_count;
-                                                    row.trade_query_url = out.query_url.clone();
-                                                    row.last_queried_mods =
-                                                        out.matched_mods.clone();
-                                                    row.source = out.source;
-                                                    row.note = out.note.clone();
-                                                } else {
-                                                    row.trade_query_url = out.query_url.clone();
-                                                    row.note = "0 listings for strict filter · kept saved estimate".to_string();
-                                                }
-                                                row.error = None;
-                                                let _ = db.save_character_gear_trade_estimate(
-                                                    &ledger_league,
-                                                    &character_name,
-                                                    &item_id,
-                                                    out.trade_chaos,
-                                                    out.listing_count,
-                                                    out.query_url.as_deref(),
-                                                    &out.note,
-                                                );
-                                            }
-                                            Err(err) => {
-                                                row.error = Some(err.clone());
-                                                row.note = if row.ninja_chaos.is_some() {
-                                                    "Trade lookup failed · using poe.ninja"
-                                                        .to_string()
-                                                } else {
-                                                    "Trade lookup failed".to_string()
-                                                };
-                                                if err.contains("429")
-                                                    || err.contains("rate limit")
-                                                {
-                                                    rate_err = Some(err.clone());
-                                                }
-                                            }
-                                        }
-                                        sort_gem_estimates(list);
-                                    }
-                                }
+                                    },
+                                );
                                 if let Some(err) = rate_err {
                                     g.status_banner = err;
                                 }
@@ -3605,6 +3410,12 @@ async fn run_tracker_loop(
                                                             || e.category
                                                                 .eq_ignore_ascii_case(&raw_category))
                                                 })
+                                                .or_else(|| {
+                                                    rows.iter().find(|e| {
+                                                        e.category
+                                                            .eq_ignore_ascii_case(&raw_category)
+                                                    })
+                                                })
                                                 .or_else(|| rows.first())
                                         });
                                     let last_unit_chaos =
@@ -3646,7 +3457,7 @@ async fn run_tracker_loop(
                                     format!("Added \"{name}\" to tracked goals — loading poe.ninja stats...");
                                 drop(g);
                                 handle.request_repaint();
-                                spawn_goal_details_fetch(&handle, id);
+                                spawn_goal_details_fetch(&handle, id, &http_pool);
                             }
                             Err(err) => {
                                 handle.state.lock().last_error =
@@ -3718,7 +3529,9 @@ async fn run_tracker_loop(
                                 .lookup_goal_price(goal)
                                 .map(|e| e.chaos)
                                 .filter(|&v| v > 0.0)
-                                .unwrap_or(goal.last_unit_chaos);
+                                .or_else(|| (goal.last_unit_chaos > 0.0).then_some(goal.last_unit_chaos))
+                                .or_else(|| goal.history.last().map(|p| p.chaos_value))
+                                .unwrap_or(0.0);
                             let target_c = unit_c * goal.target_qty.max(1) as f64;
                             send_goal_reached_notification(
                                 &format!("PoE Wealth Alert Test: {}", goal.name),
@@ -3731,7 +3544,7 @@ async fn run_tracker_loop(
                         }
                     }
                     TrackerCommand::RefreshGoalDetails(id) => {
-                        spawn_goal_details_fetch(&handle, id);
+                        spawn_goal_details_fetch(&handle, id, &http_pool);
                     }
                     TrackerCommand::GoalDetailsLoaded { id, payload } => {
                         let league = handle.state.lock().config.league.clone();
@@ -3763,24 +3576,7 @@ async fn run_tracker_loop(
 
                         let tx = handle.cmd_tx.clone();
                         tokio::spawn(async move {
-                            let res = match std::env::current_exe() {
-                                Ok(exe) => {
-                                    let mut cmd = tokio::process::Command::new(exe);
-                                    cmd.arg("--login-window")
-                                        .stdout(std::process::Stdio::piped())
-                                        .stderr(std::process::Stdio::null());
-                                    #[cfg(target_os = "windows")]
-                                    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-                                    match cmd.output().await {
-                                        Ok(out) => {
-                                            let text = String::from_utf8_lossy(&out.stdout);
-                                            Ok(parse_login_stdout(&text))
-                                        }
-                                        Err(e) => Err(format!("Failed to open sign-in window: {e}")),
-                                    }
-                                }
-                                Err(e) => Err(format!("Could not locate executable: {e}")),
-                            };
+                            let res = spawn_and_await_login_window().await;
                             let _ = tx.send(TrackerCommand::WebLoginCompleted(res));
                         });
                     }
@@ -3811,6 +3607,9 @@ async fn run_tracker_loop(
                                                         .eq_ignore_ascii_case(acct.trim());
                                                 g.config.account_name = acct.trim().to_string();
                                                 if acct_changed {
+                                                    handle.bump_epoch();
+                                                    handle.cancel_stash_sync();
+                                                    handle.cancel_unique_estimates();
                                                     // Fresh account attach: list all tabs once and leave ALL unchecked
                                                     // so we never burn GGG quota querying empty tabs automatically!
                                                     g.config.tracked_tab_ids.clear();
@@ -3853,6 +3652,7 @@ async fn run_tracker_loop(
                         handle.request_repaint();
                     }
                     TrackerCommand::DisconnectAccount => {
+                        handle.bump_epoch();
                         handle.cancel_stash_sync();
                         handle.cancel_unique_estimates();
                         poesessid.clear();
@@ -3895,7 +3695,7 @@ async fn run_tracker_loop(
                             g.stash_tabs = Arc::new(Vec::new());
                             g.tab_item_counts = Arc::new(HashMap::new());
                             g.items = Arc::new(Vec::new());
-                            g.category_totals.clear();
+                            g.category_totals = Arc::new(Vec::new());
                             g.stash_chaos = 0.0;
                             g.backpack_chaos = 0.0;
                             g.total_chaos = 0.0;
@@ -3990,6 +3790,7 @@ async fn refresh_tracked_stash_flow(
     poesessid: &str,
     is_auto: bool,
 ) {
+    let start_epoch = handle.current_epoch();
     let (cfg, probe_index, pre_sync_baseline) = {
         let g = handle.state.lock();
         let cfg = g.config.clone();
@@ -4048,8 +3849,18 @@ async fn refresh_tracked_stash_flow(
         )
         .await
     {
-        Ok(res) => res,
+        Ok(res) => {
+            if handle.current_epoch() != start_epoch {
+                set_sync_status(handle, None, None);
+                return;
+            }
+            res
+        }
         Err(err) => {
+            if handle.current_epoch() != start_epoch {
+                set_sync_status(handle, None, None);
+                return;
+            }
             let msg = format!("{err:#}");
             let mut g = handle.state.lock();
             g.quota = api.limiter().snapshot();
@@ -4095,6 +3906,25 @@ async fn refresh_tracked_stash_flow(
 
     let mut synced_tabs = 0usize;
     let mut cancelled = false;
+    let mut live_counts = db.load_tab_item_counts(&cfg.league).unwrap_or_default();
+    let allowed_set: HashSet<String> = targets.iter().map(|t| t.id.clone()).collect();
+    let mut tabs_cache: HashMap<String, Vec<NormalizedItem>> = HashMap::with_capacity(total_targets);
+    for it in db
+        .load_stash_items_for_tabs(&cfg.league, Some(&allowed_set))
+        .unwrap_or_default()
+    {
+        tabs_cache.entry(it.tab_id.clone()).or_default().push(it);
+    }
+    let flatten_cached_tabs = |cache: &HashMap<String, Vec<NormalizedItem>>| -> Vec<NormalizedItem> {
+        let total_len: usize = cache.values().map(Vec::len).sum();
+        let mut flat = Vec::with_capacity(total_len);
+        for t in &targets {
+            if let Some(v) = cache.get(&t.id) {
+                flat.extend(v.iter().cloned());
+            }
+        }
+        flat
+    };
 
     for (idx, tab) in targets.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -4104,11 +3934,16 @@ async fn refresh_tracked_stash_flow(
 
         if tab.index == probe_index {
             let _ = db.upsert_tab_items(&cfg.league, &tab.id, &probe_items);
+            live_counts.insert(tab.id.clone(), probe_items.len());
+            tabs_cache.insert(tab.id.clone(), probe_items.clone());
+            let flat = flatten_cached_tabs(&tabs_cache);
             synced_tabs += 1;
             {
                 let mut g = handle.state.lock();
                 g.quota = api.limiter().snapshot();
-                reload_valuation_from_db(&mut g, db);
+                g.tab_item_counts = Arc::new(live_counts.clone());
+                recompute_valuation(&mut g, &flat);
+                check_and_fire_goal_notifications(&mut g, db);
                 g.sync_progress = Some(SyncProgress {
                     completed: synced_tabs,
                     total: total_targets,
@@ -4150,14 +3985,23 @@ async fn refresh_tracked_stash_flow(
             .await
         {
             Ok((_, items)) => {
-                // Commit each tab immediately to SQLite and refresh UI live!
+                if handle.current_epoch() != start_epoch {
+                    set_sync_status(handle, None, None);
+                    return;
+                }
+                // Commit each tab immediately to SQLite and update in-memory valuation in O(N) (zero re-reads)!
                 let _ = db.upsert_tab_items(&cfg.league, &tab.id, &items);
+                live_counts.insert(tab.id.clone(), items.len());
+                tabs_cache.insert(tab.id.clone(), items);
+                let flat = flatten_cached_tabs(&tabs_cache);
                 synced_tabs += 1;
                 {
                     let mut g = handle.state.lock();
                     g.quota = api.limiter().snapshot();
                     g.last_error = None;
-                    reload_valuation_from_db(&mut g, db);
+                    g.tab_item_counts = Arc::new(live_counts.clone());
+                    recompute_valuation(&mut g, &flat);
+                    check_and_fire_goal_notifications(&mut g, db);
                     g.sync_progress = Some(SyncProgress {
                         completed: synced_tabs,
                         total: total_targets,
@@ -4166,6 +4010,10 @@ async fn refresh_tracked_stash_flow(
                 handle.request_repaint();
             }
             Err(err) => {
+                if handle.current_epoch() != start_epoch {
+                    set_sync_status(handle, None, None);
+                    return;
+                }
                 let msg = format!("{err:#}");
                 if msg.contains(SYNC_CANCELLED_ERR) {
                     cancelled = true;
@@ -4181,9 +4029,29 @@ async fn refresh_tracked_stash_flow(
         }
     }
 
-    if synced_tabs > 0 {
+    if handle.current_epoch() != start_epoch {
+        set_sync_status(handle, None, None);
+        return;
+    }
+
+    if synced_tabs > 0 && cancelled {
+        // Partial cancelled sync: keep the tabs already persisted to `stash_items` and live UI,
+        // without recording a half-synced snapshot or mutating `snapshot_baseline_items` / queued gear!
+        let flat = flatten_cached_tabs(&tabs_cache);
+        let mut g = handle.state.lock();
+        g.quota = api.limiter().snapshot();
+        g.last_stash_sync = Some(Utc::now());
+        g.last_error = None;
+        g.tab_item_counts = Arc::new(live_counts);
+        recompute_valuation(&mut g, &flat);
+        check_and_fire_goal_notifications(&mut g, db);
+        g.status_banner = format!(
+            "Snapshot paused at {synced_tabs}/{total_targets} tabs — {synced_tabs} tabs saved"
+        );
+    } else if synced_tabs > 0 {
         let now = Utc::now();
         let prev_baseline = pre_sync_baseline;
+        let curr_raw_stash = flatten_cached_tabs(&tabs_cache);
 
         let (
             curr_baseline,
@@ -4197,14 +4065,12 @@ async fn refresh_tracked_stash_flow(
             g.quota = api.limiter().snapshot();
             g.last_stash_sync = Some(now);
             g.last_error = None;
-            reload_valuation_from_db(&mut g, db);
+            g.tab_item_counts = Arc::new(live_counts);
+            recompute_valuation(&mut g, &curr_raw_stash);
+            check_and_fire_goal_notifications(&mut g, db);
 
-            // Build current baseline from raw SQLite stash stacks (never price-filtered!) so
-            // poe.ninja delistings or threshold dips on untouched items stay at dq == 0.
-            let allowed: HashSet<String> = g.config.tracked_tab_ids.iter().cloned().collect();
-            let curr_raw_stash = db
-                .load_stash_items_for_tabs(&cfg.league, Some(&allowed))
-                .unwrap_or_default();
+            // Build current baseline directly from the synced raw stash stacks (never price-filtered!)
+            // so poe.ninja delistings or threshold dips on untouched items stay at dq == 0.
             let curr_base = build_raw_economy_baseline(&curr_raw_stash, &g.prices);
             let (deltas, price_deltas) = if prev_baseline.is_empty() {
                 (Vec::new(), Vec::new())
@@ -4445,17 +4311,174 @@ fn fallback_raw_category(item: &NormalizedItem) -> &'static str {
     }
 }
 
-/// Detects legacy price-filtered baseline keys (`name|Category`) predating canonical raw keys (`name|ftN`).
+/// Mutates a character item or skill gem estimate row by `item_id` across both `character_unique_estimates`
+/// and `character_gem_estimates`, optionally re-sorting gem estimates when modified.
+fn mutate_character_estimate_row<T>(
+    g: &mut TrackerState,
+    item_id: &str,
+    sort_gems_after: bool,
+    f: impl FnOnce(&mut CharacterItemEstimate) -> Option<T>,
+) -> Option<T> {
+    if g.character_unique_estimates
+        .iter()
+        .any(|r| r.item_id == item_id)
+    {
+        let list = Arc::make_mut(&mut g.character_unique_estimates);
+        if let Some(row) = list.iter_mut().find(|r| r.item_id == item_id) {
+            return f(row);
+        }
+        return None;
+    }
+    if g.character_gem_estimates
+        .iter()
+        .any(|r| r.item_id == item_id)
+    {
+        let list = Arc::make_mut(&mut g.character_gem_estimates);
+        let res = list.iter_mut().find(|r| r.item_id == item_id).and_then(f);
+        if sort_gems_after {
+            sort_gem_estimates(list);
+        }
+        return res;
+    }
+    None
+}
+
+type BatchEstimateQueueItem = (
+    crate::poe_api::CharacterItem,
+    String,
+    Vec<crate::trade_pricing::CheckableQueryMod>,
+    bool,
+    bool,
+    bool,
+);
+
+fn spawn_batch_character_estimates(
+    handle: &TrackerHandle,
+    tc: crate::trade_pricing::TradePriceClient,
+    ch_name: String,
+    trade_league: String,
+    prices: Arc<PriceTable>,
+    queue: Vec<BatchEstimateQueueItem>,
+    is_gems: bool,
+) {
+    let h_batch = handle.clone();
+    let tx = handle.cmd_tx.clone();
+    let cancel = Arc::clone(&handle.unique_est_cancel);
+    let total = queue.len();
+    let item_ids: Vec<String> = queue.iter().map(|(it, _, _, _, _, _)| it.id.clone()).collect();
+    tokio::spawn(async move {
+        let mut cancelled = false;
+        for (idx, (item, display_name, mods, non_corr, match_base, allow_relax)) in
+            queue.into_iter().enumerate()
+        {
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+                break;
+            }
+            {
+                let mut g = h_batch.state.lock();
+                g.trade_busy_message = Some(format!(
+                    "Checking Trade ({}/{}): {}...",
+                    idx + 1,
+                    total,
+                    display_name
+                ));
+            }
+            h_batch.request_repaint();
+            let res = tc
+                .estimate_item_from_selection(
+                    &trade_league,
+                    &item,
+                    &mods,
+                    non_corr,
+                    match_base,
+                    allow_relax,
+                    &prices,
+                    Some(cancel.as_ref()),
+                )
+                .await
+                .map_err(|e| format!("{e:#}"));
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+                break;
+            }
+            let _ = tx.send(TrackerCommand::CharacterUniqueEstimateUpdated {
+                character_name: ch_name.clone(),
+                item_id: item.id.clone(),
+                progress: Some((idx + 1, total)),
+                outcome: res,
+            });
+        }
+        let _ = tx.send(TrackerCommand::CharacterUniqueEstimateFinished {
+            character_name: ch_name,
+            item_ids,
+            cancelled,
+            is_gems,
+        });
+    });
+}
+
+/// Detects legacy baseline keys predating v2 variant-discriminated raw keys (`v2|...`).
 fn is_legacy_baseline(map: &HashMap<String, BaselineStack>) -> bool {
-    !map.is_empty() && map.keys().any(|k| !k.contains("|ft"))
+    !map.is_empty() && map.keys().any(|k| !k.starts_with("v2|"))
+}
+
+fn raw_baseline_identity_and_label(item: &NormalizedItem) -> (String, String) {
+    let name_lower = item.display_name.to_ascii_lowercase();
+    let mut key = format!("v2|{name_lower}|ft{}", item.frame_type);
+    let mut label = item.display_name.clone();
+
+    if item.frame_type == 4 {
+        let lvl = item.gem_level.unwrap_or(1);
+        let qual = item.gem_quality.unwrap_or(0);
+        let corr = if item.corrupted { "c" } else { "" };
+        key.push_str(&format!("|{lvl}/{qual}{corr}"));
+        if let Some(imp) = item.tooltip.implicit_mods.first() {
+            if !imp.trim().is_empty() {
+                key.push_str(&format!("|{}", imp.trim().to_ascii_lowercase()));
+            }
+        }
+        if lvl > 1 || qual > 0 || item.corrupted {
+            label = format!("{} ({lvl}/{qual}{corr})", item.display_name);
+        }
+    } else if matches!(item.frame_type, 3 | 9 | 10) {
+        let link_tag = if item.links >= 6 {
+            "6l"
+        } else if item.links == 5 {
+            "5l"
+        } else {
+            "0l"
+        };
+        let flasks = item.flask_count_hint.unwrap_or(0);
+        let voices = crate::trade_pricing::extract_voices_passive_count(&item.tooltip.explicit_mods)
+            .unwrap_or(0);
+        key.push_str(&format!(
+            "|{}|{link_tag}|f{flasks}|v{voices}",
+            item.base_type.to_ascii_lowercase()
+        ));
+    } else if item.frame_type == 15 {
+        if let Some(imp) = item.tooltip.implicit_mods.first() {
+            key.push('|');
+            key.push_str(&crate::pricing::normalize_poe_mod_template(imp));
+        }
+    } else if item.is_map() {
+        key.push_str(&format!(
+            "|t{}|{}",
+            item.map_tier.unwrap_or(0),
+            item.map_hint
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+        ));
+    }
+
+    (key, label)
 }
 
 /// Builds a price-independent canonical economy baseline directly from raw SQLite `stash_items`
-/// across the checked tabs (never filtered by `min_item_chaos` or transient `poe.ninja` delistings).
-///
-/// Keying by `(display_name_lower, frame_type)` ensures that if a low-volume Divination Card or
-/// Essence temporarily drops out of `poe.ninja` or dips below `min_item_chaos`, its stack count
-/// still matches (`dq == 0`) instead of fabricating a phantom loss or gain.
+/// across the checked tabs (never filtered by `min_item_chaos` or transient `poe.ninja` delistings),
+/// discriminated by physical item variant dimensions (gem level/quality/corrupted, unique links/flasks/
+/// Voices passives/base, map tier/influence, Viscera implicit).
 pub fn build_raw_economy_baseline(
     raw_stash_items: &[NormalizedItem],
     prices: &PriceTable,
@@ -4468,11 +4491,7 @@ pub fn build_raw_economy_baseline(
         {
             continue;
         }
-        let key = format!(
-            "{}|ft{}",
-            item.display_name.to_ascii_lowercase(),
-            item.frame_type
-        );
+        let (key, label) = raw_baseline_identity_and_label(item);
         let (category, unit_chaos) = match prices.price_item(item) {
             Some(m) => (m.category, m.unit_chaos),
             None => (fallback_raw_category(item).to_string(), 0.0),
@@ -4489,7 +4508,7 @@ pub fn build_raw_economy_baseline(
                 }
             })
             .or_insert_with(|| BaselineStack {
-                name: item.display_name.clone(),
+                name: label,
                 category,
                 quantity: item.stack_size,
                 unit_chaos,
@@ -4771,7 +4790,7 @@ fn recompute_valuation(g: &mut TrackerState, stash_items: &[NormalizedItem]) {
     g.total_chaos = stash_chaos;
     g.character_item_count = 0;
     g.items = Arc::new(rows);
-    g.category_totals = cats;
+    g.category_totals = Arc::new(cats);
 }
 
 fn set_busy(handle: &TrackerHandle, msg: Option<String>) {
@@ -4791,7 +4810,7 @@ fn set_sync_status(
     handle.request_repaint();
 }
 
-fn spawn_goal_details_fetch(handle: &TrackerHandle, goal_id: i64) {
+fn spawn_goal_details_fetch(handle: &TrackerHandle, goal_id: i64, http_pool: &reqwest::Client) {
     let (league, name, variant, raw_cat, fallback_entry, fallback_icon, div_rate) = {
         let g = handle.state.lock();
         let Some(goal) = g.goals.iter().find(|x| x.id == goal_id) else {
@@ -4824,8 +4843,10 @@ fn spawn_goal_details_fetch(handle: &TrackerHandle, goal_id: i64) {
     };
 
     let tx = handle.cmd_tx.clone();
+    let client = http_pool.clone();
     tokio::spawn(async move {
-        if let Ok(mut payload) = fetch_goal_item_details(
+        if let Ok(mut payload) = crate::goals::fetch_goal_item_details_with_client(
+            &client,
             &league,
             &name,
             &variant,
@@ -4912,8 +4933,10 @@ mod tests {
         assert!((net - (430.0 + 380.0 + 40.0 - 10.0)).abs() < 0.01);
 
         // Verify withdrawing currency from stash into backpack never double-counts global net worth
-        let mut prices = PriceTable::default();
-        prices.divine_chaos = 190.0;
+        let mut prices = PriceTable {
+            divine_chaos: 190.0,
+            ..PriceTable::default()
+        };
         prices.by_name.insert(
             "divine orb".into(),
             vec![PriceEntry {
@@ -5040,8 +5063,10 @@ mod tests {
             tooltip: ItemTooltipData::default(),
         };
 
-        let mut prev_prices = PriceTable::default();
-        prev_prices.divine_chaos = 190.0;
+        let mut prev_prices = PriceTable {
+            divine_chaos: 190.0,
+            ..PriceTable::default()
+        };
         for (name, cat, chaos) in [
             ("Loyalty", "DivinationCard", 1.94),
             ("The Master Artisan", "DivinationCard", 2.90),
@@ -5063,8 +5088,10 @@ mod tests {
 
         // Next price tick: poe.ninja drops low-volume `Loyalty` completely, and `The Master Artisan`
         // dips to 0.33c (below min_item_chaos = 1.0c). Neither card stack was touched in stash!
-        let mut curr_prices = PriceTable::default();
-        curr_prices.divine_chaos = 190.0;
+        let mut curr_prices = PriceTable {
+            divine_chaos: 190.0,
+            ..PriceTable::default()
+        };
         for (name, cat, chaos) in [
             ("The Master Artisan", "DivinationCard", 0.33),
             ("Chaos Orb", "Currency", 1.0),
@@ -5115,16 +5142,55 @@ mod tests {
         // Verify pure price shift on held items produces exact Price Changes with zero Item Flow
         let mut price_before = prev_base.clone();
         let mut price_after = prev_base.clone();
-        price_before.get_mut("divine orb|ft5").unwrap().unit_chaos = 190.9;
-        price_after.get_mut("divine orb|ft5").unwrap().unit_chaos = 190.5;
-        price_before.get_mut("divine orb|ft5").unwrap().quantity = 100;
-        price_after.get_mut("divine orb|ft5").unwrap().quantity = 100;
+        price_before.get_mut("v2|divine orb|ft5").unwrap().unit_chaos = 190.9;
+        price_after.get_mut("v2|divine orb|ft5").unwrap().unit_chaos = 190.5;
+        price_before.get_mut("v2|divine orb|ft5").unwrap().quantity = 100;
+        price_after.get_mut("v2|divine orb|ft5").unwrap().quantity = 100;
         assert!(diff_economy_snapshots(&price_before, &price_after, 1.0).is_empty());
         let p_changes = diff_economy_price_changes(&price_before, &price_after, 1.0);
         assert_eq!(p_changes.len(), 1);
         assert_eq!(p_changes[0].name, "Divine Orb");
         assert_eq!(p_changes[0].quantity, 100);
         assert!((p_changes[0].total_chaos - (-40.0)).abs() < 0.01);
+
+        // Selling a Lv 1 Enlighten while still holding a Lv 4 Enlighten must report -30c Item Flow (never -2850c!)
+        let mut gem_prices = PriceTable {
+            divine_chaos: 190.0,
+            ..PriceTable::default()
+        };
+        gem_prices.by_name.insert(
+            "enlighten support".into(),
+            vec![
+                PriceEntry {
+                    name: "Enlighten Support".into(),
+                    category: "SkillGem".into(),
+                    variant: "4".into(),
+                    chaos: 2850.0,
+                    change_7d_pct: None,
+                    sparkline: Vec::new(),
+                },
+                PriceEntry {
+                    name: "Enlighten Support".into(),
+                    category: "SkillGem".into(),
+                    variant: "1".into(),
+                    chaos: 30.0,
+                    change_7d_pct: None,
+                    sparkline: Vec::new(),
+                },
+            ],
+        );
+        let mut lv4 = mk_raw("Enlighten Support", 1, 4, "Gems");
+        lv4.gem_level = Some(4);
+        lv4.corrupted = true;
+        let mut lv1 = mk_raw("Enlighten Support", 1, 4, "Gems");
+        lv1.gem_level = Some(1);
+        let before_gems = build_raw_economy_baseline(&[lv4.clone(), lv1], &gem_prices);
+        let after_gems = build_raw_economy_baseline(&[lv4], &gem_prices);
+        let gem_flow = diff_economy_snapshots(&before_gems, &after_gems, 1.0);
+        assert_eq!(gem_flow.len(), 1);
+        assert_eq!(gem_flow[0].quantity, -1);
+        assert!((gem_flow[0].total_chaos - (-30.0)).abs() < 0.01);
+        assert!(diff_economy_price_changes(&before_gems, &after_gems, 1.0).is_empty());
     }
 
     #[test]

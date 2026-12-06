@@ -15,6 +15,15 @@ pub(super) enum CharItemRef {
 /// beneath the 5-Flask tray (`10 * 0.86u + 9 * 0.09u = 9.41u <= 9.52u` inventory width).
 pub(super) const JEWELS_PER_ROW: usize = 10;
 
+fn truncate_chars_ellipsis(s: &str, max_chars: usize, keep_chars: usize, suffix: &str) -> String {
+    if s.chars().count() > max_chars {
+        let prefix: String = s.chars().take(keep_chars).collect();
+        format!("{prefix}{suffix}")
+    } else {
+        s.to_string()
+    }
+}
+
 /// Partitions `total` passive-tree jewels into harmonious, balanced rows (max `max_per_row`
 /// per row) so a new row is NEVER left orphaned with only 1-2 jewels:
 /// - `0` -> `[0]` (single centered empty placeholder slot)
@@ -752,8 +761,9 @@ impl PoeWealthApp {
         );
 
         // Resize the Inventory frame snugly around the live gear + flasks + dynamic 1/2/3 jewel rows
+        let min_canvas_w = 480.0_f32.min(max_canvas_w);
         let inner_w = (probe.total_bounds.width() + 26.0)
-            .clamp(480.0, max_canvas_w)
+            .clamp(min_canvas_w, max_canvas_w)
             .round();
         let canvas_h = (probe.total_bounds.height() + 20.0)
             .min(max_canvas_h)
@@ -1105,11 +1115,7 @@ impl PoeWealthApp {
                                         if !fl.icon.is_empty() {
                                             self.icons.paint_icon_in_rect(fp, art_r, &fl.icon);
                                         } else {
-                                            let short = if fl.base_type.len() > 10 {
-                                                format!("{}...", &fl.base_type[..8])
-                                            } else {
-                                                fl.base_type.clone()
-                                            };
+                                            let short = truncate_chars_ellipsis(&fl.base_type, 10, 8, "...");
                                             fp.with_clip_rect(art_r).text(
                                                 art_r.center(),
                                                 egui::Align2::CENTER_CENTER,
@@ -3475,11 +3481,7 @@ impl PoeWealthApp {
             if !it.icon.is_empty() {
                 self.icons.paint_icon_in_rect(p, art_rect, &it.icon);
             } else {
-                let short = if it.name.len() > 14 {
-                    format!("{}...", &it.name[..11])
-                } else {
-                    it.name.clone()
-                };
+                let short = truncate_chars_ellipsis(&it.name, 14, 11, "...");
                 p.with_clip_rect(inner_bounds).text(
                     inner_bounds.center(),
                     egui::Align2::CENTER_CENTER,
@@ -3670,11 +3672,7 @@ impl PoeWealthApp {
             if !jw.icon.is_empty() {
                 self.icons.paint_icon_in_rect(p, art_rect, &jw.icon);
             } else {
-                let short = if jw.name.len() > 8 {
-                    format!("{}..", &jw.name[..6])
-                } else {
-                    jw.name.clone()
-                };
+                let short = truncate_chars_ellipsis(&jw.name, 8, 6, "..");
                 p.with_clip_rect(art_rect).text(
                     art_rect.center(),
                     egui::Align2::CENTER_CENTER,
@@ -5295,6 +5293,20 @@ mod tests {
             app.char_ui.hover_tooltip_width >= 600.0,
             "Expected tall Vaal gem tooltip to expand horizontally like in-game PoE, got width {}",
             app.char_ui.hover_tooltip_width
+        );
+    }
+
+    #[test]
+    fn truncate_chars_ellipsis_handles_multibyte_utf8_cleanly() {
+        // Multi-byte UTF-8 characters (`ö`, `ä`, CJK) at truncation boundaries must never panic
+        assert_eq!(truncate_chars_ellipsis("Mjölner", 8, 6, ".."), "Mjölner");
+        assert_eq!(
+            truncate_chars_ellipsis("Doppelgänger Guise", 14, 11, "..."),
+            "Doppelgänge..."
+        );
+        assert_eq!(
+            truncate_chars_ellipsis("フラッシュフラスコテスト", 10, 8, "..."),
+            "フラッシュフラス..."
         );
     }
 }

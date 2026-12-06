@@ -6,6 +6,8 @@ mod config;
 mod db;
 mod goals;
 mod icons;
+#[cfg(target_os = "linux")]
+mod linux_webview;
 mod login_window;
 mod poe_api;
 mod pricing;

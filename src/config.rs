@@ -29,7 +29,7 @@ pub fn default_currency_rate_pairs() -> Vec<CurrencyRatePair> {
     ]
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
     pub account_name: String,
@@ -327,11 +327,67 @@ pub fn load_window_ini() -> WindowGeometry {
         .unwrap_or_default()
 }
 
-pub fn save_window_ini(g: &WindowGeometry) -> Result<()> {
-    let dir = app_data_dir();
-    std::fs::create_dir_all(&dir).with_context(|| format!("Failed creating {}", dir.display()))?;
-    std::fs::write(window_ini_path(), format_window_ini(g))?;
+/// Writes `bytes` to a sibling temp file (created with `0o600` mode from birth on Unix when
+/// `owner_only_0600` is true) and atomically renames it into place so crashes/power-loss never
+/// leave truncated `config.json` / `config.ini` or world-readable `session.key` files.
+fn atomic_write_bytes(path: &Path, bytes: &[u8], owner_only_0600: bool) -> Result<()> {
+    use std::io::Write;
+    #[cfg(not(unix))]
+    let _ = owner_only_0600;
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed creating {}", parent.display()))?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("poe-wealth.cfg");
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+
+    let write_res = (|| -> Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(if owner_only_0600 { 0o600 } else { 0o644 });
+        }
+        let mut f = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        if owner_only_0600 {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        f.write_all(bytes)?;
+        f.flush()?;
+        let _ = f.sync_data();
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(rename_err) = std::fs::rename(&tmp_path, path) {
+        #[cfg(target_os = "windows")]
+        {
+            let _ = std::fs::remove_file(path);
+            if std::fs::rename(&tmp_path, path).is_ok() {
+                return Ok(());
+            }
+        }
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(rename_err.into());
+    }
+
     Ok(())
+}
+
+pub fn save_window_ini(g: &WindowGeometry) -> Result<()> {
+    let text = format_window_ini(g);
+    atomic_write_bytes(&window_ini_path(), text.as_bytes(), false)
 }
 
 pub fn history_path() -> PathBuf {
@@ -365,11 +421,8 @@ pub fn load_config() -> AppConfig {
 }
 
 pub fn save_config(cfg: &AppConfig) -> Result<()> {
-    let dir = app_data_dir();
-    std::fs::create_dir_all(&dir).with_context(|| format!("Failed creating {}", dir.display()))?;
     let json = serde_json::to_string_pretty(cfg)?;
-    std::fs::write(config_path(), json)?;
-    Ok(())
+    atomic_write_bytes(&config_path(), json.as_bytes(), false)
 }
 
 /// Loads `POESESSID` from a dedicated `0600` file (kept out of `config.json` and never logged).
@@ -379,23 +432,15 @@ pub fn load_poesessid() -> String {
         .unwrap_or_default()
 }
 
-/// Persists `POESESSID` with owner-only (`0o600`) permissions on Unix.
+/// Persists `POESESSID` atomically with owner-only (`0o600`) permissions from birth on Unix.
 pub fn save_poesessid(raw: &str) -> Result<()> {
     let trimmed = raw.trim();
-    let dir = app_data_dir();
-    std::fs::create_dir_all(&dir)?;
     let path = session_key_path();
     if trimmed.is_empty() {
         let _ = std::fs::remove_file(&path);
         return Ok(());
     }
-    std::fs::write(&path, trimmed)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+    atomic_write_bytes(&path, trimmed.as_bytes(), true)
 }
 
 /// Reads the user's current `leagueId` from Awakened PoE Trade's local config if present (read-only).
@@ -621,5 +666,31 @@ mod tests {
                 "settings"
             ]
         );
+    }
+
+    #[test]
+    fn atomic_write_sets_owner_only_permissions_and_leaves_no_temp_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-wealth-cfg-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let target = dir.join("session.key");
+        atomic_write_bytes(&target, b"secret-token-123", true).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "secret-token-123");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        atomic_write_bytes(&target, b"updated-token-456", true).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "updated-token-456");
+        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert_eq!(entries.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

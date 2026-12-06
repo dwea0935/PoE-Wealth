@@ -2,7 +2,6 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::time::Duration;
 
 use crate::config::price_cache_path;
 use crate::poe_api::NormalizedItem;
@@ -33,6 +32,9 @@ pub struct PriceTable {
     #[serde(default)]
     pub currency_icons: HashMap<String, String>,
     pub total_entries: usize,
+    /// Precomputed sorted currency names so UI dropdowns never re-scan 60k entries per frame.
+    #[serde(skip)]
+    pub cached_currency_names: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -119,11 +121,37 @@ impl Default for PriceTable {
             by_name: HashMap::new(),
             currency_icons: HashMap::new(),
             total_entries: 0,
+            cached_currency_names: Vec::new(),
         }
     }
 }
 
 impl PriceTable {
+    fn compute_currency_names(
+        by_name: &HashMap<String, Vec<PriceEntry>>,
+        divine_chaos: f64,
+    ) -> Vec<String> {
+        let mut pairs: Vec<(String, f64)> = by_name
+            .values()
+            .flatten()
+            .filter(|e| e.category == "Currency")
+            .map(|e| (e.name.clone(), e.chaos))
+            .collect();
+        if !pairs.iter().any(|(n, _)| n.eq_ignore_ascii_case("Chaos Orb")) {
+            pairs.push(("Chaos Orb".to_string(), 1.0));
+        }
+        if !pairs.iter().any(|(n, _)| n.eq_ignore_ascii_case("Divine Orb")) {
+            pairs.push(("Divine Orb".to_string(), divine_chaos));
+        }
+        pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut seen = std::collections::HashSet::new();
+        pairs
+            .into_iter()
+            .filter(|(n, _)| seen.insert(n.to_ascii_lowercase()))
+            .map(|(n, _)| n)
+            .collect()
+    }
+
     /// Loads a cached price table from disk if it's younger than `max_age_mins` and has sparklines (`schema_v >= 2`).
     pub fn load_cached(league: &str, max_age_mins: i64) -> Option<Self> {
         let path = price_cache_path(league);
@@ -132,6 +160,8 @@ impl PriceTable {
         table
             .by_name
             .retain(|k, _| !crate::poe_api::is_ignored_scroll_name(k));
+        table.cached_currency_names =
+            Self::compute_currency_names(&table.by_name, table.divine_chaos);
         let age = Utc::now().signed_duration_since(table.fetched_at);
         if table.schema_v >= 2
             && !table.currency_icons.is_empty()
@@ -154,55 +184,60 @@ impl PriceTable {
         }
     }
 
-    /// Fetches the entire PoE 1 league economy from `poe.ninja` in ONE single HTTP request!
-    pub async fn fetch_live(league: &str) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .build()?;
+    /// Fetches `dense/overviews` and `exchange/current/overview?type=Currency` concurrently over
+    /// a shared persistent `reqwest::Client` connection pool.
+    pub async fn fetch_live_with_client(client: &reqwest::Client, league: &str) -> Result<Self> {
+        let enc_league = urlencoding::encode(league.trim());
         let url = format!(
-            "https://poe.ninja/poe1/api/economy/current/dense/overviews?league={}&language=en",
-            urlencoding::encode(league.trim())
+            "https://poe.ninja/poe1/api/economy/current/dense/overviews?league={enc_league}&language=en"
         );
-        let resp = client
-            .get(&url)
-            .header("User-Agent", crate::app_info::USER_AGENT)
-            .send()
-            .await
-            .context("Failed reaching poe.ninja")?;
-        if !resp.status().is_success() {
-            anyhow::bail!("poe.ninja returned HTTP {}", resp.status());
-        }
-        let root: DenseOverviewsRoot = resp
-            .json()
-            .await
-            .context("Failed parsing poe.ninja dense overviews JSON")?;
+        let icon_url = format!(
+            "https://poe.ninja/poe1/api/economy/exchange/current/overview?league={enc_league}&type=Currency"
+        );
 
+        let dense_fut = async {
+            let resp = client
+                .get(&url)
+                .header("User-Agent", crate::app_info::USER_AGENT)
+                .send()
+                .await
+                .context("Failed reaching poe.ninja")?;
+            if !resp.status().is_success() {
+                anyhow::bail!("poe.ninja returned HTTP {}", resp.status());
+            }
+            resp.json::<DenseOverviewsRoot>()
+                .await
+                .context("Failed parsing poe.ninja dense overviews JSON")
+        };
+        let icons_fut = async {
+            let ic_resp = client
+                .get(&icon_url)
+                .header("User-Agent", crate::app_info::USER_AGENT)
+                .send()
+                .await
+                .ok()?;
+            if !ic_resp.status().is_success() {
+                return None;
+            }
+            ic_resp.json::<serde_json::Value>().await.ok()
+        };
+
+        let (dense_res, icons_opt) = tokio::join!(dense_fut, icons_fut);
+        let root = dense_res?;
         let mut table = Self::from_dense_root(league, root);
 
-        // Enrich currency icon URLs from poe.ninja's Currency exchange overview (1 lightweight call)
-        let icon_url = format!(
-            "https://poe.ninja/poe1/api/economy/exchange/current/overview?league={}&type=Currency",
-            urlencoding::encode(league.trim())
-        );
-        if let Ok(ic_resp) = client
-            .get(&icon_url)
-            .header("User-Agent", crate::app_info::USER_AGENT)
-            .send()
-            .await
-        {
-            if let Ok(val) = ic_resp.json::<serde_json::Value>().await {
-                if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
-                    for it in items {
-                        let name = it.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
-                        let img = it.get("image").and_then(|v| v.as_str()).unwrap_or("").trim();
-                        if !name.is_empty() && !img.is_empty() {
-                            let full = if img.starts_with('/') {
-                                format!("https://web.poecdn.com{img}")
-                            } else {
-                                img.to_string()
-                            };
-                            table.currency_icons.insert(name.to_ascii_lowercase(), full);
-                        }
+        if let Some(val) = icons_opt {
+            if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
+                for it in items {
+                    let name = it.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let img = it.get("image").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if !name.is_empty() && !img.is_empty() {
+                        let full = if img.starts_with('/') {
+                            format!("https://web.poecdn.com{img}")
+                        } else {
+                            img.to_string()
+                        };
+                        table.currency_icons.insert(name.to_ascii_lowercase(), full);
                     }
                 }
             }
@@ -241,7 +276,7 @@ impl PriceTable {
                 {
                     continue;
                 }
-                if block.kind == "Currency" && line.name == "Divine Orb" && chaos >= 20.0 {
+                if block.kind == "Currency" && line.name == "Divine Orb" && chaos >= 1.0 {
                     divine_chaos = chaos;
                 }
                 let sparkline: Vec<f32> = line
@@ -276,6 +311,7 @@ impl PriceTable {
             }],
         );
 
+        let cached_currency_names = Self::compute_currency_names(&by_name, divine_chaos);
         Self {
             schema_v: 2,
             league: league.to_string(),
@@ -284,6 +320,7 @@ impl PriceTable {
             by_name,
             currency_icons: HashMap::new(),
             total_entries,
+            cached_currency_names,
         }
     }
 
@@ -294,7 +331,7 @@ impl PriceTable {
             return Some(1.0);
         }
         if key == "divine orb" {
-            return Some(self.divine_chaos.max(20.0));
+            return Some(self.divine_chaos.max(1.0));
         }
         let rows = self.by_name.get(&key)?;
         rows.iter()
@@ -328,26 +365,10 @@ impl PriceTable {
 
     /// Returns all selectable currency names sorted cleanly by value descending (with Chaos Orb included).
     pub fn available_currency_names(&self) -> Vec<String> {
-        let mut pairs: Vec<(String, f64)> = self
-            .by_name
-            .values()
-            .flatten()
-            .filter(|e| e.category == "Currency")
-            .map(|e| (e.name.clone(), e.chaos))
-            .collect();
-        if !pairs.iter().any(|(n, _)| n.eq_ignore_ascii_case("Chaos Orb")) {
-            pairs.push(("Chaos Orb".to_string(), 1.0));
+        if !self.cached_currency_names.is_empty() {
+            return self.cached_currency_names.clone();
         }
-        if !pairs.iter().any(|(n, _)| n.eq_ignore_ascii_case("Divine Orb")) {
-            pairs.push(("Divine Orb".to_string(), self.divine_chaos));
-        }
-        pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let mut seen = std::collections::HashSet::new();
-        pairs
-            .into_iter()
-            .filter(|(n, _)| seen.insert(n.to_ascii_lowercase()))
-            .map(|(n, _)| n)
-            .collect()
+        Self::compute_currency_names(&self.by_name, self.divine_chaos)
     }
 
     /// Resolves the unit chaos value of a normalized PoE item using category, links, gem level/quality,
@@ -375,12 +396,24 @@ impl PriceTable {
             }
         }
 
-        let base_key = item.base_type.to_ascii_lowercase();
-
-        // Skip generic unpriced Rare / Magic gear unless it's a valued Cluster Jewel / Base / Map / Unique / Currency / Viscera
+        // Skip generic unpriced Rare / Magic gear unless it's a valued Cluster Jewel / Base / Map / Unique / Currency / Viscera.
+        // For Vaal Transfigured gems (`"Vaal X (Transfigured Y)"`), fall back to the transfigured
+        // skill `display_title_override` (`"Transfigured Y"`) rather than the 1c `"Vaal X"` base!
         let candidates = self.by_name.get(&name_key).or_else(|| {
-            if matches!(item.frame_type, 0 | 4 | 5 | 6 | 15) {
-                self.by_name.get(&base_key)
+            if item.frame_type == 4 {
+                let ov_key = item.tooltip.display_title_override.trim().to_ascii_lowercase();
+                if !ov_key.is_empty() && name_key.contains(" (") {
+                    self.by_name.get(&ov_key)
+                } else {
+                    if !ov_key.is_empty() {
+                        self.by_name.get(&ov_key)
+                    } else {
+                        None
+                    }
+                    .or_else(|| self.by_name.get(&item.base_type.to_ascii_lowercase()))
+                }
+            } else if matches!(item.frame_type, 0 | 5 | 6 | 15) {
+                self.by_name.get(&item.base_type.to_ascii_lowercase())
             } else {
                 None
             }
@@ -423,56 +456,59 @@ impl PriceTable {
             }
         }
 
-        // 3. Unique / Relic items (`frame_type == 3 | 9`): match flask count / 5L / 6L / baseType!
-        if matches!(item.frame_type, 3 | 9) {
+        // 3. Unique / Relic / Foulborn items (`frame_type == 3 | 9 | 10`): match Voices passives,
+        //    Forbidden Flame/Flesh allocated notable, Mageblood flask count, 5L / 6L, and baseType!
+        if matches!(item.frame_type, 3 | 9 | 10) {
+            if name_key == "forbidden flame" || name_key == "forbidden flesh" {
+                let fb_rows: Vec<&PriceEntry> = candidates
+                    .iter()
+                    .filter(|e| e.category == "ForbiddenJewel" && !e.variant.trim().is_empty())
+                    .collect();
+                let exp_lowers: Vec<String> = item
+                    .tooltip
+                    .explicit_mods
+                    .iter()
+                    .map(|m| m.trim().to_ascii_lowercase())
+                    .collect();
+                if let Some(m) = fb_rows.iter().find(|e| {
+                    let v_l = e.variant.trim().to_ascii_lowercase();
+                    let notable = v_l.strip_prefix("allocates ").unwrap_or(&v_l).trim();
+                    !notable.is_empty()
+                        && exp_lowers.iter().any(|line| {
+                            line.starts_with(&format!("allocates {notable} if "))
+                                || line == &format!("allocates {notable}")
+                        })
+                }) {
+                    return Some(PricedMatch {
+                        unit_chaos: m.chaos,
+                        category: friendly_category(&m.category),
+                        change_7d_pct: m.change_7d_pct,
+                        sparkline: m.sparkline.clone(),
+                        variant_hint: Some(m.variant.clone()),
+                    });
+                }
+                return None;
+            }
+
             let uniq_rows: Vec<&PriceEntry> = candidates
                 .iter()
-                .filter(|e| e.category.starts_with("Unique") || e.category == "ForbiddenJewel")
+                .filter(|e| e.category.starts_with("Unique"))
                 .collect();
-            if !uniq_rows.is_empty() {
-                if let Some(flasks) = item.flask_count_hint {
-                    let needle = format!("{flasks} Flasks");
-                    if let Some(m) = uniq_rows.iter().find(|e| e.variant.contains(&needle)) {
-                        return Some(PricedMatch {
-                            unit_chaos: m.chaos,
-                            category: friendly_category(&m.category),
-                            change_7d_pct: m.change_7d_pct,
-                            sparkline: m.sparkline.clone(),
-                            variant_hint: None,
-                        });
-                    }
-                }
-                let want_6l = item.links >= 6;
-                let want_5l = item.links == 5;
-                let picked = uniq_rows
-                    .iter()
-                    .filter(|e| {
-                        let has_6l = e.variant.contains("6L");
-                        let has_5l = e.variant.contains("5L");
-                        if want_6l {
-                            has_6l
-                        } else if want_5l {
-                            has_5l
-                        } else {
-                            !has_6l && !has_5l
-                        }
-                    })
-                    // Avoid picking ultra-rare Foulborn/relic outlier variants when base unlinked matches
-                    .min_by(|a, b| a.chaos.total_cmp(&b.chaos))
-                    .or_else(|| {
-                        uniq_rows
-                            .iter()
-                            .min_by(|a, b| a.chaos.total_cmp(&b.chaos))
-                    });
-                if let Some(e) = picked {
-                    return Some(PricedMatch {
-                        unit_chaos: e.chaos,
-                        category: friendly_category(&e.category),
-                        change_7d_pct: e.change_7d_pct,
-                        sparkline: e.sparkline.clone(),
-                        variant_hint: None,
-                    });
-                }
+            if let Some((e, explicit_hint)) = match_unique_entry_in_rows(
+                &uniq_rows,
+                name_key == "voices",
+                &item.tooltip.explicit_mods,
+                item.flask_count_hint,
+                item.links,
+                &item.base_type,
+            ) {
+                return Some(PricedMatch {
+                    unit_chaos: e.chaos,
+                    category: friendly_category(&e.category),
+                    change_7d_pct: e.change_7d_pct,
+                    sparkline: e.sparkline.clone(),
+                    variant_hint: explicit_hint,
+                });
             }
         }
 
@@ -535,103 +571,21 @@ impl PriceTable {
         item: &NormalizedItem,
         candidates: &[PriceEntry],
     ) -> Option<PricedMatch> {
-        let imbued_lines: Vec<&str> = item
-            .tooltip
-            .properties
-            .iter()
-            .chain(item.tooltip.enchant_mods.iter())
-            .chain(item.tooltip.implicit_mods.iter())
-            .chain(item.tooltip.explicit_mods.iter())
-            .map(String::as_str)
-            .filter(|s| s.to_ascii_lowercase().contains("imbued"))
-            .collect();
-        if !imbued_lines.is_empty() {
-            let imbued_rows: Vec<&PriceEntry> = candidates
-                .iter()
-                .filter(|e| e.category == "ImbuedGem" && !e.variant.is_empty())
-                .collect();
-            if let Some(best) = imbued_rows
-                .iter()
-                .filter(|e| {
-                    let v = e.variant.to_ascii_lowercase();
-                    imbued_lines
-                        .iter()
-                        .any(|line| line.to_ascii_lowercase().contains(&v))
-                })
-                .max_by(|a, b| a.chaos.total_cmp(&b.chaos))
-            {
-                return Some(PricedMatch {
-                    unit_chaos: best.chaos,
-                    category: "Skill Gem".to_string(),
-                    change_7d_pct: best.change_7d_pct,
-                    sparkline: best.sparkline.clone(),
-                    variant_hint: Some(best.variant.clone()),
-                });
-            }
-        }
-
-        let gem_rows: Vec<&PriceEntry> = candidates
-            .iter()
-            .filter(|e| e.category == "SkillGem")
-            .collect();
-        if gem_rows.is_empty() {
-            return None;
+        let imbued_lines = crate::poe_api::collect_imbued_gem_lines(&item.tooltip);
+        if let Some(best) = match_imbued_gem_entry(candidates, &imbued_lines) {
+            return Some(PricedMatch {
+                unit_chaos: best.chaos,
+                category: "Skill Gem".to_string(),
+                change_7d_pct: best.change_7d_pct,
+                sparkline: best.sparkline.clone(),
+                variant_hint: Some(best.variant.clone()),
+            });
         }
 
         let lvl = item.gem_level.unwrap_or(1);
         let qual = item.gem_quality.unwrap_or(0);
-        let corr = item.corrupted;
-        let corr_s = if corr { "c" } else { "" };
-
-        let mut probes: Vec<String> = Vec::with_capacity(10);
-        let mut push_probe = |v: String| {
-            if !probes.contains(&v) {
-                probes.push(v);
-            }
-        };
-
-        // 1. Exact level/quality/corruption match
-        if qual > 0 {
-            push_probe(format!("{lvl}/{qual}{corr_s}"));
-        } else {
-            push_probe(format!("{lvl}{corr_s}"));
-        }
-
-        // 2. Exact level with quality bucketed downward (e.g. 20/22 -> 20/20, 3/20 Enlighten -> 3)
-        if qual >= 23 {
-            push_probe(format!("{lvl}/23{corr_s}"));
-            push_probe(format!("{lvl}/20{corr_s}"));
-        } else if qual >= 20 {
-            push_probe(format!("{lvl}/20{corr_s}"));
-        }
-        push_probe(format!("{lvl}{corr_s}"));
-        if !corr {
-            push_probe(format!("{lvl}"));
-        }
-
-        // 3. Base level 1 with matching quality bucket (e.g. 19/20c -> 1/20, 18/23c -> 1/23c -> 1/20)
-        if qual >= 23 {
-            if corr {
-                push_probe("1/23c".to_string());
-            }
-            push_probe("1/20".to_string());
-        } else if qual >= 20 {
-            push_probe("1/20".to_string());
-        }
-        if corr {
-            push_probe("1c".to_string());
-        }
-        push_probe("1".to_string());
-
-        let picked = probes
-            .iter()
-            .find_map(|p| gem_rows.iter().copied().find(|e| e.variant == *p))
-            .or_else(|| {
-                gem_rows
-                    .iter()
-                    .copied()
-                    .min_by(|a, b| a.chaos.total_cmp(&b.chaos))
-            })?;
+        let (picked, _exact_probe) =
+            match_skill_gem_entry(candidates, lvl, qual, item.corrupted)?;
 
         Some(PricedMatch {
             unit_chaos: picked.chaos,
@@ -990,10 +944,7 @@ fn detect_current_challenge_name(
 
 /// Fetches both `poe.ninja` economy state and GGG's official active leagues list in parallel
 /// so Trade, Hardcore, SSF, Ruthless, Standard, and outdated classification are all accurate.
-pub async fn fetch_league_catalog() -> Result<LeagueCatalog> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()?;
+pub async fn fetch_league_catalog_with_client(client: &reqwest::Client) -> Result<LeagueCatalog> {
 
     let ninja_fut = async {
         let resp = client
@@ -1246,61 +1197,254 @@ pub fn resolve_pricing_league(selected_league: &str, catalog: &LeagueCatalog) ->
     trimmed.to_string()
 }
 
+/// Shared Unique `poe.ninja` row matcher across Stash (`NormalizedItem`) and Character (`CharacterItem`):
+/// matches Mageblood flask count (`2..=4 Flasks`), Voices empty passive count (`1/3/5/7 Passives`),
+/// `5L`/`6L` link state, and multi-base Unique `baseType` disambiguation.
+pub(crate) fn match_unique_entry_in_rows<'a>(
+    uniq_rows: &[&'a PriceEntry],
+    is_voices: bool,
+    explicit_mods: &[String],
+    flask_count_hint: Option<u8>,
+    links: u8,
+    base_type: &str,
+) -> Option<(&'a PriceEntry, Option<String>)> {
+    if uniq_rows.is_empty() {
+        return None;
+    }
+    if let Some(flasks) = flask_count_hint {
+        let needle = format!("{flasks} Flasks");
+        if let Some(&m) = uniq_rows.iter().find(|e| e.variant.contains(&needle)) {
+            return Some((m, Some(needle)));
+        }
+    }
+    if is_voices {
+        if let Some(passives) = crate::trade_pricing::extract_voices_passive_count(explicit_mods) {
+            let needle = if passives == 1 {
+                "1 Passive".to_string()
+            } else {
+                format!("{passives} Passives")
+            };
+            let needle_l = needle.to_ascii_lowercase();
+            if let Some(&m) = uniq_rows
+                .iter()
+                .find(|e| e.variant.to_ascii_lowercase().contains(&needle_l))
+            {
+                return Some((m, Some(needle)));
+            }
+        }
+    }
+    let want_6l = links >= 6;
+    let want_5l = links == 5;
+    let base_key = base_type.trim().to_ascii_lowercase();
+    let link_matches: Vec<&'a PriceEntry> = uniq_rows
+        .iter()
+        .copied()
+        .filter(|e| {
+            let has_6l = e.variant.contains("6L");
+            let has_5l = e.variant.contains("5L");
+            if want_6l {
+                has_6l
+            } else if want_5l {
+                has_5l
+            } else {
+                !has_6l && !has_5l
+            }
+        })
+        .collect();
+    let picked = link_matches
+        .iter()
+        .copied()
+        .filter(|e| {
+            !base_key.is_empty()
+                && !e.variant.is_empty()
+                && e.variant.to_ascii_lowercase().contains(&base_key)
+        })
+        .min_by(|a, b| a.chaos.total_cmp(&b.chaos))
+        .or_else(|| {
+            link_matches
+                .iter()
+                .copied()
+                .min_by(|a, b| a.chaos.total_cmp(&b.chaos))
+        })
+        .or_else(|| {
+            uniq_rows
+                .iter()
+                .copied()
+                .min_by(|a, b| a.chaos.total_cmp(&b.chaos))
+        })?;
+    Some((picked, None))
+}
+
+/// Shared Imbued Gem row matcher across Stash and Character valuation.
+pub(crate) fn match_imbued_gem_entry<'a>(
+    candidates: &'a [PriceEntry],
+    imbued_lines: &[&str],
+) -> Option<&'a PriceEntry> {
+    if imbued_lines.is_empty() {
+        return None;
+    }
+    candidates
+        .iter()
+        .filter(|e| e.category == "ImbuedGem" && !e.variant.is_empty())
+        .filter(|e| {
+            let v = e.variant.to_ascii_lowercase();
+            imbued_lines
+                .iter()
+                .any(|line| line.to_ascii_lowercase().contains(&v))
+        })
+        .max_by(|a, b| a.chaos.total_cmp(&b.chaos))
+}
+
+/// Shared Skill Gem `poe.ninja` row matcher across Stash and Character valuation:
+/// probes exact `level/quality[c]`, downward quality buckets (`23`, `20`), and corrupted-first
+/// fallbacks (`1/23c`, `1/20c`, `1c`) before uncorrupted equivalents.
+pub(crate) fn match_skill_gem_entry(
+    candidates: &[PriceEntry],
+    lvl: u8,
+    qual: u8,
+    corr: bool,
+) -> Option<(&PriceEntry, String)> {
+    let gem_rows: Vec<&PriceEntry> = candidates
+        .iter()
+        .filter(|e| e.category == "SkillGem")
+        .collect();
+    if gem_rows.is_empty() {
+        return None;
+    }
+
+    let corr_s = if corr { "c" } else { "" };
+    let exact_probe = if qual > 0 {
+        format!("{lvl}/{qual}{corr_s}")
+    } else {
+        format!("{lvl}{corr_s}")
+    };
+
+    let mut probes: Vec<String> = Vec::with_capacity(12);
+    let mut push_probe = |v: String| {
+        if !probes.contains(&v) {
+            probes.push(v);
+        }
+    };
+    push_probe(exact_probe.clone());
+    if qual >= 23 {
+        push_probe(format!("{lvl}/23{corr_s}"));
+        push_probe(format!("{lvl}/20{corr_s}"));
+    } else if qual >= 20 {
+        push_probe(format!("{lvl}/20{corr_s}"));
+    }
+    push_probe(format!("{lvl}{corr_s}"));
+    if !corr {
+        push_probe(format!("{lvl}"));
+    }
+    if qual >= 23 {
+        if corr {
+            push_probe("1/23c".to_string());
+            push_probe("1/20c".to_string());
+        } else {
+            push_probe("1/23".to_string());
+        }
+        push_probe("1/20".to_string());
+    } else if qual >= 20 {
+        if corr {
+            push_probe("1/20c".to_string());
+        }
+        push_probe("1/20".to_string());
+    }
+    if corr {
+        push_probe("1c".to_string());
+    }
+    push_probe("1".to_string());
+
+    let picked = probes
+        .iter()
+        .find_map(|p| gem_rows.iter().copied().find(|e| e.variant == *p))
+        .or_else(|| {
+            if corr {
+                gem_rows
+                    .iter()
+                    .copied()
+                    .filter(|e| e.variant.ends_with('c'))
+                    .min_by(|a, b| a.chaos.total_cmp(&b.chaos))
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            gem_rows
+                .iter()
+                .copied()
+                .min_by(|a, b| a.chaos.total_cmp(&b.chaos))
+        })?;
+    Some((picked, exact_probe))
+}
+
 /// Normalizes a rolled Path of Exile modifier line or `poe.ninja` range template into a canonical
-/// `#`-placeholder lowercase form for exact implicit-mod matching (e.g.
-/// `"18% increased Energy Shield"` and `"(15-20)% increased Energy Shield"` both become
-/// `"#% increased energy shield"`, and `"+1 to maximum number of Spectres"` becomes
-/// `"+# to maximum number of spectres"`).
+/// `#`-placeholder lowercase form in a single UTF-8 pass (zero intermediate `Vec<char>` or
+/// `split_whitespace().collect::<Vec<_>>()` heap allocations).
 pub fn normalize_poe_mod_template(raw: &str) -> String {
-    let chars: Vec<char> = raw.chars().collect();
-    let len = chars.len();
-    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut pending_space = false;
     let mut i = 0usize;
 
     let consume_number = |start: usize| -> Option<usize> {
         let mut j = start;
-        let mut saw_digit = false;
-        while j < len && chars[j].is_ascii_digit() {
-            saw_digit = true;
+        while j < len && bytes[j].is_ascii_digit() {
             j += 1;
         }
-        if !saw_digit {
+        if j == start {
             return None;
         }
-        if j + 1 < len && chars[j] == '.' && chars[j + 1].is_ascii_digit() {
+        if j + 1 < len && bytes[j] == b'.' && bytes[j + 1].is_ascii_digit() {
             j += 1;
-            while j < len && chars[j].is_ascii_digit() {
+            while j < len && bytes[j].is_ascii_digit() {
                 j += 1;
             }
         }
         Some(j)
     };
+    let skip_ws = |mut idx: usize| -> usize {
+        while idx < len {
+            let ch = raw[idx..].chars().next().unwrap_or(' ');
+            if ch.is_whitespace() {
+                idx += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        idx
+    };
 
     while i < len {
-        if chars[i] == '(' {
-            let mut j = i + 1;
-            while j < len && chars[j].is_whitespace() {
-                j += 1;
+        let ch = raw[i..].chars().next().unwrap();
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
             }
+            i += ch.len_utf8();
+            continue;
+        }
+
+        if ch == '(' {
+            let j = skip_ws(i + 1);
             if let Some(after_first) = consume_number(j) {
-                let mut k = after_first;
-                while k < len && chars[k].is_whitespace() {
-                    k += 1;
-                }
-                if k < len && matches!(chars[k], '-' | '\u{2013}' | '\u{2014}') {
-                    k += 1;
-                    while k < len && chars[k].is_whitespace() {
-                        k += 1;
-                    }
-                    if let Some(after_second) = consume_number(k) {
-                        let mut m = after_second;
-                        while m < len && chars[m].is_whitespace() {
-                            m += 1;
-                        }
-                        if m < len && chars[m] == ')' {
-                            out.push('#');
-                            i = m + 1;
-                            continue;
+                let k = skip_ws(after_first);
+                if k < len {
+                    let dash = raw[k..].chars().next().unwrap();
+                    if matches!(dash, '-' | '\u{2013}' | '\u{2014}') {
+                        let after_dash = skip_ws(k + dash.len_utf8());
+                        if let Some(after_second) = consume_number(after_dash) {
+                            let m = skip_ws(after_second);
+                            if m < len && bytes[m] == b')' {
+                                if pending_space {
+                                    out.push(' ');
+                                    pending_space = false;
+                                }
+                                out.push('#');
+                                i = m + 1;
+                                continue;
+                            }
                         }
                     }
                 }
@@ -1308,16 +1452,24 @@ pub fn normalize_poe_mod_template(raw: &str) -> String {
         }
 
         if let Some(after_num) = consume_number(i) {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
             out.push('#');
             i = after_num;
             continue;
         }
 
-        out.push(chars[i].to_ascii_lowercase());
-        i += 1;
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch.to_ascii_lowercase());
+        i += ch.len_utf8();
     }
 
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    out
 }
 
 fn friendly_category(raw: &str) -> String {
@@ -1381,7 +1533,7 @@ fn known_currency_icon_url(lower_name: &str) -> &'static str {
 }
 
 pub fn format_chaos_or_div(chaos: f64, divine_chaos: f64) -> String {
-    let div = divine_chaos.max(20.0);
+    let div = divine_chaos.max(1.0);
     if chaos.abs() >= div * 0.95 {
         let d = chaos / div;
         if d.abs() >= 100.0 {
@@ -1402,8 +1554,10 @@ mod tests {
 
     #[test]
     fn prices_uzaza_mageblood_and_currency_accurately() {
-        let mut table = PriceTable::default();
-        table.divine_chaos = 189.7;
+        let mut table = PriceTable {
+            divine_chaos: 189.7,
+            ..PriceTable::default()
+        };
         table.by_name.insert(
             "uzaza's valley".into(),
             vec![PriceEntry {
@@ -1865,5 +2019,117 @@ mod tests {
             resolve_pricing_league("Hardcore SSF", &catalog),
             "Hardcore"
         );
+    }
+
+    #[test]
+    fn prices_voices_passives_and_vaal_transfigured_gems_accurately_in_stash() {
+        use crate::poe_api::ItemTooltipData;
+
+        let mut table = PriceTable {
+            divine_chaos: 190.0,
+            ..PriceTable::default()
+        };
+        table.by_name.insert(
+            "voices".into(),
+            vec![
+                PriceEntry {
+                    name: "Voices".into(),
+                    category: "UniqueJewel".into(),
+                    variant: "1 Passive".into(),
+                    chaos: 190_000.0,
+                    change_7d_pct: None,
+                    sparkline: Vec::new(),
+                },
+                PriceEntry {
+                    name: "Voices".into(),
+                    category: "UniqueJewel".into(),
+                    variant: "7 Passives".into(),
+                    chaos: 95.0,
+                    change_7d_pct: None,
+                    sparkline: Vec::new(),
+                },
+            ],
+        );
+        table.by_name.insert(
+            "cold snap of power".into(),
+            vec![PriceEntry {
+                name: "Cold Snap of Power".into(),
+                category: "SkillGem".into(),
+                variant: "20/20".into(),
+                chaos: 140.0,
+                change_7d_pct: None,
+                sparkline: Vec::new(),
+            }],
+        );
+        table.by_name.insert(
+            "vaal cold snap".into(),
+            vec![PriceEntry {
+                name: "Vaal Cold Snap".into(),
+                category: "SkillGem".into(),
+                variant: "20/20c".into(),
+                chaos: 3.0,
+                change_7d_pct: None,
+                sparkline: Vec::new(),
+            }],
+        );
+
+        let voices_1p = NormalizedItem {
+            id: "v1".into(),
+            display_name: "Voices".into(),
+            base_type: "Large Cluster Jewel".into(),
+            stack_size: 1,
+            frame_type: 3,
+            ilvl: 84,
+            corrupted: true,
+            identified: true,
+            links: 0,
+            gem_level: None,
+            gem_quality: None,
+            map_tier: None,
+            map_hint: None,
+            flask_count_hint: None,
+            inventory_id: String::new(),
+            source_tab: "Uniques".into(),
+            tab_id: "u1".into(),
+            icon: String::new(),
+            tooltip: ItemTooltipData {
+                explicit_mods: vec![
+                    "Adds 3 Jewel Socket Passive Skills".into(),
+                    "Adds 1 Small Passive Skill which grants nothing".into(),
+                ],
+                ..Default::default()
+            },
+        };
+        let pm_v1 = table.price_item(&voices_1p).expect("voices 1p priced");
+        assert!((pm_v1.unit_chaos - 190_000.0).abs() < 0.01);
+
+        let vaal_trans_gem = NormalizedItem {
+            id: "g1".into(),
+            display_name: "Vaal Cold Snap (Cold Snap of Power)".into(),
+            base_type: "Vaal Cold Snap".into(),
+            stack_size: 1,
+            frame_type: 4,
+            ilvl: 84,
+            corrupted: true,
+            identified: true,
+            links: 0,
+            gem_level: Some(20),
+            gem_quality: Some(20),
+            map_tier: None,
+            map_hint: None,
+            flask_count_hint: None,
+            inventory_id: String::new(),
+            source_tab: "Gems".into(),
+            tab_id: "g1".into(),
+            icon: String::new(),
+            tooltip: ItemTooltipData {
+                display_title_override: "Cold Snap of Power".into(),
+                hybrid_title: "Vaal Cold Snap".into(),
+                ..Default::default()
+            },
+        };
+        // Must fall back to `Cold Snap of Power` (140c), NEVER `Vaal Cold Snap` (3c)!
+        let pm_gem = table.price_item(&vaal_trans_gem).expect("vaal transfigured gem priced");
+        assert!((pm_gem.unit_chaos - 140.0).abs() < 0.01);
     }
 }

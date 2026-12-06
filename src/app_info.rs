@@ -28,6 +28,17 @@ pub struct ChangelogEntry {
 
 pub const CHANGELOG: &[ChangelogEntry] = &[
     ChangelogEntry {
+        version: "1.2.4",
+        date: "2026-12-06",
+        title: "Single-Binary Runtime WebKitGTK Discovery, Rate-Limit & Valuation Fixes, and SQLite/UI Performance",
+        changes: &[
+            "Shipped Linux as a single self-contained libc-only ELF binary with bundled SQLite and zero companion helper binaries: --login-window dynamically probes WebKitGTK 6.0/5.0 (GTK4) and WebKit2GTK 4.1/4.0 (GTK3) via dlopen at runtime with automatic isolated Chromium/Brave/Chrome/Edge/Flatpak --app fallback, and Windows WebView2 deterministically releases temporary profile locks before cleanup.",
+            "Hardened GGG Rate-Limit & API compliance: separated Stash and Character rate limiters, removed 60s probe ratcheting inside 300s/1800s server windows, raised Retry-After handling to 3600s, deduplicated Account/IP windows, added persistent HTTP connection pooling, and parallelized poe.ninja dense + currency syncs.",
+            "Fixed Stash & Character valuation accuracy: canonical Vaal Transfigured gem naming (Vaal X (Transfigured Y)) with transfigured-only fallback, 1-passive Voices singular mod matching (grants nothing), Forbidden Flame/Flesh and multi-base Unique matching in Stash, 1/20c corrupted gem priority, sale_type: priced showcase filtering, mirror-shard trade conversion, and Ruthless Divine Orb floor.",
+            "Optimized SQLite snapshot ledger & 240 Hz GUI responsiveness: explicit queued column on character_gear_events with retention bucket reassignment and consecutive delta relinking, 3-query batched snapshot loading (down from 2,001 queries) + PRAGMA mmap_size, O(N) incremental Stash sync updates, v2 variant-discriminated baselines, cancelled-sync & account_epoch guards, tab_id Stash focusing, UTF-8 char-boundary safety, IconCache retry backoff, cached Stash table filtering, and 0% idle/pacing CPU.",
+        ],
+    },
+    ChangelogEntry {
         version: "1.2.3",
         date: "2026-12-06",
         title: "Equipped Gem Estimates, Queued Build Upgrade History & Awakened PoE Trade Attribution",
@@ -168,8 +179,8 @@ pub const PRIVACY_POLICY_SECTIONS: &[PolicySection] = &[
         heading: "1. Local-Only Storage & Session Isolation",
         bullets: &[
             "All data stays strictly on your device in ~/.config/poe-wealth/ (Linux) or %APPDATA%\\poe-wealth\\ (Windows): SQLite snapshots (poe-wealth.db), preferences (config.json / config.ini), cached icons (icons/), and your isolated session token (session.key).",
-            "session.key is stored separately from config.json with owner-only (0600) permissions on Linux and inside your private Windows user profile directory. It is never written to logs and is only sent over HTTPS to official pathofexile.com endpoints.",
-            "The built-in Sign in with Path of Exile window runs an isolated, ephemeral WebView2 (Windows) or GTK4/WebKitGTK (Linux) session pointing directly to pathofexile.com/login. Your password and third-party login credentials (Steam/Epic/email) are never accessed or stored.",
+            "session.key is written atomically via an owner-only (0600) file on Linux and inside your private Windows user profile directory, separate from config.json. It is never written to logs and is only sent over HTTPS to official pathofexile.com endpoints.",
+            "The built-in Sign in with Path of Exile window runs an isolated, ephemeral WebView2 session on Windows, or dynamically loads an installed WebKitGTK runtime (6.0 / 5.0 / 4.1 / 4.0) or isolated ephemeral Chromium-family --app profile on Linux, pointing directly to pathofexile.com/login. Your password and third-party login credentials (Steam/Epic/email) are never accessed or stored.",
         ],
     },
     PolicySection {
@@ -326,7 +337,7 @@ pub fn format_help_text() -> String {
     );
     #[cfg(not(target_os = "windows"))]
     let (helper_desc, data_dir) = (
-        "Internal ephemeral GTK4/WebKitGTK Path of Exile sign-in helper",
+        "Internal ephemeral WebKitGTK / browser Path of Exile sign-in helper",
         "~/.config/poe-wealth/",
     );
 
@@ -355,12 +366,13 @@ mod tests {
         assert_eq!(APP_NAME, "PoE Wealth");
         assert_eq!(APP_DEVELOPER, "Dwea");
         assert_eq!(APP_ID, "local.poe.wealth");
-        assert_eq!(APP_VERSION, "1.2.3");
+        assert_eq!(APP_VERSION, "1.2.4");
         assert!(APP_REPO_URL.contains("PoE-Wealth"));
         assert!(APP_PRIVACY_URL.ends_with("/PRIVACY.md"));
         assert!(APP_CODE_SIGNING_URL.ends_with("/CODE_SIGNING.md"));
         assert!(!CHANGELOG.is_empty());
         assert_eq!(CHANGELOG[0].version, APP_VERSION);
+        assert!(CHANGELOG.iter().any(|c| c.version == "1.2.3"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.2"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.1"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.0"));

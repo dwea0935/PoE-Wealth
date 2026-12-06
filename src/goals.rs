@@ -345,7 +345,8 @@ fn is_exchange_category(raw_cat: &str) -> bool {
 
 /// Fetches rich item details (icon, properties, implicit/explicit mods, flavour text,
 /// usage description, and full league price history) from `poe.ninja` + `poedb.tw`.
-pub async fn fetch_goal_item_details(
+pub async fn fetch_goal_item_details_with_client(
+    client: &reqwest::Client,
     league: &str,
     name: &str,
     variant: &str,
@@ -353,17 +354,12 @@ pub async fn fetch_goal_item_details(
     fallback_entry: Option<&PriceEntry>,
     divine_chaos: f64,
 ) -> Result<GoalDetailsPayload> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .user_agent(crate::app_info::USER_AGENT)
-        .build()?;
-
     let mut payload = if is_exchange_category(raw_category) {
-        fetch_exchange_details(&client, league, name, raw_category, divine_chaos)
+        fetch_exchange_details(client, league, name, raw_category, divine_chaos)
             .await
             .ok()
     } else {
-        fetch_stash_item_details(&client, league, name, variant, raw_category)
+        fetch_stash_item_details(client, league, name, variant, raw_category)
             .await
             .ok()
     }
@@ -396,7 +392,7 @@ pub async fn fetch_goal_item_details(
         || payload.icon.is_empty()
         || payload.properties.is_empty();
     if needs_poedb {
-        if let Ok(enr) = fetch_poedb_tooltip(&client, name).await {
+        if let Ok(enr) = fetch_poedb_tooltip(client, name).await {
             if payload.icon.is_empty() && !enr.icon.is_empty() {
                 payload.icon = enr.icon;
             }
@@ -718,7 +714,7 @@ async fn fetch_exchange_details(
                         .or_else(|| pairs.first());
                     if let Some(pair) = chosen {
                         let is_div = pair.get("id").and_then(|v| v.as_str()) == Some("divine");
-                        let mult = if is_div { divine_chaos.max(20.0) } else { 1.0 };
+                        let mult = if is_div { divine_chaos.max(1.0) } else { 1.0 };
                         listing_count = pair
                             .get("volumePrimaryValue")
                             .and_then(|v| v.as_f64())
@@ -809,11 +805,12 @@ fn poedb_slug(name: &str) -> String {
 
 fn parse_poedb_popup_html(html: &str) -> Option<PoedbTooltipData> {
     let start = html.find("class=\"newItemPopup")?;
-    let slice = &html[start..html.len().min(start + 12_000)];
+    let max_end = html.floor_char_boundary(html.len().min(start + 12_000));
+    let slice = &html[start..max_end];
     let end = slice
         .find("class=\"row row-cols-")
         .or_else(|| slice.find("class=\"itemboximage\""))
-        .map(|idx| (idx + 600).min(slice.len()))
+        .map(|idx| slice.floor_char_boundary((idx + 600).min(slice.len())))
         .unwrap_or(slice.len());
     let popup = &slice[..end];
 
@@ -1140,6 +1137,14 @@ mod tests {
         assert_eq!(mb.implicit_mods, vec!["+(25-35) to Strength"]);
         assert_eq!(mb.explicit_mods.len(), 2);
         assert_eq!(mb.flavour_text, "Rivers of power course through your veins.");
+
+        // Regression test: multi-byte UTF-8 characters (`—` = 3 bytes) straddling byte 600 & 12,000 must never panic
+        let mut padded = String::from("<div class=\"newItemPopup\"><div class=\"itemName typeLine\"><span class=\"lc\">Heavy Belt</span></div><div class=\"itemboximage\">");
+        while padded.len() < 12_050 {
+            padded.push('—');
+        }
+        let parsed_padded = parse_poedb_popup_html(&padded).expect("multibyte boundary safe");
+        assert_eq!(parsed_padded.base_type, "Heavy Belt");
     }
 
     #[test]

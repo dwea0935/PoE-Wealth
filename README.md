@@ -1,6 +1,6 @@
 # PoE Wealth
 
-**Version 1.2.3 — Developed by Dwea — Contact: [dwea@poewealth.cc](mailto:dwea@poewealth.cc)**  
+**Version 1.2.4 — Developed by Dwea — Contact: [dwea@poewealth.cc](mailto:dwea@poewealth.cc)**  
 **Website:** [poewealth.cc](https://poewealth.cc) · [Changelog](https://poewealth.cc/changelog) · [Privacy Policy](https://poewealth.cc/privacy) · [Code Signing](https://poewealth.cc/code-signing)
 
 Standalone native Rust (`eframe`/`egui`) net-worth, stash valuation, economy snapshot, and goal tracker for Path of Exile on **Linux (Wayland/X11)** and **Windows (x86_64)**.
@@ -21,9 +21,10 @@ Standalone native Rust (`eframe`/`egui`) net-worth, stash valuation, economy sna
 - **Stash Valuation & In-Game Tooltips:** Supports quality-aware Skill Gems, Viscera implicit modifiers, endgame maps, 7-day price trends, and hold-to-inspect in-game tooltips (including Divination Cards).
 - **Economy Snapshots (`Item Flow`, `Price Changes` & `Gear Upgrades`):** Separates physical drops/trades from `poe.ninja` market price shifts and commits queued character gear/gem upgrades into global snapshots (`This Snapshot` & `All History`), with automatic snapshots and Divine/hr tracking.
 - **Goals & Farming ETA:** Track target items with live `poe.ninja` price history, `poedb.tw` details, desktop arrival alerts, and farming ETA.
+- **Single Self-Contained Native Binary:** Zero Electron, zero helper executables, and bundled SQLite 3 (WAL) on both platforms — `poe-wealth.exe` on Windows (DirectX 12 / Vulkan / WARP, static CRT, embedded WebView2) and a `libc`-only `poe-wealth` ELF on Linux (native Wayland/X11, runtime `dlopen` discovery across `WebKitGTK 6.0`/`5.0`/`4.1`/`4.0` with automatic isolated browser fallback).
 
 ## Download
-Download the latest build for **Windows** or **Linux** from **[poewealth.cc](https://poewealth.cc)** or [GitHub Releases](https://github.com/dwea0935/PoE-Wealth/releases/latest), extract, and run.
+Download the latest `v1.2.4` build for **Windows** or **Linux** from **[poewealth.cc](https://poewealth.cc)** or [GitHub Releases](https://github.com/dwea0935/PoE-Wealth/releases/latest), extract, and run. Every release includes `SHA256SUMS.txt` for both archives and extracted binaries (`poe-wealth.exe` and `poe-wealth`).
 
 ### VirusTotal (`v1.2.3`)
 CI build [`bd91de8`](https://github.com/dwea0935/PoE-Wealth/actions/runs/47675315488) — **0 detections**:

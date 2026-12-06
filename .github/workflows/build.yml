@@ -18,10 +18,14 @@ jobs:
     steps:
       - name: Checkout SHA-256 repository
         shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_REF: ${{ github.ref }}
+          GH_SHA: ${{ github.sha }}
         run: |
-          git clone --no-checkout "https://github.com/${{ github.repository }}.git" .
-          git fetch origin "${{ github.ref }}"
-          git checkout "${{ github.sha }}"
+          git clone --no-checkout "https://github.com/${GH_REPO}.git" .
+          git fetch origin "${GH_REF}"
+          git checkout "${GH_SHA}"
 
       - name: Setup Rust stable (MSVC)
         uses: dtolnay/rust-toolchain@stable
@@ -45,21 +49,21 @@ jobs:
         run: cargo test --locked
 
       - name: Run Clippy
-        run: cargo clippy --locked -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Build Windows MSVC release binary
-        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc --bin poe-wealth
 
-      - name: Verify zero VCRUNTIME140.dll / MSVCP140.dll dynamic dependencies
+      - name: Verify zero external CRT / WebView2 / SQLite DLL dependencies
         shell: pwsh
         run: |
           $bytes = [System.IO.File]::ReadAllBytes("target/x86_64-pc-windows-msvc/release/poe-wealth.exe")
           $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
-          if ($ascii -match "VCRUNTIME140\.dll|MSVCP140\.dll") {
-            Write-Error "Binary still dynamically references VCRUNTIME140.dll or MSVCP140.dll!"
+          if ($ascii -match "VCRUNTIME140(_1)?\.dll|MSVCP140(_\d+)?\.dll|WebView2Loader\.dll|sqlite3\.dll") {
+            Write-Error "Binary dynamically references external CRT, WebView2Loader, or sqlite3 DLLs!"
             exit 1
           }
-          Write-Host "Verified: static CRT linked cleanly (zero VCRUNTIME140.dll / MSVCP140.dll dependency)."
+          Write-Host "Verified: static CRT, WebView2LoaderStatic, and bundled SQLite linked cleanly."
 
       - name: Package Windows release artifact
         shell: pwsh
@@ -84,20 +88,23 @@ jobs:
     steps:
       - name: Checkout SHA-256 repository
         shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_REF: ${{ github.ref }}
+          GH_SHA: ${{ github.sha }}
         run: |
-          git clone --no-checkout "https://github.com/${{ github.repository }}.git" .
-          git fetch origin "${{ github.ref }}"
-          git checkout "${{ github.sha }}"
+          git clone --no-checkout "https://github.com/${GH_REPO}.git" .
+          git fetch origin "${GH_REF}"
+          git checkout "${GH_SHA}"
 
       - name: Install system libraries
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libgtk-4-dev \
-            libwebkitgtk-6.0-dev \
-            libsqlite3-dev \
             libxkbcommon-dev \
             libwayland-dev \
+            libwebkitgtk-6.0-4 \
+            libwebkit2gtk-4.1-0 \
             fonts-noto-core \
             fonts-liberation \
             fonts-dejavu-core \
@@ -125,10 +132,19 @@ jobs:
         run: cargo test --locked
 
       - name: Run Clippy
-        run: cargo clippy --locked -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Build Linux release binary
-        run: cargo build --release --locked
+        run: cargo build --release --locked --bin poe-wealth
+
+      - name: Verify single ELF binary has zero GTK/WebKit/SQLite dynamic dependencies
+        run: |
+          NEEDED=$(readelf -d target/release/poe-wealth | grep NEEDED || true)
+          echo "$NEEDED"
+          if echo "$NEEDED" | grep -E "libwebkit|libgtk|libsqlite3"; then
+            echo "ERROR: poe-wealth ELF unexpectedly links GTK, WebKitGTK, or system libsqlite3!" >&2
+            exit 1
+          fi
 
       - name: Package Linux release artifact
         run: |
@@ -184,8 +200,8 @@ jobs:
           Standalone native Path of Exile net-worth, stash valuation, economy snapshot, and goal tracker for **Windows (x86_64)** and **Linux (x86_64 Wayland/X11)**.
 
           ### Downloads
-          - **Windows:** \`poe-wealth-windows-x86_64.zip\` — extract and run \`poe-wealth.exe\` (DirectX 12 / Vulkan / WARP, static CRT, embedded WebView2, zero extra DLLs required)
-          - **Linux:** \`poe-wealth-linux-x86_64.tar.gz\` — extract and run \`./poe-wealth\` (optional \`.desktop\` and \`.svg\` icon included)
+          - **Windows:** \`poe-wealth-windows-x86_64.zip\` — extract and run \`poe-wealth.exe\` (single executable: DirectX 12 / Vulkan / WARP, static CRT, embedded WebView2, bundled SQLite, zero extra DLLs required)
+          - **Linux:** \`poe-wealth-linux-x86_64.tar.gz\` — extract and run \`./poe-wealth\` (single self-contained \`libc\`-only ELF binary with bundled SQLite, runtime multi-WebKitGTK \`6.0\`/\`5.0\`/\`4.1\`/\`4.0\` sign-in discovery + automatic browser fallback, and optional \`.desktop\` / \`.svg\` icon)
 
           ### SHA-256 Checksums
           \`\`\`text
@@ -200,7 +216,7 @@ jobs:
           - [Privacy Policy](https://poewealth.cc/privacy) ([PRIVACY.md](https://github.com/dwea0935/PoE-Wealth/blob/main/PRIVACY.md)) — Zero telemetry; local-only SQLite storage.
           EOF
 
-      - name: Create or update GitHub Release
+      - name: Create or update GitHub Release atomically
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -208,17 +224,18 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
-            gh release edit "$TAG" --repo "$GH_REPO" --title "PoE Wealth ${TAG}" --notes-file release-notes.md --latest
             gh release upload "$TAG" --repo "$GH_REPO" --clobber \
               release-assets/poe-wealth-windows-x86_64.zip \
               release-assets/poe-wealth-linux-x86_64.tar.gz \
               release-assets/SHA256SUMS.txt
+            gh release edit "$TAG" --repo "$GH_REPO" --title "PoE Wealth ${TAG}" --notes-file release-notes.md --draft=false --latest
           else
             gh release create "$TAG" --repo "$GH_REPO" \
+              --draft \
               --title "PoE Wealth ${TAG}" \
               --notes-file release-notes.md \
-              --latest \
               release-assets/poe-wealth-windows-x86_64.zip \
               release-assets/poe-wealth-linux-x86_64.tar.gz \
               release-assets/SHA256SUMS.txt
+            gh release edit "$TAG" --repo "$GH_REPO" --draft=false --latest
           fi

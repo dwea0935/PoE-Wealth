@@ -1,26 +1,11 @@
-#[cfg(target_os = "linux")]
-use std::cell::Cell;
 use std::io::Write;
-#[cfg(target_os = "linux")]
-use std::rc::Rc;
-
-#[cfg(target_os = "linux")]
-use gtk4::gdk;
-#[cfg(target_os = "linux")]
-use gtk4::gio;
-#[cfg(target_os = "linux")]
-use gtk4::glib;
-#[cfg(target_os = "linux")]
-use gtk4::prelude::*;
 use serde::{Deserialize, Serialize};
-#[cfg(target_os = "linux")]
-use webkit6::prelude::*;
-#[cfg(target_os = "linux")]
-use webkit6::{LoadEvent, NetworkSession, WebView};
 
-pub const AUTH_LINE_PREFIX: &str = "POE_WEALTH_AUTH:";
-const POE_LOGIN_URL: &str = "https://www.pathofexile.com/login";
-const POE_ACCOUNT_URL: &str = "https://www.pathofexile.com/my-account";
+const AUTH_LINE_PREFIX: &str = "POE_WEALTH_AUTH:";
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) const POE_LOGIN_URL: &str = "https://www.pathofexile.com/login";
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) const POE_ACCOUNT_URL: &str = "https://www.pathofexile.com/my-account";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebLoginResult {
@@ -29,13 +14,13 @@ pub struct WebLoginResult {
 }
 
 #[derive(Debug, Deserialize)]
-struct DomProbe {
+pub(crate) struct DomProbe {
     #[serde(rename = "loggedIn")]
-    logged_in: bool,
-    account: String,
+    pub(crate) logged_in: bool,
+    pub(crate) account: String,
 }
 
-const AUTH_PROBE_JS: &str = r##"(() => {
+pub(crate) const AUTH_PROBE_JS: &str = r##"(() => {
   const hasLogout = !!document.querySelector('a[href*="/logout"]');
   const viewProf = document.querySelector('a[href*="/account/view-profile/"]');
   const hasStatus = !!document.querySelector('.loggedInStatus');
@@ -59,308 +44,41 @@ const AUTH_PROBE_JS: &str = r##"(() => {
   return JSON.stringify({ loggedIn: hasLogout || !!viewProf || hasStatus, account });
 })()"##;
 
-fn is_poe_host(uri: &str) -> bool {
-    let lower = uri.to_ascii_lowercase();
-    lower.starts_with("https://www.pathofexile.com")
-        || lower.starts_with("https://pathofexile.com")
+fn has_host_boundary(rest: &str) -> bool {
+    matches!(rest.as_bytes().first(), None | Some(b'/' | b'?' | b'#' | b':'))
 }
 
-fn is_login_or_auth_path(uri: &str) -> bool {
+pub fn is_poe_host(uri: &str) -> bool {
+    let lower = uri.trim().to_ascii_lowercase();
+    lower
+        .strip_prefix("https://www.pathofexile.com")
+        .is_some_and(has_host_boundary)
+        || lower
+            .strip_prefix("https://pathofexile.com")
+            .is_some_and(has_host_boundary)
+}
+
+pub(crate) fn is_login_or_auth_path(uri: &str) -> bool {
     let lower = uri.to_ascii_lowercase();
     lower.contains("/login") || lower.contains("/oauth") || lower.contains("/logout")
 }
 
-/// Runs an isolated, ephemeral GTK4 + WebKitGTK login window on Linux.
-/// Never writes cookies to disk; emits a single `POE_WEALTH_AUTH:<json>` line
-/// over the private stdout pipe to the parent `poe-wealth` process and exits.
-#[cfg(target_os = "linux")]
-pub fn run_login_window() -> anyhow::Result<()> {
-    let app = gtk4::Application::builder()
-        .application_id("local.poe.wealth.login")
-        .flags(gio::ApplicationFlags::NON_UNIQUE)
-        .build();
+pub(crate) fn emit_login_result(payload: &WebLoginResult) {
+    if let Ok(json) = serde_json::to_string(payload) {
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{AUTH_LINE_PREFIX}{json}");
+        let _ = out.flush();
+    }
+}
 
-    app.connect_activate(|app| {
-        if let Some(settings) = gtk4::Settings::default() {
-            settings.set_gtk_application_prefer_dark_theme(true);
+#[cfg(all(target_os = "windows", target_env = "msvc"))]
+fn remove_profile_dir_with_retry(dir: &std::path::Path) {
+    for _ in 0..10 {
+        if !dir.exists() || std::fs::remove_dir_all(dir).is_ok() {
+            break;
         }
-
-        let css = gtk4::CssProvider::new();
-        css.load_from_data(
-            r#"
-            window {
-                background-color: #0b0d11;
-                color: #eceff4;
-            }
-            .login-bar {
-                background-color: #101319;
-                border-bottom: 1px solid #232936;
-                padding: 10px 14px;
-            }
-            .login-title {
-                color: #d4a95b;
-                font-weight: 600;
-                font-size: 12px;
-            }
-            .login-status {
-                color: #94a0b4;
-                font-size: 12px;
-            }
-            .login-btn {
-                background-color: #151921;
-                color: #eceff4;
-                border: 1px solid #384154;
-                border-radius: 5px;
-                padding: 4px 10px;
-                font-size: 12px;
-            }
-            .login-btn:hover {
-                background-color: #1d222e;
-            }
-            "#,
-        );
-        if let Some(display) = gdk::Display::default() {
-            gtk4::style_context_add_provider_for_display(
-                &display,
-                &css,
-                gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
-            );
-        }
-
-        // Ephemeral session: cookies exist in RAM during login and vanish on window close.
-        let session = NetworkSession::new_ephemeral();
-        let webview = WebView::builder().network_session(&session).build();
-        webview.set_hexpand(true);
-        webview.set_vexpand(true);
-        if let Some(s) = webkit6::prelude::WebViewExt::settings(&webview) {
-            s.set_enable_javascript(true);
-            s.set_javascript_can_open_windows_automatically(true);
-        }
-
-        // Support Steam / Epic / Microsoft OAuth popups sharing the same ephemeral session.
-        let app_for_popup = app.clone();
-        webview.connect_create(move |parent_view, _nav| {
-            let popup_view = WebView::builder().related_view(parent_view).build();
-            popup_view.set_hexpand(true);
-            popup_view.set_vexpand(true);
-            let popup_win = gtk4::ApplicationWindow::builder()
-                .application(&app_for_popup)
-                .title("Sign in")
-                .default_width(640)
-                .default_height(720)
-                .child(&popup_view)
-                .build();
-            let win_show = popup_win.clone();
-            popup_view.connect_ready_to_show(move |_| {
-                win_show.present();
-            });
-            let win_close = popup_win;
-            popup_view.connect_close(move |_| {
-                win_close.close();
-            });
-            popup_view.upcast::<gtk4::Widget>()
-        });
-
-        let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-        bar.add_css_class("login-bar");
-
-        let badge = gtk4::Label::new(Some("POE WEALTH"));
-        badge.add_css_class("login-title");
-
-        let status_lbl = gtk4::Label::new(Some(
-            "Sign in with Steam, Epic, or Path of Exile credentials. Window closes automatically once authenticated.",
-        ));
-        status_lbl.add_css_class("login-status");
-        status_lbl.set_hexpand(true);
-        status_lbl.set_halign(gtk4::Align::Start);
-        status_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-
-        let check_btn = gtk4::Button::with_label("Verify Login");
-        check_btn.add_css_class("login-btn");
-
-        let cancel_btn = gtk4::Button::with_label("Cancel");
-        cancel_btn.add_css_class("login-btn");
-
-        bar.append(&badge);
-        bar.append(&status_lbl);
-        bar.append(&check_btn);
-        bar.append(&cancel_btn);
-
-        let root = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        root.append(&bar);
-        root.append(&webview);
-
-        let window = gtk4::ApplicationWindow::builder()
-            .application(app)
-            .title("Sign in to Path of Exile")
-            .default_width(980)
-            .default_height(740)
-            .child(&root)
-            .build();
-
-        let emitted = Rc::new(Cell::new(false));
-
-        let run_probe = {
-            let webview = webview.clone();
-            let window = window.clone();
-            let app = app.clone();
-            let emitted = emitted.clone();
-
-            move |manual: bool| {
-                if emitted.get() {
-                    return;
-                }
-                let uri = webview
-                    .uri()
-                    .map(|u| u.to_string())
-                    .unwrap_or_default();
-                if !is_poe_host(&uri) {
-                    if manual {
-                        status_lbl.set_text(
-                            "Complete sign-in and wait until redirected back to pathofexile.com.",
-                        );
-                    }
-                    return;
-                }
-                if !manual && is_login_or_auth_path(&uri) {
-                    return;
-                }
-
-                let session_c = session.clone();
-                let window_c = window.clone();
-                let app_c = app.clone();
-                let emitted_c = emitted.clone();
-                let status_c = status_lbl.clone();
-
-                webview.evaluate_javascript(
-                    AUTH_PROBE_JS,
-                    None,
-                    None,
-                    gio::Cancellable::NONE,
-                    move |eval_res| {
-                        if emitted_c.get() {
-                            return;
-                        }
-                        let probe = eval_res
-                            .ok()
-                            .filter(|v| v.is_string())
-                            .and_then(|v| serde_json::from_str::<DomProbe>(&v.to_str()).ok());
-
-                        let Some(probe) = probe else {
-                            return;
-                        };
-                        if !probe.logged_in {
-                            if manual {
-                                status_c.set_text(
-                                    "Not signed in yet. Finish Path of Exile login first.",
-                                );
-                            }
-                            return;
-                        }
-
-                        status_c.set_text("Authenticated — capturing session cookie...");
-                        let account_name = (!probe.account.trim().is_empty())
-                            .then(|| probe.account.trim().to_string());
-
-                        if let Some(cm) = session_c.cookie_manager() {
-                            let window_done = window_c.clone();
-                            let app_done = app_c.clone();
-                            let emitted_done = emitted_c.clone();
-                            let status_done = status_c.clone();
-                            cm.cookies(
-                                "https://www.pathofexile.com/",
-                                gio::Cancellable::NONE,
-                                move |cookies_res| {
-                                    if emitted_done.get() {
-                                        return;
-                                    }
-                                    let Ok(mut cookies) = cookies_res else {
-                                        status_done.set_text(
-                                            "Could not read browser cookies. Try Verify Login again.",
-                                        );
-                                        return;
-                                    };
-                                    let found = cookies.iter_mut().find_map(|c| {
-                                        let name = c.name()?;
-                                        if name.as_str() == "POESESSID" {
-                                            let val = c.value()?.to_string();
-                                            if !val.trim().is_empty() {
-                                                return Some(val);
-                                            }
-                                        }
-                                        None
-                                    });
-
-                                    if let Some(poesessid) = found {
-                                        emitted_done.set(true);
-                                        let payload = WebLoginResult {
-                                            poesessid,
-                                            account_name,
-                                        };
-                                        if let Ok(json) = serde_json::to_string(&payload) {
-                                            let mut out = std::io::stdout().lock();
-                                            let _ = writeln!(out, "{AUTH_LINE_PREFIX}{json}");
-                                            let _ = out.flush();
-                                        }
-                                        window_done.close();
-                                        app_done.quit();
-                                    } else if manual {
-                                        status_done.set_text(
-                                            "Signed in, but POESESSID cookie was not found yet. Reloading account page...",
-                                        );
-                                    }
-                                },
-                            );
-                        }
-                    },
-                );
-            }
-        };
-
-        let probe_on_load = run_probe.clone();
-        webview.connect_load_changed(move |_, ev| {
-            if ev == LoadEvent::Finished {
-                probe_on_load(false);
-            }
-        });
-
-        let probe_on_btn = run_probe.clone();
-        let webview_btn = webview.clone();
-        check_btn.connect_clicked(move |_| {
-            let uri = webview_btn.uri().map(|u| u.to_string()).unwrap_or_default();
-            if is_poe_host(&uri) && !is_login_or_auth_path(&uri) {
-                probe_on_btn(true);
-            } else {
-                webview_btn.load_uri(POE_ACCOUNT_URL);
-            }
-        });
-
-        let win_cancel = window.clone();
-        let app_cancel = app.clone();
-        cancel_btn.connect_clicked(move |_| {
-            win_cancel.close();
-            app_cancel.quit();
-        });
-
-        // Lightweight periodic check only while on an authenticated pathofexile.com page
-        // (handles SPA/client-side transitions after OAuth redirects).
-        let probe_timer = run_probe;
-        let emitted_timer = emitted;
-        glib::timeout_add_local(std::time::Duration::from_millis(1200), move || {
-            if emitted_timer.get() {
-                return glib::ControlFlow::Break;
-            }
-            probe_timer(false);
-            glib::ControlFlow::Continue
-        });
-
-        webview.load_uri(POE_LOGIN_URL);
-        window.present();
-    });
-
-    // Pass empty argv so GTK4 does not reject our `--login-window` flag.
-    app.run_with_args::<&str>(&[]);
-    Ok(())
+        std::thread::sleep(std::time::Duration::from_millis(80));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -396,13 +114,11 @@ pub fn run_login_window() -> anyhow::Result<()> {
 
     let win_icon = {
         const PNG_BYTES: &[u8] = include_bytes!("../assets/poe-wealth-64.png");
-        image::load_from_memory(PNG_BYTES)
-            .ok()
-            .and_then(|img| {
-                let rgba = img.to_rgba8();
-                let (w, h) = rgba.dimensions();
-                Icon::from_rgba(rgba.into_raw(), w, h).ok()
-            })
+        image::load_from_memory(PNG_BYTES).ok().and_then(|img| {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            Icon::from_rgba(rgba.into_raw(), w, h).ok()
+        })
     };
 
     let window = WindowBuilder::new()
@@ -427,7 +143,10 @@ pub fn run_login_window() -> anyhow::Result<()> {
             let _ = proxy_ipc.send_event(LoginEvent::ProbePayload(req.into_body()));
         })
         .build(&window)
-        .map_err(|e| anyhow::anyhow!("Failed initializing Microsoft Edge WebView2: {e}"))?;
+        .map_err(|e| {
+            remove_profile_dir_with_retry(&profile_dir);
+            anyhow::anyhow!("Failed initializing Microsoft Edge WebView2: {e}")
+        })?;
 
     // Lightweight periodic probe so SPA/OAuth redirects after Steam/Epic login are caught cleanly
     std::thread::spawn(move || {
@@ -442,6 +161,8 @@ pub fn run_login_window() -> anyhow::Result<()> {
     let probe_script = format!("try {{ window.ipc.postMessage({AUTH_PROBE_JS}); }} catch (_) {{}}");
     let mut emitted = false;
     let mut navigated_to_account = false;
+    let mut webview_opt = Some(webview);
+    let mut web_context_opt = Some(web_context);
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -458,15 +179,28 @@ pub fn run_login_window() -> anyhow::Result<()> {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                let _ = std::fs::remove_dir_all(&profile_dir);
+                // Drop WebView2 controller & context BEFORE deleting profile_dir so
+                // `msedgewebview2.exe` releases its exclusive Win32 locks cleanly.
+                drop(webview_opt.take());
+                drop(web_context_opt.take());
+                remove_profile_dir_with_retry(&profile_dir);
                 *control_flow = ControlFlow::Exit;
             }
+            Event::LoopDestroyed => {
+                drop(webview_opt.take());
+                drop(web_context_opt.take());
+                remove_profile_dir_with_retry(&profile_dir);
+            }
             Event::UserEvent(LoginEvent::PageFinished(url)) if !emitted => {
-                trigger_probe(&webview, &url);
+                if let Some(ref wv) = webview_opt {
+                    trigger_probe(wv, &url);
+                }
             }
             Event::UserEvent(LoginEvent::Tick) if !emitted => {
-                if let Ok(url) = webview.url() {
-                    trigger_probe(&webview, &url);
+                if let Some(ref wv) = webview_opt {
+                    if let Ok(url) = wv.url() {
+                        trigger_probe(wv, &url);
+                    }
                 }
             }
             Event::UserEvent(LoginEvent::ProbePayload(raw)) if !emitted => {
@@ -476,13 +210,17 @@ pub fn run_login_window() -> anyhow::Result<()> {
                 if !probe.logged_in {
                     return;
                 }
+                let Some(ref wv) = webview_opt else {
+                    return;
+                };
 
                 let mut found_sess: Option<String> = None;
                 for cookie_url in ["https://www.pathofexile.com", "https://pathofexile.com"] {
-                    if let Ok(cookies) = webview.cookies_for_url(cookie_url) {
-                        if let Some(c) = cookies.into_iter().find(|c| {
-                            c.name() == "POESESSID" && !c.value().trim().is_empty()
-                        }) {
+                    if let Ok(cookies) = wv.cookies_for_url(cookie_url) {
+                        if let Some(c) = cookies
+                            .into_iter()
+                            .find(|c| c.name() == "POESESSID" && !c.value().trim().is_empty())
+                        {
                             found_sess = Some(c.value().trim().to_string());
                             break;
                         }
@@ -492,7 +230,7 @@ pub fn run_login_window() -> anyhow::Result<()> {
                 let Some(poesessid) = found_sess else {
                     if !navigated_to_account {
                         navigated_to_account = true;
-                        let _ = webview.load_url(POE_ACCOUNT_URL);
+                        let _ = wv.load_url(POE_ACCOUNT_URL);
                     }
                     return;
                 };
@@ -500,21 +238,18 @@ pub fn run_login_window() -> anyhow::Result<()> {
                 let account = probe.account.trim().to_string();
                 if account.is_empty() && !navigated_to_account {
                     navigated_to_account = true;
-                    let _ = webview.load_url(POE_ACCOUNT_URL);
+                    let _ = wv.load_url(POE_ACCOUNT_URL);
                     return;
                 }
 
                 emitted = true;
-                let payload = WebLoginResult {
+                emit_login_result(&WebLoginResult {
                     poesessid,
                     account_name: (!account.is_empty()).then_some(account),
-                };
-                if let Ok(json) = serde_json::to_string(&payload) {
-                    let mut out = std::io::stdout().lock();
-                    let _ = writeln!(out, "{AUTH_LINE_PREFIX}{json}");
-                    let _ = out.flush();
-                }
-                let _ = std::fs::remove_dir_all(&profile_dir);
+                });
+                drop(webview_opt.take());
+                drop(web_context_opt.take());
+                remove_profile_dir_with_retry(&profile_dir);
                 *control_flow = ControlFlow::Exit;
             }
             _ => {}
@@ -523,16 +258,27 @@ pub fn run_login_window() -> anyhow::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// Windows MinGW-w64 Fallback Sign-In Window (Microsoft Edge / Chrome / Brave)
-// Used only when cross-compiling via `x86_64-pc-windows-gnu` (MSVC uses native WebView2 above).
+// Zero-Dependency Isolated Ephemeral Chromium/Edge/Brave Sign-In Fallback
+// Used on Linux when `poe-wealth-login` (`libwebkitgtk-6.0.so.4`) is unavailable
+// on minimal KDE/Hyprland/Sway distros, and on Windows MinGW cross-builds.
 // ---------------------------------------------------------------------------
-#[cfg(any(all(target_os = "windows", not(target_env = "msvc")), test))]
+#[cfg(any(
+    target_os = "linux",
+    all(target_os = "windows", not(target_env = "msvc")),
+    test
+))]
 mod win_cdp {
     use super::*;
     use std::io::Read;
-    #[cfg(all(target_os = "windows", not(target_env = "msvc")))]
+    #[cfg(any(
+        target_os = "linux",
+        all(target_os = "windows", not(target_env = "msvc"))
+    ))]
     use std::io::Write;
-    #[cfg(all(target_os = "windows", not(target_env = "msvc")))]
+    #[cfg(any(
+        target_os = "linux",
+        all(target_os = "windows", not(target_env = "msvc"))
+    ))]
     use std::net::TcpStream;
 
     pub fn ws_encode_masked_text_frame(payload: &[u8], mask_key: [u8; 4]) -> Vec<u8> {
@@ -627,13 +373,19 @@ mod win_cdp {
         None
     }
 
-    #[cfg(all(target_os = "windows", not(target_env = "msvc")))]
+    #[cfg(any(
+        target_os = "linux",
+        all(target_os = "windows", not(target_env = "msvc"))
+    ))]
     pub struct LoopbackWs {
         stream: TcpStream,
         next_id: u64,
     }
 
-    #[cfg(all(target_os = "windows", not(target_env = "msvc")))]
+    #[cfg(any(
+        target_os = "linux",
+        all(target_os = "windows", not(target_env = "msvc"))
+    ))]
     impl LoopbackWs {
         pub fn connect(port: u16, path: &str) -> anyhow::Result<Self> {
             let mut stream = TcpStream::connect(("127.0.0.1", port))?;
@@ -702,7 +454,6 @@ mod win_cdp {
                     }
                     0x8 => anyhow::bail!("CDP WebSocket closed"),
                     0x9 => {
-                        // Reply to Ping with Pong
                         let mut pong = Vec::with_capacity(data.len() + 14);
                         pong.push(0x8A);
                         pong.push(0x80 | (data.len().min(125) as u8));
@@ -717,7 +468,10 @@ mod win_cdp {
         }
     }
 
-    #[cfg(all(target_os = "windows", not(target_env = "msvc")))]
+    #[cfg(any(
+        target_os = "linux",
+        all(target_os = "windows", not(target_env = "msvc"))
+    ))]
     pub fn http_get_localhost_json(port: u16, path: &str) -> anyhow::Result<serde_json::Value> {
         let mut stream = TcpStream::connect(("127.0.0.1", port))?;
         stream.set_read_timeout(Some(std::time::Duration::from_millis(1200)))?;
@@ -743,8 +497,18 @@ mod win_cdp {
         for env_key in ["ProgramFiles(x86)", "ProgramFiles", "LocalAppData"] {
             if let Some(root) = std::env::var_os(env_key) {
                 let p = std::path::PathBuf::from(root);
-                candidates.push(p.join("Microsoft").join("Edge").join("Application").join("msedge.exe"));
-                candidates.push(p.join("Google").join("Chrome").join("Application").join("chrome.exe"));
+                candidates.push(
+                    p.join("Microsoft")
+                        .join("Edge")
+                        .join("Application")
+                        .join("msedge.exe"),
+                );
+                candidates.push(
+                    p.join("Google")
+                        .join("Chrome")
+                        .join("Application")
+                        .join("chrome.exe"),
+                );
                 candidates.push(
                     p.join("BraveSoftware")
                         .join("Brave-Browser")
@@ -755,16 +519,94 @@ mod win_cdp {
         }
         candidates.into_iter().find(|p| p.is_file())
     }
+
+    #[cfg(target_os = "linux")]
+    pub fn find_chromium_browser() -> Option<std::path::PathBuf> {
+        let names = [
+            "chromium",
+            "chromium-browser",
+            "google-chrome-stable",
+            "google-chrome",
+            "brave-browser",
+            "brave",
+            "microsoft-edge-stable",
+            "microsoft-edge",
+            "vivaldi-stable",
+            "vivaldi",
+            "thorium-browser",
+            "opera",
+        ];
+        if let Some(path_os) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_os) {
+                for name in names {
+                    let candidate = dir.join(name);
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+        for dir in ["/usr/bin", "/usr/local/bin", "/snap/bin"] {
+            for name in names {
+                let candidate = std::path::Path::new(dir).join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        let flatpak_ids = [
+            "org.chromium.Chromium",
+            "com.brave.Browser",
+            "com.google.Chrome",
+            "com.microsoft.Edge",
+            "com.vivaldi.Vivaldi",
+        ];
+        let mut flatpak_dirs = vec![std::path::PathBuf::from("/var/lib/flatpak/exports/bin")];
+        if let Some(home) = std::env::var_os("HOME") {
+            flatpak_dirs.push(
+                std::path::PathBuf::from(home).join(".local/share/flatpak/exports/bin"),
+            );
+        }
+        for dir in flatpak_dirs {
+            for id in flatpak_ids {
+                let candidate = dir.join(id);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
 }
 
-#[cfg(all(target_os = "windows", not(target_env = "msvc")))]
+#[cfg(any(
+    target_os = "linux",
+    all(target_os = "windows", not(target_env = "msvc"))
+))]
 pub fn run_login_window() -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        if crate::linux_webview::try_run_webkit_login()? {
+            return Ok(());
+        }
+    }
+
+    #[cfg(target_os = "windows")]
     use std::os::windows::process::CommandExt;
 
     let browser = win_cdp::find_chromium_browser().ok_or_else(|| {
-        anyhow::anyhow!(
-            "No Chromium browser (Microsoft Edge, Chrome, or Brave) found. Paste POESESSID manually in Settings."
-        )
+        #[cfg(target_os = "linux")]
+        {
+            anyhow::anyhow!(
+                "No WebKitGTK runtime (6.0 / 5.0 / 4.1 / 4.0) or Chromium/Brave/Chrome/Edge browser found. Install `webkit2gtk-4.1` / `webkitgtk-6.0` or paste POESESSID manually in Settings."
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            anyhow::anyhow!(
+                "No Chromium browser (Microsoft Edge, Chrome, or Brave) found. Paste POESESSID manually in Settings."
+            )
+        }
     })?;
 
     // Reserve a free ephemeral localhost port for isolated CDP communication
@@ -776,7 +618,7 @@ pub fn run_login_window() -> anyhow::Result<()> {
     struct TempProfileGuard(std::path::PathBuf);
     impl Drop for TempProfileGuard {
         fn drop(&mut self) {
-            for _ in 0..6 {
+            for _ in 0..8 {
                 if !self.0.exists() || std::fs::remove_dir_all(&self.0).is_ok() {
                     break;
                 }
@@ -791,10 +633,15 @@ pub fn run_login_window() -> anyhow::Result<()> {
         port
     ));
     std::fs::create_dir_all(&profile_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&profile_dir, std::fs::Permissions::from_mode(0o700));
+    }
     let _profile_guard = TempProfileGuard(profile_dir.clone());
 
-    let mut child = std::process::Command::new(&browser)
-        .arg(format!("--app={POE_LOGIN_URL}"))
+    let mut cmd = std::process::Command::new(&browser);
+    cmd.arg(format!("--app={POE_LOGIN_URL}"))
         .arg(format!("--user-data-dir={}", profile_dir.display()))
         .arg(format!("--remote-debugging-port={port}"))
         .arg("--window-size=980,740")
@@ -805,9 +652,10 @@ pub fn run_login_window() -> anyhow::Result<()> {
         .arg("--disable-background-networking")
         .arg("--new-window")
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .spawn()?;
+        .stderr(std::process::Stdio::null());
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let mut child = cmd.spawn()?;
 
     let mut ever_connected = false;
     let mut disconnected_ticks = 0u32;
@@ -922,15 +770,10 @@ pub fn run_login_window() -> anyhow::Result<()> {
         let _ = child.kill();
         let _ = child.wait();
 
-        let payload = WebLoginResult {
+        emit_login_result(&WebLoginResult {
             poesessid,
             account_name: (!account.is_empty()).then_some(account),
-        };
-        if let Ok(json) = serde_json::to_string(&payload) {
-            let mut out = std::io::stdout().lock();
-            let _ = writeln!(out, "{AUTH_LINE_PREFIX}{json}");
-            let _ = out.flush();
-        }
+        });
         return Ok(());
     }
 
@@ -953,6 +796,62 @@ pub fn parse_login_stdout(stdout: &str) -> Option<WebLoginResult> {
         .filter(|r| !r.poesessid.trim().is_empty())
 }
 
+pub fn extract_subprocess_error(stderr: &str, exit_code: Option<i32>) -> String {
+    if let Some(err_line) = stderr
+        .lines()
+        .map(str::trim)
+        .find_map(|l| l.strip_prefix("Error:").map(str::trim))
+        .filter(|l| !l.is_empty())
+    {
+        return err_line.to_string();
+    }
+    if let Some(last_line) = stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+    {
+        return last_line.to_string();
+    }
+    match exit_code {
+        Some(code) => format!("Sign-in helper exited unexpectedly (code {code})."),
+        None => "Sign-in helper terminated unexpectedly.".to_string(),
+    }
+}
+
+async fn run_login_command(
+    mut cmd: tokio::process::Command,
+) -> std::io::Result<std::process::Output> {
+    cmd.kill_on_drop(true)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    cmd.output().await
+}
+
+/// Launches the isolated sign-in window subprocess (`poe-wealth --login-window` — zero external
+/// helper binaries on both Linux and Windows!).
+pub async fn spawn_and_await_login_window() -> Result<Option<WebLoginResult>, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("Could not locate executable: {e}"))?;
+    let mut cmd = tokio::process::Command::new(exe);
+    cmd.arg("--login-window");
+    match run_login_command(cmd).await {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if let Some(res) = parse_login_stdout(&stdout) {
+                Ok(Some(res))
+            } else if out.status.success() {
+                Ok(None)
+            } else {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                Err(extract_subprocess_error(&stderr, out.status.code()))
+            }
+        }
+        Err(e) => Err(format!("Failed to open sign-in window: {e}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -966,6 +865,34 @@ mod tests {
 
         assert!(parse_login_stdout("cancelled\n").is_none());
         assert!(parse_login_stdout("POE_WEALTH_AUTH:{\"poesessid\":\"   \"}\n").is_none());
+    }
+
+    #[test]
+    fn extracts_clean_error_message_from_subprocess_stderr() {
+        assert_eq!(
+            extract_subprocess_error(
+                "Error: Failed initializing Microsoft Edge WebView2: runtime not found\n",
+                Some(1)
+            ),
+            "Failed initializing Microsoft Edge WebView2: runtime not found"
+        );
+        assert_eq!(
+            extract_subprocess_error(
+                "poe-wealth-login: error while loading shared libraries: libwebkitgtk-6.0.so.4: cannot open shared object file\n",
+                Some(127)
+            ),
+            "poe-wealth-login: error while loading shared libraries: libwebkitgtk-6.0.so.4: cannot open shared object file"
+        );
+    }
+
+    #[test]
+    fn poe_host_boundary_rejects_lookalike_domains() {
+        assert!(is_poe_host("https://www.pathofexile.com"));
+        assert!(is_poe_host("https://www.pathofexile.com/my-account"));
+        assert!(is_poe_host("https://pathofexile.com/"));
+        assert!(is_poe_host("https://pathofexile.com?foo=1"));
+        assert!(!is_poe_host("https://pathofexile.community/login"));
+        assert!(!is_poe_host("https://www.pathofexile.com.evil.example/"));
     }
 
     #[test]
