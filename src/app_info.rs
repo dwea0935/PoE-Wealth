@@ -28,7 +28,7 @@ pub struct ChangelogEntry {
 
 pub const CHANGELOG: &[ChangelogEntry] = &[
     ChangelogEntry {
-        version: "1.1.5",
+        version: "1.1.6",
         date: "2026-12-06",
         title: "Window Layout Sizing, Scroll-Free Overview, Tabbed Privacy/Signing & Auto-Fade Modal Scrollbars",
         changes: &[
@@ -302,7 +302,7 @@ mod tests {
         assert_eq!(APP_NAME, "PoE Wealth");
         assert_eq!(APP_DEVELOPER, "Dwea");
         assert_eq!(APP_ID, "local.poe.wealth");
-        assert_eq!(APP_VERSION, "1.1.5");
+        assert_eq!(APP_VERSION, "1.1.6");
         assert!(APP_REPO_URL.contains("PoE-Wealth"));
         assert!(APP_PRIVACY_URL.ends_with("/PRIVACY.md"));
         assert!(APP_CODE_SIGNING_URL.ends_with("/CODE_SIGNING.md"));

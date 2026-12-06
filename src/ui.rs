@@ -8758,6 +8758,7 @@ impl PoeWealthApp {
 
         let mut sa = egui::ScrollArea::vertical()
             .id_salt(scroll_id)
+            .min_scrolled_height(max_height)
             .max_height(max_height)
             .auto_shrink([false, true])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
@@ -9270,7 +9271,7 @@ impl PoeWealthApp {
             });
 
         let modal_w = (screen.width() - 64.0).clamp(560.0, 760.0);
-        let modal_max_h = (screen.height() - 48.0).clamp(320.0, 790.0);
+        let modal_max_h = (screen.height() - 40.0).clamp(320.0, 810.0);
 
         egui::Area::new(egui::Id::new("privacy_modal_window"))
             .order(egui::Order::Foreground)
@@ -15750,7 +15751,7 @@ mod tests {
         let out_cl = run_frame(&mut app, &ctx, 1.8, Vec::new());
         let tcl = collect_texts(&out_cl);
         assert!(tcl.iter().any(|s| s == "CHANGELOG"));
-        assert!(tcl.iter().any(|s| s == "v1.1.5"));
+        assert!(tcl.iter().any(|s| s == "v1.1.6"));
         assert!(tcl.iter().any(|s| s == "v1.1.0"));
         // At rest (before scrolling), modal scrollbar alpha must be 0.0 (completely hidden)
         assert_eq!(
@@ -16063,6 +16064,76 @@ mod tests {
         assert!(tcs.iter().any(|s| s == "PRIVACY.md"));
         assert!(tcs.iter().any(|s| s == "CODE_SIGNING.md"));
 
+        // Switch BACK to Privacy Policy tab: modal must expand right back to its full height
+        // (never stay stuck at Code Signing's shorter height with scrolling!)
+        let pr_tab_rect = out_cs
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Privacy Policy" => {
+                    Some(egui::Rect::from_min_size(t.pos, t.galley.size()))
+                }
+                _ => None,
+            })
+            .expect("Privacy Policy folder tab should render");
+        let _ = run_frame(
+            &mut app,
+            &ctx,
+            4.00,
+            vec![
+                egui::Event::PointerMoved(pr_tab_rect.center()),
+                egui::Event::PointerButton {
+                    pos: pr_tab_rect.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_frame(
+            &mut app,
+            &ctx,
+            4.05,
+            vec![
+                egui::Event::PointerMoved(pr_tab_rect.center()),
+                egui::Event::PointerButton {
+                    pos: pr_tab_rect.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(app.policy_tab, PolicyTab::Privacy);
+        let _ = run_frame(&mut app, &ctx, 4.10, Vec::new());
+        let out_pr_back = run_frame(&mut app, &ctx, 4.15, Vec::new());
+        let tpr_back = collect_texts(&out_pr_back);
+        assert!(
+            tpr_back.iter().any(|s| s.contains("Disconnect Account")),
+            "Switching Code Signing -> Privacy Policy must keep all 4 sections visible without collapsing height"
+        );
+        let modal_back_rect = out_pr_back
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r)
+                    if r.fill == BG_CANVAS
+                        && r.stroke.color == ACCENT_GOLD_DIM
+                        && r.rect.width() >= 500.0 =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .max_by(|a, b| a.area().total_cmp(&b.area()))
+            .expect("Privacy modal rect after round-trip switch found");
+        assert!(
+            (modal_back_rect.height() - modal_outer_rect.height()).abs() <= 2.0,
+            "Privacy Policy modal shrank after switching tabs: initial_h={} vs after_h={}",
+            modal_outer_rect.height(),
+            modal_back_rect.height()
+        );
+
         // 5. Account reset sequence jumps back cleanly to Settings
         app.privacy_open = false;
         {
@@ -16071,7 +16142,7 @@ mod tests {
             g.config.account_name.clear();
             g.account_reset_seq += 1;
         }
-        let _ = run_frame(&mut app, &ctx, 4.10, Vec::new());
+        let _ = run_frame(&mut app, &ctx, 4.30, Vec::new());
         assert_eq!(app.active_tab, NavTab::Settings);
     }
 }
