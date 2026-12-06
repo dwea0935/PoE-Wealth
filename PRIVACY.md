@@ -20,12 +20,12 @@ Files stored in this directory:
 
 - **`poe-wealth.db`** — Local SQLite 3 database storing your synced stash snapshots, item valuations, equipped character gear/gem price estimates and upgrade history, economy deltas, goals, and cached market prices.
 - **`config.json` & `config.ini`** — Selected league, character, tracked stash tabs, user preferences, tab order, and window geometry.
-- **`session.key`** — Your Path of Exile session token (`POESESSID`), isolated from `config.json`, stored with owner-only (`0600`) file permissions on Linux and inside your private Windows user profile directory on Windows. It is never written to logs and is only sent over HTTPS to official `www.pathofexile.com` endpoints.
+- **`session.key`** — Your Path of Exile session token (`POESESSID`), isolated from `config.json`, written atomically via an owner-only (`0600`) temporary file on Linux and inside your private Windows user profile directory on Windows. It is never written to logs and is only sent over HTTPS to official `www.pathofexile.com` endpoints.
 - **`icons/`** — Locally cached item, currency, and UI icon assets to minimize repeat downloads.
 
 ### Ephemeral Sign-In Window
 
-When you use **Sign in with Path of Exile**, PoE Wealth opens an isolated, ephemeral embedded browser window (`WebView2` on Windows, `GTK4`/`WebKitGTK` on Linux) pointing directly to `https://www.pathofexile.com/login`. PoE Wealth never reads, stores, or transmits your password or third-party login credentials (such as Steam or Epic Games); it only captures the resulting `POESESSID` cookie required to query your own stash and characters from Grinding Gear Games.
+When you use **Sign in with Path of Exile**, PoE Wealth opens an isolated, ephemeral sign-in window (`WebView2` on Windows; on Linux, dynamically loading an installed `WebKitGTK 6.0`, `5.0`, `4.1`, or `4.0` runtime via `dlopen`, or falling back to an isolated Chromium/Brave/Chrome/Edge/Flatpak `--app` window with a temporary user-data directory deleted immediately on exit) pointing directly to `https://www.pathofexile.com/login`. PoE Wealth never reads, stores, or transmits your password or third-party login credentials (such as Steam or Epic Games); it only captures the resulting `POESESSID` cookie required to query your own stash and characters from Grinding Gear Games.
 
 ## 2. Outbound Network Requests
 

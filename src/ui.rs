@@ -165,7 +165,7 @@ pub struct PoeWealthApp {
     chart_unit: CurrencyUnit,
     table_unit: CurrencyUnit,
     search_query: String,
-    filter_tab: String,
+    filter_tab_id: Option<String>,
     filter_category: String,
     sort_col: SortColumn,
     sort_desc: bool,
@@ -270,6 +270,13 @@ pub struct PoeWealthApp {
     stash_hover_pos: egui::Pos2,
     stash_hover_size: Vec2,
 
+    // Cached Stash filter/sort indices + categories (avoids O(N log N) re-filtering on 240 Hz frames)
+    stash_cache_stamp: Option<(usize, Option<String>, String, String, SortColumn, bool)>,
+    stash_filtered_indices: Vec<usize>,
+    stash_filtered_sum: f64,
+    stash_cat_items_ptr: usize,
+    stash_cat_names: Vec<String>,
+
     // Tight damped smooth scroll + rubber-band edge overscroll per scrollable region
     scroll_feels: HashMap<&'static str, ScrollFeel>,
 }
@@ -316,6 +323,8 @@ struct PanelDissolve<K: PartialEq> {
     last_snapshot: Vec<(usize, egui::epaint::ClippedShape)>,
     /// Screen dimensions when `last_snapshot` was captured (clears ghosts on resize/maximize).
     last_screen: Vec2,
+    /// Timestamp of last steady-state snapshot capture (throttles steady-state cloning to 4 Hz).
+    last_capture_at: Option<Instant>,
 }
 
 impl<K: PartialEq> Default for PanelDissolve<K> {
@@ -326,6 +335,7 @@ impl<K: PartialEq> Default for PanelDissolve<K> {
             outgoing: Vec::new(),
             last_snapshot: Vec::new(),
             last_screen: Vec2::ZERO,
+            last_capture_at: None,
         }
     }
 }
@@ -340,10 +350,12 @@ impl<K: PartialEq> PanelDissolve<K> {
             Some(prev) if *prev == key => {}
             Some(_) => {
                 self.outgoing = std::mem::take(&mut self.last_snapshot);
+                self.last_capture_at = None;
                 self.start = Instant::now();
                 self.last_key = Some(key);
             }
             None => {
+                self.last_capture_at = None;
                 self.last_key = Some(key);
             }
         }
@@ -387,25 +399,45 @@ impl<K: PartialEq> PanelDissolve<K> {
         let screen = ctx.screen_rect().size();
         if self.last_screen != Vec2::ZERO && (screen - self.last_screen).length() > 4.0 {
             self.outgoing.clear();
+            self.last_capture_at = None;
         }
         self.last_screen = screen;
+
+        let capture_slots = |pl: &egui::layers::PaintList,
+                             dst: &mut Vec<(usize, egui::epaint::ClippedShape)>| {
+            dst.clear();
+            let max_end = slots.iter().map(|&(_, e, _)| e.0).max().unwrap_or(0);
+            let min_start = slots.iter().map(|&(s, _, _)| s.0).min().unwrap_or(0);
+            if max_end <= min_start {
+                return;
+            }
+            for (idx, cs) in pl.all_entries().enumerate().skip(min_start) {
+                if idx >= max_end {
+                    break;
+                }
+                for (slot_idx, &(start, end, _)) in slots.iter().enumerate() {
+                    if idx >= start.0 && idx < end.0 {
+                        dst.push((slot_idx, cs.clone()));
+                    }
+                }
+            }
+        };
 
         let t = self.progress();
         if t >= 1.0 {
             self.outgoing.clear();
-            self.last_snapshot.clear();
-            ctx.graphics(|g| {
-                if let Some(pl) = g.get(layer_id) {
-                    let entries: Vec<&egui::epaint::ClippedShape> = pl.all_entries().collect();
-                    for (slot_idx, &(start, end, _)) in slots.iter().enumerate() {
-                        let s = start.0.min(entries.len());
-                        let e = end.0.min(entries.len());
-                        for cs in &entries[s..e] {
-                            self.last_snapshot.push((slot_idx, (*cs).clone()));
-                        }
+            let needs_capture = self.last_snapshot.is_empty()
+                || self
+                    .last_capture_at
+                    .is_none_or(|ts| ts.elapsed() >= Duration::from_millis(250));
+            if needs_capture {
+                ctx.graphics(|g| {
+                    if let Some(pl) = g.get(layer_id) {
+                        capture_slots(pl, &mut self.last_snapshot);
                     }
-                }
-            });
+                });
+                self.last_capture_at = Some(Instant::now());
+            }
             return;
         }
 
@@ -416,16 +448,10 @@ impl<K: PartialEq> PanelDissolve<K> {
         if self.last_snapshot.is_empty() {
             ctx.graphics(|g| {
                 if let Some(pl) = g.get(layer_id) {
-                    let entries: Vec<&egui::epaint::ClippedShape> = pl.all_entries().collect();
-                    for (slot_idx, &(start, end, _)) in slots.iter().enumerate() {
-                        let s = start.0.min(entries.len());
-                        let e = end.0.min(entries.len());
-                        for cs in &entries[s..e] {
-                            self.last_snapshot.push((slot_idx, (*cs).clone()));
-                        }
-                    }
+                    capture_slots(pl, &mut self.last_snapshot);
                 }
             });
+            self.last_capture_at = Some(Instant::now());
         }
 
         let (out_alpha, in_alpha) = Self::dissolve_alphas(t);
@@ -954,7 +980,7 @@ impl PoeWealthApp {
             chart_unit: CurrencyUnit::Divine,
             table_unit: CurrencyUnit::Divine,
             search_query: String::new(),
-            filter_tab: "All".to_string(),
+            filter_tab_id: None,
             filter_category: "All".to_string(),
             sort_col: SortColumn::Total,
             sort_desc: true,
@@ -1029,6 +1055,11 @@ impl PoeWealthApp {
             stash_hover_since: Instant::now(),
             stash_hover_pos: egui::Pos2::ZERO,
             stash_hover_size: Vec2::new(336.0, 220.0),
+            stash_cache_stamp: None,
+            stash_filtered_indices: Vec::new(),
+            stash_filtered_sum: 0.0,
+            stash_cat_items_ptr: 0,
+            stash_cat_names: Vec::new(),
             scroll_feels: HashMap::new(),
         }
     }
@@ -1098,9 +1129,16 @@ impl PoeWealthApp {
             self.last_window_change = Instant::now();
         }
 
-        if self.window_geom_dirty && self.last_window_change.elapsed() >= Duration::from_millis(600) {
-            let _ = save_window_ini(&self.window_geom);
-            self.window_geom_dirty = false;
+        if self.window_geom_dirty {
+            let elapsed = self.last_window_change.elapsed();
+            if elapsed >= Duration::from_millis(600) {
+                let _ = save_window_ini(&self.window_geom);
+                self.window_geom_dirty = false;
+            } else {
+                ctx.request_repaint_after(
+                    Duration::from_millis(610).saturating_sub(elapsed),
+                );
+            }
         }
     }
 
@@ -1155,7 +1193,7 @@ impl eframe::App for PoeWealthApp {
             self.settings_dirty = false;
             self.disconnect_confirm = false;
             self.search_query.clear();
-            self.filter_tab = "All".to_string();
+            self.filter_tab_id = None;
             self.filter_category = "All".to_string();
             self.selected_snapshot_id = None;
             self.selected_goal_id = None;
@@ -1173,21 +1211,22 @@ impl eframe::App for PoeWealthApp {
             self.settings_dirty = false;
             self.disconnect_confirm = false;
             self.search_query.clear();
-            self.filter_tab = "All".to_string();
+            self.filter_tab_id = None;
             self.filter_category = "All".to_string();
             self.switch_tab(NavTab::Inventory);
         }
 
         if !self.settings_dirty {
-            self.draft_cfg = state.config.clone();
+            if self.draft_cfg != state.config {
+                self.draft_cfg = state.config.clone();
+            }
         } else if self.draft_cfg.account_name.is_empty() && !state.config.account_name.is_empty() {
             self.draft_cfg.account_name = state.config.account_name.clone();
         }
 
         // Repaint strictly on demand: native VSync while sync or Trade queries are active,
         // 250ms tick while counting down a rate-limit cooldown, 0% CPU/GPU when idle.
-        let trade_active = state.character_unique_estimating
-            || state.character_unique_estimates.iter().any(|e| e.checking);
+        let trade_active = state.is_trade_query_active();
         if state.busy_message.is_some()
             || state.sync_progress.is_some()
             || state.character_gear_loading
@@ -1342,6 +1381,155 @@ impl PoeWealthApp {
         }
     }
 
+    /// Shared compact character selector list used by both the header Character picker and Settings Character picker.
+    #[allow(clippy::too_many_arguments)]
+    fn render_character_picker_list(
+        ui: &mut egui::Ui,
+        state: &TrackerState,
+        target_league: &str,
+        current_char_name: &str,
+        scroll_id: &str,
+        max_visible: usize,
+        row_h: f32,
+        row_rounding: u8,
+        empty_width: f32,
+        empty_league_label: &str,
+    ) -> (Option<String>, bool) {
+        Self::apply_compact_popup_scroll_style(ui);
+        let mut league_chars: Vec<&crate::poe_api::CharacterSummary> = state
+            .characters
+            .iter()
+            .filter(|c| c.league.eq_ignore_ascii_case(target_league))
+            .collect();
+        league_chars.sort_by(|a, b| b.level.cmp(&a.level).then_with(|| a.name.cmp(&b.name)));
+
+        let mut picked_char: Option<String> = None;
+        let mut request_fetch = false;
+
+        if league_chars.is_empty() {
+            let (row_r, resp) =
+                ui.allocate_exact_size(Vec2::new(empty_width, row_h), egui::Sense::click());
+            if resp.hovered() && (state.characters.is_empty() || row_rounding >= 4) {
+                ui.painter().rect_filled(
+                    row_r,
+                    CornerRadius::same(row_rounding),
+                    Color32::from_rgba_unmultiplied(212, 169, 91, 20),
+                );
+            }
+            let label = if state.characters.is_empty() {
+                "Load characters from GGG"
+            } else {
+                empty_league_label
+            };
+            ui.painter().text(
+                egui::pos2(row_r.left() + 8.0, row_r.center().y),
+                egui::Align2::LEFT_CENTER,
+                label,
+                FontId::proportional(11.5),
+                if state.characters.is_empty() {
+                    ACCENT_GOLD
+                } else {
+                    TEXT_MUTED
+                },
+            );
+            if resp.clicked() && state.characters.is_empty() {
+                request_fetch = true;
+            }
+            return (None, request_fetch);
+        }
+
+        let needs_scroll = league_chars.len() > max_visible;
+        let visible_rows = league_chars.len().clamp(1, max_visible);
+        let list_h = visible_rows as f32 * row_h;
+        let vis_mode = if needs_scroll {
+            egui::scroll_area::ScrollBarVisibility::AlwaysVisible
+        } else {
+            egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+        };
+        egui::ScrollArea::vertical()
+            .id_salt(scroll_id)
+            .min_scrolled_height(list_h)
+            .max_height(list_h)
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(vis_mode)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let row_w = ui.available_width().max(100.0);
+                for ch in &league_chars {
+                    let is_cur = ch.name == current_char_name;
+                    let (row_r, resp) =
+                        ui.allocate_exact_size(Vec2::new(row_w, row_h), egui::Sense::click());
+                    if is_cur {
+                        ui.painter().rect_filled(
+                            row_r,
+                            CornerRadius::same(row_rounding),
+                            Color32::from_rgba_unmultiplied(212, 169, 91, 28),
+                        );
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(
+                            row_r,
+                            CornerRadius::same(row_rounding),
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 13),
+                        );
+                    }
+
+                    let meta = if ch.class.is_empty() {
+                        format!("Lv {}", ch.level)
+                    } else {
+                        format!("Lv {} {}", ch.level, ch.class)
+                    };
+                    let meta_col = if is_cur { TEXT_SECONDARY } else { TEXT_MUTED };
+                    let meta_galley =
+                        ui.painter()
+                            .layout_no_wrap(meta, FontId::proportional(10.5), meta_col);
+                    let meta_x = row_r.right() - 8.0 - meta_galley.size().x;
+                    let name_max_w = (meta_x - row_r.left() - 16.0).max(50.0);
+
+                    let name_col = if is_cur { ACCENT_GOLD } else { TEXT_PRIMARY };
+                    let mut name_job = egui::text::LayoutJob::single_section(
+                        ch.name.clone(),
+                        egui::TextFormat {
+                            font_id: if is_cur {
+                                Self::font_semibold(12.0)
+                            } else {
+                                FontId::proportional(12.0)
+                            },
+                            color: name_col,
+                            ..Default::default()
+                        },
+                    );
+                    name_job.wrap = egui::text::TextWrapping {
+                        max_width: name_max_w,
+                        max_rows: 1,
+                        break_anywhere: true,
+                        overflow_character: Some('…'),
+                    };
+                    let name_galley = ui.painter().layout_job(name_job);
+
+                    let p = ui.painter_at(row_r);
+                    p.galley(
+                        egui::pos2(
+                            row_r.left() + 8.0,
+                            row_r.center().y - name_galley.size().y * 0.5,
+                        ),
+                        name_galley,
+                        name_col,
+                    );
+                    p.galley(
+                        egui::pos2(meta_x, row_r.center().y - meta_galley.size().y * 0.5),
+                        meta_galley,
+                        meta_col,
+                    );
+
+                    if resp.clicked() {
+                        picked_char = Some(ch.name.clone());
+                    }
+                }
+            });
+
+        (picked_char, request_fetch)
+    }
+
     /// Neat borderless floating character picker anchored cleanly beneath the underscored
     /// character name under POE WEALTH — no borders, no arrows/pointers, and a thin
     /// semi-transparent scrollbar shown strictly when more than 5 characters exist.
@@ -1351,20 +1539,7 @@ impl PoeWealthApp {
             return;
         }
 
-        let mut league_chars: Vec<&crate::poe_api::CharacterSummary> = state
-            .characters
-            .iter()
-            .filter(|c| c.league.eq_ignore_ascii_case(&state.config.league))
-            .collect();
-        league_chars.sort_by(|a, b| b.level.cmp(&a.level).then_with(|| a.name.cmp(&b.name)));
-
         let popup_w = 232.0_f32;
-        const MAX_VISIBLE: usize = 5;
-        const ROW_H: f32 = 28.0;
-        let needs_scroll = league_chars.len() > MAX_VISIBLE;
-        let visible_rows = league_chars.len().clamp(1, MAX_VISIBLE);
-        let list_h = visible_rows as f32 * ROW_H;
-
         let mut picked_char: Option<String> = None;
         let mut request_fetch = false;
 
@@ -1387,165 +1562,20 @@ impl PoeWealthApp {
                     .show(ui, |ui| {
                         ui.set_min_width(popup_w);
                         ui.set_max_width(popup_w);
-
-                        // Configure thin semi-transparent scrollbar in its own dedicated right gutter (zero text overlap)
-                        {
-                            let sc = &mut ui.style_mut().spacing.scroll;
-                            sc.floating = true;
-                            sc.bar_width = 5.0;
-                            sc.floating_width = 4.0;
-                            sc.floating_allocated_width = 12.0;
-                            sc.bar_inner_margin = 5.0;
-                            sc.bar_outer_margin = 2.0;
-                            sc.handle_min_length = 20.0;
-                            sc.foreground_color = true;
-                            sc.dormant_background_opacity = 0.0;
-                            sc.active_background_opacity = 0.0;
-                            sc.interact_background_opacity = 0.25;
-                            sc.dormant_handle_opacity = 0.45;
-                            sc.active_handle_opacity = 0.72;
-                            sc.interact_handle_opacity = 0.96;
-
-                            let vis = ui.visuals_mut();
-                            vis.extreme_bg_color = Color32::TRANSPARENT;
-                            vis.widgets.inactive.bg_fill =
-                                Color32::from_rgba_unmultiplied(148, 160, 180, 72);
-                            vis.widgets.inactive.bg_stroke = Stroke::NONE;
-                            vis.widgets.hovered.bg_fill =
-                                Color32::from_rgba_unmultiplied(212, 169, 91, 140);
-                            vis.widgets.hovered.bg_stroke = Stroke::NONE;
-                            vis.widgets.active.bg_fill =
-                                Color32::from_rgba_unmultiplied(212, 169, 91, 195);
-                            vis.widgets.active.bg_stroke = Stroke::NONE;
-                        }
-
-                        if league_chars.is_empty() {
-                            let (row_r, resp) = ui.allocate_exact_size(
-                                Vec2::new(popup_w, ROW_H),
-                                egui::Sense::click(),
-                            );
-                            if resp.hovered() {
-                                ui.painter().rect_filled(
-                                    row_r,
-                                    CornerRadius::same(4),
-                                    Color32::from_rgba_unmultiplied(212, 169, 91, 20),
-                                );
-                            }
-                            let label = if state.characters.is_empty() {
-                                "Load characters from GGG"
-                            } else {
-                                "No characters in this league"
-                            };
-                            ui.painter().text(
-                                egui::pos2(row_r.left() + 8.0, row_r.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                label,
-                                FontId::proportional(11.5),
-                                if state.characters.is_empty() {
-                                    ACCENT_GOLD
-                                } else {
-                                    TEXT_MUTED
-                                },
-                            );
-                            if resp.clicked() && state.characters.is_empty() {
-                                request_fetch = true;
-                            }
-                        } else {
-                            let vis_mode = if needs_scroll {
-                                egui::scroll_area::ScrollBarVisibility::AlwaysVisible
-                            } else {
-                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden
-                            };
-                            egui::ScrollArea::vertical()
-                                .id_salt("char_picker_list_scroll")
-                                .min_scrolled_height(list_h)
-                                .max_height(list_h)
-                                .auto_shrink([false, false])
-                                .scroll_bar_visibility(vis_mode)
-                                .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing.y = 0.0;
-                                    let row_w = ui.available_width().max(100.0);
-                                    for ch in &league_chars {
-                                        let is_cur = ch.name == state.config.character_name;
-                                        let (row_r, resp) = ui.allocate_exact_size(
-                                            Vec2::new(row_w, ROW_H),
-                                            egui::Sense::click(),
-                                        );
-                                        if is_cur {
-                                            ui.painter().rect_filled(
-                                                row_r,
-                                                CornerRadius::same(4),
-                                                Color32::from_rgba_unmultiplied(212, 169, 91, 28),
-                                            );
-                                        } else if resp.hovered() {
-                                            ui.painter().rect_filled(
-                                                row_r,
-                                                CornerRadius::same(4),
-                                                Color32::from_rgba_unmultiplied(255, 255, 255, 13),
-                                            );
-                                        }
-
-                                        let meta = if ch.class.is_empty() {
-                                            format!("Lv {}", ch.level)
-                                        } else {
-                                            format!("Lv {} {}", ch.level, ch.class)
-                                        };
-                                        let meta_galley = ui.painter().layout_no_wrap(
-                                            meta,
-                                            FontId::proportional(10.5),
-                                            if is_cur { TEXT_SECONDARY } else { TEXT_MUTED },
-                                        );
-                                        let meta_x = row_r.right() - 8.0 - meta_galley.size().x;
-                                        let name_max_w = (meta_x - row_r.left() - 16.0).max(50.0);
-
-                                        let mut name_job = egui::text::LayoutJob::single_section(
-                                            ch.name.clone(),
-                                            egui::TextFormat {
-                                                font_id: if is_cur {
-                                                    Self::font_semibold(12.0)
-                                                } else {
-                                                    FontId::proportional(12.0)
-                                                },
-                                                color: if is_cur {
-                                                    ACCENT_GOLD
-                                                } else {
-                                                    TEXT_PRIMARY
-                                                },
-                                                ..Default::default()
-                                            },
-                                        );
-                                        name_job.wrap = egui::text::TextWrapping {
-                                            max_width: name_max_w,
-                                            max_rows: 1,
-                                            break_anywhere: true,
-                                            overflow_character: Some('.'),
-                                        };
-                                        let name_galley = ui.painter().layout_job(name_job);
-
-                                        let p = ui.painter_at(row_r);
-                                        p.galley(
-                                            egui::pos2(
-                                                row_r.left() + 8.0,
-                                                row_r.center().y - name_galley.size().y * 0.5,
-                                            ),
-                                            name_galley,
-                                            TEXT_PRIMARY,
-                                        );
-                                        p.galley(
-                                            egui::pos2(
-                                                meta_x,
-                                                row_r.center().y - meta_galley.size().y * 0.5,
-                                            ),
-                                            meta_galley,
-                                            TEXT_MUTED,
-                                        );
-
-                                        if resp.clicked() {
-                                            picked_char = Some(ch.name.clone());
-                                        }
-                                    }
-                                });
-                        }
+                        let (picked, fetch) = Self::render_character_picker_list(
+                            ui,
+                            state,
+                            &state.config.league,
+                            &state.config.character_name,
+                            "char_picker_list_scroll",
+                            5,
+                            28.0,
+                            4,
+                            popup_w,
+                            "No characters in this league",
+                        );
+                        picked_char = picked;
+                        request_fetch = fetch;
                     });
             });
 
@@ -1559,7 +1589,6 @@ impl PoeWealthApp {
             self.char_picker_open = false;
             self.handle.send(TrackerCommand::FetchCharacters);
         } else {
-            // Dismiss cleanly if user clicks anywhere outside the popup and the trigger name
             let clicked_outside = ctx.input(|i| {
                 i.pointer.primary_clicked()
                     && i.pointer.interact_pos().is_some_and(|pos| {
@@ -1592,11 +1621,11 @@ impl PoeWealthApp {
                 if !seen.insert((e.name.as_str(), e.variant.as_str(), e.category.as_str())) {
                     continue;
                 }
-                let name_lower = e.name.to_ascii_lowercase();
-                let variant_lower = e.variant.to_ascii_lowercase();
+                let name_lower = e.name.to_lowercase();
+                let variant_lower = e.variant.to_lowercase();
                 let icon = prices
                     .currency_icons
-                    .get(&name_lower)
+                    .get(&e.name.to_ascii_lowercase())
                     .cloned()
                     .unwrap_or_default();
                 items.push(GoalSearchItem {
@@ -1634,7 +1663,7 @@ impl PoeWealthApp {
         self.goal_search_matches.clear();
         self.goal_search_highlight = 0;
 
-        let q = self.goal_search_query.trim().to_ascii_lowercase();
+        let q = self.goal_search_query.trim().to_lowercase();
         if q.is_empty() {
             return;
         }
@@ -2271,14 +2300,148 @@ impl PoeWealthApp {
         }
     }
 
-    /// Floating Currency Rates configurator showing full currency names in grid-aligned dropdowns (up to 3 pairs).
-    fn render_currency_rates_popup(&mut self, ctx: &egui::Context, state: &TrackerState) {
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.rates_picker_open = false;
-            return;
+    /// Shared grid-aligned currency rate pair rows (`Base <-> Quote [x]`) for both the Overview popup and Settings card.
+    #[allow(clippy::too_many_arguments)]
+    fn render_currency_rate_pair_rows(
+        ui: &mut egui::Ui,
+        pairs: &mut Vec<CurrencyRatePair>,
+        currency_names: &[String],
+        id_prefix: &str,
+        row_w: f32,
+        gap_x: f32,
+        swap_w: f32,
+        del_w: f32,
+        row_space_y: f32,
+    ) -> bool {
+        const ROW_H: f32 = 26.0;
+        let cb_w = ((row_w - swap_w - del_w - gap_x * 3.0) * 0.5)
+            .floor()
+            .max(70.0);
+        let mut changed = false;
+        let mut remove_idx: Option<usize> = None;
+        let total_pairs = pairs.len();
+
+        for (idx, pair) in pairs.iter_mut().enumerate() {
+            ui.allocate_ui_with_layout(
+                Vec2::new(row_w, ROW_H),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = gap_x;
+                    ui.spacing_mut().interact_size.y = ROW_H;
+                    ui.spacing_mut().button_padding = Vec2::new(6.0, 0.0);
+
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(cb_w, ROW_H),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_min_width(cb_w);
+                            ui.set_max_width(cb_w);
+                            egui::ComboBox::from_id_salt(format!("{id_prefix}_base_{idx}"))
+                                .selected_text(&pair.base)
+                                .width(cb_w)
+                                .truncate()
+                                .show_ui(ui, |ui| {
+                                    for cname in currency_names {
+                                        if ui
+                                            .selectable_value(&mut pair.base, cname.clone(), cname)
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                        },
+                    );
+
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("<->")
+                                    .font(Self::font_mono(10.0))
+                                    .color(TEXT_SECONDARY),
+                            )
+                            .corner_radius(CornerRadius::same(4))
+                            .min_size(Vec2::new(swap_w, ROW_H)),
+                        )
+                        .on_hover_text("Swap conversion direction")
+                        .clicked()
+                    {
+                        std::mem::swap(&mut pair.base, &mut pair.quote);
+                        changed = true;
+                    }
+
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(cb_w, ROW_H),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_min_width(cb_w);
+                            ui.set_max_width(cb_w);
+                            egui::ComboBox::from_id_salt(format!("{id_prefix}_quote_{idx}"))
+                                .selected_text(&pair.quote)
+                                .width(cb_w)
+                                .truncate()
+                                .show_ui(ui, |ui| {
+                                    for cname in currency_names {
+                                        if ui
+                                            .selectable_value(&mut pair.quote, cname.clone(), cname)
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                        },
+                    );
+
+                    if ui
+                        .add_enabled(
+                            total_pairs > 1,
+                            egui::Button::new(
+                                RichText::new("x")
+                                    .font(Self::font_mono_bold(11.0))
+                                    .color(if total_pairs > 1 {
+                                        TEXT_MUTED
+                                    } else {
+                                        BORDER_SUBTLE
+                                    }),
+                            )
+                            .frame(false)
+                            .min_size(Vec2::new(del_w, ROW_H)),
+                        )
+                        .on_hover_text("Remove pair")
+                        .clicked()
+                    {
+                        remove_idx = Some(idx);
+                    }
+                },
+            );
+            ui.add_space(row_space_y);
         }
 
-        let mut pairs: Vec<CurrencyRatePair> = if state.config.currency_rate_pairs.is_empty() {
+        if let Some(ri) = remove_idx {
+            if pairs.len() > 1 {
+                pairs.remove(ri);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn next_default_currency_pair(cur_len: usize) -> CurrencyRatePair {
+        match cur_len {
+            1 => CurrencyRatePair {
+                base: "Mirror of Kalandra".to_string(),
+                quote: "Divine Orb".to_string(),
+            },
+            _ => CurrencyRatePair {
+                base: "Hinekora's Lock".to_string(),
+                quote: "Divine Orb".to_string(),
+            },
+        }
+    }
+
+    fn collect_rate_pairs_and_names(state: &TrackerState) -> (Vec<CurrencyRatePair>, Vec<String>) {
+        let pairs: Vec<CurrencyRatePair> = if state.config.currency_rate_pairs.is_empty() {
             default_currency_rate_pairs()
         } else {
             state
@@ -2304,6 +2467,17 @@ impl PoeWealthApp {
                 currency_names.push(p.quote.clone());
             }
         }
+        (pairs, currency_names)
+    }
+
+    /// Floating Currency Rates configurator showing full currency names in grid-aligned dropdowns (up to 3 pairs).
+    fn render_currency_rates_popup(&mut self, ctx: &egui::Context, state: &TrackerState) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.rates_picker_open = false;
+            return;
+        }
+
+        let (mut pairs, currency_names) = Self::collect_rate_pairs_and_names(state);
 
         let popup_w = 436.0_f32;
         let inner_w = popup_w - 24.0;
@@ -2347,148 +2521,25 @@ impl PoeWealthApp {
                         });
                         ui.add_space(8.0);
 
-                        const ROW_H: f32 = 26.0;
-                        let gap_x = 6.0_f32;
-                        let swap_w = 32.0_f32;
-                        let del_w = 20.0_f32;
-                        let cb_w = ((inner_w - swap_w - del_w - gap_x * 3.0) * 0.5).floor();
-                        let mut remove_idx: Option<usize> = None;
-                        let total_pairs = pairs.len();
-
-                        for (idx, pair) in pairs.iter_mut().enumerate() {
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(inner_w, ROW_H),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.spacing_mut().item_spacing.x = gap_x;
-                                    ui.spacing_mut().interact_size.y = ROW_H;
-                                    ui.spacing_mut().button_padding = Vec2::new(6.0, 0.0);
-
-                                    // Fixed-width Base Currency slot
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(cb_w, ROW_H),
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            ui.set_min_width(cb_w);
-                                            ui.set_max_width(cb_w);
-                                            egui::ComboBox::from_id_salt(format!(
-                                                "rate_pop_base_{idx}"
-                                            ))
-                                            .selected_text(&pair.base)
-                                            .width(cb_w)
-                                            .truncate()
-                                            .show_ui(ui, |ui| {
-                                                for cname in &currency_names {
-                                                    if ui
-                                                        .selectable_value(
-                                                            &mut pair.base,
-                                                            cname.clone(),
-                                                            cname,
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        changed = true;
-                                                    }
-                                                }
-                                            });
-                                        },
-                                    );
-
-                                    // Centered Swap Button (exact 26px height)
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("<->")
-                                                    .font(Self::font_mono(10.0))
-                                                    .color(TEXT_SECONDARY),
-                                            )
-                                            .corner_radius(CornerRadius::same(4))
-                                            .min_size(Vec2::new(swap_w, ROW_H)),
-                                        )
-                                        .on_hover_text("Swap conversion direction")
-                                        .clicked()
-                                    {
-                                        std::mem::swap(&mut pair.base, &mut pair.quote);
-                                        changed = true;
-                                    }
-
-                                    // Fixed-width Quote Currency slot
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(cb_w, ROW_H),
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            ui.set_min_width(cb_w);
-                                            ui.set_max_width(cb_w);
-                                            egui::ComboBox::from_id_salt(format!(
-                                                "rate_pop_quote_{idx}"
-                                            ))
-                                            .selected_text(&pair.quote)
-                                            .width(cb_w)
-                                            .truncate()
-                                            .show_ui(ui, |ui| {
-                                                for cname in &currency_names {
-                                                    if ui
-                                                        .selectable_value(
-                                                            &mut pair.quote,
-                                                            cname.clone(),
-                                                            cname,
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        changed = true;
-                                                    }
-                                                }
-                                            });
-                                        },
-                                    );
-
-                                    // Centered Remove button (exact 26px height)
-                                    if ui
-                                        .add_enabled(
-                                            total_pairs > 1,
-                                            egui::Button::new(
-                                                RichText::new("x")
-                                                    .font(Self::font_mono_bold(11.0))
-                                                    .color(if total_pairs > 1 {
-                                                        TEXT_MUTED
-                                                    } else {
-                                                        BORDER_SUBTLE
-                                                    }),
-                                            )
-                                            .frame(false)
-                                            .min_size(Vec2::new(del_w, ROW_H)),
-                                        )
-                                        .on_hover_text("Remove pair")
-                                        .clicked()
-                                    {
-                                        remove_idx = Some(idx);
-                                    }
-                                },
-                            );
-                            ui.add_space(5.0);
-                        }
-
-                        if let Some(ri) = remove_idx {
-                            if pairs.len() > 1 {
-                                pairs.remove(ri);
-                                changed = true;
-                            }
+                        if Self::render_currency_rate_pair_rows(
+                            ui,
+                            &mut pairs,
+                            &currency_names,
+                            "rate_pop",
+                            inner_w,
+                            6.0,
+                            32.0,
+                            20.0,
+                            5.0,
+                        ) {
+                            changed = true;
                         }
 
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             if pairs.len() < 3 && ui.small_button("+ Add Pair").clicked() {
-                                let next_pair = match pairs.len() {
-                                    1 => CurrencyRatePair {
-                                        base: "Mirror of Kalandra".to_string(),
-                                        quote: "Divine Orb".to_string(),
-                                    },
-                                    _ => CurrencyRatePair {
-                                        base: "Hinekora's Lock".to_string(),
-                                        quote: "Divine Orb".to_string(),
-                                    },
-                                };
-                                pairs.push(next_pair);
+                                let next = Self::next_default_currency_pair(pairs.len());
+                                pairs.push(next);
                                 changed = true;
                             }
                             ui.with_layout(
@@ -2721,81 +2772,18 @@ impl PoeWealthApp {
             ui.ctx().request_repaint();
         }
 
-        let rounding = CornerRadius {
-            nw: 4,
-            ne: 4,
-            sw: 0,
-            se: 0,
-        };
-
         let paint_tab = |ui: &egui::Ui, tab: NavTab, x: f32, w: f32, hovered: bool, is_dragged: bool| -> (f32, f32, f32) {
-            let active = self.active_tab == tab;
-            let font = if active {
-                Self::font_semibold(12.5)
-            } else {
-                FontId::proportional(12.5)
-            };
-            let tab_rect = if active || is_dragged {
-                egui::Rect::from_min_max(
-                    egui::pos2(x, slot_top),
-                    egui::pos2(x + w, shelf_y + 2.0),
-                )
-            } else {
-                egui::Rect::from_min_max(
-                    egui::pos2(x, slot_top + 4.0),
-                    egui::pos2(x + w, shelf_y - 0.5),
-                )
-            };
-            let fill = if active || is_dragged {
-                BG_CANVAS
-            } else if hovered {
-                BG_HOVER
-            } else {
-                BG_CARD_ALT
-            };
-            let border_col = if is_dragged {
-                ACCENT_GOLD
-            } else if active {
-                BORDER_STRONG
-            } else {
-                BORDER_SUBTLE
-            };
-
-            let clip = egui::Rect::from_min_max(
-                egui::pos2(tab_rect.left() - 1.0, tab_rect.top() - 1.0),
-                egui::pos2(tab_rect.right() + 1.0, shelf_y),
-            );
-            let p_clipped = ui.painter_at(clip);
-            p_clipped.rect_filled(tab_rect, rounding, fill);
-            let stroke_rect = egui::Rect::from_min_max(
-                tab_rect.min,
-                egui::pos2(tab_rect.max.x, shelf_y + 6.0),
-            );
-            p_clipped.rect_stroke(
-                stroke_rect,
-                rounding,
-                Stroke::new(if is_dragged { 1.25_f32 } else { 1.0_f32 }, border_col),
-                egui::StrokeKind::Inside,
-            );
-
-            let text_col = if is_dragged {
-                ACCENT_GOLD
-            } else if active || hovered {
-                TEXT_PRIMARY
-            } else {
-                TEXT_SECONDARY
-            };
-            ui.painter().text(
-                egui::pos2(
-                    tab_rect.center().x,
-                    (tab_rect.top() + shelf_y) * 0.5 + 1.0,
-                ),
-                egui::Align2::CENTER_CENTER,
+            paint_folder_tab_cap(
+                ui,
                 tab.label(),
-                font,
-                text_col,
-            );
-            (tab_rect.left(), tab_rect.right(), tab_rect.top())
+                x,
+                w,
+                slot_top,
+                shelf_y,
+                self.active_tab == tab,
+                hovered,
+                is_dragged,
+            )
         };
 
         let mut active_bounds: Option<(f32, f32, f32)> = None;
@@ -2819,56 +2807,23 @@ impl PoeWealthApp {
         }
 
         // 3. Draw shelf hairline STRICTLY to the left and right of the active cutout — ZERO line under active tab!
-        let left_edge = full_rect.left() - 24.0;
-        let right_edge = full_rect.right() + 24.0;
-        let p = ui.painter();
+        if active_drag_left.is_some() {
+            self.tab_lip_from = None;
+        }
         if let Some((al, ar, at)) = active_bounds {
-            if al > left_edge {
-                p.line_segment(
-                    [
-                        egui::pos2(left_edge, shelf_y - 0.5),
-                        egui::pos2(al + 0.5, shelf_y - 0.5),
-                    ],
-                    Stroke::new(1.0_f32, BORDER_STRONG),
-                );
-            }
-            if right_edge > ar {
-                p.line_segment(
-                    [
-                        egui::pos2(ar - 0.5, shelf_y - 0.5),
-                        egui::pos2(right_edge, shelf_y - 0.5),
-                    ],
-                    Stroke::new(1.0_f32, BORDER_STRONG),
-                );
-            }
-
-            // Smoothly animated gliding gold top lip accent (glued live while dragging!)
-            let (gl, gr) = if active_drag_left.is_some() {
-                self.tab_lip_from = None;
-                (al, ar)
-            } else {
-                let t = (self.tab_anim_start.elapsed().as_secs_f32() / 0.14).clamp(0.0, 1.0);
-                let ease = 1.0 - (1.0 - t).powi(3);
-                match self.tab_lip_from {
-                    Some((fl, fr)) if t < 1.0 => {
-                        (egui::lerp(fl..=al, ease), egui::lerp(fr..=ar, ease))
-                    }
-                    _ => (al, ar),
-                }
-            };
-            p.rect_filled(
-                egui::Rect::from_min_max(
-                    egui::pos2(gl + 3.0, at + 0.5),
-                    egui::pos2(gr - 3.0, at + 3.0),
-                ),
-                CornerRadius {
-                    nw: 3,
-                    ne: 3,
-                    sw: 0,
-                    se: 0,
-                },
-                ACCENT_GOLD,
+            let animating = paint_folder_shelf_hairline_and_lip(
+                ui.painter(),
+                full_rect.left() - 24.0,
+                full_rect.right() + 24.0,
+                shelf_y,
+                (al, ar, at),
+                self.tab_lip_from,
+                self.tab_anim_start,
+                active_drag_left.is_some(),
             );
+            if animating {
+                ui.ctx().request_repaint();
+            }
             self.tab_last_bounds = Some((al, ar));
         }
 
@@ -2981,7 +2936,24 @@ impl PoeWealthApp {
         const RIGHT_BLOCK_W: f32 = 429.0;
 
         // Window dragging & double-click maximize strictly restricted to the top command bar
-        let bar_rect = ui.max_rect().expand2(Vec2::new(16.0, 10.0)).intersect(ui.clip_rect());
+        // (inset by 6px when unmaximized so perimeter North/West/East resize handles never contend)
+        let is_max_now = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+        let raw_bar_rect = ui.max_rect().expand2(Vec2::new(16.0, 10.0)).intersect(ui.clip_rect());
+        let bar_rect = if is_max_now {
+            raw_bar_rect
+        } else {
+            let screen = ui.ctx().screen_rect();
+            egui::Rect::from_min_max(
+                egui::pos2(
+                    raw_bar_rect.min.x.max(screen.left() + 6.0),
+                    raw_bar_rect.min.y.max(screen.top() + 6.0),
+                ),
+                egui::pos2(
+                    raw_bar_rect.max.x.min(screen.right() - 6.0),
+                    raw_bar_rect.max.y,
+                ),
+            )
+        };
         let title_drag = ui.interact(
             bar_rect,
             egui::Id::new("custom_window_titlebar_drag"),
@@ -3564,9 +3536,15 @@ impl PoeWealthApp {
                                             self.handle.cancel_stash_sync();
                                         }
                                     } else if needs_first_sync && !busy {
-                                        let t = ui.ctx().input(|i| i.time);
-                                        let pulse = (0.5 + 0.5 * (t * 3.0).sin()) as f32;
-                                        ui.ctx().request_repaint();
+                                        let (t, focused) =
+                                            ui.ctx().input(|i| (i.time, i.focused));
+                                        let pulse = if focused {
+                                            ui.ctx()
+                                                .request_repaint_after(Duration::from_millis(50));
+                                            (0.5 + 0.5 * (t * 3.0).sin()) as f32
+                                        } else {
+                                            0.5_f32
+                                        };
 
                                         let (btn_rect, btn_resp) = ui.allocate_exact_size(
                                             Vec2::new(96.0, TOP_ROW_H),
@@ -3792,8 +3770,7 @@ impl PoeWealthApp {
                             // --- Row 2 (`17px`): Status text + progress counter + [Quota]/[Trade] on EXACT same baseline (`row2_cy`) ---
                             let stash_pacing = state.quota.waiting_secs >= 0.8;
                             let trade_pacing = state.trade_quota.waiting_secs >= 0.8;
-                            let trade_active = state.character_unique_estimating
-                                || state.character_unique_estimates.iter().any(|e| e.checking);
+                            let trade_active = state.is_trade_query_active();
                             let is_pacing = stash_pacing || trade_pacing;
                             let show_bar = state.busy_message.is_some()
                                 || state.sync_progress.is_some()
@@ -4147,24 +4124,31 @@ impl PoeWealthApp {
                                     );
 
                                     // Smooth animated specular sweep inside the filled region
-                                    let sweep_w =
-                                        (fill_w * 0.24).clamp(16.0, 84.0).min(fill_w);
-                                    let speed = if is_pacing { 0.45 } else { 0.85 };
-                                    let phase = (t * speed) % 1.35;
-                                    let x0 =
-                                        fill_rect.min.x + (fill_w + sweep_w) * phase - sweep_w;
-                                    let clamped_x0 = x0.max(fill_rect.min.x);
-                                    let clamped_x1 = (x0 + sweep_w).min(fill_rect.max.x);
-                                    if clamped_x1 > clamped_x0 + 1.0 {
-                                        let glow_rect = egui::Rect::from_min_max(
-                                            egui::pos2(clamped_x0, fill_rect.min.y),
-                                            egui::pos2(clamped_x1, fill_rect.max.y),
-                                        );
-                                        painter.rect_filled(
-                                            glow_rect,
-                                            CornerRadius::same(2),
-                                            shimmer_col,
-                                        );
+                                    if !is_pacing {
+                                        let sweep_w =
+                                            (fill_w * 0.24).clamp(16.0, 84.0).min(fill_w);
+                                        let speed = 0.85;
+                                        let phase = (t * speed) % 1.35;
+                                        let x0 =
+                                            fill_rect.min.x + (fill_w + sweep_w) * phase - sweep_w;
+                                        let clamped_x0 = x0.max(fill_rect.min.x);
+                                        let clamped_x1 = (x0 + sweep_w).min(fill_rect.max.x);
+                                        if clamped_x1 > clamped_x0 + 1.0 {
+                                            let glow_rect = egui::Rect::from_min_max(
+                                                egui::pos2(clamped_x0, fill_rect.min.y),
+                                                egui::pos2(clamped_x1, fill_rect.max.y),
+                                            );
+                                            painter.rect_filled(
+                                                glow_rect,
+                                                CornerRadius::same(2),
+                                                shimmer_col,
+                                            );
+                                        }
+                                    }
+                                    if is_pacing && (target - self.sync_bar_frac).abs() <= 0.001 {
+                                        ui.ctx().request_repaint_after(Duration::from_millis(250));
+                                    } else {
+                                        ui.ctx().request_repaint();
                                     }
                                 } else {
                                     self.sync_bar_active = false;
@@ -4173,7 +4157,11 @@ impl PoeWealthApp {
                                     let pill_w =
                                         (bar_rect.width() * 0.24).clamp(40.0, 140.0);
                                     let travel = (bar_rect.width() - pill_w).max(0.0);
-                                    let phase = 0.5 - 0.5 * (t * 2.4).cos();
+                                    let phase = if is_pacing {
+                                        0.5_f32
+                                    } else {
+                                        0.5 - 0.5 * (t * 2.4).cos()
+                                    };
                                     let pill_rect = egui::Rect::from_min_size(
                                         egui::pos2(
                                             bar_rect.min.x + travel * phase,
@@ -4186,8 +4174,12 @@ impl PoeWealthApp {
                                         CornerRadius::same(2),
                                         base_col,
                                     );
+                                    if is_pacing {
+                                        ui.ctx().request_repaint_after(Duration::from_millis(250));
+                                    } else {
+                                        ui.ctx().request_repaint();
+                                    }
                                 }
-                                ui.ctx().request_repaint();
                             } else {
                                 self.sync_bar_active = false;
                                 self.sync_bar_frac = 0.0;
@@ -4520,11 +4512,10 @@ impl PoeWealthApp {
                 // Top Holdings Card: dynamically stretches downward to fill remaining window height.
                 // Completely independent of Stash & Bag tab checkboxes AND excludes live Backpack
                 // stacks so withdrawing currency from stash never duplicates rows here!
-                let stash_holdings: Vec<PricedItemRow> = state
+                let stash_holdings: Vec<&PricedItemRow> = state
                     .items
                     .iter()
                     .filter(|r| r.source_tab != "Backpack")
-                    .cloned()
                     .collect();
                 let used_above_h = (ui.cursor().top() - content_top_y).max(0.0);
                 let remaining_h = (outer_avail_h - used_above_h).floor().max(180.0);
@@ -4569,7 +4560,7 @@ impl PoeWealthApp {
     fn render_compact_top_table(
         &mut self,
         ui: &mut egui::Ui,
-        rows: &[PricedItemRow],
+        rows: &[&PricedItemRow],
         div_rate: f64,
         table_h: f32,
     ) {
@@ -4622,7 +4613,7 @@ impl PoeWealthApp {
                     })
                     .body(|body| {
                         body.rows(row_h, rows.len(), |mut r| {
-                            let row = &rows[r.index()];
+                            let row = rows[r.index()];
                             r.col(|ui| {
                                 self.icons.paint_icon(ui, &row.icon, 22.0);
                                 ui.add_space(6.0);
@@ -6047,14 +6038,19 @@ impl PoeWealthApp {
             .filter(|t| !t.hidden && !t.tab_type.eq_ignore_ascii_case("Folder"))
             .collect();
 
-        let mut cat_names: Vec<String> = state
-            .items
-            .iter()
-            .map(|r| r.category.clone())
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        cat_names.sort();
+        let items_ptr = std::sync::Arc::as_ptr(&state.items) as usize;
+        if self.stash_cat_items_ptr != items_ptr {
+            let mut names: Vec<String> = state
+                .items
+                .iter()
+                .map(|r| r.category.clone())
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            names.sort();
+            self.stash_cat_names = names;
+            self.stash_cat_items_ptr = items_ptr;
+        }
 
         let gap = 14.0;
         let left_w = 248.0_f32.min((avail_w * 0.34).floor()).max(210.0);
@@ -6120,7 +6116,7 @@ impl PoeWealthApp {
                         self.draft_cfg.tracked_tab_ids = non_empty.clone();
                         self.handle
                             .send(TrackerCommand::UpdateTrackedTabs(non_empty));
-                        self.filter_tab = "All".to_string();
+                        self.filter_tab_id = None;
                     }
                     if ui
                         .small_button("None")
@@ -6130,7 +6126,7 @@ impl PoeWealthApp {
                         self.draft_cfg.tracked_tab_ids.clear();
                         self.handle
                             .send(TrackerCommand::UpdateTrackedTabs(Vec::new()));
-                        self.filter_tab = "All".to_string();
+                        self.filter_tab_id = None;
                     }
                 });
                 ui.add_space(6.0);
@@ -6152,10 +6148,16 @@ impl PoeWealthApp {
                         .wrap(),
                     );
                 } else {
-                    if self.filter_tab == "Backpack" {
-                        self.filter_tab = "All".to_string();
+                    if let Some(ref tid) = self.filter_tab_id {
+                        if !playable_tabs.iter().any(|t| &t.id == tid) {
+                            self.filter_tab_id = None;
+                        }
                     }
-                    self.inv_dissolve.sync_key(self.filter_tab.clone());
+                    self.inv_dissolve.sync_key(
+                        self.filter_tab_id
+                            .clone()
+                            .unwrap_or_else(|| "All".to_string()),
+                    );
                     let inv_sel_blend = self.inv_dissolve.selection_blend(ui.ctx());
                     let tabs_offset = self
                         .scroll_feels
@@ -6178,7 +6180,7 @@ impl PoeWealthApp {
 
                         for tab in &playable_tabs {
                             let is_checked = checked_set.contains(tab.id.as_str());
-                            let is_focused = self.filter_tab == tab.name;
+                            let is_focused = self.filter_tab_id.as_deref() == Some(tab.id.as_str());
                             let is_substash_tab = matches!(
                                 tab.tab_type.as_str(),
                                 "MapStash" | "UniqueStash"
@@ -6310,12 +6312,16 @@ impl PoeWealthApp {
                                 );
 
                                 if bar_resp.clicked() {
-                                    if self.filter_tab == tab.name {
-                                        self.filter_tab = "All".to_string();
+                                    if self.filter_tab_id.as_deref() == Some(tab.id.as_str()) {
+                                        self.filter_tab_id = None;
                                     } else {
-                                        self.filter_tab = tab.name.clone();
+                                        self.filter_tab_id = Some(tab.id.clone());
                                     }
-                                    self.inv_dissolve.sync_key(self.filter_tab.clone());
+                                    self.inv_dissolve.sync_key(
+                                        self.filter_tab_id
+                                            .clone()
+                                            .unwrap_or_else(|| "All".to_string()),
+                                    );
                                 }
                                 if is_substash_tab {
                                     bar_resp.on_hover_text(
@@ -6349,61 +6355,74 @@ impl PoeWealthApp {
                 }
             });
 
-            // Compute Stash filtered items FIRST so `# Items Selected` can render right inside the top filter card!
-            // `state.items` reflects strictly the checked stash tabs, so only apply focused tab / search / category.
-            let q = self.search_query.trim().to_ascii_lowercase();
-            let mut filtered: Vec<&PricedItemRow> = state
-                .items
-                .iter()
-                .filter(|r| {
-                    if self.filter_tab != "All" && r.source_tab != self.filter_tab {
-                        return false;
-                    }
-                    if !q.is_empty()
-                        && !contains_ascii_case_insensitive(&r.name, &q)
-                        && !contains_ascii_case_insensitive(&r.variant_label, &q)
-                        && !r
-                            .tooltip
-                            .implicit_mods
-                            .iter()
-                            .any(|m| contains_ascii_case_insensitive(m, &q))
-                    {
-                        return false;
-                    }
-                    if self.filter_category != "All" && r.category != self.filter_category {
-                        return false;
-                    }
-                    true
-                })
-                .collect();
+            // Compute/reuse cached Stash filtered item indices so 60-240 Hz scroll & hover frames
+            // skip O(N) string scans and O(N log N) sorting whenever inputs haven't changed!
+            let cur_stamp = (
+                items_ptr,
+                self.filter_tab_id.clone(),
+                self.filter_category.clone(),
+                self.search_query.clone(),
+                self.sort_col,
+                self.sort_desc,
+            );
+            if self.stash_cache_stamp.as_ref() != Some(&cur_stamp) {
+                let q = self.search_query.trim().to_lowercase();
+                let mut indices: Vec<usize> = state
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, r)| {
+                        if let Some(ref tid) = self.filter_tab_id {
+                            if &r.tab_id != tid {
+                                return None;
+                            }
+                        }
+                        if !q.is_empty()
+                            && !contains_case_insensitive(&r.name, &q)
+                            && !contains_case_insensitive(&r.variant_label, &q)
+                            && !r
+                                .tooltip
+                                .implicit_mods
+                                .iter()
+                                .any(|m| contains_case_insensitive(m, &q))
+                        {
+                            return None;
+                        }
+                        if self.filter_category != "All" && r.category != self.filter_category {
+                            return None;
+                        }
+                        Some(idx)
+                    })
+                    .collect();
 
-            filtered.sort_by(|a, b| {
-                let ord = match self.sort_col {
-                    SortColumn::Name => a.name.cmp(&b.name),
-                    SortColumn::Category => a.category.cmp(&b.category),
-                    SortColumn::Source => a.source_tab.cmp(&b.source_tab),
-                    SortColumn::Quantity => a.quantity.cmp(&b.quantity),
-                    SortColumn::Unit => a.unit_chaos.total_cmp(&b.unit_chaos),
-                    SortColumn::Total => a.total_chaos.total_cmp(&b.total_chaos),
-                    SortColumn::Change7d => a
-                        .change_7d_pct
-                        .unwrap_or(-9999.0)
-                        .total_cmp(&b.change_7d_pct.unwrap_or(-9999.0)),
-                };
-                if self.sort_desc {
-                    ord.reverse()
-                } else {
-                    ord
-                }
-            });
+                let sort_col = self.sort_col;
+                let sort_desc = self.sort_desc;
+                indices.sort_by(|&ia, &ib| {
+                    let a = &state.items[ia];
+                    let b = &state.items[ib];
+                    let ord = match sort_col {
+                        SortColumn::Name => a.name.cmp(&b.name),
+                        SortColumn::Category => a.category.cmp(&b.category),
+                        SortColumn::Source => a.source_tab.cmp(&b.source_tab),
+                        SortColumn::Quantity => a.quantity.cmp(&b.quantity),
+                        SortColumn::Unit => a.unit_chaos.total_cmp(&b.unit_chaos),
+                        SortColumn::Total => a.total_chaos.total_cmp(&b.total_chaos),
+                        SortColumn::Change7d => a
+                            .change_7d_pct
+                            .unwrap_or(-9999.0)
+                            .total_cmp(&b.change_7d_pct.unwrap_or(-9999.0)),
+                    };
+                    if sort_desc { ord.reverse() } else { ord }
+                });
 
-            let selected_count = filtered.len();
-            let raw_filtered_sum: f64 = filtered.iter().map(|r| r.total_chaos).sum();
-            let filtered_sum = if raw_filtered_sum.abs() < 1e-6 {
-                0.0
-            } else {
-                raw_filtered_sum
-            };
+                let raw_sum: f64 = indices.iter().map(|&i| state.items[i].total_chaos).sum();
+                self.stash_filtered_sum = if raw_sum.abs() < 1e-6 { 0.0 } else { raw_sum };
+                self.stash_filtered_indices = indices;
+                self.stash_cache_stamp = Some(cur_stamp);
+            }
+
+            let selected_count = self.stash_filtered_indices.len();
+            let filtered_sum = self.stash_filtered_sum;
 
             // Right panel: Aligned Filter Strip + full-height virtualized item table with transparent icons
             ui.allocate_ui_with_layout(
@@ -6449,7 +6468,7 @@ impl PoeWealthApp {
                                             "All".to_string(),
                                             "All",
                                         );
-                                        for c in &cat_names {
+                                        for c in &self.stash_cat_names {
                                             ui.selectable_value(
                                                 &mut self.filter_category,
                                                 c.clone(),
@@ -6458,8 +6477,14 @@ impl PoeWealthApp {
                                         }
                                     });
 
-                                if self.filter_tab != "All" {
-                                    let clear_lbl = format!("Tab: {}  x", self.filter_tab);
+                                if let Some(tid) = self.filter_tab_id.clone() {
+                                    let tab_lbl = state
+                                        .stash_tabs
+                                        .iter()
+                                        .find(|t| t.id == tid)
+                                        .map(|t| t.name.as_str())
+                                        .unwrap_or(tid.as_str());
+                                    let clear_lbl = format!("Tab: {tab_lbl}  x");
                                     if ui
                                         .add(
                                             egui::Button::new(
@@ -6471,8 +6496,8 @@ impl PoeWealthApp {
                                         )
                                         .clicked()
                                     {
-                                        self.filter_tab = "All".to_string();
-                                        self.inv_dissolve.sync_key(self.filter_tab.clone());
+                                        self.filter_tab_id = None;
+                                        self.inv_dissolve.sync_key("All".to_string());
                                     }
                                 }
 
@@ -6552,7 +6577,9 @@ impl PoeWealthApp {
                         });
                         ui.add_space(8.0);
 
-                        if state.config.tracked_tab_ids.is_empty() || filtered.is_empty() {
+                        if state.config.tracked_tab_ids.is_empty()
+                            || self.stash_filtered_indices.is_empty()
+                        {
                             self.stash_hover_key = None;
                             let es = next_shape_idx(ui.ctx(), ui.layer_id());
                             let eclip = ui.clip_rect();
@@ -6562,7 +6589,7 @@ impl PoeWealthApp {
                             let no_tabs_checked = state.config.tracked_tab_ids.is_empty();
                             let has_active_filter = !self.search_query.trim().is_empty()
                                 || self.filter_category != "All"
-                                || self.filter_tab != "All";
+                                || self.filter_tab_id.is_some();
 
                             let est_h = if no_tabs_checked { 248.0 } else { 116.0 };
                             let top_pad = ((avail_h - est_h) * 0.36).max(16.0);
@@ -6754,7 +6781,7 @@ impl PoeWealthApp {
                                 i.raw_scroll_delta.y.abs() > 0.1 || i.pointer.any_down(),
                             )
                         });
-                        let mut hovered_stash_item: Option<(String, PricedItemRow, egui::Pos2)> =
+                        let mut hovered_stash_item: Option<(String, &PricedItemRow, egui::Pos2)> =
                             None;
                         let mut inv_out: Option<egui::scroll_area::ScrollAreaOutput<()>> = None;
                         let mut body_range: Option<(egui::layers::ShapeIdx, egui::layers::ShapeIdx)> =
@@ -6817,8 +6844,10 @@ impl PoeWealthApp {
                                     })
                                     .body(|body| {
                                         let bs = next_shape_idx(&inv_ctx, inv_layer);
-                                        body.rows(inv_row_h, filtered.len(), |mut row_ui| {
-                                            let row = filtered[row_ui.index()];
+                                        let row_count = self.stash_filtered_indices.len();
+                                        body.rows(inv_row_h, row_count, |mut row_ui| {
+                                            let row =
+                                                &state.items[self.stash_filtered_indices[row_ui.index()]];
                                             let mut item_hit = egui::Rect::NOTHING;
                                             let mut item_clip = egui::Rect::NOTHING;
                                             row_ui.col(|ui| {
@@ -6983,7 +7012,7 @@ impl PoeWealthApp {
                                                             row.variant_label
                                                         );
                                                         hovered_stash_item =
-                                                            Some((hkey, (*row).clone(), pos));
+                                                            Some((hkey, row, pos));
                                                     }
                                                 }
                                             }
@@ -7071,7 +7100,7 @@ impl PoeWealthApp {
         &mut self,
         ctx: &egui::Context,
         state: &TrackerState,
-        hovered: Option<(String, PricedItemRow, egui::Pos2)>,
+        hovered: Option<(String, &PricedItemRow, egui::Pos2)>,
         div_rate: f64,
     ) {
         const HOLD_DELAY: Duration = Duration::from_secs(3);
@@ -7089,7 +7118,7 @@ impl PoeWealthApp {
         }
 
         let is_div_card = row.effective_item_class() == 6;
-        let card_art_url = divination_card_art_url(&row);
+        let card_art_url = divination_card_art_url(row);
 
         let held = self.stash_hover_since.elapsed();
         if held < HOLD_DELAY {
@@ -7126,7 +7155,9 @@ impl PoeWealthApp {
         let est_h = if is_div_card {
             (card_h + 52.0).min(screen.height() - 20.0)
         } else {
-            self.stash_hover_size.y.clamp(120.0, screen.height() - 24.0)
+            self.stash_hover_size
+                .y
+                .clamp(120.0, (screen.height() - 24.0).max(120.0))
         };
         let mut x = self.stash_hover_pos.x + 22.0;
         if x + total_w > screen.right() - 10.0 {
@@ -7146,10 +7177,10 @@ impl PoeWealthApp {
                 if is_div_card {
                     let art_url = card_art_url.as_deref().unwrap_or("");
                     self.render_full_divination_card_tooltip(
-                        ui, state, &row, art_url, div_rate, card_w, card_h,
+                        ui, state, row, art_url, div_rate, card_w, card_h,
                     );
                 } else {
-                    self.render_stash_item_tooltip_plate(ui, state, &row, div_rate, total_w, false);
+                    self.render_stash_item_tooltip_plate(ui, state, row, div_rate, total_w, false);
                 }
                 if alpha < 0.995 {
                     let layer_id = ui.layer_id();
@@ -7865,9 +7896,11 @@ impl PoeWealthApp {
                                 }
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(&row.tooltip.sec_descr_text)
-                                            .font(Self::font_poe_smallcaps(12.0))
-                                            .color(poe_gem_desc_col),
+                                        RichText::new(crate::poe_api::strip_poe_markup(
+                                            &row.tooltip.sec_descr_text,
+                                        ))
+                                        .font(Self::font_poe_smallcaps(12.0))
+                                        .color(poe_gem_desc_col),
                                     )
                                     .wrap(),
                                 );
@@ -7908,9 +7941,30 @@ impl PoeWealthApp {
                                 has_section = true;
                             }
 
+                            if !row.tooltip.utility_mods.is_empty() {
+                                if has_section {
+                                    paint_sep(ui, &mut self.icons);
+                                }
+                                for m in &row.tooltip.utility_mods {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(crate::poe_api::strip_poe_markup(m))
+                                                .font(Self::font_poe_smallcaps(12.5))
+                                                .color(poe_mod_blue),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                has_section = true;
+                            }
+
+                            let veiled_mods = &row.tooltip.veiled_mods;
+                            let crucible_mods = &row.tooltip.crucible_mods;
                             if !fractured_mods.is_empty()
                                 || !explicit_mods.is_empty()
                                 || !crafted_mods.is_empty()
+                                || !veiled_mods.is_empty()
+                                || !crucible_mods.is_empty()
                             {
                                 if has_section {
                                     paint_sep(ui, &mut self.icons);
@@ -7951,6 +8005,26 @@ impl PoeWealthApp {
                                             RichText::new(crate::poe_api::strip_poe_markup(m))
                                                 .font(Self::font_poe_smallcaps(12.5))
                                                 .color(poe_crafted_col),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                for m in veiled_mods {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(crate::poe_api::strip_poe_markup(m))
+                                                .font(Self::font_poe_smallcaps(12.5))
+                                                .color(Color32::from_rgb(129, 199, 132)),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                for m in crucible_mods {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(crate::poe_api::strip_poe_markup(m))
+                                                .font(Self::font_poe_smallcaps(12.5))
+                                                .color(Color32::from_rgb(255, 130, 62)),
                                         )
                                         .wrap(),
                                     );
@@ -10604,131 +10678,42 @@ impl PoeWealthApp {
                                     .first()
                                     .map(|(_, r, _)| r.top())
                                     .unwrap_or(strip_inner.top());
-                                let rounding = CornerRadius {
-                                    nw: 4,
-                                    ne: 4,
-                                    sw: 0,
-                                    se: 0,
-                                };
                                 let mut active_bounds: Option<(f32, f32, f32)> = None;
 
                                 for (tab, slot, resp) in &tab_slots {
                                     let active = self.policy_tab == *tab;
-                                    let hovered = resp.hovered();
-                                    let font = if active {
-                                        Self::font_semibold(12.5)
-                                    } else {
-                                        FontId::proportional(12.5)
-                                    };
-                                    let tab_rect = if active {
-                                        egui::Rect::from_min_max(
-                                            egui::pos2(slot.left(), slot_top),
-                                            egui::pos2(slot.right(), shelf_y + 2.0),
-                                        )
-                                    } else {
-                                        egui::Rect::from_min_max(
-                                            egui::pos2(slot.left(), slot_top + 4.0),
-                                            egui::pos2(slot.right(), shelf_y - 0.5),
-                                        )
-                                    };
-                                    let fill = if active {
-                                        BG_CANVAS
-                                    } else if hovered {
-                                        BG_HOVER
-                                    } else {
-                                        BG_CARD_ALT
-                                    };
-                                    let border_col = if active {
-                                        BORDER_STRONG
-                                    } else {
-                                        BORDER_SUBTLE
-                                    };
-                                    let clip = egui::Rect::from_min_max(
-                                        egui::pos2(tab_rect.left() - 1.0, tab_rect.top() - 1.0),
-                                        egui::pos2(tab_rect.right() + 1.0, shelf_y),
-                                    );
-                                    let p_clipped = ui.painter_at(clip);
-                                    p_clipped.rect_filled(tab_rect, rounding, fill);
-                                    let stroke_rect = egui::Rect::from_min_max(
-                                        tab_rect.min,
-                                        egui::pos2(tab_rect.max.x, shelf_y + 6.0),
-                                    );
-                                    p_clipped.rect_stroke(
-                                        stroke_rect,
-                                        rounding,
-                                        Stroke::new(1.0_f32, border_col),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                    let text_col = if active || hovered {
-                                        TEXT_PRIMARY
-                                    } else {
-                                        TEXT_SECONDARY
-                                    };
-                                    ui.painter().text(
-                                        egui::pos2(
-                                            tab_rect.center().x,
-                                            (tab_rect.top() + shelf_y) * 0.5 + 1.0,
-                                        ),
-                                        egui::Align2::CENTER_CENTER,
+                                    let bounds = paint_folder_tab_cap(
+                                        ui,
                                         tab.label(),
-                                        font,
-                                        text_col,
+                                        slot.left(),
+                                        slot.width(),
+                                        slot_top,
+                                        shelf_y,
+                                        active,
+                                        resp.hovered(),
+                                        false,
                                     );
                                     if active {
-                                        active_bounds =
-                                            Some((tab_rect.left(), tab_rect.right(), tab_rect.top()));
+                                        active_bounds = Some(bounds);
                                     }
                                 }
 
                                 // Shelf hairline strictly to the left & right of the active cutout
                                 let left_edge = strip_inner.left() - 16.0;
                                 let right_edge = left_edge + modal_w;
-                                let p = ui.painter();
                                 if let Some((al, ar, at)) = active_bounds {
-                                    if al > left_edge {
-                                        p.line_segment(
-                                            [
-                                                egui::pos2(left_edge, shelf_y - 0.5),
-                                                egui::pos2(al + 0.5, shelf_y - 0.5),
-                                            ],
-                                            Stroke::new(1.0_f32, BORDER_STRONG),
-                                        );
-                                    }
-                                    if right_edge > ar {
-                                        p.line_segment(
-                                            [
-                                                egui::pos2(ar - 0.5, shelf_y - 0.5),
-                                                egui::pos2(right_edge, shelf_y - 0.5),
-                                            ],
-                                            Stroke::new(1.0_f32, BORDER_STRONG),
-                                        );
-                                    }
-                                    let t = (self.policy_tab_anim_start.elapsed().as_secs_f32()
-                                        / 0.14)
-                                        .clamp(0.0, 1.0);
-                                    let ease = 1.0 - (1.0 - t).powi(3);
-                                    if t < 1.0 {
+                                    if paint_folder_shelf_hairline_and_lip(
+                                        ui.painter(),
+                                        left_edge,
+                                        right_edge,
+                                        shelf_y,
+                                        (al, ar, at),
+                                        self.policy_tab_lip_from,
+                                        self.policy_tab_anim_start,
+                                        false,
+                                    ) {
                                         ctx.request_repaint();
                                     }
-                                    let (gl, gr) = match self.policy_tab_lip_from {
-                                        Some((fl, fr)) if t < 1.0 => {
-                                            (egui::lerp(fl..=al, ease), egui::lerp(fr..=ar, ease))
-                                        }
-                                        _ => (al, ar),
-                                    };
-                                    p.rect_filled(
-                                        egui::Rect::from_min_max(
-                                            egui::pos2(gl + 3.0, at + 0.5),
-                                            egui::pos2(gr - 3.0, at + 3.0),
-                                        ),
-                                        CornerRadius {
-                                            nw: 3,
-                                            ne: 3,
-                                            sw: 0,
-                                            se: 0,
-                                        },
-                                        ACCENT_GOLD,
-                                    );
                                     self.policy_tab_last_bounds = Some((al, ar));
                                 }
                             });
@@ -11541,18 +11526,16 @@ impl PoeWealthApp {
             return;
         }
 
-        let mut league_chars: Vec<&crate::poe_api::CharacterSummary> = state
+        let league_count = state
             .characters
             .iter()
             .filter(|c| c.league.eq_ignore_ascii_case(&self.draft_cfg.league))
-            .collect();
-        league_chars.sort_by(|a, b| b.level.cmp(&a.level).then_with(|| a.name.cmp(&b.name)));
+            .count();
 
         const MAX_VISIBLE: usize = 6;
         const ROW_H: f32 = 26.0;
         let popup_w = trig.width().max(210.0);
-        let needs_scroll = league_chars.len() > MAX_VISIBLE;
-        let visible_rows = league_chars.len().clamp(1, MAX_VISIBLE);
+        let visible_rows = league_count.clamp(1, MAX_VISIBLE);
         let list_h = visible_rows as f32 * ROW_H;
         let est_h = list_h + 10.0;
         let screen = ctx.screen_rect();
@@ -11565,9 +11548,8 @@ impl PoeWealthApp {
 
         let mut picked_char: Option<String> = None;
         let mut request_fetch = false;
+        let empty_lbl = format!("No characters in {}", self.draft_cfg.league);
 
-        // Exact same smooth fade-in Area animation as the top-left character picker,
-        // sized to fit up to 6 characters without spawning a scrollbar!
         let area_resp = egui::Area::new(egui::Id::new("settings_char_floating_popup"))
             .order(egui::Order::Foreground)
             .fixed_pos(anchor)
@@ -11587,136 +11569,20 @@ impl PoeWealthApp {
                     .show(ui, |ui| {
                         ui.set_min_width(popup_w - 10.0);
                         ui.set_max_width(popup_w - 10.0);
-                        Self::apply_compact_popup_scroll_style(ui);
-
-                        if league_chars.is_empty() {
-                            let (row_r, resp) = ui.allocate_exact_size(
-                                Vec2::new((popup_w - 10.0).max(100.0), ROW_H),
-                                egui::Sense::click(),
-                            );
-                            if resp.hovered() && state.characters.is_empty() {
-                                ui.painter().rect_filled(
-                                    row_r,
-                                    CornerRadius::same(3),
-                                    Color32::from_rgba_unmultiplied(212, 169, 91, 20),
-                                );
-                            }
-                            let label = if state.characters.is_empty() {
-                                "Load Characters from GGG".to_string()
-                            } else {
-                                format!("No characters in {}", self.draft_cfg.league)
-                            };
-                            ui.painter().text(
-                                egui::pos2(row_r.left() + 8.0, row_r.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                label,
-                                FontId::proportional(11.5),
-                                if state.characters.is_empty() {
-                                    ACCENT_GOLD
-                                } else {
-                                    TEXT_MUTED
-                                },
-                            );
-                            if resp.clicked() && state.characters.is_empty() {
-                                request_fetch = true;
-                            }
-                        } else {
-                            let vis_mode = if needs_scroll {
-                                egui::scroll_area::ScrollBarVisibility::AlwaysVisible
-                            } else {
-                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden
-                            };
-                            egui::ScrollArea::vertical()
-                                .id_salt("settings_char_popup_scroll")
-                                .min_scrolled_height(list_h)
-                                .max_height(list_h)
-                                .auto_shrink([false, false])
-                                .scroll_bar_visibility(vis_mode)
-                                .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing.y = 0.0;
-                                    let row_w = ui.available_width().max(100.0);
-                                    for ch in &league_chars {
-                                        let is_cur = ch.name == self.draft_cfg.character_name;
-                                        let (row_r, resp) = ui.allocate_exact_size(
-                                            Vec2::new(row_w, ROW_H),
-                                            egui::Sense::click(),
-                                        );
-                                        if is_cur {
-                                            ui.painter().rect_filled(
-                                                row_r,
-                                                CornerRadius::same(3),
-                                                Color32::from_rgba_unmultiplied(212, 169, 91, 28),
-                                            );
-                                        } else if resp.hovered() {
-                                            ui.painter().rect_filled(
-                                                row_r,
-                                                CornerRadius::same(3),
-                                                Color32::from_rgba_unmultiplied(255, 255, 255, 13),
-                                            );
-                                        }
-
-                                        let meta = if ch.class.is_empty() {
-                                            format!("Lv {}", ch.level)
-                                        } else {
-                                            format!("Lv {} {}", ch.level, ch.class)
-                                        };
-                                        let meta_col = if is_cur {
-                                            TEXT_SECONDARY
-                                        } else {
-                                            TEXT_MUTED
-                                        };
-                                        let meta_galley = ui.painter().layout_no_wrap(
-                                            meta,
-                                            FontId::proportional(10.5),
-                                            meta_col,
-                                        );
-                                        let meta_x = row_r.right() - 8.0 - meta_galley.size().x;
-                                        let name_max_w = (meta_x - row_r.left() - 14.0).max(50.0);
-
-                                        let name_col = if is_cur { ACCENT_GOLD } else { TEXT_PRIMARY };
-                                        let mut name_job = egui::text::LayoutJob::single_section(
-                                            ch.name.clone(),
-                                            egui::TextFormat {
-                                                font_id: if is_cur {
-                                                    Self::font_semibold(12.0)
-                                                } else {
-                                                    FontId::proportional(12.0)
-                                                },
-                                                color: name_col,
-                                                ..Default::default()
-                                            },
-                                        );
-                                        name_job.wrap = egui::text::TextWrapping {
-                                            max_width: name_max_w,
-                                            max_rows: 1,
-                                            break_anywhere: true,
-                                            overflow_character: Some('…'),
-                                        };
-                                        let name_galley = ui.painter().layout_job(name_job);
-
-                                        let p = ui.painter_at(row_r);
-                                        p.galley(
-                                            egui::pos2(
-                                                row_r.left() + 8.0,
-                                                row_r.center().y - name_galley.size().y * 0.5,
-                                            ),
-                                            name_galley,
-                                            name_col,
-                                        );
-                                        p.galley(
-                                            egui::pos2(
-                                                meta_x,
-                                                row_r.center().y - meta_galley.size().y * 0.5,
-                                            ),
-                                            meta_galley,
-                                            meta_col,
-                                        );
-                                        if resp.clicked() {
-                                            picked_char = Some(ch.name.clone());
-                                        }
-                                    }
-                                });
-                        }
+                        let (picked, fetch) = Self::render_character_picker_list(
+                            ui,
+                            state,
+                            &self.draft_cfg.league,
+                            &self.draft_cfg.character_name,
+                            "settings_char_popup_scroll",
+                            MAX_VISIBLE,
+                            ROW_H,
+                            3,
+                            (popup_w - 10.0).max(100.0),
+                            &empty_lbl,
+                        );
+                        picked_char = picked;
+                        request_fetch = fetch;
                     });
             });
 
@@ -11866,32 +11732,7 @@ impl PoeWealthApp {
             ui.add_space(10.0);
 
             // Overview Currency Rates configurator (full currency names, 1-3 pairs)
-            let mut pairs: Vec<CurrencyRatePair> = if state.config.currency_rate_pairs.is_empty() {
-                default_currency_rate_pairs()
-            } else {
-                state
-                    .config
-                    .currency_rate_pairs
-                    .iter()
-                    .take(3)
-                    .cloned()
-                    .collect()
-            };
-            let mut currency_names = state.prices.available_currency_names();
-            for p in &pairs {
-                if !currency_names
-                    .iter()
-                    .any(|n| n.eq_ignore_ascii_case(&p.base))
-                {
-                    currency_names.push(p.base.clone());
-                }
-                if !currency_names
-                    .iter()
-                    .any(|n| n.eq_ignore_ascii_case(&p.quote))
-                {
-                    currency_names.push(p.quote.clone());
-                }
-            }
+            let (mut pairs, currency_names) = Self::collect_rate_pairs_and_names(state);
             let mut rates_changed = false;
             ui.horizontal(|ui| {
                 ui.label(
@@ -11908,137 +11749,26 @@ impl PoeWealthApp {
                         rates_changed = true;
                     }
                     if pairs.len() < 3 && ui.small_button("+ Add").clicked() {
-                        let next_pair = match pairs.len() {
-                            1 => CurrencyRatePair {
-                                base: "Mirror of Kalandra".to_string(),
-                                quote: "Divine Orb".to_string(),
-                            },
-                            _ => CurrencyRatePair {
-                                base: "Hinekora's Lock".to_string(),
-                                quote: "Divine Orb".to_string(),
-                            },
-                        };
-                        pairs.push(next_pair);
+                        let next = Self::next_default_currency_pair(pairs.len());
+                        pairs.push(next);
                         rates_changed = true;
                     }
                 });
             });
             ui.add_space(6.0);
             let row_w = ui.available_width();
-            const SET_ROW_H: f32 = 26.0;
-            let set_gap = 5.0_f32;
-            let set_swap_w = 28.0_f32;
-            let set_del_w = 18.0_f32;
-            let pair_cb_w = ((row_w - set_swap_w - set_del_w - set_gap * 3.0) * 0.5)
-                .floor()
-                .max(70.0);
-            let total_pairs = pairs.len();
-            let mut remove_pair_idx: Option<usize> = None;
-            for (idx, pair) in pairs.iter_mut().enumerate() {
-                ui.allocate_ui_with_layout(
-                    Vec2::new(row_w, SET_ROW_H),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = set_gap;
-                        ui.spacing_mut().interact_size.y = SET_ROW_H;
-                        ui.spacing_mut().button_padding = Vec2::new(6.0, 0.0);
-
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(pair_cb_w, SET_ROW_H),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.set_min_width(pair_cb_w);
-                                ui.set_max_width(pair_cb_w);
-                                egui::ComboBox::from_id_salt(format!("set_rate_base_{idx}"))
-                                    .selected_text(&pair.base)
-                                    .width(pair_cb_w)
-                                    .truncate()
-                                    .show_ui(ui, |ui| {
-                                        for cname in &currency_names {
-                                            if ui
-                                                .selectable_value(
-                                                    &mut pair.base,
-                                                    cname.clone(),
-                                                    cname,
-                                                )
-                                                .changed()
-                                            {
-                                                rates_changed = true;
-                                            }
-                                        }
-                                    });
-                            },
-                        );
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("<->")
-                                        .font(Self::font_mono(10.0))
-                                        .color(TEXT_SECONDARY),
-                                )
-                                .corner_radius(CornerRadius::same(4))
-                                .min_size(Vec2::new(set_swap_w, SET_ROW_H)),
-                            )
-                            .on_hover_text("Swap conversion direction")
-                            .clicked()
-                        {
-                            std::mem::swap(&mut pair.base, &mut pair.quote);
-                            rates_changed = true;
-                        }
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(pair_cb_w, SET_ROW_H),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.set_min_width(pair_cb_w);
-                                ui.set_max_width(pair_cb_w);
-                                egui::ComboBox::from_id_salt(format!("set_rate_quote_{idx}"))
-                                    .selected_text(&pair.quote)
-                                    .width(pair_cb_w)
-                                    .truncate()
-                                    .show_ui(ui, |ui| {
-                                        for cname in &currency_names {
-                                            if ui
-                                                .selectable_value(
-                                                    &mut pair.quote,
-                                                    cname.clone(),
-                                                    cname,
-                                                )
-                                                .changed()
-                                            {
-                                                rates_changed = true;
-                                            }
-                                        }
-                                    });
-                            },
-                        );
-                        if ui
-                            .add_enabled(
-                                total_pairs > 1,
-                                egui::Button::new(
-                                    RichText::new("x")
-                                        .font(Self::font_mono_bold(11.0))
-                                        .color(if total_pairs > 1 {
-                                            TEXT_MUTED
-                                        } else {
-                                            BORDER_SUBTLE
-                                        }),
-                                )
-                                .frame(false)
-                                .min_size(Vec2::new(set_del_w, SET_ROW_H)),
-                            )
-                            .clicked()
-                        {
-                            remove_pair_idx = Some(idx);
-                        }
-                    },
-                );
-                ui.add_space(4.0);
-            }
-            if let Some(ri) = remove_pair_idx {
-                if pairs.len() > 1 {
-                    pairs.remove(ri);
-                    rates_changed = true;
-                }
+            if Self::render_currency_rate_pair_rows(
+                ui,
+                &mut pairs,
+                &currency_names,
+                "set_rate",
+                row_w,
+                5.0,
+                28.0,
+                18.0,
+                4.0,
+            ) {
+                rates_changed = true;
             }
             if rates_changed {
                 self.draft_cfg.currency_rate_pairs = pairs.clone();
@@ -12536,18 +12266,23 @@ fn render_net_worth_chart(
     }
 }
 
-/// Zero-allocation ASCII case-insensitive substring check (`needle_lower` must already be ASCII-lowercase).
-fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
-    let n = needle_lower.as_bytes();
-    if n.is_empty() {
+/// Case-insensitive substring check (`needle_lower` must already be lowercased):
+/// zero-allocation fast path when both strings are ASCII, full Unicode folding otherwise.
+fn contains_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
         return true;
     }
-    let h = haystack.as_bytes();
-    if n.len() > h.len() {
-        return false;
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let n = needle_lower.as_bytes();
+        let h = haystack.as_bytes();
+        if n.len() > h.len() {
+            return false;
+        }
+        h.windows(n.len())
+            .any(|w| w.iter().zip(n).all(|(&a, &b)| a.to_ascii_lowercase() == b))
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
     }
-    h.windows(n.len())
-        .any(|w| w.iter().zip(n).all(|(&a, &b)| a.to_ascii_lowercase() == b))
 }
 
 fn format_price_change_pair(
@@ -13305,72 +13040,28 @@ fn render_goal_7d_mini_chart(
                 })
                 .collect();
 
-            // Smooth Catmull-Rom spline subdivision
-            let mut curve: Vec<egui::Pos2> = Vec::with_capacity(raw_pts.len() * 5);
-            let n = raw_pts.len();
-            for i in 0..n.saturating_sub(1) {
-                let p0 = raw_pts[i.saturating_sub(1)];
-                let p1 = raw_pts[i];
-                let p2 = raw_pts[i + 1];
-                let p3 = raw_pts[(i + 2).min(n - 1)];
-                let steps = 5;
-                for s in 0..steps {
-                    let t = s as f32 / steps as f32;
-                    let t2 = t * t;
-                    let t3 = t2 * t;
-                    let x = 0.5
-                        * ((2.0 * p1.x)
-                            + (-p0.x + p2.x) * t
-                            + (2.0 * p0.x - 5.0 * p1.x + 4.0 * p2.x - p3.x) * t2
-                            + (-p0.x + 3.0 * p1.x - 3.0 * p2.x + p3.x) * t3);
-                    let y = 0.5
-                        * ((2.0 * p1.y)
-                            + (-p0.y + p2.y) * t
-                            + (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * t2
-                            + (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * t3);
-                    curve.push(egui::pos2(
-                        x.clamp(rect.left() + 2.0, rect.right() - 2.0),
-                        y.clamp(rect.top() + 2.0, rect.bottom() - 2.0),
-                    ));
-                }
-            }
-            if let Some(&last) = raw_pts.last() {
-                curve.push(last);
-            }
-
+            let curve = subdivide_catmull_rom_curve(
+                &raw_pts,
+                5,
+                egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + 2.0, rect.top() + 2.0),
+                    egui::pos2(rect.right() - 2.0, rect.bottom() - 2.0),
+                ),
+            );
             let stroke_col = if pct_val.unwrap_or(0.0) < -0.5 {
                 ACCENT_RED
             } else {
                 Color32::from_rgb(46, 196, 146)
             };
-            let fill_top = Color32::from_rgba_unmultiplied(
-                stroke_col.r(),
-                stroke_col.g(),
-                stroke_col.b(),
+            paint_sparkline_fill_and_stroke(
+                &painter,
+                &curve,
+                rect.bottom() - 1.0,
+                stroke_col,
                 44,
-            );
-            let fill_bot = Color32::from_rgba_unmultiplied(
-                stroke_col.r(),
-                stroke_col.g(),
-                stroke_col.b(),
                 4,
+                1.7,
             );
-            let base_y = rect.bottom() - 1.0;
-
-            let mut mesh = egui::Mesh::default();
-            for pair in curve.windows(2) {
-                let a = pair[0];
-                let b = pair[1];
-                let base = mesh.vertices.len() as u32;
-                mesh.colored_vertex(a, fill_top);
-                mesh.colored_vertex(b, fill_top);
-                mesh.colored_vertex(egui::pos2(b.x, base_y), fill_bot);
-                mesh.colored_vertex(egui::pos2(a.x, base_y), fill_bot);
-                mesh.add_triangle(base, base + 1, base + 2);
-                mesh.add_triangle(base, base + 2, base + 3);
-            }
-            painter.add(egui::Shape::mesh(mesh));
-            painter.add(egui::Shape::line(curve, Stroke::new(1.7_f32, stroke_col)));
 
             if let Some(&end_pt) = raw_pts.last() {
                 painter.circle_filled(end_pt, 3.0, stroke_col);
@@ -14013,6 +13704,228 @@ fn render_kpi_card_ext(
     });
 }
 
+/// Paints an obsidian folder-tab cap clipped flush at `shelf_y` and returns `(left, right, top)`.
+#[allow(clippy::too_many_arguments)]
+fn paint_folder_tab_cap(
+    ui: &egui::Ui,
+    label: &str,
+    x: f32,
+    w: f32,
+    slot_top: f32,
+    shelf_y: f32,
+    active: bool,
+    hovered: bool,
+    is_dragged: bool,
+) -> (f32, f32, f32) {
+    let rounding = CornerRadius {
+        nw: 4,
+        ne: 4,
+        sw: 0,
+        se: 0,
+    };
+    let font = if active {
+        PoeWealthApp::font_semibold(12.5)
+    } else {
+        FontId::proportional(12.5)
+    };
+    let tab_rect = if active || is_dragged {
+        egui::Rect::from_min_max(egui::pos2(x, slot_top), egui::pos2(x + w, shelf_y + 2.0))
+    } else {
+        egui::Rect::from_min_max(
+            egui::pos2(x, slot_top + 4.0),
+            egui::pos2(x + w, shelf_y - 0.5),
+        )
+    };
+    let fill = if active || is_dragged {
+        BG_CANVAS
+    } else if hovered {
+        BG_HOVER
+    } else {
+        BG_CARD_ALT
+    };
+    let border_col = if is_dragged {
+        ACCENT_GOLD
+    } else if active {
+        BORDER_STRONG
+    } else {
+        BORDER_SUBTLE
+    };
+    let clip = egui::Rect::from_min_max(
+        egui::pos2(tab_rect.left() - 1.0, tab_rect.top() - 1.0),
+        egui::pos2(tab_rect.right() + 1.0, shelf_y),
+    );
+    let p_clipped = ui.painter_at(clip);
+    p_clipped.rect_filled(tab_rect, rounding, fill);
+    let stroke_rect = egui::Rect::from_min_max(
+        tab_rect.min,
+        egui::pos2(tab_rect.max.x, shelf_y + 6.0),
+    );
+    p_clipped.rect_stroke(
+        stroke_rect,
+        rounding,
+        Stroke::new(if is_dragged { 1.25_f32 } else { 1.0_f32 }, border_col),
+        egui::StrokeKind::Inside,
+    );
+    let text_col = if is_dragged {
+        ACCENT_GOLD
+    } else if active || hovered {
+        TEXT_PRIMARY
+    } else {
+        TEXT_SECONDARY
+    };
+    ui.painter().text(
+        egui::pos2(
+            tab_rect.center().x,
+            (tab_rect.top() + shelf_y) * 0.5 + 1.0,
+        ),
+        egui::Align2::CENTER_CENTER,
+        label,
+        font,
+        text_col,
+    );
+    (tab_rect.left(), tab_rect.right(), tab_rect.top())
+}
+
+/// Paints the split shelf hairline around an active folder tab plus its animated gold top lip.
+/// Returns `true` while the lip animation is in flight so the caller can request a repaint.
+#[allow(clippy::too_many_arguments)]
+fn paint_folder_shelf_hairline_and_lip(
+    p: &egui::Painter,
+    left_edge: f32,
+    right_edge: f32,
+    shelf_y: f32,
+    active_bounds: (f32, f32, f32),
+    lip_from: Option<(f32, f32)>,
+    anim_start: Instant,
+    pin_live: bool,
+) -> bool {
+    let (al, ar, at) = active_bounds;
+    if al > left_edge {
+        p.line_segment(
+            [
+                egui::pos2(left_edge, shelf_y - 0.5),
+                egui::pos2(al + 0.5, shelf_y - 0.5),
+            ],
+            Stroke::new(1.0_f32, BORDER_STRONG),
+        );
+    }
+    if right_edge > ar {
+        p.line_segment(
+            [
+                egui::pos2(ar - 0.5, shelf_y - 0.5),
+                egui::pos2(right_edge, shelf_y - 0.5),
+            ],
+            Stroke::new(1.0_f32, BORDER_STRONG),
+        );
+    }
+    let mut animating = false;
+    let (gl, gr) = if pin_live {
+        (al, ar)
+    } else {
+        let t = (anim_start.elapsed().as_secs_f32() / 0.14).clamp(0.0, 1.0);
+        let ease = 1.0 - (1.0 - t).powi(3);
+        if lip_from.is_some() && t < 1.0 {
+            animating = true;
+        }
+        match lip_from {
+            Some((fl, fr)) if t < 1.0 => (egui::lerp(fl..=al, ease), egui::lerp(fr..=ar, ease)),
+            _ => (al, ar),
+        }
+    };
+    p.rect_filled(
+        egui::Rect::from_min_max(egui::pos2(gl + 3.0, at + 0.5), egui::pos2(gr - 3.0, at + 3.0)),
+        CornerRadius {
+            nw: 3,
+            ne: 3,
+            sw: 0,
+            se: 0,
+        },
+        ACCENT_GOLD,
+    );
+    animating
+}
+
+fn subdivide_catmull_rom_curve(
+    raw_pts: &[egui::Pos2],
+    steps: usize,
+    clamp_rect: egui::Rect,
+) -> Vec<egui::Pos2> {
+    let n = raw_pts.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut curve = Vec::with_capacity(n * steps + 1);
+    for i in 0..n.saturating_sub(1) {
+        let p0 = raw_pts[i.saturating_sub(1)];
+        let p1 = raw_pts[i];
+        let p2 = raw_pts[i + 1];
+        let p3 = raw_pts[(i + 2).min(n - 1)];
+        for s in 0..steps {
+            let t = s as f32 / steps as f32;
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let x = 0.5
+                * ((2.0 * p1.x)
+                    + (-p0.x + p2.x) * t
+                    + (2.0 * p0.x - 5.0 * p1.x + 4.0 * p2.x - p3.x) * t2
+                    + (-p0.x + 3.0 * p1.x - 3.0 * p2.x + p3.x) * t3);
+            let y = 0.5
+                * ((2.0 * p1.y)
+                    + (-p0.y + p2.y) * t
+                    + (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * t2
+                    + (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * t3);
+            curve.push(egui::pos2(
+                x.clamp(clamp_rect.left(), clamp_rect.right()),
+                y.clamp(clamp_rect.top(), clamp_rect.bottom()),
+            ));
+        }
+    }
+    if let Some(&last) = raw_pts.last() {
+        curve.push(last);
+    }
+    curve
+}
+
+fn paint_sparkline_fill_and_stroke(
+    painter: &egui::Painter,
+    curve: &[egui::Pos2],
+    base_y: f32,
+    stroke_col: Color32,
+    top_alpha: u8,
+    bot_alpha: u8,
+    stroke_w: f32,
+) {
+    let fill_top = Color32::from_rgba_unmultiplied(
+        stroke_col.r(),
+        stroke_col.g(),
+        stroke_col.b(),
+        top_alpha,
+    );
+    let fill_bot = Color32::from_rgba_unmultiplied(
+        stroke_col.r(),
+        stroke_col.g(),
+        stroke_col.b(),
+        bot_alpha,
+    );
+    let mut mesh = egui::Mesh::default();
+    for pair in curve.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        let base = mesh.vertices.len() as u32;
+        mesh.colored_vertex(a, fill_top);
+        mesh.colored_vertex(b, fill_top);
+        mesh.colored_vertex(egui::pos2(b.x, base_y), fill_bot);
+        mesh.colored_vertex(egui::pos2(a.x, base_y), fill_bot);
+        mesh.add_triangle(base, base + 1, base + 2);
+        mesh.add_triangle(base, base + 2, base + 3);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+    painter.add(egui::Shape::line(
+        curve.to_vec(),
+        Stroke::new(stroke_w, stroke_col),
+    ));
+}
+
 /// Renders a smooth `poe.ninja`-style 7-day trend sparkline (Catmull-Rom curve + translucent
 /// teal fill) right next to the crisp colored percentage change.
 fn render_trend_7d(ui: &mut egui::Ui, sparkline: &[f32], pct: Option<f64>) {
@@ -14043,59 +13956,24 @@ fn render_trend_7d(ui: &mut egui::Ui, sparkline: &[f32], pct: Option<f64>) {
                 })
                 .collect();
 
-            // Smooth Catmull-Rom spline subdivision (4 samples per segment) just like poe.ninja
-            let mut curve: Vec<egui::Pos2> = Vec::with_capacity(raw_pts.len() * 4);
-            let n = raw_pts.len();
-            for i in 0..(n - 1) {
-                let p0 = raw_pts[i.saturating_sub(1)];
-                let p1 = raw_pts[i];
-                let p2 = raw_pts[i + 1];
-                let p3 = raw_pts[(i + 2).min(n - 1)];
-                let steps = 4;
-                for s in 0..steps {
-                    let t = s as f32 / steps as f32;
-                    let t2 = t * t;
-                    let t3 = t2 * t;
-                    let x = 0.5
-                        * ((2.0 * p1.x)
-                            + (-p0.x + p2.x) * t
-                            + (2.0 * p0.x - 5.0 * p1.x + 4.0 * p2.x - p3.x) * t2
-                            + (-p0.x + 3.0 * p1.x - 3.0 * p2.x + p3.x) * t3);
-                    let y = 0.5
-                        * ((2.0 * p1.y)
-                            + (-p0.y + p2.y) * t
-                            + (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * t2
-                            + (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * t3);
-                    curve.push(egui::pos2(
-                        x.clamp(rect.left(), rect.right()),
-                        y.clamp(rect.top() + 1.0, rect.bottom() - 1.0),
-                    ));
-                }
-            }
-            if let Some(&last) = raw_pts.last() {
-                curve.push(last);
-            }
-
+            let curve = subdivide_catmull_rom_curve(
+                &raw_pts,
+                4,
+                egui::Rect::from_min_max(
+                    egui::pos2(rect.left(), rect.top() + 1.0),
+                    egui::pos2(rect.right(), rect.bottom() - 1.0),
+                ),
+            );
             let painter = ui.painter_at(rect);
-            let stroke_col = Color32::from_rgb(46, 196, 146);
-            let fill_top = Color32::from_rgba_unmultiplied(46, 196, 146, 44);
-            let fill_bot = Color32::from_rgba_unmultiplied(46, 196, 146, 8);
-            let base_y = rect.bottom() - 1.0;
-
-            let mut mesh = egui::Mesh::default();
-            for pair in curve.windows(2) {
-                let a = pair[0];
-                let b = pair[1];
-                let base = mesh.vertices.len() as u32;
-                mesh.colored_vertex(a, fill_top);
-                mesh.colored_vertex(b, fill_top);
-                mesh.colored_vertex(egui::pos2(b.x, base_y), fill_bot);
-                mesh.colored_vertex(egui::pos2(a.x, base_y), fill_bot);
-                mesh.add_triangle(base, base + 1, base + 2);
-                mesh.add_triangle(base, base + 2, base + 3);
-            }
-            painter.add(egui::Shape::mesh(mesh));
-            painter.add(egui::Shape::line(curve, Stroke::new(1.5_f32, stroke_col)));
+            paint_sparkline_fill_and_stroke(
+                &painter,
+                &curve,
+                rect.bottom() - 1.0,
+                Color32::from_rgb(46, 196, 146),
+                44,
+                8,
+                1.5,
+            );
         }
 
         // Right-aligned crisp percentage readout
@@ -14418,7 +14296,7 @@ mod tests {
             chart_unit: CurrencyUnit::Divine,
             table_unit: CurrencyUnit::Divine,
             search_query: String::new(),
-            filter_tab: "All".to_string(),
+            filter_tab_id: None,
             filter_category: "All".to_string(),
             sort_col: SortColumn::Total,
             sort_desc: true,
@@ -14493,6 +14371,11 @@ mod tests {
             stash_hover_since: Instant::now(),
             stash_hover_pos: egui::Pos2::ZERO,
             stash_hover_size: Vec2::new(336.0, 220.0),
+            stash_cache_stamp: None,
+            stash_filtered_indices: Vec::new(),
+            stash_filtered_sum: 0.0,
+            stash_cat_items_ptr: 0,
+            stash_cat_names: Vec::new(),
             scroll_feels: HashMap::new(),
         }
     }
@@ -17304,7 +17187,7 @@ mod tests {
         );
         assert!(t1.iter().any(|s| s == "SSF Covens"));
         let ver_str = format!("v{}", crate::app_info::APP_VERSION);
-        assert!(t1.iter().any(|s| *s == ver_str));
+        assert!(t1.contains(&ver_str));
         assert!(t1.iter().any(|s| s == "Credits"));
         assert!(t1.iter().any(|s| s == "Privacy Policy"));
         assert!(t1.iter().any(|s| s == "GitHub"));
@@ -17423,9 +17306,8 @@ mod tests {
         let out_cl = run_frame(&mut app, &ctx, 1.8, Vec::new());
         let tcl = collect_texts(&out_cl);
         assert!(tcl.iter().any(|s| s == "CHANGELOG"));
+        assert!(tcl.iter().any(|s| s == "v1.2.4"));
         assert!(tcl.iter().any(|s| s == "v1.2.3"));
-        assert!(tcl.iter().any(|s| s == "v1.2.2"));
-        assert!(tcl.iter().any(|s| s == "v1.2.1"));
         // At rest (before scrolling), modal scrollbar alpha must be 0.0 (completely hidden)
         assert_eq!(
             app.modal_scroll_anims

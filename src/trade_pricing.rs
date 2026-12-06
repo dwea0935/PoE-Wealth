@@ -501,7 +501,7 @@ pub fn parse_unique_mod_range(raw: &str) -> Option<UniqueModRange> {
         || lower.contains("while affected by ")
         || lower.contains("passives in radius of ")
         || lower.starts_with("1 added passive skill is ")
-        || lower.contains("small passive skills which grant nothing")
+        || is_voices_empty_passives_mod(&lower)
         || lower.contains("magic utility flasks constantly apply")
     {
         return None;
@@ -869,8 +869,12 @@ fn flip_polarity_templates(tmpl: &str) -> Vec<String> {
 /// Normalizes a mod string or GGG Trade template into a canonical `#`-placeholder lookup key.
 pub fn normalize_trade_template(raw: &str) -> String {
     let clean = strip_poe_markup(raw);
-    let collapsed: String = clean.split_whitespace().collect::<Vec<_>>().join(" ");
-    normalize_poe_mod_template(&collapsed)
+    let tpl = normalize_poe_mod_template(&clean);
+    if tpl == "adds # small passive skill which grants nothing" {
+        "adds # small passive skills which grant nothing".to_string()
+    } else {
+        tpl
+    }
 }
 
 fn extract_mod_numbers(s: &str) -> Vec<f64> {
@@ -905,11 +909,15 @@ fn extract_mod_numbers(s: &str) -> Vec<f64> {
     nums
 }
 
+fn is_voices_empty_passives_mod(lower: &str) -> bool {
+    lower.contains("small passive skill")
+        && (lower.contains("which grant nothing") || lower.contains("which grants nothing"))
+}
+
 pub fn extract_voices_passive_count(explicit_mods: &[String]) -> Option<u8> {
     for m in explicit_mods {
         let l = m.to_ascii_lowercase();
-        if l.starts_with("adds ") && l.contains("small passive skill") && l.contains("grant nothing")
-        {
+        if l.starts_with("adds ") && is_voices_empty_passives_mod(&l) {
             if let Some(n) = extract_mod_numbers(m).first() {
                 let c = n.round() as i32;
                 if matches!(c, 1 | 3 | 5 | 7) {
@@ -924,7 +932,7 @@ pub fn extract_voices_passive_count(explicit_mods: &[String]) -> Option<u8> {
 /// Returns true when a lower numeric roll is strictly BETTER for this modifier
 /// (e.g. Voices passive count, Flask `reduced Duration` / `increased Charges used`, downside stats).
 fn is_lower_better_mod(lower: &str) -> bool {
-    if lower.contains("small passive skills which grant nothing") {
+    if is_voices_empty_passives_mod(lower) {
         return true;
     }
     if lower.contains("increased charges used") || lower.contains("increased mana cost") {
@@ -1207,7 +1215,7 @@ fn is_universal_variant_mod(lower: &str) -> bool {
         || lower.starts_with("only affects passives in ")
         || lower.contains("in radius also grant")
         || lower.starts_with("1 added passive skill is ")
-        || lower.contains("small passive skills which grant nothing")
+        || is_voices_empty_passives_mod(lower)
         || lower.contains("magic utility flasks constantly apply")
         || lower.contains("per grand spectrum")
         || lower.contains("per 10 devotion")
@@ -2148,7 +2156,7 @@ fn score_mod_line(
 
     let template = normalize_trade_template(clean);
     let nums = extract_mod_numbers(clean);
-    let val = if nums.len() >= 2 && lower.contains(" to ") && lower.contains(" damage") {
+    let val = if nums.len() >= 2 && template.contains("# to #") && lower.contains(" damage") {
         Some((nums[0] + nums[1]) * 0.5)
     } else {
         nums.first().copied()
@@ -2275,7 +2283,7 @@ fn score_mod_line(
         )
         && is_local_weapon_dps_mod(&lower);
 
-    let mut priority: u8 = if lower.contains("small passive skills which grant nothing")
+    let mut priority: u8 = if is_voices_empty_passives_mod(&lower)
         || lower.contains("magic utility flasks constantly apply")
     {
         99
@@ -2394,7 +2402,7 @@ fn score_mod_line(
     let (range_min, range_max, exact_min, exact_max, exact_roll) = match val {
         None => (None, None, None, None, false),
         Some(v) => {
-            if lower.contains("small passive skills which grant nothing") {
+            if is_voices_empty_passives_mod(&lower) {
                 (None, Some(v), None, Some(v), true)
             } else if lower_better {
                 let r_max = if v <= 6.0 && (v - v.round()).abs() < 0.01 {
@@ -3550,61 +3558,25 @@ pub fn lookup_character_unique_in_ninja(
                 || e.category == "UniqueJewel"
         })
         .collect();
-    if uniq_rows.is_empty() {
-        return (None, None);
-    }
-
-    if let Some(flasks) = extract_mageblood_flask_count(&item.tooltip.explicit_mods) {
-        let needle = format!("{flasks} Flasks");
-        if let Some(m) = uniq_rows.iter().find(|e| e.variant.contains(&needle)) {
-            return (Some(m.chaos), Some(needle));
-        }
-    }
-
-    if item.name.eq_ignore_ascii_case("Voices") {
-        if let Some(passives) = extract_voices_passive_count(&item.tooltip.explicit_mods) {
-            let needle = if passives == 1 {
-                "1 Passive".to_string()
-            } else {
-                format!("{passives} Passives")
-            };
-            if let Some(m) = uniq_rows
-                .iter()
-                .find(|e| e.variant.to_ascii_lowercase().contains(&needle.to_ascii_lowercase()))
-            {
-                return (Some(m.chaos), Some(needle));
-            }
-        }
-    }
-
-    let want_6l = item.links >= 6;
-    let want_5l = item.links == 5;
-    let picked = uniq_rows
-        .iter()
-        .filter(|e| {
-            let has_6l = e.variant.contains("6L");
-            let has_5l = e.variant.contains("5L");
-            if want_6l {
-                has_6l
-            } else if want_5l {
-                has_5l
-            } else {
-                !has_6l && !has_5l
-            }
-        })
-        .min_by(|a, b| a.chaos.total_cmp(&b.chaos))
-        .or_else(|| uniq_rows.iter().min_by(|a, b| a.chaos.total_cmp(&b.chaos)));
-
-    picked
-        .map(|e| {
-            let var = if e.variant.trim().is_empty() {
+    crate::pricing::match_unique_entry_in_rows(
+        &uniq_rows,
+        key == "voices",
+        &item.tooltip.explicit_mods,
+        extract_mageblood_flask_count(&item.tooltip.explicit_mods),
+        item.links,
+        &item.base_type,
+    )
+    .map(|(e, explicit_hint)| {
+        let var = explicit_hint.or_else(|| {
+            if e.variant.trim().is_empty() {
                 None
             } else {
                 Some(e.variant.clone())
-            };
-            (Some(e.chaos), var)
-        })
-        .unwrap_or((None, None))
+            }
+        });
+        (Some(e.chaos), var)
+    })
+    .unwrap_or((None, None))
 }
 
 pub fn friendly_slot_label(inventory_id: &str) -> &'static str {
@@ -3781,36 +3753,19 @@ pub fn build_initial_character_estimates(
 /// like `Vaal Impurity of Ice` from Vaal Transfigured gems like `Vaal Cold Snap (Cold Snap of Power)`,
 /// matching both `poe.ninja` and GGG `/api/trade/data/items`).
 pub fn gem_canonical_name(gem: &CharacterItem) -> String {
-    let ov = gem.tooltip.display_title_override.trim();
-    let hyb = gem.tooltip.hybrid_title.trim();
-    if !hyb.is_empty() && !ov.is_empty() {
-        if let Some(hyb_base) = hyb.strip_prefix("Vaal ") {
-            if !ov.eq_ignore_ascii_case(hyb_base) {
-                return format!("{hyb} ({ov})");
-            }
-            return hyb.to_string();
-        }
-    }
-    if !ov.is_empty() {
-        return ov.to_string();
-    }
-    if !gem.name.trim().is_empty() {
-        return gem.name.trim().to_string();
-    }
-    if !gem.type_line.trim().is_empty() {
-        return gem.type_line.trim().to_string();
-    }
-    gem.base_type.trim().to_string()
+    crate::poe_api::resolve_gem_display_title(
+        &gem.tooltip.display_title_override,
+        &gem.tooltip.hybrid_title,
+        &[
+            gem.name.as_str(),
+            gem.type_line.as_str(),
+            gem.base_type.as_str(),
+        ],
+    )
 }
 
 fn gem_is_imbued(gem: &CharacterItem) -> bool {
-    gem.tooltip
-        .properties
-        .iter()
-        .chain(gem.tooltip.enchant_mods.iter())
-        .chain(gem.tooltip.implicit_mods.iter())
-        .chain(gem.tooltip.explicit_mods.iter())
-        .any(|s| s.to_ascii_lowercase().contains("imbued"))
+    !crate::poe_api::collect_imbued_gem_lines(&gem.tooltip).is_empty()
 }
 
 /// Awakened PoE Trade `createGemFilters` (`create-item-filters.ts:465-520`) max natural gem level.
@@ -3843,63 +3798,44 @@ pub fn lookup_character_gem_in_ninja(
         return (None, None, false);
     }
     let canon = gem_canonical_name(gem);
-    let mut name_probes: Vec<String> = Vec::with_capacity(4);
-    for cand in [
-        canon.as_str(),
-        gem.type_line.as_str(),
-        gem.base_type.as_str(),
-        gem.name.as_str(),
-    ] {
+    let is_vaal_transfigured = canon.contains(" (");
+    let mut name_probes: Vec<(String, bool)> = Vec::with_capacity(4);
+    let mut push_name_probe = |cand: &str, is_fallback_transfigured: bool| {
         let k = cand.trim().to_ascii_lowercase();
-        if !k.is_empty() && !name_probes.contains(&k) {
-            name_probes.push(k);
+        if !k.is_empty() && !name_probes.iter().any(|(x, _)| x == &k) {
+            name_probes.push((k, is_fallback_transfigured));
+        }
+    };
+    push_name_probe(&canon, false);
+    if is_vaal_transfigured {
+        // If `poe.ninja` lacks a dedicated `"Vaal X (Transfigured Y)"` row, fall back ONLY to
+        // `"Transfigured Y"` (`display_title_override`) as a non-exact baseline — NEVER to `"Vaal X"`!
+        push_name_probe(&gem.tooltip.display_title_override, true);
+    } else {
+        for cand in [
+            gem.type_line.as_str(),
+            gem.base_type.as_str(),
+            gem.name.as_str(),
+        ] {
+            push_name_probe(cand, false);
         }
     }
 
-    let Some(candidates) = name_probes.iter().find_map(|k| prices.by_name.get(k)) else {
+    let Some((candidates, used_transfigured_fallback)) = name_probes
+        .iter()
+        .find_map(|(k, fb)| prices.by_name.get(k).map(|rows| (rows, *fb)))
+    else {
         return (None, None, false);
     };
 
-    // 1. Imbued Gem lookup first (matches `pricing.rs:price_skill_gem`)
-    let imbued_lines: Vec<&str> = gem
-        .tooltip
-        .properties
-        .iter()
-        .chain(gem.tooltip.enchant_mods.iter())
-        .chain(gem.tooltip.implicit_mods.iter())
-        .chain(gem.tooltip.explicit_mods.iter())
-        .map(String::as_str)
-        .filter(|s| s.to_ascii_lowercase().contains("imbued"))
-        .collect();
-    if !imbued_lines.is_empty() {
-        let imbued_rows: Vec<&PriceEntry> = candidates
-            .iter()
-            .filter(|e| e.category == "ImbuedGem" && !e.variant.is_empty())
-            .collect();
-        if let Some(best) = imbued_rows
-            .iter()
-            .filter(|e| {
-                let v = e.variant.to_ascii_lowercase();
-                imbued_lines
-                    .iter()
-                    .any(|line| line.to_ascii_lowercase().contains(&v))
-            })
-            .max_by(|a, b| a.chaos.total_cmp(&b.chaos))
-        {
-            return (
-                Some(best.chaos),
-                Some(format!("Imbued: {}", best.variant)),
-                false, // Imbued gems can still benefit from live Trade check
-            );
-        }
-    }
-
-    let gem_rows: Vec<&PriceEntry> = candidates
-        .iter()
-        .filter(|e| e.category == "SkillGem")
-        .collect();
-    if gem_rows.is_empty() {
-        return (None, None, false);
+    // 1. Imbued Gem lookup first (shared with `pricing.rs:price_skill_gem`)
+    let imbued_lines = crate::poe_api::collect_imbued_gem_lines(&gem.tooltip);
+    if let Some(best) = crate::pricing::match_imbued_gem_entry(candidates, &imbued_lines) {
+        return (
+            Some(best.chaos),
+            Some(format!("Imbued: {}", best.variant)),
+            false, // Imbued gems can still benefit from live Trade check
+        );
     }
 
     let lvl = gem.gem_level.unwrap_or(1);
@@ -3907,56 +3843,13 @@ pub fn lookup_character_gem_in_ninja(
     let corr = gem.corrupted;
     let corr_s = if corr { "c" } else { "" };
 
-    let exact_probe = if qual > 0 {
-        format!("{lvl}/{qual}{corr_s}")
-    } else {
-        format!("{lvl}{corr_s}")
-    };
-
-    let mut probes: Vec<String> = Vec::with_capacity(12);
-    let mut push_probe = |v: String| {
-        if !probes.contains(&v) {
-            probes.push(v);
-        }
-    };
-    push_probe(exact_probe.clone());
-    if qual >= 23 {
-        push_probe(format!("{lvl}/23{corr_s}"));
-        push_probe(format!("{lvl}/20{corr_s}"));
-    } else if qual >= 20 {
-        push_probe(format!("{lvl}/20{corr_s}"));
-    }
-    push_probe(format!("{lvl}{corr_s}"));
-    if !corr {
-        push_probe(format!("{lvl}"));
-    }
-    if qual >= 23 {
-        if corr {
-            push_probe("1/23c".to_string());
-        }
-        push_probe("1/20".to_string());
-    } else if qual >= 20 {
-        push_probe("1/20".to_string());
-    }
-    if corr {
-        push_probe("1c".to_string());
-    }
-    push_probe("1".to_string());
-
-    let picked = probes
-        .iter()
-        .find_map(|p| gem_rows.iter().copied().find(|e| e.variant == *p))
-        .or_else(|| {
-            gem_rows
-                .iter()
-                .copied()
-                .min_by(|a, b| a.chaos.total_cmp(&b.chaos))
-        });
-
-    if let Some(p) = picked {
-        let is_exact = p.variant == exact_probe
-            || ((20..23).contains(&qual) && p.variant == format!("{lvl}/20{corr_s}"))
-            || (qual == 0 && p.variant == format!("{lvl}{corr_s}"));
+    if let Some((p, exact_probe)) =
+        crate::pricing::match_skill_gem_entry(candidates, lvl, qual, corr)
+    {
+        let is_exact = !used_transfigured_fallback
+            && (p.variant == exact_probe
+                || ((20..23).contains(&qual) && p.variant == format!("{lvl}/20{corr_s}"))
+                || (qual == 0 && p.variant == format!("{lvl}{corr_s}")));
         let lbl = if p.variant.is_empty() {
             None
         } else {
@@ -4192,8 +4085,9 @@ pub fn trade_currency_to_chaos(amount: f64, currency: &str, prices: &PriceTable)
     let cur = currency.trim().to_ascii_lowercase();
     let unit = match cur.as_str() {
         "chaos" => 1.0,
-        "divine" => prices.divine_chaos.max(20.0),
+        "divine" => prices.divine_chaos.max(1.0),
         "mirror" => prices.currency_chaos("Mirror of Kalandra")?,
+        "mirror-shard" => prices.currency_chaos("Mirror Shard")?,
         "exalted" => prices.currency_chaos("Exalted Orb").unwrap_or(15.0),
         "alch" => prices.currency_chaos("Orb of Alchemy").unwrap_or(0.1),
         "alt" => prices.currency_chaos("Orb of Alteration").unwrap_or(0.1),
@@ -4207,6 +4101,8 @@ pub fn trade_currency_to_chaos(amount: f64, currency: &str, prices: &PriceTable)
         "regret" => prices.currency_chaos("Orb of Regret").unwrap_or(0.4),
         "annul" => prices.currency_chaos("Orb of Annulment").unwrap_or(4.0),
         "ancient" => prices.currency_chaos("Ancient Orb").unwrap_or(5.0),
+        "sacred" => prices.currency_chaos("Sacred Orb").unwrap_or(20.0),
+        "orb-of-conflict" => prices.currency_chaos("Orb of Conflict").unwrap_or(40.0),
         "fracturing" | "fracturing-orb" => prices.currency_chaos("Fracturing Orb")?,
         "hinekoras-lock" => prices.currency_chaos("Hinekora's Lock")?,
         _ => return None,
@@ -4340,8 +4236,8 @@ pub struct TradePriceClient {
     ninja_client: reqwest::Client,
     search_limiter: GggRateLimiter,
     fetch_limiter: GggRateLimiter,
-    stats_index: Arc<RwLock<Option<TradeStatsIndex>>>,
-    gem_items_index: Arc<RwLock<Option<GemItemsLookupMap>>>,
+    stats_index: Arc<RwLock<Option<Arc<TradeStatsIndex>>>>,
+    gem_items_index: Arc<RwLock<Option<Arc<GemItemsLookupMap>>>>,
     unique_rolls: Arc<RwLock<Option<Arc<UniqueRollIndex>>>>,
 }
 
@@ -4373,9 +4269,9 @@ impl TradePriceClient {
 
     /// Loads (or fetches once per 24h from `/api/trade/data/items` — 1 unauthenticated call)
     /// the exact `(option, discriminator)` map for all Skill Gems including Transfigured Gems.
-    async fn load_or_fetch_gem_items(&self) -> HashMap<String, (String, Option<String>)> {
+    async fn load_or_fetch_gem_items(&self) -> Arc<GemItemsLookupMap> {
         if let Some(m) = self.gem_items_index.read().await.as_ref() {
-            return m.clone();
+            return Arc::clone(m);
         }
         let cache_p = trade_items_cache_path();
         if let Ok(raw) = std::fs::read_to_string(&cache_p) {
@@ -4383,8 +4279,9 @@ impl TradePriceClient {
                 if cached.gems.len() >= 100
                     && (Utc::now() - cached.fetched_at).num_hours() < STATS_CACHE_TTL_HOURS
                 {
-                    *self.gem_items_index.write().await = Some(cached.gems.clone());
-                    return cached.gems;
+                    let arc_map = Arc::new(cached.gems);
+                    *self.gem_items_index.write().await = Some(Arc::clone(&arc_map));
+                    return arc_map;
                 }
             }
         }
@@ -4403,20 +4300,21 @@ impl TradePriceClient {
                 }
             }
         }
-        if !map.is_empty() {
+        let arc_map = Arc::new(map);
+        if !arc_map.is_empty() {
             if let Some(parent) = cache_p.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
             let payload = TradeGemItemsCache {
                 fetched_at: Utc::now(),
-                gems: map.clone(),
+                gems: (*arc_map).clone(),
             };
             if let Ok(bytes) = serde_json::to_vec(&payload) {
                 let _ = std::fs::write(&cache_p, bytes);
             }
-            *self.gem_items_index.write().await = Some(map.clone());
+            *self.gem_items_index.write().await = Some(Arc::clone(&arc_map));
         }
-        map
+        arc_map
     }
 
     /// Loads (or fetches once per 24h from `poe.ninja`'s 5 Unique overviews — zero GGG quota)
@@ -4529,9 +4427,9 @@ impl TradePriceClient {
         idx
     }
 
-    async fn load_or_fetch_stats(&self) -> Result<TradeStatsIndex> {
+    async fn load_or_fetch_stats(&self) -> Result<Arc<TradeStatsIndex>> {
         if let Some(idx) = self.stats_index.read().await.as_ref() {
-            return Ok(idx.clone());
+            return Ok(Arc::clone(idx));
         }
 
         let cache_path = trade_stats_cache_path();
@@ -4539,8 +4437,8 @@ impl TradePriceClient {
             if let Ok(cached) = serde_json::from_str::<CachedStatsFile>(&raw) {
                 let age_h = Utc::now().signed_duration_since(cached.fetched_at).num_hours();
                 if age_h <= STATS_CACHE_TTL_HOURS && !cached.groups.is_empty() {
-                    let idx = TradeStatsIndex::from_groups(cached.groups);
-                    *self.stats_index.write().await = Some(idx.clone());
+                    let idx = Arc::new(TradeStatsIndex::from_groups(cached.groups));
+                    *self.stats_index.write().await = Some(Arc::clone(&idx));
                     return Ok(idx);
                 }
             }
@@ -4576,8 +4474,8 @@ impl TradePriceClient {
             let _ = std::fs::write(&cache_path, text);
         }
 
-        let idx = TradeStatsIndex::from_groups(parsed.result);
-        *self.stats_index.write().await = Some(idx.clone());
+        let idx = Arc::new(TradeStatsIndex::from_groups(parsed.result));
+        *self.stats_index.write().await = Some(Arc::clone(&idx));
         Ok(idx)
     }
 
@@ -4669,19 +4567,34 @@ impl TradePriceClient {
             bail!("Trade fetch HTTP {status}");
         }
 
-        let root: serde_json::Value = resp.json().await.context("Invalid trade fetch JSON")?;
-        let mut out = Vec::new();
-        if let Some(arr) = root.get("result").and_then(|v| v.as_array()) {
-            for entry in arr {
-                let Some(price) = entry.pointer("/listing/price") else {
-                    continue;
-                };
-                let amount = price.get("amount").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let cur = price
-                    .get("currency")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if let Some(c) = trade_currency_to_chaos(amount, cur, prices) {
+        #[derive(Deserialize)]
+        struct FetchPrice {
+            #[serde(default)]
+            amount: f64,
+            #[serde(default)]
+            currency: String,
+        }
+        #[derive(Deserialize)]
+        struct FetchListing {
+            #[serde(default)]
+            price: Option<FetchPrice>,
+        }
+        #[derive(Deserialize)]
+        struct FetchEntry {
+            #[serde(default)]
+            listing: Option<FetchListing>,
+        }
+        #[derive(Deserialize)]
+        struct FetchRoot {
+            #[serde(default)]
+            result: Vec<Option<FetchEntry>>,
+        }
+
+        let root: FetchRoot = resp.json().await.context("Invalid trade fetch JSON")?;
+        let mut out = Vec::with_capacity(root.result.len());
+        for entry in root.result.into_iter().flatten() {
+            if let Some(price) = entry.listing.and_then(|l| l.price) {
+                if let Some(c) = trade_currency_to_chaos(price.amount, &price.currency, prices) {
                     out.push(c);
                 }
             }
@@ -4708,13 +4621,30 @@ impl TradePriceClient {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             bail!("Cancelled");
         }
-        let stats_idx = self.load_or_fetch_stats().await?;
+        let needs_stats = selected_mods.iter().any(|m| {
+            m.selected
+                && matches!(
+                    m.kind,
+                    QueryModKind::Influence
+                        | QueryModKind::Pseudo
+                        | QueryModKind::Enchant
+                        | QueryModKind::Implicit
+                        | QueryModKind::Fractured
+                        | QueryModKind::Explicit
+                        | QueryModKind::Crafted
+                )
+        });
+        let stats_idx = if needs_stats {
+            Some(self.load_or_fetch_stats().await?)
+        } else {
+            None
+        };
         let is_gem = item.frame_type == 4 && !item.is_abyss_jewel;
         let is_unique = matches!(item.frame_type, 3 | 9 | 10);
         let gem_items_map = if is_gem {
-            self.load_or_fetch_gem_items().await
+            Some(self.load_or_fetch_gem_items().await)
         } else {
-            HashMap::new()
+            None
         };
         let is_flask = item.inventory_id.eq_ignore_ascii_case("Flask")
             || item.base_type.to_ascii_lowercase().contains("flask");
@@ -4830,7 +4760,10 @@ impl TradePriceClient {
                 | QueryModKind::Fractured
                 | QueryModKind::Explicit
                 | QueryModKind::Crafted => {
-                    if let Some(res) = stats_idx.resolve(m, prefer_local) {
+                    if let Some(res) = stats_idx
+                        .as_deref()
+                        .and_then(|idx| idx.resolve(m, prefer_local))
+                    {
                         let a_min = m.active_min_filter();
                         let a_max = m.active_max_filter();
                         // Awakened `getMinMax`: invert sign and swap min/max when matched via negated polarity
@@ -5099,12 +5032,14 @@ impl TradePriceClient {
                 );
             }
 
-            // Awakened `collapseListings: 'api'` — collapses multi-listing price-fixer accounts!
+            // Awakened `collapseListings: 'api'` + `sale_type: 'priced'` — collapses multi-listing
+            // price-fixer accounts and excludes unpriced showcase items!
             root_filters.insert(
                 "trade_filters".to_string(),
                 serde_json::json!({
                     "filters": {
-                        "collapse": { "option": "true" }
+                        "collapse": { "option": "true" },
+                        "sale_type": { "option": "priced" }
                     }
                 }),
             );
@@ -5115,9 +5050,10 @@ impl TradePriceClient {
                 serde_json::json!({ "option": "available" }),
             );
             if is_gem {
+                let empty_gems = HashMap::new();
                 query_obj.insert(
                     "type".to_string(),
-                    resolve_gem_trade_type(item, &gem_items_map),
+                    resolve_gem_trade_type(item, gem_items_map.as_deref().unwrap_or(&empty_gems)),
                 );
             } else if is_unique {
                 query_obj.insert("name".to_string(), serde_json::json!(item.name));
@@ -5254,9 +5190,19 @@ impl TradePriceClient {
             .await?;
         let median_chaos = compute_robust_trade_median(chaos_prices);
         let source = if stat_count > 0
+            || links_req.is_some()
+            || ilvl_min.is_some()
+            || gem_level_min.is_some()
             || es_min.is_some()
             || ar_min.is_some()
             || ev_min.is_some()
+            || ward_min.is_some()
+            || block_min.is_some()
+            || dps_min.is_some()
+            || pdps_min.is_some()
+            || edps_min.is_some()
+            || aps_min.is_some()
+            || crit_min.is_some()
             || quality_min.is_some()
         {
             UniqueEstimateSource::TradeMatched
@@ -6499,5 +6445,76 @@ mod tests {
         );
         assert_eq!(compute_robust_trade_median(vec![800.0]), Some(800.0));
         assert_eq!(compute_robust_trade_median(vec![]), None);
+    }
+
+    #[test]
+    fn vaal_transfigured_character_gem_never_misprices_as_base_vaal_gem() {
+        let mut vcs = sample_item(
+            "g-vt",
+            "BodyArmour",
+            4,
+            "",
+            "Vaal Cold Snap",
+            0,
+            true,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        vcs.gem_level = Some(20);
+        vcs.gem_quality = Some(20);
+        vcs.tooltip.display_title_override = "Cold Snap of Power".into();
+        vcs.tooltip.hybrid_title = "Vaal Cold Snap".into();
+
+        let mut prices = PriceTable {
+            divine_chaos: 190.0,
+            ..PriceTable::default()
+        };
+        prices.by_name.insert(
+            "vaal cold snap".into(),
+            vec![PriceEntry {
+                name: "Vaal Cold Snap".into(),
+                category: "SkillGem".into(),
+                variant: "20/20c".into(),
+                chaos: 3.0,
+                change_7d_pct: None,
+                sparkline: Vec::new(),
+            }],
+        );
+        prices.by_name.insert(
+            "cold snap of power".into(),
+            vec![PriceEntry {
+                name: "Cold Snap of Power".into(),
+                category: "SkillGem".into(),
+                variant: "20/20c".into(),
+                chaos: 165.0,
+                change_7d_pct: None,
+                sparkline: Vec::new(),
+            }],
+        );
+        prices.by_name.insert(
+            "mirror shard".into(),
+            vec![PriceEntry {
+                name: "Mirror Shard".into(),
+                category: "Currency".into(),
+                variant: String::new(),
+                chaos: 9500.0,
+                change_7d_pct: None,
+                sparkline: Vec::new(),
+            }],
+        );
+
+        let (chaos, _var, is_exact) = lookup_character_gem_in_ninja(&vcs, &prices);
+        assert_eq!(chaos, Some(165.0));
+        assert!(
+            !is_exact,
+            "Fallback from missing Vaal Transfigured row must remain eligible for live Trade check"
+        );
+        assert_eq!(
+            trade_currency_to_chaos(2.0, "mirror-shard", &prices),
+            Some(19000.0)
+        );
     }
 }

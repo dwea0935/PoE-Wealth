@@ -2,7 +2,7 @@ use eframe::egui::{self, Color32, ColorImage, CornerRadius, Rect, TextureHandle,
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Semaphore};
 
 use crate::config::icons_cache_dir;
@@ -19,7 +19,8 @@ struct DecodedIcon {
 /// - Downloads missing icons concurrently from `web.poecdn.com` / `cdn.poedb.tw` and uploads
 ///   them to GPU textures on demand with true RGBA alpha transparency.
 pub struct IconCache {
-    textures: HashMap<String, Option<TextureHandle>>,
+    textures: HashMap<String, TextureHandle>,
+    failed_until: HashMap<String, Instant>,
     in_flight: HashSet<String>,
     req_tx: mpsc::UnboundedSender<String>,
     res_rx: mpsc::UnboundedReceiver<DecodedIcon>,
@@ -70,6 +71,7 @@ impl IconCache {
 
         Self {
             textures: HashMap::new(),
+            failed_until: HashMap::new(),
             in_flight: HashSet::new(),
             req_tx,
             res_rx,
@@ -82,17 +84,23 @@ impl IconCache {
     }
 
     /// Drains freshly decoded icons from background workers into GPU textures.
+    /// Transient network/CDN decode failures back off for 15s rather than poisoning the session.
     pub fn poll(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
         while let Ok(decoded) = self.res_rx.try_recv() {
             self.in_flight.remove(&decoded.url);
-            let handle = decoded.image.map(|img| {
-                ctx.load_texture(
+            if let Some(img) = decoded.image {
+                self.failed_until.remove(&decoded.url);
+                let handle = ctx.load_texture(
                     format!("icon:{}", icon_cache_key(&decoded.url)),
                     img,
                     TextureOptions::LINEAR,
-                )
-            });
-            self.textures.insert(decoded.url, handle);
+                );
+                self.textures.insert(decoded.url, handle);
+            } else {
+                self.failed_until
+                    .insert(decoded.url, now + Duration::from_secs(15));
+            }
         }
     }
 
@@ -103,8 +111,14 @@ impl IconCache {
         {
             return None;
         }
-        if let Some(entry) = self.textures.get(trimmed) {
-            return entry.as_ref();
+        if self.textures.contains_key(trimmed) {
+            return self.textures.get(trimmed);
+        }
+        if let Some(&retry_at) = self.failed_until.get(trimmed) {
+            if Instant::now() < retry_at {
+                return None;
+            }
+            self.failed_until.remove(trimmed);
         }
         if self.in_flight.insert(trimmed.to_string()) {
             let _ = self.req_tx.send(trimmed.to_string());
@@ -116,7 +130,7 @@ impl IconCache {
     pub fn insert_test_texture(&mut self, ctx: &egui::Context, url: &str, w: usize, h: usize) {
         let img = ColorImage::new([w, h], Color32::from_rgb(90, 120, 160));
         let handle = ctx.load_texture(format!("test:{url}"), img, TextureOptions::LINEAR);
-        self.textures.insert(url.to_string(), Some(handle));
+        self.textures.insert(url.to_string(), handle);
     }
 
     /// Paints a fixed `box_size x box_size` item/currency icon preserving original aspect ratio
@@ -516,5 +530,20 @@ mod tests {
         .unwrap();
         let decoded = decode_image_bytes(&png_bytes).expect("decode png");
         assert_eq!(decoded.size, [2, 2]);
+
+        // Verify transient CDN failure backs off and retries cleanly once expired
+        let mut cache = IconCache::new();
+        let url = "https://web.poecdn.com/gen/image/transient/Test.png";
+        cache
+            .failed_until
+            .insert(url.to_string(), Instant::now() + Duration::from_secs(10));
+        assert!(cache.get_or_request(url).is_none());
+        assert!(!cache.in_flight.contains(url));
+
+        cache
+            .failed_until
+            .insert(url.to_string(), Instant::now() - Duration::from_millis(10));
+        assert!(cache.get_or_request(url).is_none());
+        assert!(cache.in_flight.contains(url));
     }
 }

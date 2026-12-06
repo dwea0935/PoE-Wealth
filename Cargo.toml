@@ -1,6 +1,6 @@
 [package]
 name = "poe-wealth"
-version = "1.2.3"
+version = "1.2.4"
 edition = "2021"
 authors = ["Dwea"]
 license = "MIT"
@@ -25,7 +25,7 @@ image = { version = "0.25", default-features = false, features = ["png", "webp",
 notify = "7"
 parking_lot = "0.12"
 reqwest = { version = "0.12", default-features = false, features = ["json", "gzip", "brotli", "deflate", "rustls-tls"] }
-rusqlite = "0.32"
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "process", "net"] }
@@ -35,12 +35,10 @@ urlencoding = "2.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
-gtk4 = "0.9"
-webkit6 = { version = "0.4", features = ["v2_42"] }
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
 # eframe 0.31 enables wgpu with `default-features = false` (omitting `dx12`); enable it
 # explicitly so Windows builds include the DirectX 12 + WARP backend alongside Vulkan.
 wgpu = { version = "24", default-features = false, features = ["dx12"] }

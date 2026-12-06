@@ -1146,7 +1146,11 @@ impl NormalizedItem {
 #[derive(Clone)]
 pub struct PoeApiClient {
     http: reqwest::Client,
+    /// Stash endpoint pacer (`get-stash-items`).
     limiter: GggRateLimiter,
+    /// Dedicated Character endpoint pacer (`get-characters`, `get-items`, `get-passive-skills`)
+    /// so GGG's looser Character rate-limit headers never overwrite Stash window caps.
+    char_limiter: GggRateLimiter,
 }
 
 impl PoeApiClient {
@@ -1155,18 +1159,23 @@ impl PoeApiClient {
             .timeout(Duration::from_secs(20))
             .build()
             .context("Failed to initialize HTTP client")?;
-        Ok(Self { http, limiter })
+        Ok(Self {
+            http,
+            limiter,
+            char_limiter: GggRateLimiter::new(),
+        })
     }
 
     pub fn limiter(&self) -> &GggRateLimiter {
         &self.limiter
     }
 
-    async fn get_text_with_cookie(
+    async fn get_text_with_cookie_lim(
         &self,
         url: &str,
         poesessid: &str,
         cancel: Option<&AtomicBool>,
+        limiter: &GggRateLimiter,
     ) -> Result<String> {
         let sess = poesessid.trim();
         if sess.is_empty() {
@@ -1174,7 +1183,7 @@ impl PoeApiClient {
         }
 
         for attempt in 0..4 {
-            if !self.limiter.acquire_cancellable(cancel).await {
+            if !limiter.acquire_cancellable(cancel).await {
                 bail!("{SYNC_CANCELLED_ERR}");
             }
             let resp = self
@@ -1187,7 +1196,7 @@ impl PoeApiClient {
                 .with_context(|| "Network error talking to pathofexile.com")?;
 
             let status = resp.status().as_u16();
-            self.limiter.record_response_headers(resp.headers(), status);
+            limiter.record_response_headers(resp.headers(), status);
 
             if status == 429 && attempt < 3 {
                 // `record_response_headers` set `blocked_until`; the next loop iteration sleeps
@@ -1228,7 +1237,9 @@ impl PoeApiClient {
             url.push_str("&accountName=");
             url.push_str(&urlencoding::encode(account_name.trim()));
         }
-        let body = self.get_text_with_cookie(&url, poesessid, None).await?;
+        let body = self
+            .get_text_with_cookie_lim(&url, poesessid, None, &self.char_limiter)
+            .await?;
         if body.trim_start().starts_with('{') {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
                 if let Some(msg) = val
@@ -1294,7 +1305,9 @@ impl PoeApiClient {
             if include_tabs { 1 } else { 0 },
             tab_index,
         );
-        let body = self.get_text_with_cookie(&url, poesessid, cancel).await?;
+        let body = self
+            .get_text_with_cookie_lim(&url, poesessid, cancel, &self.limiter)
+            .await?;
         parse_stash_response(&body, tab_index, tab_label)
     }
 
@@ -1319,13 +1332,18 @@ impl PoeApiClient {
         let items_url = format!(
             "{POE_BASE_URL}/character-window/get-items?accountName={enc_acct}&realm={enc_realm}&character={enc_char}"
         );
-        let items_body = self.get_text_with_cookie(&items_url, poesessid, None).await?;
+        let items_body = self
+            .get_text_with_cookie_lim(&items_url, poesessid, None, &self.char_limiter)
+            .await?;
         let mut snap = parse_character_items_response(&items_body, ch)?;
 
         let passive_url = format!(
             "{POE_BASE_URL}/character-window/get-passive-skills?accountName={enc_acct}&realm={enc_realm}&character={enc_char}"
         );
-        let passive_warn = match self.get_text_with_cookie(&passive_url, poesessid, None).await {
+        let passive_warn = match self
+            .get_text_with_cookie_lim(&passive_url, poesessid, None, &self.char_limiter)
+            .await
+        {
             Ok(body) => match parse_passive_skills_response(&body) {
                 Ok(parsed) => {
                     snap.passive_jewels = parsed.jewels;
@@ -1671,9 +1689,17 @@ fn normalize_raw_item(raw: RawPoeItem, source_tab: String) -> NormalizedItem {
         None
     };
 
-    // Normalize Rare/Magic map display names so identical influenced/special maps group cleanly
-    // instead of splitting by random rare names, while preserving Unique & Valdo map names!
-    let display_name = if looks_like_map
+    // Normalize Vaal Transfigured Skill Gem names (`"Vaal Cold Snap (Cold Snap of Power)"`)
+    // and Rare/Magic map display names so Stash valuation, grouping, and `poe.ninja` lookups
+    // stay 100% consistent with Character gem canonical naming.
+    let tooltip = build_item_tooltip_data(&raw);
+    let display_name = if raw.frame_type == 4 {
+        resolve_gem_display_title(
+            &tooltip.display_title_override,
+            &tooltip.hybrid_title,
+            &[display_name.as_str()],
+        )
+    } else if looks_like_map
         && matches!(raw.frame_type, 0..=2)
         && map_hint.as_deref() != Some("Valdo")
     {
@@ -1681,8 +1707,6 @@ fn normalize_raw_item(raw: RawPoeItem, source_tab: String) -> NormalizedItem {
     } else {
         display_name
     };
-
-    let tooltip = build_item_tooltip_data(&raw);
 
     NormalizedItem {
         id: raw.id,
@@ -3348,6 +3372,49 @@ fn extract_properties(props: &[RawProperty]) -> (Option<u8>, Option<u8>, Option<
         }
     }
     (gem_level, gem_quality, map_tier)
+}
+
+/// Canonical display & lookup title for a Skill Gem across Stash (`NormalizedItem`) and Character
+/// (`CharacterItem`), distinguishing normal Vaal gems (`Vaal Impurity of Ice`) from Vaal
+/// Transfigured gems (`Vaal Cold Snap (Cold Snap of Power)`).
+pub fn resolve_gem_display_title(
+    display_title_override: &str,
+    hybrid_title: &str,
+    fallbacks: &[&str],
+) -> String {
+    let ov = display_title_override.trim();
+    let hyb = hybrid_title.trim();
+    if !hyb.is_empty() && !ov.is_empty() {
+        if let Some(hyb_base) = hyb.strip_prefix("Vaal ") {
+            if !ov.eq_ignore_ascii_case(hyb_base) {
+                return format!("{hyb} ({ov})");
+            }
+            return hyb.to_string();
+        }
+    }
+    if !ov.is_empty() {
+        return ov.to_string();
+    }
+    for fb in fallbacks {
+        let trimmed = fb.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    String::new()
+}
+
+/// Returns all tooltip lines on a Skill Gem that reference an Imbued modifier.
+pub fn collect_imbued_gem_lines(tooltip: &ItemTooltipData) -> Vec<&str> {
+    tooltip
+        .properties
+        .iter()
+        .chain(tooltip.enchant_mods.iter())
+        .chain(tooltip.implicit_mods.iter())
+        .chain(tooltip.explicit_mods.iter())
+        .map(String::as_str)
+        .filter(|s| s.to_ascii_lowercase().contains("imbued"))
+        .collect()
 }
 
 pub fn extract_mageblood_flask_count(mods: &[String]) -> Option<u8> {

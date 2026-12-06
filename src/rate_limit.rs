@@ -11,8 +11,6 @@ pub struct RateLimitWindow {
     pub max_hits: u32,
     pub period_secs: u64,
     pub server_hits: u32,
-    /// Local timestamps of requests we sent inside this window to stay conservatively below `max_hits`.
-    pub local_hits: VecDeque<Instant>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -27,6 +25,9 @@ pub struct QuotaSnapshot {
 #[derive(Debug)]
 struct LimiterInner {
     windows: Vec<RateLimitWindow>,
+    /// Monotonic local timestamps of granted requests, retained across the longest active window
+    /// so server `max_hits` rule changes never wipe in-flight local hit tracking.
+    local_hits: VecDeque<Instant>,
     blocked_until: Option<Instant>,
     pacing_until: Option<Instant>,
     pacing_reason: Option<String>,
@@ -35,6 +36,21 @@ struct LimiterInner {
     min_spacing: Duration,
     total_requests_sent: u64,
     total_429s: u64,
+}
+
+fn prune_local_hits(local_hits: &mut VecDeque<Instant>, windows: &[RateLimitWindow], now: Instant) {
+    let max_period = windows
+        .iter()
+        .map(|w| w.period_secs)
+        .max()
+        .unwrap_or(60)
+        .max(60);
+    let max_cutoff = now
+        .checked_sub(Duration::from_secs(max_period))
+        .unwrap_or(now);
+    while local_hits.front().is_some_and(|&t| t <= max_cutoff) {
+        local_hits.pop_front();
+    }
 }
 
 /// Dynamic GGG API rate-limit pacer that parses `X-Rate-Limit-Account`,
@@ -60,18 +76,17 @@ impl GggRateLimiter {
                 max_hits: 15,
                 period_secs: 10,
                 server_hits: 0,
-                local_hits: VecDeque::new(),
             },
             RateLimitWindow {
                 max_hits: 40,
                 period_secs: 60,
                 server_hits: 0,
-                local_hits: VecDeque::new(),
             },
         ];
         Self {
             inner: Arc::new(Mutex::new(LimiterInner {
                 windows: defaults,
+                local_hits: VecDeque::new(),
                 blocked_until: None,
                 pacing_until: None,
                 pacing_reason: None,
@@ -92,24 +107,22 @@ impl GggRateLimiter {
                 max_hits: 5,
                 period_secs: 10,
                 server_hits: 0,
-                local_hits: VecDeque::new(),
             },
             RateLimitWindow {
                 max_hits: 15,
                 period_secs: 60,
                 server_hits: 0,
-                local_hits: VecDeque::new(),
             },
             RateLimitWindow {
                 max_hits: 30,
                 period_secs: 300,
                 server_hits: 0,
-                local_hits: VecDeque::new(),
             },
         ];
         Self {
             inner: Arc::new(Mutex::new(LimiterInner {
                 windows: defaults,
+                local_hits: VecDeque::new(),
                 blocked_until: None,
                 pacing_until: None,
                 pacing_reason: None,
@@ -129,18 +142,17 @@ impl GggRateLimiter {
                 max_hits: 6,
                 period_secs: 4,
                 server_hits: 0,
-                local_hits: VecDeque::new(),
             },
             RateLimitWindow {
                 max_hits: 16,
                 period_secs: 12,
                 server_hits: 0,
-                local_hits: VecDeque::new(),
             },
         ];
         Self {
             inner: Arc::new(Mutex::new(LimiterInner {
                 windows: defaults,
+                local_hits: VecDeque::new(),
                 blocked_until: None,
                 pacing_until: None,
                 pacing_reason: None,
@@ -188,14 +200,20 @@ impl GggRateLimiter {
                             return Some((g.min_spacing - elapsed, String::new()));
                         }
                     }
+                    let LimiterInner {
+                        ref mut windows,
+                        ref mut local_hits,
+                        ..
+                    } = *g;
+                    prune_local_hits(local_hits, windows, now);
+
                     let mut wait: Option<(Duration, String)> = None;
-                    for win in &mut g.windows {
+                    for win in windows.iter_mut() {
                         let cutoff = now
                             .checked_sub(Duration::from_secs(win.period_secs))
                             .unwrap_or(now);
-                        while win.local_hits.front().is_some_and(|&t| t <= cutoff) {
-                            win.local_hits.pop_front();
-                        }
+                        let local_count = local_hits.iter().filter(|&&t| t > cutoff).count() as u32;
+
                         // Decay stale server_hits once the full rolling window has passed since the last response.
                         if last_srv.is_some_and(|t| {
                             now.saturating_duration_since(t) >= Duration::from_secs(win.period_secs)
@@ -206,33 +224,30 @@ impl GggRateLimiter {
                         // so simultaneous trading/browser activity on the same account never trips 429.
                         let safety = if win.max_hits >= 10 { 2 } else { 1 };
                         let budget = win.max_hits.saturating_sub(safety).max(1);
-                        let effective_used = (win.local_hits.len() as u32).max(win.server_hits);
+                        let effective_used = local_count.max(win.server_hits);
                         if effective_used >= budget {
-                            let release_wait = if win.local_hits.len() as u32 >= budget {
-                                // We own the oldest hits in this rolling window -> exact expiry time.
-                                win.local_hits
-                                    .front()
-                                    .map(|&oldest| {
-                                        let release_at = oldest
+                            let release_wait = if local_count >= budget {
+                                // Exact timestamp whose expiry brings `local_count` below `budget`.
+                                let release_idx = local_hits.len().saturating_sub(budget as usize);
+                                local_hits
+                                    .get(release_idx)
+                                    .map(|&hit_ts| {
+                                        let release_at = hit_ts
                                             + Duration::from_secs(win.period_secs)
                                             + Duration::from_millis(350);
                                         release_at.saturating_duration_since(now)
                                     })
                                     .unwrap_or(Duration::from_secs(3))
                             } else {
-                                // Older hits came from a prior session/browser: don't blindly sleep
-                                // an entire 1800s window from our newest local hit; wait a bounded
-                                // probe interval (up to 60s) and decay stale server_hits once elapsed.
-                                let probe = Duration::from_secs(win.period_secs.min(60));
+                                // Prior session/browser hits exhausted the server window: wait out the
+                                // full rolling window from `last_srv` rather than probing early into
+                                // active 300s/1800s Trade/Stash windows (which triggers a 30-min IP ban).
                                 let waited = last_srv
                                     .map(|t| now.saturating_duration_since(t))
                                     .unwrap_or(Duration::ZERO);
-                                if waited >= probe {
-                                    win.server_hits = win.server_hits.saturating_sub(1);
-                                    Duration::ZERO
-                                } else {
-                                    probe - waited
-                                }
+                                let full_window =
+                                    Duration::from_secs(win.period_secs) + Duration::from_millis(350);
+                                full_window.saturating_sub(waited)
                             };
                             if release_wait.is_zero() {
                                 continue;
@@ -250,9 +265,7 @@ impl GggRateLimiter {
                         g.pacing_reason = None;
                         g.last_request_at = Some(now);
                         g.total_requests_sent += 1;
-                        for win in &mut g.windows {
-                            win.local_hits.push_back(now);
-                        }
+                        g.local_hits.push_back(now);
                     }
                     wait
                 });
@@ -294,13 +307,13 @@ impl GggRateLimiter {
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .unwrap_or(15)
-                .clamp(2, 300);
+                .clamp(2, 3600);
             let until = now + Duration::from_secs(retry_secs + 1);
             g.blocked_until = Some(g.blocked_until.map_or(until, |prev| prev.max(until)));
         }
 
-        // Check both Account and IP rate-limit rules; merge the strictest windows.
-        let mut parsed_windows: Vec<(u32, u64, u64, u32, u64)> = Vec::new();
+        // Check both Account and IP rate-limit rules; merge same-period windows to the strictest budget.
+        let mut parsed_windows: Vec<(u32, u64, u32)> = Vec::new();
         for (limit_hdr, state_hdr) in [
             ("x-rate-limit-account", "x-rate-limit-account-state"),
             ("x-rate-limit-ip", "x-rate-limit-ip-state"),
@@ -312,7 +325,7 @@ impl GggRateLimiter {
                 let lims = parse_triplets(lim_s);
                 let states = parse_triplets(st_s);
                 for (lim, st) in lims.into_iter().zip(states) {
-                    parsed_windows.push((lim.0, lim.1 as u64, lim.2 as u64, st.0, st.2 as u64));
+                    parsed_windows.push((lim.0.max(1), (lim.1 as u64).max(1), st.0));
                     if st.2 > 0 {
                         let until = now + Duration::from_secs(st.2 as u64 + 1);
                         g.blocked_until =
@@ -323,24 +336,31 @@ impl GggRateLimiter {
         }
 
         if !parsed_windows.is_empty() {
-            let mut next_windows = Vec::with_capacity(parsed_windows.len());
-            for (max_hits, period_secs, _penalty_secs, server_hits, _active_penalty_secs) in
-                parsed_windows
-            {
-                let prev_hits = g
-                    .windows
-                    .iter()
-                    .find(|w| w.period_secs == period_secs && w.max_hits == max_hits)
-                    .map(|w| w.local_hits.clone())
-                    .unwrap_or_default();
-                next_windows.push(RateLimitWindow {
-                    max_hits: max_hits.max(1),
-                    period_secs: period_secs.max(1),
-                    server_hits,
-                    local_hits: prev_hits,
-                });
+            let mut merged: Vec<RateLimitWindow> = Vec::with_capacity(parsed_windows.len());
+            for (max_hits, period_secs, server_hits) in parsed_windows {
+                if let Some(existing) = merged.iter_mut().find(|w| w.period_secs == period_secs) {
+                    let existing_rem = existing.max_hits.saturating_sub(existing.server_hits);
+                    let cand_rem = max_hits.saturating_sub(server_hits);
+                    if (cand_rem, max_hits) < (existing_rem, existing.max_hits) {
+                        existing.max_hits = max_hits;
+                        existing.server_hits = server_hits;
+                    }
+                } else {
+                    merged.push(RateLimitWindow {
+                        max_hits,
+                        period_secs,
+                        server_hits,
+                    });
+                }
             }
-            g.windows = next_windows;
+            merged.sort_by_key(|w| w.period_secs);
+            g.windows = merged;
+            let LimiterInner {
+                ref windows,
+                ref mut local_hits,
+                ..
+            } = *g;
+            prune_local_hits(local_hits, windows, now);
         }
     }
 
@@ -368,22 +388,27 @@ impl GggRateLimiter {
 
         let last_req = g.last_request_at;
         let last_srv = g.last_server_update;
-        let mut rules = Vec::new();
-        for win in &mut g.windows {
+        let LimiterInner {
+            ref windows,
+            ref mut local_hits,
+            ..
+        } = *g;
+        prune_local_hits(local_hits, windows, now);
+
+        let mut rules = Vec::with_capacity(windows.len());
+        for win in windows {
             let cutoff = now
                 .checked_sub(Duration::from_secs(win.period_secs))
                 .unwrap_or(now);
-            while win.local_hits.front().is_some_and(|&t| t <= cutoff) {
-                win.local_hits.pop_front();
-            }
+            let local_count = local_hits.iter().filter(|&&t| t > cutoff).count() as u32;
             // Decay server_hits once the window has fully elapsed since the last server response
             let srv_expired = last_srv
                 .or(last_req)
                 .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(win.period_secs));
-            let used = if win.local_hits.is_empty() && srv_expired {
+            let used = if local_count == 0 && srv_expired {
                 0
             } else {
-                (win.local_hits.len() as u32).max(if srv_expired { 0 } else { win.server_hits })
+                local_count.max(if srv_expired { 0 } else { win.server_hits })
             };
             rules.push((used, win.max_hits, win.period_secs));
         }
@@ -434,11 +459,72 @@ mod tests {
         assert_eq!(snap.total_429s, 0);
 
         let mut hdrs_429 = HeaderMap::new();
-        hdrs_429.insert("retry-after", HeaderValue::from_static("8"));
+        hdrs_429.insert("retry-after", HeaderValue::from_static("1800"));
         limiter.record_response_headers(&hdrs_429, 429);
         let snap2 = limiter.snapshot();
         assert_eq!(snap2.total_429s, 1);
-        assert!(snap2.waiting_secs >= 7.0);
+        assert!(snap2.waiting_secs >= 1799.0);
+    }
+
+    #[test]
+    fn deduplicates_account_and_ip_windows_and_preserves_local_hits() {
+        let limiter = GggRateLimiter::new();
+        {
+            let mut g = limiter.inner.lock();
+            g.local_hits.push_back(Instant::now());
+            g.local_hits.push_back(Instant::now());
+        }
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("x-rate-limit-account", HeaderValue::from_static("45:60:120"));
+        hdrs.insert("x-rate-limit-account-state", HeaderValue::from_static("1:60:0"));
+        hdrs.insert("x-rate-limit-ip", HeaderValue::from_static("30:60:120,60:300:1800"));
+        hdrs.insert("x-rate-limit-ip-state", HeaderValue::from_static("25:60:0,25:300:0"));
+        limiter.record_response_headers(&hdrs, 200);
+
+        let snap = limiter.snapshot();
+        // Period 60s picks the tighter remaining IP window (25/30 vs 1/45), and local_hits (2) is preserved
+        assert_eq!(snap.rules, vec![(25, 30, 60), (25, 60, 300)]);
+
+        // Rule change to 40:60 with server_hits=1 still sees the 2 local_hits!
+        let mut hdrs2 = HeaderMap::new();
+        hdrs2.insert("x-rate-limit-account", HeaderValue::from_static("40:60:120"));
+        hdrs2.insert("x-rate-limit-account-state", HeaderValue::from_static("1:60:0"));
+        limiter.record_response_headers(&hdrs2, 200);
+        assert_eq!(limiter.snapshot().rules, vec![(2, 40, 60)]);
+    }
+
+    #[tokio::test]
+    async fn exhausted_300s_server_window_does_not_decay_after_60s() {
+        let limiter = GggRateLimiter::new_trade_search();
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("x-rate-limit-ip", HeaderValue::from_static("30:300:1800"));
+        hdrs.insert("x-rate-limit-ip-state", HeaderValue::from_static("29:300:0"));
+        limiter.record_response_headers(&hdrs, 200);
+        // Simulate 65 seconds elapsed since `last_server_update` inside an active 300s window
+        {
+            let mut g = limiter.inner.lock();
+            g.last_server_update = Some(Instant::now() - Duration::from_secs(65));
+        }
+
+        let cancel = AtomicBool::new(false);
+        let lim_bg = limiter.clone();
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let snap = lim_bg.snapshot();
+            // Must still be waiting ~235s on the 300s window rather than granting immediately!
+            assert!(snap.waiting_secs >= 200.0, "waiting_secs was {}", snap.waiting_secs);
+            snap
+        });
+
+        tokio::select! {
+            _ = limiter.acquire_cancellable(Some(&cancel)) => {
+                panic!("Should not have granted request while 300s window is still active");
+            }
+            res = handle => {
+                cancel.store(true, Ordering::Relaxed);
+                res.unwrap();
+            }
+        }
     }
 
     #[tokio::test]
