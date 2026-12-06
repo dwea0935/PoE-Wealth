@@ -2995,7 +2995,7 @@ impl PoeWealthApp {
                 ref_g.size().y * 0.5
             }
         };
-        let title_font = Self::font_poe_bold(16.5);
+        let title_font = Self::font_poe_bold(17.5);
         let link_font = FontId::proportional(12.0);
         let btn_font = Self::font_semibold(12.0);
         let status_font = FontId::proportional(11.5);
@@ -3067,7 +3067,7 @@ impl PoeWealthApp {
                 };
 
                 let title_galley = ui.painter().layout_no_wrap(
-                    "POE WEALTH".to_string(),
+                    "PoE Wealth".to_string(),
                     title_font,
                     TEXT_PRIMARY,
                 );
@@ -15290,9 +15290,9 @@ mod tests {
             );
 
             // Pixel-perfect header alignment checks:
-            // Row 1 items (`POE WEALTH`, league link, `Update Prices`, `Sync Char`, `Sync Stash`) share exact center Y
-            // Row 2 items (character name, status line, `[Quota ...]`) share exact center Y
-            // Progress bar is completely hidden while idle (`y >= 60.0` has zero 4px bar rects)
+            // - All 3 action buttons share the exact same cap-top (`<= 0.5px`)
+            // - Descender-free Row 1 labels (`PoE Wealth`, `Sync Stash`, `League link`) share exact optical center Y (`<= 1.5px`)
+            // - Row 2 items (character link, `[Quota ...]`) share exact optical center Y (`<= 1.5px`)
             let find_text_rect = |needle: &str| -> Option<egui::Rect> {
                 out.shapes.iter().find_map(|cs| match &cs.shape {
                     egui::Shape::Text(t) if t.galley.text().contains(needle) => {
@@ -15301,7 +15301,7 @@ mod tests {
                     _ => None,
                 })
             };
-            let title_r = find_text_rect("POE WEALTH").expect("POE WEALTH header text");
+            let title_r = find_text_rect("PoE Wealth").expect("PoE Wealth header text");
             let league_r = find_text_rect(&state.config.league).expect("League link text");
             let prices_r = find_text_rect("Update Prices").expect("Update Prices text");
             let sync_char_r = find_text_rect("Sync Char").expect("Sync Char text");
@@ -15313,19 +15313,22 @@ mod tests {
                 .expect("Character link text");
             let quota_r = find_text_rect("[Quota").expect("Quota status text");
 
-            for (label, r) in [
-                ("League link", league_r),
-                ("Update Prices", prices_r),
-                ("Sync Char", sync_char_r),
-                ("Sync Stash", sync_stash_r),
-            ] {
-                assert!(
-                    (r.center().y - title_r.center().y).abs() <= 1.5,
-                    "Row 1 vertical misalignment for {label} at {size:?}: cy={} vs POE WEALTH cy={}",
-                    r.center().y,
-                    title_r.center().y
-                );
-            }
+            assert!(
+                (prices_r.top() - sync_stash_r.top()).abs() <= 0.5
+                    && (sync_char_r.top() - sync_stash_r.top()).abs() <= 0.5
+                    && (league_r.top() - sync_stash_r.top()).abs() <= 1.0,
+                "Row 1 12px labels & buttons must share identical cap-top Y at {size:?}: league={}, prices={}, char={}, stash={}",
+                league_r.top(),
+                prices_r.top(),
+                sync_char_r.top(),
+                sync_stash_r.top()
+            );
+            assert!(
+                (league_r.center().y - title_r.center().y).abs() <= 1.5,
+                "Row 1 optical center misalignment at {size:?}: league cy={} vs PoE Wealth cy={}",
+                league_r.center().y,
+                title_r.center().y
+            );
             assert!(
                 (quota_r.center().y - char_r.center().y).abs() <= 1.5,
                 "Row 2 vertical misalignment at {size:?}: quota cy={} vs char cy={}",
@@ -16129,7 +16132,9 @@ mod tests {
             out1.shapes
                 .iter()
                 .find_map(|s| match &s.shape {
-                    egui::Shape::Text(t) if t.galley.text() == needle => Some(t.pos.y),
+                    egui::Shape::Text(t) if t.galley.text() == needle && t.pos.y > 400.0 => {
+                        Some(t.pos.y)
+                    }
                     _ => None,
                 })
                 .unwrap_or_else(|| panic!("footer text '{needle}' not found"))

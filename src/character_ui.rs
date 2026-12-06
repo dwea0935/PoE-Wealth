@@ -11,9 +11,26 @@ pub(super) enum CharItemRef {
     Socketed { slot: String, index: usize },
 }
 
-/// Maximum number of `1u x 1u` passive-tree jewel slots placed on a single centered row
-/// beneath the 5-Flask tray before dynamically adding a 2nd / 3rd row.
-pub(super) const JEWELS_PER_ROW: usize = 8;
+/// Maximum number of passive-tree jewel slots placed on a single centered row
+/// beneath the 5-Flask tray (`10 * 0.86u + 9 * 0.09u = 9.41u <= 9.52u` inventory width).
+pub(super) const JEWELS_PER_ROW: usize = 10;
+
+/// Partitions `total` passive-tree jewels into harmonious, balanced rows (max `max_per_row`
+/// per row) so a new row is NEVER left orphaned with only 1-2 jewels:
+/// - `0` -> `[0]` (single centered empty placeholder slot)
+/// - `1..=10` -> `[total]` (single centered row)
+/// - `11..=20` -> 2 balanced top-heavy rows (e.g. `11 -> [6, 5]`, `12 -> [6, 6]`, `13 -> [7, 6]`, `19 -> [10, 9]`)
+/// - `21..=30` -> 3 balanced top-heavy rows (e.g. `21 -> [7, 7, 7]`, `22 -> [8, 7, 7]`)
+pub(super) fn partition_jewel_rows(total: usize, max_per_row: usize) -> Vec<usize> {
+    if total == 0 {
+        return vec![0];
+    }
+    let cap = max_per_row.max(1);
+    let rows = total.div_ceil(cap).max(1);
+    let base = total / rows;
+    let rem = total % rows;
+    (0..rows).map(|r| base + usize::from(r < rem)).collect()
+}
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct CharacterTabUiState {
@@ -238,35 +255,37 @@ pub(super) fn compute_poe_inventory_layout(
     });
 
     // Dynamic centered Passive Tree Jewel rows beneath the 5-Flask tray:
-    // grows symmetrically from the horizontal center (`cx`) outward to left & right;
-    // displays 1 row by default (`0..=8` jewels) and expands to 2nd / 3rd rows only when needed.
-    let jewel_row_count = jewel_count.div_ceil(JEWELS_PER_ROW).max(1);
-    let j_gap = (u * 0.12).round().max(4.0);
-    let j_section_gap = (u * 0.34).round().max(12.0);
+    // - Sized to `0.86u` so jewel icons visually match Ring & Amulet artwork proportions and
+    //   up to 10 jewels fit cleanly on ONE centered row within `Weapon.left .. Offhand.right`.
+    // - Uses `partition_jewel_rows` so wrapping never orphans 1-2 jewels onto a new row!
+    let row_counts = partition_jewel_rows(jewel_count, JEWELS_PER_ROW);
+    #[cfg(test)]
+    let jewel_row_count = row_counts.len();
+    let j_sz = (u * 0.86).round();
+    let j_gap = (u * 0.09).round().max(3.0);
+    let j_section_gap = (u * 0.32).round().max(12.0);
     let jewel_divider_y = (flask_tray_rect.bottom() + j_section_gap * 0.5).round();
     let j_top = flask_tray_rect.bottom() + j_section_gap;
 
     let mut jewel_rects = Vec::with_capacity(jewel_count.max(1));
     if jewel_count == 0 {
         // Reserve a single centered empty jewel slot so 1 row is always cleanly visible
-        let jx = (cx - u * 0.5).round();
+        let jx = (cx - j_sz * 0.5).round();
         jewel_rects.push(egui::Rect::from_min_size(
             egui::pos2(jx, j_top),
-            Vec2::new(u, u),
+            Vec2::new(j_sz, j_sz),
         ));
     } else {
-        for row in 0..jewel_row_count {
-            let start_idx = row * JEWELS_PER_ROW;
-            let count_in_row = (jewel_count - start_idx).min(JEWELS_PER_ROW);
+        for (row, &count_in_row) in row_counts.iter().enumerate() {
             let row_w =
-                count_in_row as f32 * u + (count_in_row.saturating_sub(1) as f32) * j_gap;
+                count_in_row as f32 * j_sz + (count_in_row.saturating_sub(1) as f32) * j_gap;
             let row_x0 = (cx - row_w * 0.5).round();
-            let row_y = j_top + row as f32 * (u + j_gap);
+            let row_y = j_top + row as f32 * (j_sz + j_gap);
             for col in 0..count_in_row {
-                let jx = row_x0 + col as f32 * (u + j_gap);
+                let jx = row_x0 + col as f32 * (j_sz + j_gap);
                 jewel_rects.push(egui::Rect::from_min_size(
                     egui::pos2(jx, row_y),
-                    Vec2::new(u, u),
+                    Vec2::new(j_sz, j_sz),
                 ));
             }
         }
@@ -274,7 +293,7 @@ pub(super) fn compute_poe_inventory_layout(
     let jewel_bottom = jewel_rects
         .last()
         .map(|r| r.bottom())
-        .unwrap_or(j_top + u);
+        .unwrap_or(j_top + j_sz);
 
     let weapon_id = if weapon_set_two { "Weapon2" } else { "Weapon" };
     let offhand_id = if weapon_set_two { "Offhand2" } else { "Offhand" };
@@ -494,8 +513,8 @@ impl PoeWealthApp {
         let max_canvas_h = (body_h - frame_pad_h - title_h - 8.0).max(220.0);
 
         // Width units: `8u + 2*(0.36u) + 2*(0.40u) = 9.52u`
-        // Height units: top swap tabs + 6u gear + 3.25g + 1.78u flasks + 0.34u jewel gap + jewel_rows * 1.12u
-        let h_units = 8.65 + 0.34 + jewel_rows as f32 * 1.12;
+        // Height units: top swap tabs + 6u gear + 3.25g + 1.78u flasks + 0.32u jewel gap + jewel_rows * 0.95u
+        let h_units = 8.65 + 0.32 + jewel_rows as f32 * 0.95;
         let u_w = (max_canvas_w - 16.0) / 9.56;
         let u_h = (max_canvas_h - 18.0) / h_units;
         let u = u_w.min(u_h).clamp(36.0, 70.0).floor();
@@ -1186,7 +1205,7 @@ impl PoeWealthApp {
                 egui::StrokeKind::Inside,
             );
 
-            let art_rect = rect.shrink(4.0);
+            let art_rect = rect.shrink(5.0);
             if !jw.icon.is_empty() {
                 self.icons.paint_icon_in_rect(p, art_rect, &jw.icon);
             } else {
@@ -1738,15 +1757,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn jewel_row_partitioner_balances_rows_without_orphan_jewels() {
+        assert_eq!(partition_jewel_rows(0, JEWELS_PER_ROW), vec![0]);
+        for n in 1..=10 {
+            assert_eq!(
+                partition_jewel_rows(n, JEWELS_PER_ROW),
+                vec![n],
+                "1..=10 jewels must stay on a single centered row"
+            );
+        }
+        // Never orphan 1-2 jewels on a second/third row; balance cleanly across rows!
+        assert_eq!(partition_jewel_rows(11, JEWELS_PER_ROW), vec![6, 5]);
+        assert_eq!(partition_jewel_rows(12, JEWELS_PER_ROW), vec![6, 6]);
+        assert_eq!(partition_jewel_rows(13, JEWELS_PER_ROW), vec![7, 6]);
+        assert_eq!(partition_jewel_rows(19, JEWELS_PER_ROW), vec![10, 9]);
+        assert_eq!(partition_jewel_rows(20, JEWELS_PER_ROW), vec![10, 10]);
+        assert_eq!(partition_jewel_rows(21, JEWELS_PER_ROW), vec![7, 7, 7]);
+        assert_eq!(partition_jewel_rows(22, JEWELS_PER_ROW), vec![8, 7, 7]);
+    }
+
+    #[test]
     fn poe_inventory_slot_rects_never_overlap_and_preserve_mirror_symmetry() {
         for set_two in [false, true] {
-            for u in [44.0_f32, 60.0, 70.0] {
-                for jewel_count in [0_usize, 1, 5, 8, 11, 16, 19] {
+            for u in [36.0_f32, 44.0, 60.0, 70.0] {
+                for jewel_count in [0_usize, 1, 5, 9, 10, 11, 12, 16, 20, 21, 22] {
                     let origin = egui::pos2(80.0, 60.0);
                     let layout = compute_poe_inventory_layout(origin, u, set_two, jewel_count);
                     assert_eq!(layout.slots.len(), 10);
 
-                    let expected_rows = jewel_count.div_ceil(JEWELS_PER_ROW).max(1);
+                    let expected_counts = partition_jewel_rows(jewel_count, JEWELS_PER_ROW);
+                    let expected_rows = expected_counts.len();
                     assert_eq!(layout.jewel_row_count, expected_rows);
                     assert_eq!(layout.jewel_rects.len(), jewel_count.max(1));
 
@@ -1791,7 +1831,8 @@ mod tests {
                     assert!((layout.flask_tray_rect.left() - ring_l.left()).abs() < 0.01);
                     assert!((layout.flask_tray_rect.right() - ring_r.right()).abs() < 0.01);
 
-                    // Dynamic Passive Tree Jewel rows: centered around inventory cx, strictly below flask tray, zero overlaps
+                    // Dynamic Passive Tree Jewel rows: centered around inventory cx, strictly within
+                    // Weapon.left..Offhand.right, balanced row counts, zero overlaps
                     let inv_cx = layout.total_bounds.center().x;
                     for (idx, jr) in layout.jewel_rects.iter().enumerate() {
                         assert!(
@@ -1799,19 +1840,21 @@ mod tests {
                                 && jr.left() >= layout.total_bounds.left() - 0.5
                                 && jr.right() <= layout.total_bounds.right() + 0.5
                                 && jr.bottom() <= layout.total_bounds.bottom() + 0.5,
-                            "Jewel {idx} out of bounds: {jr:?}"
+                            "Jewel {idx} out of bounds at u={u}, count={jewel_count}: {jr:?} vs {:?}",
+                            layout.total_bounds
                         );
                     }
-                    for row in 0..expected_rows {
-                        let start = row * JEWELS_PER_ROW;
-                        let end = ((row + 1) * JEWELS_PER_ROW).min(layout.jewel_rects.len());
-                        let row_left = layout.jewel_rects[start].left();
-                        let row_right = layout.jewel_rects[end - 1].right();
+                    let mut offset = 0usize;
+                    for (row, &cnt) in expected_counts.iter().enumerate() {
+                        let span = cnt.max(1);
+                        let row_left = layout.jewel_rects[offset].left();
+                        let row_right = layout.jewel_rects[offset + span - 1].right();
                         let row_cx = (row_left + row_right) * 0.5;
                         assert!(
                             (row_cx - inv_cx).abs() <= 1.5,
                             "Jewel row {row} not centered (jewel_count={jewel_count}): row_cx={row_cx}, inv_cx={inv_cx}"
                         );
+                        offset += span;
                     }
                 }
             }
