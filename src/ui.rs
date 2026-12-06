@@ -2471,11 +2471,15 @@ impl PoeWealthApp {
                             .find(|(t, _, _)| *t == dragged)
                             .map(|(_, r, _)| r.width())
                             .unwrap_or(96.0);
-                        let drag_left = (pos.x - self.tab_drag_grab_x)
+                        let raw_drag_left = pos.x - self.tab_drag_grab_x;
+                        let drag_left = raw_drag_left
                             .clamp(strip_left, (strip_right - dragged_w).max(strip_left));
-                        let drag_cx = drag_left + dragged_w * 0.5;
+                        let raw_drag_right = raw_drag_left + dragged_w;
 
-                        // Compute current target slot centers from self.tab_order and swap when crossing midpoint
+                        // Compute current target slot rects from `self.tab_order`.
+                        // Swap when the dragged tab's LEADING edge crosses a neighbor's center:
+                        // works cleanly for 2nd -> 1st, pre-last -> last, and mismatched tab widths
+                        // with natural zero-oscillation hysteresis!
                         let mut x_acc = strip_left;
                         let mut target_rects: Vec<(NavTab, f32, f32)> =
                             Vec::with_capacity(self.tab_order.len());
@@ -2492,14 +2496,14 @@ impl PoeWealthApp {
                         let mut swapped = false;
                         if cur_idx > 0 {
                             let (_, nl, nw) = target_rects[cur_idx - 1];
-                            if drag_cx < nl + nw * 0.5 {
+                            if raw_drag_left < nl + nw * 0.5 {
                                 self.tab_order.swap(cur_idx, cur_idx - 1);
                                 swapped = true;
                             }
                         }
                         if !swapped && cur_idx + 1 < self.tab_order.len() {
                             let (_, nl, nw) = target_rects[cur_idx + 1];
-                            if drag_cx > nl + nw * 0.5 {
+                            if raw_drag_right > nl + nw * 0.5 {
                                 self.tab_order.swap(cur_idx, cur_idx + 1);
                                 swapped = true;
                             }
@@ -11956,6 +11960,142 @@ mod tests {
         assert_eq!(
             app.window_geom.tab_order[0], "stash",
             "Updated tab order must sync directly into window_geom for config.ini persistence"
+        );
+
+        // Release drag cleanly, then verify edge cases:
+        // 1) Dragging 2nd tab (Overview, idx 1) LEFT into 1st slot (Stash, idx 0)
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, click_sz)),
+                events: vec![egui::Event::PointerButton {
+                    pos: drag_target,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| app.render_top_panels(ctx, &state),
+        );
+        // Settle tab_x_smooth
+        let mut settled_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, click_sz)),
+                predicted_dt: 0.05,
+                ..Default::default()
+            },
+            |ctx| app.render_top_panels(ctx, &state),
+        );
+        for _ in 0..8 {
+            settled_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, click_sz)),
+                    predicted_dt: 0.05,
+                    ..Default::default()
+                },
+                |ctx| app.render_top_panels(ctx, &state),
+            );
+        }
+        let find_tab_pos = |out: &egui::FullOutput, label: &str| {
+            out.shapes
+                .iter()
+                .find_map(|cs| match &cs.shape {
+                    egui::Shape::Text(t) if t.galley.text().trim() == label => {
+                        Some(cs.shape.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .expect("tab visible")
+        };
+        let slot0_pos = find_tab_pos(&settled_out, "Stash");
+        let slot1_pos = find_tab_pos(&settled_out, "Overview");
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, click_sz)),
+                events: vec![
+                    egui::Event::PointerMoved(slot1_pos),
+                    egui::Event::PointerButton {
+                        pos: slot1_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| app.render_top_panels(ctx, &state),
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, click_sz)),
+                events: vec![egui::Event::PointerMoved(slot0_pos)],
+                ..Default::default()
+            },
+            |ctx| app.render_top_panels(ctx, &state),
+        );
+        assert_eq!(
+            app.tab_order[0],
+            NavTab::Overview,
+            "Dragging 2nd tab left onto 1st slot must place it at index 0; got {:?}",
+            app.tab_order
+        );
+
+        // Release and verify edge case 2:
+        // Dragging pre-last tab (Snapshots, idx 3) RIGHT onto last slot (Settings, idx 4)
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, click_sz)),
+                events: vec![egui::Event::PointerButton {
+                    pos: slot0_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| app.render_top_panels(ctx, &state),
+        );
+        for _ in 0..8 {
+            settled_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, click_sz)),
+                    predicted_dt: 0.05,
+                    ..Default::default()
+                },
+                |ctx| app.render_top_panels(ctx, &state),
+            );
+        }
+        let prelast_pos = find_tab_pos(&settled_out, "Snapshots");
+        let last_pos = find_tab_pos(&settled_out, "Settings");
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, click_sz)),
+                events: vec![
+                    egui::Event::PointerMoved(prelast_pos),
+                    egui::Event::PointerButton {
+                        pos: prelast_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| app.render_top_panels(ctx, &state),
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, click_sz)),
+                events: vec![egui::Event::PointerMoved(last_pos)],
+                ..Default::default()
+            },
+            |ctx| app.render_top_panels(ctx, &state),
+        );
+        assert_eq!(
+            app.tab_order[4],
+            NavTab::Snapshots,
+            "Dragging pre-last tab right onto last slot must place it at index 4; got {:?}",
+            app.tab_order
         );
     }
 }
