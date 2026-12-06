@@ -802,10 +802,11 @@ mod tests {
             map_tier: None,
             map_hint: None,
             flask_count_hint: None,
-            inventory_id: "MainInventory".into(),
-            source_tab: "Backpack".into(),
+            inventory_id: String::new(),
+            source_tab: "Stash".into(),
             tab_id: String::new(),
             icon: String::new(),
+            tooltip: crate::poe_api::ItemTooltipData::default(),
         };
         let m1 = table.price_item(&uzaza).unwrap();
         assert_eq!(m1.unit_chaos, 16504.0);
@@ -867,6 +868,7 @@ mod tests {
             source_tab: "Maps".into(),
             tab_id: "t".into(),
             icon: String::new(),
+            tooltip: crate::poe_api::ItemTooltipData::default(),
         };
 
         assert_eq!(table.price_item(&mk("Nightmare Map", "Abomination Map", 2, Some(17), Some("Nightmare"))).unwrap().unit_chaos, 54.0);

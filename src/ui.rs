@@ -145,6 +145,16 @@ pub struct PoeWealthApp {
     goal_top_h_smooth: Option<f32>,
     goal_last_avail_h: f32,
 
+    // Smooth, taut progress bar interpolation during stash tab syncing (not choppy, not mushy)
+    sync_bar_frac: f32,
+    sync_bar_active: bool,
+
+    // 3-second hold-to-inspect authentic PoE item tooltip in the Stash tab
+    stash_hover_key: Option<String>,
+    stash_hover_since: Instant,
+    stash_hover_pos: egui::Pos2,
+    stash_hover_size: Vec2,
+
     // Tight damped smooth scroll + rubber-band edge overscroll per scrollable region
     scroll_feels: HashMap<&'static str, ScrollFeel>,
 }
@@ -866,6 +876,12 @@ impl PoeWealthApp {
             snap_dissolve: PanelDissolve::default(),
             goal_top_h_smooth: None,
             goal_last_avail_h: 0.0,
+            sync_bar_frac: 0.0,
+            sync_bar_active: false,
+            stash_hover_key: None,
+            stash_hover_since: Instant::now(),
+            stash_hover_pos: egui::Pos2::ZERO,
+            stash_hover_size: Vec2::new(336.0, 220.0),
             scroll_feels: HashMap::new(),
         }
     }
@@ -977,10 +993,10 @@ impl eframe::App for PoeWealthApp {
             self.draft_cfg.account_name = state.config.account_name.clone();
         }
 
-        // Repaint strictly on demand: smooth 30fps only while animated progress bar is active,
+        // Repaint strictly on demand: native VSync while sync progress bar is active,
         // 0% CPU/GPU when idle on a second monitor.
         if state.busy_message.is_some() || state.sync_progress.is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+            ctx.request_repaint();
         } else if state.quota.waiting_secs > 0.0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
@@ -1021,6 +1037,9 @@ impl eframe::App for PoeWealthApp {
         } else if self.active_tab != NavTab::Goals {
             self.goal_search_open = false;
             self.goal_search_anim_h = 0.0;
+        }
+        if self.active_tab != NavTab::Inventory {
+            self.stash_hover_key = None;
         }
     }
 
@@ -2257,7 +2276,7 @@ impl PoeWealthApp {
 
         let tabs = [
             (NavTab::Overview, "Overview"),
-            (NavTab::Inventory, "Stash & Bag"),
+            (NavTab::Inventory, "Stash"),
             (NavTab::Goals, "Goals"),
             (NavTab::Snapshots, "Snapshots"),
             (NavTab::Settings, "Settings"),
@@ -2549,15 +2568,7 @@ impl PoeWealthApp {
                     if resp.clicked() {
                         self.char_picker_open = !self.char_picker_open;
                     }
-                    let tip = if state.character_item_count <= 3
-                        && !state.config.character_name.is_empty()
-                        && state.last_backpack_sync.is_some()
-                    {
-                        "Click to switch character (current character looks stripped/empty)"
-                    } else {
-                        "Click to switch active character for run & backpack tracking"
-                    };
-                    resp.on_hover_text(tip);
+                    resp.on_hover_text("Click to switch active character");
                 });
             });
             ui.add_space(16.0);
@@ -2785,7 +2796,22 @@ impl PoeWealthApp {
                             };
 
                             if let Some(prog) = &state.sync_progress {
-                                let frac = prog.fraction().clamp(0.02, 1.0);
+                                let target = prog.fraction().clamp(0.02, 1.0);
+                                if !self.sync_bar_active || target < self.sync_bar_frac - 0.15 {
+                                    self.sync_bar_frac = target.min(0.04);
+                                    self.sync_bar_active = true;
+                                } else {
+                                    let dt = ui.ctx().input(|i| i.stable_dt.clamp(0.001, 0.033));
+                                    let diff = target - self.sync_bar_frac;
+                                    if diff.abs() > 0.0005 {
+                                        // Crisp, taut exponential step glide (~170ms to 90%):
+                                        // eliminates hard jumps without feeling overly floaty.
+                                        self.sync_bar_frac += diff * (1.0 - (-dt / 0.075).exp());
+                                    } else {
+                                        self.sync_bar_frac = target;
+                                    }
+                                }
+                                let frac = self.sync_bar_frac.clamp(0.02, 1.0);
                                 let fill_w = (bar_rect.width() * frac).max(6.0);
                                 let fill_rect = egui::Rect::from_min_size(
                                     bar_rect.min,
@@ -2793,8 +2819,16 @@ impl PoeWealthApp {
                                 );
                                 painter.rect_filled(fill_rect, CornerRadius::same(2), base_col);
 
+                                // Subtle bright leading-edge cap so progress motion reads crisply
+                                let cap_w = 3.0_f32.min(fill_w);
+                                let cap_rect = egui::Rect::from_min_max(
+                                    egui::pos2(fill_rect.max.x - cap_w, fill_rect.min.y),
+                                    fill_rect.max,
+                                );
+                                painter.rect_filled(cap_rect, CornerRadius::same(1), shimmer_col);
+
                                 // Smooth animated specular sweep inside the filled region
-                                let sweep_w = (fill_w * 0.28).clamp(18.0, 96.0).min(fill_w);
+                                let sweep_w = (fill_w * 0.24).clamp(16.0, 84.0).min(fill_w);
                                 let speed = if is_pacing { 0.45 } else { 0.85 };
                                 let phase = (t * speed) % 1.35;
                                 let x0 = fill_rect.min.x + (fill_w + sweep_w) * phase - sweep_w;
@@ -2812,6 +2846,8 @@ impl PoeWealthApp {
                                     );
                                 }
                             } else {
+                                self.sync_bar_active = false;
+                                self.sync_bar_frac = 0.0;
                                 // Indeterminate gliding gold highlight for single-shot fetches
                                 let pill_w = (bar_rect.width() * 0.24).clamp(40.0, 140.0);
                                 let travel = (bar_rect.width() - pill_w).max(0.0);
@@ -2822,6 +2858,9 @@ impl PoeWealthApp {
                                 );
                                 painter.rect_filled(pill_rect, CornerRadius::same(2), base_col);
                             }
+                        } else {
+                            self.sync_bar_active = false;
+                            self.sync_bar_frac = 0.0;
                         }
                     },
                 );
@@ -2832,8 +2871,6 @@ impl PoeWealthApp {
     fn render_overview(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
         let div_rate = state.divine_chaos();
         let total_div = state.total_chaos / div_rate;
-        let stash_div = state.stash_chaos / div_rate;
-        let bag_div = state.backpack_chaos / div_rate;
         let last_snap = state.snapshots.last();
         let last_delta_chaos = last_snap.map(|s| s.delta_chaos).unwrap_or(0.0);
         let last_div_rate = last_snap.map(|s| s.divine_chaos).unwrap_or(div_rate);
@@ -2889,8 +2926,9 @@ impl PoeWealthApp {
                             &format!("{total_div:.2} div"),
                             ACCENT_GOLD,
                             &format!(
-                                "{:.0} c  |  Stash {:.1}d  (Bag {:.1}d)",
-                                state.total_chaos, stash_div, bag_div
+                                "{:.0} c  |  {} valued stacks",
+                                state.total_chaos,
+                                state.items.len()
                             ),
                         );
                         render_kpi_card(
@@ -2922,8 +2960,9 @@ impl PoeWealthApp {
                             &format!("{total_div:.2} div"),
                             ACCENT_GOLD,
                             &format!(
-                                "{:.0} c  |  Stash {:.1}d  (Bag {:.1}d)",
-                                state.total_chaos, stash_div, bag_div
+                                "{:.0} c  |  {} valued stacks",
+                                state.total_chaos,
+                                state.items.len()
                             ),
                         );
                         render_kpi_card(
@@ -4054,6 +4093,9 @@ impl PoeWealthApp {
                         .wrap(),
                     );
                 } else {
+                    if self.filter_tab == "Backpack" {
+                        self.filter_tab = "All".to_string();
+                    }
                     self.inv_dissolve.sync_key(self.filter_tab.clone());
                     let inv_sel_blend = self.inv_dissolve.selection_blend(ui.ctx());
                     let tabs_offset = self
@@ -4061,7 +4103,7 @@ impl PoeWealthApp {
                         .entry("tracked_tabs")
                         .or_default()
                         .begin(ui.ctx(), ui.layer_id());
-                    let list_h = (avail_h - 122.0).max(150.0);
+                    let list_h = (avail_h - 82.0).max(150.0);
                     let mut sa = egui::ScrollArea::vertical()
                         .id_salt("we_tracked_tabs_scroll")
                         .auto_shrink([false, false])
@@ -4242,60 +4284,11 @@ impl PoeWealthApp {
                         .entry("tracked_tabs")
                         .or_default()
                         .end(ui.ctx(), &tabs_out, ui.painter());
-
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    let bag_focused = self.filter_tab == "Backpack";
-                    let bag_btn = egui::Button::new(
-                        RichText::new(if bag_focused {
-                            "Viewing: Backpack (click to show all)"
-                        } else {
-                            "Inspect Character Backpack"
-                        })
-                        .font(FontId::proportional(11.0))
-                        .color(if bag_focused {
-                            ACCENT_GOLD
-                        } else {
-                            TEXT_SECONDARY
-                        }),
-                    )
-                    .fill(if bag_focused {
-                        lerp_color(BG_HOVER_BLUE, BG_HOVER, inv_sel_blend)
-                    } else {
-                        BG_CARD_ALT
-                    })
-                    .stroke(Stroke::new(
-                        if bag_focused { 1.25_f32 } else { 1.0_f32 },
-                        if bag_focused {
-                            lerp_color(ACCENT_HOVER_BLUE, ACCENT_GOLD, inv_sel_blend)
-                        } else {
-                            BORDER_SUBTLE
-                        },
-                    ))
-                    .min_size(Vec2::new(ui.available_width(), 24.0));
-                    let bag_resp = ui.add(bag_btn);
-                    if bag_resp.hovered() && !bag_focused {
-                        ui.painter().rect_stroke(
-                            bag_resp.rect,
-                            CornerRadius::same(5),
-                            Stroke::new(1.25_f32, ACCENT_HOVER_BLUE),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                    if bag_resp.clicked() {
-                        self.filter_tab = if bag_focused {
-                            "All".to_string()
-                        } else {
-                            "Backpack".to_string()
-                        };
-                        self.inv_dissolve.sync_key(self.filter_tab.clone());
-                    }
                 }
             });
 
-            // Compute Stash & Bag filtered items FIRST so `# Items Selected` can render right inside the top filter card!
-            // `state.items` already reflects strictly the checked tabs (+ Backpack), so only apply focused tab / search / category.
+            // Compute Stash filtered items FIRST so `# Items Selected` can render right inside the top filter card!
+            // `state.items` reflects strictly the checked stash tabs, so only apply focused tab / search / category.
             let q = self.search_query.trim().to_ascii_lowercase();
             let mut filtered: Vec<&PricedItemRow> = state
                 .items
@@ -4459,7 +4452,7 @@ impl PoeWealthApp {
                     column_card(ui, right_w, table_card_h, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("STASH & BAG VALUATION")
+                                RichText::new("STASH VALUATION")
                                     .font(Self::font_semibold(10.0))
                                     .color(TEXT_MUTED),
                             );
@@ -4517,6 +4510,14 @@ impl PoeWealthApp {
 
                         let inv_ctx = ui.ctx().clone();
                         let inv_layer = ui.layer_id();
+                        let (hover_pos, is_scrolling) = ui.ctx().input(|i| {
+                            (
+                                i.pointer.hover_pos(),
+                                i.raw_scroll_delta.y.abs() > 0.1 || i.pointer.any_down(),
+                            )
+                        });
+                        let mut hovered_stash_item: Option<(String, PricedItemRow, egui::Pos2)> =
+                            None;
                         let mut inv_out: Option<egui::scroll_area::ScrollAreaOutput<()>> = None;
                         let mut body_range: Option<(egui::layers::ShapeIdx, egui::layers::ShapeIdx)> =
                             None;
@@ -4580,10 +4581,18 @@ impl PoeWealthApp {
                                         let bs = next_shape_idx(&inv_ctx, inv_layer);
                                         body.rows(inv_row_h, filtered.len(), |mut row_ui| {
                                             let row = filtered[row_ui.index()];
+                                            let mut item_hit = egui::Rect::NOTHING;
+                                            let mut item_clip = egui::Rect::NOTHING;
                                             row_ui.col(|ui| {
+                                                item_clip = ui.clip_rect();
+                                                let start_x = ui.cursor().min.x;
                                                 self.icons.paint_icon(ui, &row.icon, 22.0);
+                                                let icon_r = egui::Rect::from_min_size(
+                                                    egui::pos2(start_x, ui.max_rect().top()),
+                                                    Vec2::new(28.0, inv_row_h),
+                                                );
                                                 ui.add_space(6.0);
-                                                ui.add(
+                                                let lbl_resp = ui.add(
                                                     egui::Label::new(
                                                         RichText::new(&row.name)
                                                             .font(FontId::proportional(12.5))
@@ -4591,7 +4600,24 @@ impl PoeWealthApp {
                                                     )
                                                     .truncate(),
                                                 );
+                                                item_hit = icon_r
+                                                    .union(lbl_resp.rect.expand2(Vec2::new(2.0, 5.0)));
                                             });
+                                            if !is_scrolling {
+                                                if let Some(pos) = hover_pos {
+                                                    if item_hit.intersect(item_clip).contains(pos) {
+                                                        let hkey = format!(
+                                                            "{}|{}|{}|{}",
+                                                            row.tab_id,
+                                                            row.source_tab,
+                                                            row.name,
+                                                            row.category
+                                                        );
+                                                        hovered_stash_item =
+                                                            Some((hkey, (*row).clone(), pos));
+                                                    }
+                                                }
+                                            }
                                             row_ui.col(|ui| {
                                                 ui.add(
                                                     egui::Label::new(
@@ -4655,12 +4681,496 @@ impl PoeWealthApp {
                                 inv_slots.push((bs, be, out.inner_rect));
                             }
                         }
+                        self.update_and_render_stash_hover_tooltip(
+                            ui.ctx(),
+                            state,
+                            hovered_stash_item,
+                            div_rate,
+                        );
                     });
                     self.inv_dissolve
                         .apply(ui.ctx(), ui.layer_id(), &inv_slots);
                 },
             );
         });
+    }
+
+    /// Shows an authentic Path of Exile floating tooltip strictly after hovering & holding
+    /// the pointer over an item's icon or name in the Stash table for at least 3 seconds.
+    fn update_and_render_stash_hover_tooltip(
+        &mut self,
+        ctx: &egui::Context,
+        state: &TrackerState,
+        hovered: Option<(String, PricedItemRow, egui::Pos2)>,
+        div_rate: f64,
+    ) {
+        const HOLD_DELAY: Duration = Duration::from_secs(3);
+        const FADE_IN_SECS: f32 = 0.16;
+
+        let Some((key, row, pos)) = hovered else {
+            self.stash_hover_key = None;
+            return;
+        };
+
+        if self.stash_hover_key.as_deref() != Some(key.as_str()) {
+            self.stash_hover_key = Some(key);
+            self.stash_hover_since = Instant::now();
+            self.stash_hover_pos = pos;
+        }
+
+        let held = self.stash_hover_since.elapsed();
+        if held < HOLD_DELAY {
+            // Passive single timer wakeup — 0% CPU while waiting for the 3-second hold!
+            self.stash_hover_pos = pos;
+            ctx.request_repaint_after(HOLD_DELAY.saturating_sub(held));
+            return;
+        }
+
+        let fade_t = ((held - HOLD_DELAY).as_secs_f32() / FADE_IN_SECS).clamp(0.0, 1.0);
+        if fade_t < 1.0 {
+            ctx.request_repaint();
+        }
+        let alpha = 1.0 - (1.0 - fade_t).powi(3);
+
+        // Position beside the hovered item icon/name without ever clipping off screen
+        let screen = ctx.screen_rect();
+        let tip_w = 340.0_f32.min((screen.width() - 24.0).max(220.0));
+        let est_h = self.stash_hover_size.y.clamp(120.0, screen.height() - 24.0);
+        let mut x = self.stash_hover_pos.x + 22.0;
+        if x + tip_w > screen.right() - 10.0 {
+            x = (self.stash_hover_pos.x - tip_w - 18.0).max(screen.left() + 10.0);
+        }
+        let max_y = (screen.bottom() - est_h - 10.0).max(screen.top() + 10.0);
+        let y = (self.stash_hover_pos.y - 24.0).clamp(screen.top() + 10.0, max_y);
+
+        let area_resp = egui::Area::new(egui::Id::new("stash_item_hover_tooltip"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(egui::pos2(x, y))
+            .interactable(false)
+            .show(ctx, |ui| {
+                ui.set_min_width(tip_w);
+                ui.set_max_width(tip_w);
+                let start_idx = next_shape_idx(ctx, ui.layer_id());
+                self.render_stash_item_tooltip_plate(ui, state, &row, div_rate, tip_w);
+                if alpha < 0.995 {
+                    let layer_id = ui.layer_id();
+                    ctx.graphics_mut(|g| {
+                        if let Some(pl) = g.get_mut(layer_id) {
+                            let end_idx = pl.next_idx().0;
+                            for idx in start_idx.0..end_idx {
+                                pl.mutate_shape(egui::layers::ShapeIdx(idx), |cs| {
+                                    multiply_shape_opacity(&mut cs.shape, alpha);
+                                });
+                            }
+                        }
+                    });
+                }
+            });
+        let measured = area_resp.response.rect.size();
+        if measured.x > 60.0 && measured.y > 40.0 {
+            self.stash_hover_size = measured;
+        }
+    }
+
+    /// Renders an authentic in-game Path of Exile hover tooltip plate for a Stash item:
+    /// official 3-piece GGG rarity header artwork, tapered ornate separators, `Fontin-SmallCaps`
+    /// typography, live GGG item properties/requirements/mods/flavour (with clean fallbacks),
+    /// and a restrained valuation footer.
+    fn render_stash_item_tooltip_plate(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &TrackerState,
+        row: &PricedItemRow,
+        div_rate: f64,
+        plate_w: f32,
+    ) {
+        let item_class = row.effective_item_class();
+        let (title_col, border_col, header_bg) = poe_rarity_palette(item_class);
+        let poe_mod_blue = Color32::from_rgb(136, 136, 255);
+        let poe_enchant_col = Color32::from_rgb(180, 180, 255);
+        let poe_fractured_col = Color32::from_rgb(162, 145, 98);
+        let poe_crafted_col = Color32::from_rgb(184, 218, 242);
+        let poe_flavour_col = Color32::from_rgb(175, 96, 37);
+        let poe_prop_col = Color32::from_rgb(142, 142, 150);
+        let poe_corrupt_col = Color32::from_rgb(210, 48, 48);
+        let poe_bg = Color32::from_rgb(6, 7, 10);
+
+        // Borrow rich cached poedb details from Goals if this item hasn't been re-synced with
+        // `tooltip_json` yet so even pre-upgrade cached items show full descriptions right away!
+        let goal_fallback = row
+            .tooltip
+            .is_empty()
+            .then(|| {
+                state
+                    .goals
+                    .iter()
+                    .find(|g| g.name.eq_ignore_ascii_case(&row.name))
+            })
+            .flatten();
+
+        let mut properties: Vec<String> = if !row.tooltip.properties.is_empty() {
+            row.tooltip.properties.clone()
+        } else if let Some(g) = goal_fallback {
+            g.properties.clone()
+        } else {
+            Vec::new()
+        };
+        if properties.is_empty() {
+            if matches!(item_class, 5 | 6) || row.quantity > 1 {
+                properties.push(format!("Stack Size: {}", row.quantity));
+            }
+            if let Some(lv) = row.gem_level {
+                let q = row.gem_quality.unwrap_or(0);
+                if q > 0 {
+                    properties.push(format!("Gem Level {lv}, Quality +{q}%"));
+                } else {
+                    properties.push(format!("Gem Level {lv}"));
+                }
+            }
+            if let Some(tier) = row.map_tier {
+                properties.push(format!("Map Tier: {tier}"));
+            }
+            if let Some(ref hint) = row.map_hint {
+                properties.push(format!("Influence / Type: {hint}"));
+            }
+            if row.links >= 4 {
+                properties.push(format!("Sockets: {}-Link", row.links));
+            }
+            if row.ilvl > 0 && !matches!(item_class, 4..=6) {
+                properties.push(format!("Item Level: {}", row.ilvl));
+            }
+        }
+
+        let requirements: Vec<String> = if !row.tooltip.requirements.is_empty() {
+            row.tooltip.requirements.clone()
+        } else if let Some(lv) = goal_fallback.and_then(|g| g.level_required) {
+            vec![format!("Requires Level {lv}")]
+        } else {
+            Vec::new()
+        };
+        let enchant_mods = &row.tooltip.enchant_mods;
+        let implicit_mods: &[String] = if !row.tooltip.implicit_mods.is_empty() {
+            &row.tooltip.implicit_mods
+        } else if let Some(g) = goal_fallback {
+            &g.implicit_mods
+        } else {
+            &[]
+        };
+        let fractured_mods = &row.tooltip.fractured_mods;
+        let explicit_mods: &[String] = if !row.tooltip.explicit_mods.is_empty() {
+            &row.tooltip.explicit_mods
+        } else if let Some(g) = goal_fallback {
+            &g.explicit_mods
+        } else {
+            &[]
+        };
+        let crafted_mods = &row.tooltip.crafted_mods;
+        let flavour_lines: Vec<String> = if !row.tooltip.flavour_text.is_empty() {
+            row.tooltip.flavour_text.clone()
+        } else if let Some(g) = goal_fallback.filter(|g| !g.flavour_text.is_empty()) {
+            vec![g.flavour_text.clone()]
+        } else {
+            Vec::new()
+        };
+        let descr_text: &str = if !row.tooltip.descr_text.is_empty() {
+            row.tooltip.descr_text.as_str()
+        } else if let Some(g) = goal_fallback.filter(|g| !g.description.is_empty()) {
+            g.description.as_str()
+        } else {
+            ""
+        };
+
+        let paint_sep = |ui: &mut egui::Ui, icons: &mut IconCache| {
+            ui.add_space(3.0);
+            let w = ui.available_width().max(60.0);
+            let (r, _) = ui.allocate_exact_size(Vec2::new(w, 9.0), egui::Sense::hover());
+            icons.paint_poe_separator(ui.painter(), r, item_class, border_col);
+            ui.add_space(3.0);
+        };
+
+        egui::Frame::new()
+            .fill(poe_bg)
+            .corner_radius(CornerRadius::same(2))
+            .stroke(Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(border_col.r(), border_col.g(), border_col.b(), 210),
+            ))
+            .shadow(egui::Shadow {
+                offset: [0, 8],
+                blur: 22,
+                spread: 0,
+                color: Color32::from_rgba_unmultiplied(0, 0, 0, 190),
+            })
+            .inner_margin(Margin::same(0))
+            .show(ui, |ui| {
+                ui.set_min_width(plate_w);
+                ui.set_max_width(plate_w);
+
+                let sub_base = if !row.base_type.is_empty()
+                    && !row.base_type.eq_ignore_ascii_case(&row.name)
+                {
+                    row.base_type.as_str()
+                } else {
+                    ""
+                };
+                let has_sub = !sub_base.is_empty();
+                let endcap_pad = (if has_sub { 44.0_f32 } else { 30.0_f32 }).min(plate_w * 0.24);
+                let title_max_w = (plate_w - endcap_pad * 2.0).max(80.0);
+
+                let layout_centered = |ui: &egui::Ui, text: &str, font: FontId, col: Color32| {
+                    let mut job = egui::text::LayoutJob::single_section(
+                        text.to_string(),
+                        egui::TextFormat {
+                            font_id: font,
+                            color: col,
+                            ..Default::default()
+                        },
+                    );
+                    job.halign = egui::Align::Center;
+                    job.wrap.max_width = title_max_w;
+                    ui.painter().layout_job(job)
+                };
+
+                let name_g = layout_centered(
+                    ui,
+                    &row.name,
+                    Self::font_poe_smallcaps(15.5),
+                    title_col,
+                );
+                let sub_g = has_sub.then(|| {
+                    layout_centered(ui, sub_base, Self::font_poe_smallcaps(12.5), title_col)
+                });
+                let text_block_h =
+                    name_g.size().y + sub_g.as_ref().map(|g| 2.0 + g.size().y).unwrap_or(0.0);
+                let header_h = (text_block_h + 14.0).max(if has_sub { 50.0 } else { 34.0 });
+
+                let (header_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(plate_w, header_h), egui::Sense::hover());
+                self.icons.paint_poe_header(
+                    ui.painter(),
+                    header_rect,
+                    item_class,
+                    header_bg,
+                    border_col,
+                );
+                let mut cur_y = header_rect.center().y - text_block_h * 0.5;
+                let hp = ui.painter_at(header_rect);
+                hp.galley(
+                    egui::pos2(header_rect.center().x, cur_y),
+                    name_g.clone(),
+                    title_col,
+                );
+                cur_y += name_g.size().y + 2.0;
+                if let Some(sg) = sub_g {
+                    hp.galley(egui::pos2(header_rect.center().x, cur_y), sg, title_col);
+                }
+
+                egui::Frame::new()
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_min_width((plate_w - 24.0).max(100.0));
+                        ui.vertical_centered(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.5;
+
+                            if !row.icon.is_empty() {
+                                let (art_r, _) = ui.allocate_exact_size(
+                                    Vec2::new(50.0, 34.0),
+                                    egui::Sense::hover(),
+                                );
+                                self.icons
+                                    .paint_icon_in_rect(ui.painter(), art_r, &row.icon);
+                                ui.add_space(3.0);
+                            }
+
+                            let mut has_section = false;
+                            if !properties.is_empty() || !requirements.is_empty() {
+                                for prop in &properties {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(prop)
+                                                .font(Self::font_poe_smallcaps(12.0))
+                                                .color(poe_prop_col),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                for req in &requirements {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(req)
+                                                .font(Self::font_poe_smallcaps(12.0))
+                                                .color(poe_prop_col),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                has_section = true;
+                            }
+
+                            if !enchant_mods.is_empty() {
+                                if has_section {
+                                    paint_sep(ui, &mut self.icons);
+                                }
+                                for m in enchant_mods {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(m)
+                                                .font(Self::font_poe_smallcaps(12.5))
+                                                .color(poe_enchant_col),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                has_section = true;
+                            }
+
+                            if !implicit_mods.is_empty() {
+                                if has_section {
+                                    paint_sep(ui, &mut self.icons);
+                                }
+                                for m in implicit_mods {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(m)
+                                                .font(Self::font_poe_smallcaps(12.5))
+                                                .color(poe_mod_blue),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                has_section = true;
+                            }
+
+                            if !fractured_mods.is_empty()
+                                || !explicit_mods.is_empty()
+                                || !crafted_mods.is_empty()
+                            {
+                                if has_section {
+                                    paint_sep(ui, &mut self.icons);
+                                }
+                                for m in fractured_mods {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(m)
+                                                .font(Self::font_poe_smallcaps(12.5))
+                                                .color(poe_fractured_col),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                let exp_col = if item_class == 6 {
+                                    Color32::from_rgb(199, 114, 52)
+                                } else {
+                                    poe_mod_blue
+                                };
+                                for m in explicit_mods {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(m)
+                                                .font(Self::font_poe_smallcaps(12.5))
+                                                .color(exp_col),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                for m in crafted_mods {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(m)
+                                                .font(Self::font_poe_smallcaps(12.5))
+                                                .color(poe_crafted_col),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                has_section = true;
+                            }
+
+                            if !row.identified || row.corrupted {
+                                if has_section {
+                                    paint_sep(ui, &mut self.icons);
+                                }
+                                if !row.identified {
+                                    ui.label(
+                                        RichText::new("Unidentified")
+                                            .font(Self::font_poe_smallcaps(12.5))
+                                            .color(poe_corrupt_col),
+                                    );
+                                }
+                                if row.corrupted {
+                                    ui.label(
+                                        RichText::new("Corrupted")
+                                            .font(Self::font_poe_smallcaps(12.5))
+                                            .color(poe_corrupt_col),
+                                    );
+                                }
+                                has_section = true;
+                            }
+
+                            if !flavour_lines.is_empty() {
+                                if has_section {
+                                    paint_sep(ui, &mut self.icons);
+                                }
+                                for fl in &flavour_lines {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(fl)
+                                                .font(Self::font_poe_italic(12.0))
+                                                .color(poe_flavour_col),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                has_section = true;
+                            }
+
+                            if !descr_text.is_empty() {
+                                if has_section {
+                                    paint_sep(ui, &mut self.icons);
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(descr_text)
+                                            .font(Self::font_poe_italic(11.5))
+                                            .color(Color32::from_rgb(154, 154, 162)),
+                                    )
+                                    .wrap(),
+                                );
+                                has_section = true;
+                            }
+
+                            // Restrained market valuation footer
+                            if has_section {
+                                paint_sep(ui, &mut self.icons);
+                            }
+                            let unit_s = format_chaos_or_div(row.unit_chaos, div_rate);
+                            let total_s = format_chaos_or_div(row.total_chaos, div_rate);
+                            let trend_s = row
+                                .change_7d_pct
+                                .map(|p| {
+                                    if p >= 0.0 {
+                                        format!("  |  7d +{p:.0}%")
+                                    } else {
+                                        format!("  |  7d {p:.0}%")
+                                    }
+                                })
+                                .unwrap_or_default();
+                            ui.label(
+                                RichText::new(format!(
+                                    "Unit {unit_s}  |  Total ({}x) {total_s}{trend_s}",
+                                    row.quantity
+                                ))
+                                .font(Self::font_mono(10.5))
+                                .color(ACCENT_GOLD),
+                            );
+                            ui.label(
+                                RichText::new(format!("Tab: {}  |  {}", row.source_tab, row.category))
+                                    .font(FontId::proportional(10.0))
+                                    .color(TEXT_MUTED),
+                            );
+                        });
+                    });
+            });
     }
 
     fn render_goals(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
@@ -6615,23 +7125,13 @@ impl PoeWealthApp {
                                 .font(FontId::proportional(11.5))
                                 .color(ACCENT_GOLD),
                         )
-                        .on_hover_text("Open Stash & Bag to check or uncheck queried stash tabs")
+                        .on_hover_text("Open Stash to check or uncheck queried stash tabs")
                         .clicked()
                     {
                         self.switch_tab(NavTab::Inventory);
                     }
                 });
             });
-            ui.add_space(6.0);
-            if ui
-                .checkbox(
-                    &mut self.draft_cfg.include_equipped_gear,
-                    "Include equipped gear in net worth",
-                )
-                .changed()
-            {
-                self.settings_dirty = true;
-            }
             ui.add_space(12.0);
 
             ui.horizontal(|ui| {
@@ -7238,10 +7738,8 @@ fn render_net_worth_chart(
         let local_t = pt.timestamp.with_timezone(&Local);
         let ts_str = local_t.format("%b %d, %H:%M").to_string();
         let div_v = pt.total_chaos / pt.divine_chaos.max(20.0);
-        let stash_d = pt.stash_chaos / pt.divine_chaos.max(20.0);
-        let bag_d = pt.backpack_chaos / pt.divine_chaos.max(20.0);
         let val_line = format!("{div_v:.2} div  |  {:.0} c", pt.total_chaos);
-        let split_line = format!("Stash {stash_d:.1}d  |  Bag {bag_d:.1}d");
+        let split_line = format!("{} valued stacks", pt.item_count);
 
         let (delta_str, delta_col) = if idx > 0 {
             let d = val - values[idx - 1];
@@ -8381,6 +8879,12 @@ mod tests {
             snap_dissolve: PanelDissolve::default(),
             goal_top_h_smooth: None,
             goal_last_avail_h: 0.0,
+            sync_bar_frac: 0.0,
+            sync_bar_active: false,
+            stash_hover_key: None,
+            stash_hover_since: Instant::now(),
+            stash_hover_pos: egui::Pos2::ZERO,
+            stash_hover_size: Vec2::new(336.0, 220.0),
             scroll_feels: HashMap::new(),
         }
     }
@@ -9277,7 +9781,15 @@ mod tests {
                 sparkline: vec![0.0, 4.0, 8.0, 12.0],
                 frame_type: 5,
                 links: 0,
+                ilvl: 0,
+                corrupted: false,
+                identified: true,
+                gem_level: None,
+                gem_quality: None,
+                map_tier: None,
+                map_hint: None,
                 icon: String::new(),
+                tooltip: crate::poe_api::ItemTooltipData::default(),
             });
         }
 
@@ -9579,5 +10091,159 @@ mod tests {
         assert_eq!(format_relative_age(now - chrono::Duration::hours(4), now), "4 hours ago");
         assert_eq!(format_relative_age(now - chrono::Duration::days(1), now), "1 day ago");
         assert_eq!(format_relative_age(now - chrono::Duration::days(3), now), "3 days ago");
+    }
+
+    #[test]
+    fn stash_hover_tooltip_requires_three_second_hold_and_sync_bar_interpolates() {
+        let ctx = egui::Context::default();
+        install_crisp_fonts(&ctx);
+        apply_obsidian_theme(&ctx);
+
+        let mut app = make_test_app();
+        app.active_tab = NavTab::Inventory;
+        let mut state = app.handle.state.lock().clone();
+        state.items[0].tooltip = crate::poe_api::ItemTooltipData {
+            properties: vec!["Item Level: 84".to_string()],
+            requirements: vec!["Requires Level 49".to_string()],
+            implicit_mods: vec!["+28% to Cold Resistance".to_string()],
+            explicit_mods: vec!["+16 to maximum Energy Shield".to_string()],
+            flavour_text: vec!["Deep in the earth, a valley shines.".to_string()],
+            ..Default::default()
+        };
+        let size = Vec2::new(1180.0, 740.0);
+
+        let collect_texts = |shapes: &[egui::epaint::ClippedShape]| -> Vec<String> {
+            let mut out = Vec::new();
+            fn walk(s: &egui::Shape, out: &mut Vec<String>) {
+                match s {
+                    egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                    egui::Shape::Vec(v) => {
+                        for x in v {
+                            walk(x, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for cs in shapes {
+                walk(&cs.shape, &mut out);
+            }
+            out
+        };
+
+        // Pass 1: Verify tab is named "Stash" (not "Stash & Bag") and no Backpack button exists
+        let out1 = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ctx| {
+                app.render_top_panels(ctx, &state);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_inventory(ui, &state);
+                });
+            },
+        );
+        let texts1 = collect_texts(&out1.shapes);
+        assert!(texts1.iter().any(|t| t == "Stash"), "Tab must be renamed to Stash");
+        assert!(
+            !texts1.iter().any(|t| t.contains("Stash & Bag") || t.contains("Backpack")),
+            "Stash & Bag / Backpack UI must be removed"
+        );
+
+        // Find exact position of "Uzaza's Valley" item name in column 0
+        let item_pos = out1
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.text().trim() == "Uzaza's Valley" => {
+                    Some(cs.shape.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("Uzaza's Valley visible in Stash table");
+
+        // Pass 2: Hovering briefly (< 3s) must NOT pop up the tooltip yet
+        let out2 = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events: vec![egui::Event::PointerMoved(item_pos)],
+                ..Default::default()
+            },
+            |ctx| {
+                app.render_top_panels(ctx, &state);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_inventory(ui, &state);
+                });
+            },
+        );
+        let texts2 = collect_texts(&out2.shapes);
+        assert!(
+            app.stash_hover_key.is_some(),
+            "Hovering item name must arm the 3-second hold timer"
+        );
+        assert!(
+            !texts2.iter().any(|t| t.contains("+28% to Cold Resistance")),
+            "Tooltip must NOT appear before holding for 3 seconds"
+        );
+
+        // Pass 3: Simulate holding mouse steady for 3.5 seconds -> authentic PoE tooltip must render!
+        // (2 passes so egui::Area completes its initial 1-frame sizing pass cleanly.)
+        app.stash_hover_since = Instant::now() - Duration::from_millis(3500);
+        let mut texts3 = Vec::new();
+        for _ in 0..2 {
+            let out3 = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    events: vec![egui::Event::PointerMoved(item_pos)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.render_top_panels(ctx, &state);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.render_inventory(ui, &state);
+                    });
+                },
+            );
+            texts3 = collect_texts(&out3.shapes);
+        }
+        assert!(
+            texts3.iter().any(|t| t.contains("+28% to Cold Resistance"))
+                && texts3.iter().any(|t| t.contains("Deep in the earth")),
+            "Tooltip must display live PoE mods & flavour text after 3s hold; saw: {:?}",
+            texts3
+        );
+
+        // Pass 4: Verify sync progress bar smoothly interpolates instead of snapping to target in 1 frame
+        state.busy_message = Some("Syncing tab 7/14...".to_string());
+        state.sync_progress = Some(crate::tracker::SyncProgress {
+            completed: 1,
+            total: 14,
+        });
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                predicted_dt: 0.016,
+                ..Default::default()
+            },
+            |ctx| app.render_top_panels(ctx, &state),
+        );
+        state.sync_progress = Some(crate::tracker::SyncProgress {
+            completed: 7,
+            total: 14,
+        });
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                predicted_dt: 0.016,
+                ..Default::default()
+            },
+            |ctx| app.render_top_panels(ctx, &state),
+        );
+        assert!(
+            app.sync_bar_frac > 0.05 && app.sync_bar_frac < 0.45,
+            "Sync progress bar should glide smoothly toward 0.50 rather than snapping; got {}",
+            app.sync_bar_frac
+        );
     }
 }

@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::goals::{GoalDetailsPayload, GoalHistoryPoint, TrackedGoal};
-use crate::poe_api::{CharacterSummary, NormalizedItem, StashTabMeta, TabColour};
+use crate::poe_api::{CharacterSummary, ItemTooltipData, NormalizedItem, StashTabMeta, TabColour};
 use crate::tracker::{
     BaselineStack, DbMaintenanceStats, EconomySnapshot, NetWorthPoint, SnapshotItemDelta,
 };
@@ -89,6 +89,7 @@ impl WealthDb {
                 inventory_id      TEXT NOT NULL,
                 source_tab        TEXT NOT NULL,
                 icon              TEXT NOT NULL,
+                tooltip_json      TEXT,
                 updated_at        TEXT NOT NULL,
                 PRIMARY KEY (league, tab_id, slot_seq)
             );
@@ -233,6 +234,7 @@ impl WealthDb {
             "ALTER TABLE tracked_goals ADD COLUMN description TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE tracked_goals ADD COLUMN last_unit_chaos REAL NOT NULL DEFAULT 0.0",
             "ALTER TABLE stash_items ADD COLUMN map_hint TEXT",
+            "ALTER TABLE stash_items ADD COLUMN tooltip_json TEXT",
             "ALTER TABLE backpack_items ADD COLUMN map_hint TEXT",
         ] {
             let _ = conn.execute(ddl, []);
@@ -438,10 +440,16 @@ impl WealthDb {
                 "INSERT INTO stash_items
                  (league, tab_id, slot_seq, item_uid, display_name, base_type, stack_size,
                   frame_type, ilvl, corrupted, identified, links, gem_level, gem_quality,
-                  map_tier, map_hint, flask_count_hint, inventory_id, source_tab, icon, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+                  map_tier, map_hint, flask_count_hint, inventory_id, source_tab, icon,
+                  tooltip_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
             )?;
             for (seq, it) in items.iter().enumerate() {
+                let tooltip_json = if it.tooltip.is_empty() {
+                    None
+                } else {
+                    serde_json::to_string(&it.tooltip).ok()
+                };
                 stmt.execute(params![
                     league,
                     tab_id,
@@ -463,6 +471,7 @@ impl WealthDb {
                     it.inventory_id,
                     it.source_tab,
                     it.icon,
+                    tooltip_json.as_deref(),
                     now,
                 ])?;
             }
@@ -502,7 +511,7 @@ impl WealthDb {
         let mut stmt = conn.prepare(
             "SELECT tab_id, item_uid, display_name, base_type, stack_size, frame_type, ilvl,
                     corrupted, identified, links, gem_level, gem_quality, map_tier, map_hint,
-                    flask_count_hint, inventory_id, source_tab, icon
+                    flask_count_hint, inventory_id, source_tab, icon, tooltip_json
              FROM stash_items WHERE league = ?1
              ORDER BY tab_id ASC, slot_seq ASC",
         )?;
@@ -515,6 +524,10 @@ impl WealthDb {
                     continue;
                 }
             }
+            let tooltip: ItemTooltipData = r
+                .get::<_, Option<String>>(18)?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
             out.push(NormalizedItem {
                 id: r.get(1)?,
                 display_name: r.get(2)?,
@@ -534,82 +547,10 @@ impl WealthDb {
                 source_tab: r.get(16)?,
                 tab_id,
                 icon: r.get(17)?,
+                tooltip,
             });
         }
         Ok(out)
-    }
-
-    pub fn replace_backpack_items(
-        &self,
-        league: &str,
-        character_name: &str,
-        items: &[NormalizedItem],
-    ) -> Result<()> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        let now = Utc::now().to_rfc3339();
-        tx.execute(
-            "DELETE FROM backpack_items WHERE league = ?1 AND character_name = ?2",
-            params![league, character_name],
-        )?;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO backpack_items
-                 (league, character_name, slot_seq, item_uid, display_name, base_type, stack_size,
-                  frame_type, ilvl, corrupted, identified, links, gem_level, gem_quality,
-                  map_tier, map_hint, flask_count_hint, inventory_id, source_tab, icon, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
-            )?;
-            for (seq, it) in items.iter().enumerate() {
-                stmt.execute(params![
-                    league,
-                    character_name,
-                    seq as i64,
-                    it.id,
-                    it.display_name,
-                    it.base_type,
-                    it.stack_size as i64,
-                    it.frame_type as i64,
-                    it.ilvl as i64,
-                    if it.corrupted { 1 } else { 0 },
-                    if it.identified { 1 } else { 0 },
-                    it.links as i64,
-                    it.gem_level.map(|v| v as i64),
-                    it.gem_quality.map(|v| v as i64),
-                    it.map_tier.map(|v| v as i64),
-                    it.map_hint.as_deref(),
-                    it.flask_count_hint.map(|v| v as i64),
-                    it.inventory_id,
-                    it.source_tab,
-                    it.icon,
-                    now,
-                ])?;
-            }
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn load_backpack_items(
-        &self,
-        league: &str,
-        character_name: &str,
-    ) -> Result<Vec<NormalizedItem>> {
-        if character_name.trim().is_empty() {
-            return Ok(Vec::new());
-        }
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT item_uid, display_name, base_type, stack_size, frame_type, ilvl,
-                    corrupted, identified, links, gem_level, gem_quality, map_tier, map_hint,
-                    flask_count_hint, inventory_id, source_tab, icon
-             FROM backpack_items WHERE league = ?1 AND character_name = ?2
-             ORDER BY slot_seq ASC",
-        )?;
-        let rows = stmt
-            .query_map(params![league, character_name], row_to_normalized_item)?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows)
     }
 
     /// Loads the single compact rolling economy baseline map (`item_key -> BaselineStack`)
@@ -1015,27 +956,6 @@ impl WealthDb {
             .map(|dt| dt.with_timezone(&Utc))
     }
 
-    pub fn last_backpack_sync_time(
-        &self,
-        league: &str,
-        character_name: &str,
-    ) -> Option<DateTime<Utc>> {
-        if character_name.trim().is_empty() {
-            return None;
-        }
-        let conn = self.conn.lock();
-        let ts: Option<String> = conn
-            .query_row(
-                "SELECT MAX(updated_at) FROM backpack_items WHERE league = ?1 AND character_name = ?2",
-                params![league, character_name],
-                |r| r.get(0),
-            )
-            .ok()
-            .flatten();
-        ts.and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
-            .map(|dt| dt.with_timezone(&Utc))
-    }
-
     pub fn upsert_tracked_goal(
         &self,
         league: &str,
@@ -1267,29 +1187,6 @@ impl WealthDb {
     }
 }
 
-fn row_to_normalized_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<NormalizedItem> {
-    Ok(NormalizedItem {
-        id: r.get(0)?,
-        display_name: r.get(1)?,
-        base_type: r.get(2)?,
-        stack_size: r.get::<_, i64>(3)?.max(1) as u32,
-        frame_type: r.get::<_, i64>(4)?.clamp(0, 255) as u8,
-        ilvl: r.get::<_, i64>(5)?.clamp(0, u16::MAX as i64) as u16,
-        corrupted: r.get::<_, i64>(6)? != 0,
-        identified: r.get::<_, i64>(7)? != 0,
-        links: r.get::<_, i64>(8)?.clamp(0, 255) as u8,
-        gem_level: r.get::<_, Option<i64>>(9)?.map(|v| v.clamp(0, 255) as u8),
-        gem_quality: r.get::<_, Option<i64>>(10)?.map(|v| v.clamp(0, 255) as u8),
-        map_tier: r.get::<_, Option<i64>>(11)?.map(|v| v.clamp(0, 255) as u8),
-        map_hint: r.get::<_, Option<String>>(12)?,
-        flask_count_hint: r.get::<_, Option<i64>>(13)?.map(|v| v.clamp(0, 255) as u8),
-        inventory_id: r.get(14)?,
-        source_tab: r.get(15)?,
-        tab_id: String::new(),
-        icon: r.get(16)?,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1337,6 +1234,7 @@ mod tests {
             source_tab: "Currency".into(),
             tab_id: "tab0".into(),
             icon: String::new(),
+            tooltip: ItemTooltipData::default(),
         };
         db.upsert_tab_items("Covens", "tab0", &[item]).unwrap();
         let loaded = db.load_stash_items_for_tabs("Covens", None).unwrap();

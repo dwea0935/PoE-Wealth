@@ -21,7 +21,8 @@ use crate::goals::{
 };
 use crate::login_window::{parse_login_stdout, WebLoginResult};
 use crate::poe_api::{
-    CharacterSummary, NormalizedItem, PoeApiClient, StashTabMeta, SYNC_CANCELLED_ERR,
+    CharacterSummary, ItemTooltipData, NormalizedItem, PoeApiClient, StashTabMeta,
+    SYNC_CANCELLED_ERR,
 };
 use crate::pricing::{fetch_active_leagues, format_chaos_or_div, PriceEntry, PriceTable};
 use crate::rate_limit::{GggRateLimiter, QuotaSnapshot};
@@ -43,7 +44,52 @@ pub struct PricedItemRow {
     pub frame_type: u8,
     pub links: u8,
     #[serde(default)]
+    pub ilvl: u16,
+    #[serde(default)]
+    pub corrupted: bool,
+    #[serde(default = "default_identified")]
+    pub identified: bool,
+    #[serde(default)]
+    pub gem_level: Option<u8>,
+    #[serde(default)]
+    pub gem_quality: Option<u8>,
+    #[serde(default)]
+    pub map_tier: Option<u8>,
+    #[serde(default)]
+    pub map_hint: Option<String>,
+    #[serde(default)]
     pub icon: String,
+    #[serde(default)]
+    pub tooltip: ItemTooltipData,
+}
+
+fn default_identified() -> bool {
+    true
+}
+
+impl PricedItemRow {
+    /// Resolves the canonical PoE visual rarity class (`0` Normal, `1` Magic, `2` Rare,
+    /// `3` Unique/Relic, `4` Gem, `5` Currency/Fragment, `6` Divination Card).
+    pub fn effective_item_class(&self) -> u8 {
+        match self.frame_type {
+            3 | 9 | 10 => 3,
+            4 => 4,
+            6 => 6,
+            5 => 5,
+            2 => 2,
+            1 => 1,
+            0 => match self.category.as_str() {
+                "Unique" => 3,
+                "Skill Gem" => 4,
+                "Div Card" => 6,
+                "Currency" | "Fragment" | "Scarab" | "Essence" | "Delve" | "Oil"
+                | "Blight Oil" | "Catalyst" | "Delirium Orb" | "Vial" | "Omen" | "Tattoo"
+                | "Thread" | "Astrolabe" => 5,
+                _ => 0,
+            },
+            _ => 5,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -162,7 +208,6 @@ pub struct TrackerState {
     pub next_auto_snapshot_at: Option<DateTime<Utc>>,
     pub next_price_refresh_at: Option<DateTime<Utc>>,
     pub last_stash_sync: Option<DateTime<Utc>>,
-    pub last_backpack_sync: Option<DateTime<Utc>>,
     pub busy_message: Option<String>,
     pub sync_progress: Option<SyncProgress>,
     pub status_banner: String,
@@ -396,7 +441,15 @@ impl TrackerHandle {
                     sparkline: vec![0.0, 2.5, 5.0, 4.1, 8.2, 10.6, 12.4],
                     frame_type: 3,
                     links: 0,
+                    ilvl: 84,
+                    corrupted: false,
+                    identified: true,
+                    gem_level: None,
+                    gem_quality: None,
+                    map_tier: None,
+                    map_hint: None,
                     icon: String::new(),
+                    tooltip: ItemTooltipData::default(),
                 },
                 PricedItemRow {
                     name: "Divine Orb".to_string(),
@@ -411,7 +464,15 @@ impl TrackerHandle {
                     sparkline: vec![0.0, 1.2, 0.4, -0.5, -1.1, -1.5, -1.8],
                     frame_type: 5,
                     links: 0,
+                    ilvl: 0,
+                    corrupted: false,
+                    identified: true,
+                    gem_level: None,
+                    gem_quality: None,
+                    map_tier: None,
+                    map_hint: None,
                     icon: String::new(),
+                    tooltip: ItemTooltipData::default(),
                 },
             ],
             category_totals: vec![
@@ -546,7 +607,6 @@ impl TrackerHandle {
             next_auto_snapshot_at: Some(now + chrono::Duration::minutes(10)),
             next_price_refresh_at: Some(now + chrono::Duration::minutes(5)),
             last_stash_sync: Some(now),
-            last_backpack_sync: Some(now),
             busy_message: Some("Scanning tab 14/36: \"Maps\" (pacing 18s for GGG 60s window)".to_string()),
             sync_progress: Some(SyncProgress {
                 completed: 14,
@@ -596,9 +656,6 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
     let stash_items = db
         .load_stash_items_for_tabs(&config.league, Some(&allowed_tabs))
         .unwrap_or_default();
-    let backpack_items = db
-        .load_backpack_items(&config.league, &config.character_name)
-        .unwrap_or_default();
     let snapshots = db
         .load_economy_snapshots(&config.league, 1000)
         .unwrap_or_default();
@@ -621,7 +678,6 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
     let last_stash_sync = db
         .last_stash_sync_time(&config.league)
         .or_else(|| snapshots.last().map(|p| p.timestamp));
-    let last_backpack_sync = db.last_backpack_sync_time(&config.league, &config.character_name);
 
     let limiter = GggRateLimiter::new();
     let api = PoeApiClient::new(limiter.clone())?;
@@ -656,7 +712,7 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         stash_chaos: 0.0,
         backpack_chaos: 0.0,
         total_chaos: 0.0,
-        character_item_count: backpack_items.len(),
+        character_item_count: 0,
         net_worth_history,
         snapshots,
         goals,
@@ -669,7 +725,6 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         next_auto_snapshot_at,
         next_price_refresh_at,
         last_stash_sync,
-        last_backpack_sync,
         busy_message: None,
         sync_progress: None,
         status_banner: if sess.is_empty() {
@@ -689,16 +744,14 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         config,
     };
 
-    if !stash_items.is_empty() || !backpack_items.is_empty() {
-        recompute_valuation(&mut init_state, &stash_items, &backpack_items);
+    if !stash_items.is_empty() {
+        recompute_valuation(&mut init_state, &stash_items);
         // Seed or migrate the rolling baseline directly from raw SQLite `stash_items` so
         // temporary poe.ninja delistings or min_item_chaos dips never fabricate phantom losses!
         let existing_base = db
             .load_snapshot_baseline(&init_state.config.league)
             .unwrap_or_default();
-        if (existing_base.is_empty() || is_legacy_baseline(&existing_base))
-            && !stash_items.is_empty()
-        {
+        if existing_base.is_empty() || is_legacy_baseline(&existing_base) {
             let _ = db.replace_snapshot_baseline(
                 &init_state.config.league,
                 &build_raw_economy_baseline(&stash_items, &init_state.prices),
@@ -706,7 +759,7 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         }
     } else if let Some(last_pt) = init_state.net_worth_history.last() {
         init_state.stash_chaos = last_pt.stash_chaos;
-        init_state.backpack_chaos = last_pt.backpack_chaos;
+        init_state.backpack_chaos = 0.0;
         init_state.total_chaos = last_pt.total_chaos;
     }
     if init_state.snapshots.is_empty() {
@@ -753,8 +806,8 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
 }
 
 fn reload_valuation_from_db(g: &mut TrackerState, db: &WealthDb) {
-    // Valuate strictly the user-selected (checked) stash tabs + character backpack so
-    // Overview, Stash & Bag, and Snapshots all reflect the exact queried tab set.
+    // Valuate strictly the user-selected (checked) stash tabs so Overview, Stash,
+    // and Snapshots all reflect the exact queried stash set (zero character inventory calls).
     g.tab_item_counts = db
         .load_tab_item_counts(&g.config.league)
         .unwrap_or_default();
@@ -762,10 +815,7 @@ fn reload_valuation_from_db(g: &mut TrackerState, db: &WealthDb) {
     let stash = db
         .load_stash_items_for_tabs(&g.config.league, Some(&allowed))
         .unwrap_or_default();
-    let bag = db
-        .load_backpack_items(&g.config.league, &g.config.character_name)
-        .unwrap_or_default();
-    recompute_valuation(g, &stash, &bag);
+    recompute_valuation(g, &stash);
     check_and_fire_goal_notifications(g, db);
 }
 
@@ -812,7 +862,7 @@ fn check_and_fire_goal_notifications(g: &mut TrackerState, db: &WealthDb) {
         let qty_pfx = if qty > 1 { format!("{qty}x ") } else { String::new() };
         let title = format!("Goal Reached: {qty_pfx}{name}");
         let body = format!(
-            "Budget {} covers target price {} (Stash + Bag).",
+            "Budget {} covers target price {} (Stash).",
             format_chaos_or_div(total_chaos, div_rate),
             format_chaos_or_div(target_chaos, div_rate)
         );
@@ -981,7 +1031,7 @@ async fn run_tracker_loop(
                                 }
                                 g.status_banner = if g.config.tracked_tab_ids.is_empty() {
                                     format!(
-                                        "Loaded {} stash tabs in {} (all unchecked) — select tabs to query in Stash & Bag.",
+                                        "Loaded {} stash tabs in {} (all unchecked) — select tabs to query in Stash.",
                                         playable_tabs.len(),
                                         g.config.league
                                     )
@@ -1188,22 +1238,13 @@ async fn run_tracker_loop(
                         if trimmed.is_empty() {
                             continue;
                         }
-                        let should_sync_bag = {
+                        {
                             let mut g = handle.state.lock();
                             g.config.character_name = trimmed.clone();
                             let _ = save_config(&g.config);
-                            g.last_backpack_sync =
-                                db.last_backpack_sync_time(&g.config.league, &trimmed);
-                            reload_valuation_from_db(&mut g, &db);
-                            g.status_banner = format!(
-                                "Switched active character to {trimmed} — syncing backpack..."
-                            );
-                            !poesessid.is_empty() && !g.config.account_name.trim().is_empty()
-                        };
-                        handle.request_repaint();
-                        if should_sync_bag {
-                            snapshot_backpack_flow(&handle, &api, &db, &poesessid).await;
+                            g.status_banner = format!("Switched active character to {trimmed}.");
                         }
+                        handle.request_repaint();
                     }
                     TrackerCommand::UpdateTrackedTabs(tab_ids) => {
                         let mut g = handle.state.lock();
@@ -1578,54 +1619,6 @@ async fn run_tracker_loop(
     }
 }
 
-async fn snapshot_backpack_flow(
-    handle: &TrackerHandle,
-    api: &PoeApiClient,
-    db: &WealthDb,
-    poesessid: &str,
-) {
-    let cfg = handle.state.lock().config.clone();
-    if cfg.character_name.trim().is_empty() {
-        return;
-    }
-    if !handle.is_stash_sync_running() {
-        set_busy(
-            handle,
-            Some(format!(
-                "Querying {} backpack (1 API call)...",
-                cfg.character_name
-            )),
-        );
-    }
-    match api
-        .fetch_character_items(&cfg.account_name, &cfg.character_name, &cfg.realm, poesessid)
-        .await
-    {
-        Ok(items) => {
-            let _ = db.replace_backpack_items(&cfg.league, &cfg.character_name, &items);
-            let mut g = handle.state.lock();
-            g.quota = api.limiter().snapshot();
-            g.last_backpack_sync = Some(Utc::now());
-            g.last_error = None;
-            g.status_banner = format!(
-                "{} backpack synced ({} bag items, {} total)",
-                cfg.character_name,
-                items.iter().filter(|i| i.is_backpack()).count(),
-                items.len()
-            );
-            reload_valuation_from_db(&mut g, db);
-        }
-        Err(err) => {
-            let mut g = handle.state.lock();
-            g.quota = api.limiter().snapshot();
-            g.last_error = Some(format!("{err:#}"));
-        }
-    }
-    if !handle.is_stash_sync_running() {
-        set_busy(handle, None);
-    }
-}
-
 async fn refresh_tracked_stash_flow(
     handle: &TrackerHandle,
     api: &PoeApiClient,
@@ -1821,34 +1814,6 @@ async fn refresh_tracked_stash_flow(
                 set_sync_status(handle, None, None);
                 return;
             }
-        }
-    }
-
-    // Refresh character backpack if not cancelled and character is configured (1 extra call)
-    if !cancelled && !cfg.character_name.trim().is_empty() {
-        set_sync_status(
-            handle,
-            Some(format!(
-                "Syncing character backpack ({}/{})...",
-                synced_tabs, total_targets
-            )),
-            Some(SyncProgress {
-                completed: synced_tabs,
-                total: total_targets,
-            }),
-        );
-        if let Ok(items) = api
-            .fetch_character_items_cancellable(
-                &cfg.account_name,
-                &cfg.character_name,
-                &cfg.realm,
-                poesessid,
-                Some(cancel),
-            )
-            .await
-        {
-            let _ = db.replace_backpack_items(&cfg.league, &cfg.character_name, &items);
-            handle.state.lock().last_backpack_sync = Some(Utc::now());
         }
     }
 
@@ -2226,30 +2191,14 @@ pub fn diff_economy_snapshots(
     deltas
 }
 
-fn recompute_valuation(
-    g: &mut TrackerState,
-    stash_items: &[NormalizedItem],
-    backpack_items: &[NormalizedItem],
-) {
+fn recompute_valuation(g: &mut TrackerState, stash_items: &[NormalizedItem]) {
     let min_c = g.config.min_item_chaos.max(0.0);
-    let include_gear = g.config.include_equipped_gear;
 
     let mut grouped: HashMap<(String, String, String, String), PricedItemRow> = HashMap::new();
     let mut stash_chaos = 0.0f64;
-    let mut equipped_chaos = 0.0f64;
-    let mut backpack_chaos = 0.0f64;
     let mut cat_totals: HashMap<String, f64> = HashMap::new();
 
-    for (is_stash, item) in stash_items
-        .iter()
-        .map(|i| (true, i))
-        .chain(backpack_items.iter().map(|i| (false, i)))
-    {
-        let is_bag = !is_stash && item.is_backpack();
-        let is_equipped = !is_stash && !item.is_backpack();
-        if is_equipped && !include_gear {
-            continue;
-        }
+    for item in stash_items {
         let Some(m) = g.prices.price_item(item) else {
             continue;
         };
@@ -2257,17 +2206,8 @@ fn recompute_valuation(
         if row_chaos < min_c {
             continue;
         }
-        if is_stash {
-            stash_chaos += row_chaos;
-            *cat_totals.entry(m.category.clone()).or_insert(0.0) += row_chaos;
-        } else if is_equipped {
-            equipped_chaos += row_chaos;
-            *cat_totals.entry(m.category.clone()).or_insert(0.0) += row_chaos;
-        } else if is_bag {
-            // Track backpack value separately so withdrawing Alchs/Scours/Vaals/Divines from stash
-            // into MainInventory NEVER double-counts against stale stash_items!
-            backpack_chaos += row_chaos;
-        }
+        stash_chaos += row_chaos;
+        *cat_totals.entry(m.category.clone()).or_insert(0.0) += row_chaos;
 
         let key = (
             item.display_name.clone(),
@@ -2288,10 +2228,21 @@ fn recompute_valuation(
             sparkline: m.sparkline,
             frame_type: item.frame_type,
             links: item.links,
+            ilvl: item.ilvl,
+            corrupted: item.corrupted,
+            identified: item.identified,
+            gem_level: item.gem_level,
+            gem_quality: item.gem_quality,
+            map_tier: item.map_tier,
+            map_hint: item.map_hint.clone(),
             icon: item.icon.clone(),
+            tooltip: item.tooltip.clone(),
         });
         if entry.icon.is_empty() && !item.icon.is_empty() {
             entry.icon = item.icon.clone();
+        }
+        if entry.tooltip.is_empty() && !item.tooltip.is_empty() {
+            entry.tooltip = item.tooltip.clone();
         }
         entry.quantity = entry.quantity.saturating_add(item.stack_size);
         entry.total_chaos += row_chaos;
@@ -2304,11 +2255,9 @@ fn recompute_valuation(
     cats.sort_by(|a, b| b.1.total_cmp(&a.1));
 
     g.stash_chaos = stash_chaos;
-    g.backpack_chaos = backpack_chaos;
-    // Canonical Net Worth = synced Stash (+ equipped gear if enabled). Backpack is kept separate
-    // so moving currency stacks between stash and inventory never inflates total assets!
-    g.total_chaos = stash_chaos + equipped_chaos;
-    g.character_item_count = backpack_items.len();
+    g.backpack_chaos = 0.0;
+    g.total_chaos = stash_chaos;
+    g.character_item_count = 0;
     g.items = rows;
     g.category_totals = cats;
 }
@@ -2396,7 +2345,15 @@ mod tests {
             sparkline: Vec::new(),
             frame_type: 5,
             links: 0,
+            ilvl: 0,
+            corrupted: false,
+            identified: true,
+            gem_level: None,
+            gem_quality: None,
+            map_tier: None,
+            map_hint: None,
             icon: String::new(),
+            tooltip: ItemTooltipData::default(),
         };
 
         let before_rows = vec![
@@ -2466,14 +2423,14 @@ mod tests {
             source_tab: tab.into(),
             tab_id: tab.into(),
             icon: String::new(),
+            tooltip: ItemTooltipData::default(),
         };
         let mut st = TrackerHandle::dummy_for_test().state.lock().clone();
         st.prices = prices;
         let stash = vec![make_item("Divine Orb", 10, "", "Currency")];
-        let bag = vec![make_item("Divine Orb", 5, "MainInventory", "Backpack")];
-        recompute_valuation(&mut st, &stash, &bag);
+        recompute_valuation(&mut st, &stash);
         assert!((st.stash_chaos - 1900.0).abs() < 0.01);
-        assert!((st.backpack_chaos - 950.0).abs() < 0.01);
+        assert_eq!(st.backpack_chaos, 0.0);
         assert!((st.total_chaos - 1900.0).abs() < 0.01);
     }
 
@@ -2553,6 +2510,7 @@ mod tests {
             source_tab: tab.into(),
             tab_id: tab.into(),
             icon: String::new(),
+            tooltip: ItemTooltipData::default(),
         };
 
         let mut prev_prices = PriceTable::default();

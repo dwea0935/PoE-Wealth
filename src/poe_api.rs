@@ -57,6 +57,7 @@ struct RawSocket {
 struct RawProperty {
     name: String,
     values: Vec<serde_json::Value>,
+    display_mode: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -74,10 +75,54 @@ struct RawPoeItem {
     inventory_id: String,
     sockets: Vec<RawSocket>,
     properties: Vec<RawProperty>,
+    requirements: Vec<RawProperty>,
+    enchant_mods: Vec<String>,
     implicit_mods: Vec<String>,
+    fractured_mods: Vec<String>,
     explicit_mods: Vec<String>,
+    crafted_mods: Vec<String>,
+    flavour_text: Vec<String>,
+    descr_text: String,
+    sec_descr_text: String,
     influences: Vec<String>,
     icon: String,
+}
+
+/// Rich in-game Path of Exile item tooltip metadata parsed directly from GGG's stash API.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ItemTooltipData {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub properties: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requirements: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enchant_mods: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub implicit_mods: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fractured_mods: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub explicit_mods: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub crafted_mods: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flavour_text: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub descr_text: String,
+}
+
+impl ItemTooltipData {
+    pub fn is_empty(&self) -> bool {
+        self.properties.is_empty()
+            && self.requirements.is_empty()
+            && self.enchant_mods.is_empty()
+            && self.implicit_mods.is_empty()
+            && self.fractured_mods.is_empty()
+            && self.explicit_mods.is_empty()
+            && self.crafted_mods.is_empty()
+            && self.flavour_text.is_empty()
+            && self.descr_text.is_empty()
+    }
 }
 
 fn check_ggg_error(root: &serde_json::Value, endpoint: &str) -> Result<()> {
@@ -217,49 +262,66 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
                 .collect()
         })
         .unwrap_or_default();
-    let properties = obj
-        .get("properties")
-        .and_then(|x| x.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|p| {
-                    let po = p.as_object()?;
-                    let pname = po
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let values = po
-                        .get("values")
-                        .and_then(|v| v.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    Some(RawProperty {
-                        name: pname,
-                        values,
+    let parse_props = |key: &str| -> Vec<RawProperty> {
+        obj.get(key)
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|p| {
+                        let po = p.as_object()?;
+                        let pname = po
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let values = po
+                            .get("values")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        let display_mode = po
+                            .get("displayMode")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0)
+                            .min(255) as u8;
+                        Some(RawProperty {
+                            name: pname,
+                            values,
+                            display_mode,
+                        })
                     })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let implicit_mods = obj
-        .get("implicitMods")
-        .and_then(|x| x.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|m| m.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    let explicit_mods = obj
-        .get("explicitMods")
-        .and_then(|x| x.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|m| m.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let parse_str_arr = |key: &str| -> Vec<String> {
+        obj.get(key)
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| m.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let properties = parse_props("properties");
+    let requirements = parse_props("requirements");
+    let enchant_mods = parse_str_arr("enchantMods");
+    let implicit_mods = parse_str_arr("implicitMods");
+    let fractured_mods = parse_str_arr("fracturedMods");
+    let explicit_mods = parse_str_arr("explicitMods");
+    let crafted_mods = parse_str_arr("craftedMods");
+    let flavour_text = parse_str_arr("flavourText");
+    let descr_text = obj
+        .get("descrText")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let sec_descr_text = obj
+        .get("secDescrText")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
     let mut influences: Vec<String> = obj
         .get("influences")
         .and_then(|x| x.as_object())
@@ -300,8 +362,15 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
         inventory_id,
         sockets,
         properties,
+        requirements,
+        enchant_mods,
         implicit_mods,
+        fractured_mods,
         explicit_mods,
+        crafted_mods,
+        flavour_text,
+        descr_text,
+        sec_descr_text,
         influences,
         icon,
     })
@@ -350,33 +419,7 @@ fn parse_stash_response(
     Ok((tabs, items))
 }
 
-fn parse_character_items_response(body: &str) -> Result<Vec<NormalizedItem>> {
-    let root: serde_json::Value = serde_json::from_str(body)
-        .with_context(|| format!("Invalid get-items JSON: {}", truncate_preview(body, 140)))?;
-    check_ggg_error(&root, "get-items")?;
-
-    let items = root
-        .get("items")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(parse_raw_item)
-                .map(|raw| {
-                    let src = if raw.inventory_id == "MainInventory" {
-                        "Backpack".to_string()
-                    } else {
-                        format!("Equipped ({})", raw.inventory_id)
-                    };
-                    normalize_raw_item(raw, src)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    Ok(items)
-}
-
-/// Normalized PoE item extracted from either a stash tab or character inventory.
+/// Normalized PoE item extracted from a stash tab.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NormalizedItem {
     pub id: String,
@@ -403,13 +446,11 @@ pub struct NormalizedItem {
     #[serde(default)]
     pub tab_id: String,
     pub icon: String,
+    #[serde(default)]
+    pub tooltip: ItemTooltipData,
 }
 
 impl NormalizedItem {
-    pub fn is_backpack(&self) -> bool {
-        self.inventory_id == "MainInventory"
-    }
-
     pub fn is_map(&self) -> bool {
         if self.map_tier.is_some() || self.map_hint.is_some() {
             return true;
@@ -526,39 +567,6 @@ impl PoeApiClient {
         Ok(chars)
     }
 
-    /// Fetches the character's backpack (`MainInventory`) and equipped items in ONE single API request.
-    pub async fn fetch_character_items(
-        &self,
-        account_name: &str,
-        character_name: &str,
-        realm: &str,
-        poesessid: &str,
-    ) -> Result<Vec<NormalizedItem>> {
-        self.fetch_character_items_cancellable(account_name, character_name, realm, poesessid, None)
-            .await
-    }
-
-    pub async fn fetch_character_items_cancellable(
-        &self,
-        account_name: &str,
-        character_name: &str,
-        realm: &str,
-        poesessid: &str,
-        cancel: Option<&AtomicBool>,
-    ) -> Result<Vec<NormalizedItem>> {
-        if account_name.trim().is_empty() || character_name.trim().is_empty() {
-            bail!("Configure Account Name (Name#1234) and Character Name in Settings first.");
-        }
-        let url = format!(
-            "{POE_BASE_URL}/character-window/get-items?accountName={}&realm={}&character={}",
-            urlencoding::encode(account_name.trim()),
-            urlencoding::encode(realm.trim()),
-            urlencoding::encode(character_name.trim()),
-        );
-        let body = self.get_text_with_cookie(&url, poesessid, cancel).await?;
-        parse_character_items_response(&body)
-    }
-
     /// Fetches a single stash tab (and optionally the full tab list metadata when `include_tabs = true`).
     #[allow(clippy::too_many_arguments)]
     pub async fn fetch_stash_tab(
@@ -659,6 +667,8 @@ fn normalize_raw_item(raw: RawPoeItem, source_tab: String) -> NormalizedItem {
         display_name
     };
 
+    let tooltip = build_item_tooltip_data(&raw);
+
     NormalizedItem {
         id: raw.id,
         display_name,
@@ -678,6 +688,134 @@ fn normalize_raw_item(raw: RawPoeItem, source_tab: String) -> NormalizedItem {
         source_tab,
         tab_id: String::new(),
         icon: raw.icon,
+        tooltip,
+    }
+}
+
+/// Strips GGG rich-text markup tags (`<uniqueitem>{Headhunter}`, `<size:26>{<default>{Corrupted}}`,
+/// `<<set:MS>>`) while keeping clean readable inner text.
+pub fn strip_poe_markup(input: &str) -> String {
+    let base = strip_loc_tags(input);
+    let mut out = String::with_capacity(base.len());
+    let mut chars = base.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '<' {
+            // Skip tag up to matching `>`
+            let mut found_end = false;
+            for nc in chars.by_ref() {
+                if nc == '>' {
+                    found_end = true;
+                    break;
+                }
+            }
+            if !found_end {
+                break;
+            }
+        } else if c == '{' || c == '}' {
+            continue;
+        } else {
+            out.push(c);
+        }
+    }
+    out.replace('\r', "").trim().to_string()
+}
+
+fn format_raw_property(prop: &RawProperty) -> Option<String> {
+    let vals: Vec<String> = prop
+        .values
+        .iter()
+        .filter_map(|v| {
+            v.as_array()
+                .and_then(|a| a.first())
+                .and_then(|s| s.as_str())
+                .map(strip_poe_markup)
+                .filter(|s| !s.is_empty())
+        })
+        .collect();
+    let raw_name = strip_loc_tags(&prop.name);
+    if raw_name.trim().is_empty() && vals.is_empty() {
+        return None;
+    }
+    if prop.display_mode == 3 || raw_name.contains("{0}") {
+        let mut rendered = raw_name;
+        for (i, val) in vals.iter().enumerate() {
+            rendered = rendered.replace(&format!("{{{i}}}"), val);
+        }
+        return Some(strip_poe_markup(&rendered));
+    }
+    let name = strip_poe_markup(&raw_name);
+    if vals.is_empty() {
+        return Some(name);
+    }
+    if prop.display_mode == 1 {
+        return Some(format!("{} {}", vals.join(", "), name));
+    }
+    Some(format!("{name}: {}", vals.join(", ")))
+}
+
+fn build_item_tooltip_data(raw: &RawPoeItem) -> ItemTooltipData {
+    let mut properties: Vec<String> = raw
+        .properties
+        .iter()
+        .filter_map(format_raw_property)
+        .collect();
+    if raw.ilvl > 0 && !matches!(raw.frame_type, 4..=6) {
+        properties.push(format!("Item Level: {}", raw.ilvl));
+    }
+
+    let req_parts: Vec<String> = raw
+        .requirements
+        .iter()
+        .filter_map(|req| {
+            let val = req
+                .values
+                .first()
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|s| s.as_str())
+                .map(strip_poe_markup)?;
+            let rname = strip_poe_markup(&req.name);
+            if rname.eq_ignore_ascii_case("Level") {
+                Some(format!("Level {val}"))
+            } else {
+                Some(format!("{val} {rname}"))
+            }
+        })
+        .collect();
+    let requirements = if req_parts.is_empty() {
+        Vec::new()
+    } else {
+        vec![format!("Requires {}", req_parts.join(", "))]
+    };
+
+    let clean_vec = |v: &[String]| -> Vec<String> {
+        v.iter()
+            .flat_map(|s| s.split('\n'))
+            .map(strip_poe_markup)
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+
+    let mut descr_parts: Vec<String> = Vec::new();
+    let sec = strip_poe_markup(&raw.sec_descr_text);
+    if !sec.is_empty() {
+        descr_parts.push(sec);
+    }
+    let descr = strip_poe_markup(&raw.descr_text);
+    if !descr.is_empty() {
+        descr_parts.push(descr);
+    }
+
+    ItemTooltipData {
+        properties,
+        requirements,
+        enchant_mods: clean_vec(&raw.enchant_mods),
+        implicit_mods: clean_vec(&raw.implicit_mods),
+        fractured_mods: clean_vec(&raw.fractured_mods),
+        explicit_mods: clean_vec(&raw.explicit_mods),
+        crafted_mods: clean_vec(&raw.crafted_mods),
+        flavour_text: clean_vec(&raw.flavour_text),
+        descr_text: descr_parts.join("\n"),
     }
 }
 
@@ -1020,5 +1158,53 @@ mod tests {
         assert_eq!(items[3].display_name, "Hidden Sanctuary");
         assert_eq!(items[4].display_name, "Doryani's Machinarium");
         assert!(items[4].is_map());
+    }
+
+    #[test]
+    fn parses_full_ggg_tooltip_metadata_and_strips_poe_markup() {
+        assert_eq!(
+            strip_poe_markup("<size:26>{<uniqueitem>{Headhunter}}\r\n<corrupted>{Corrupted}"),
+            "Headhunter\nCorrupted"
+        );
+        let json = r#"{
+            "tabs": [],
+            "items": [
+                {
+                    "id": "card1",
+                    "name": "",
+                    "typeLine": "The Apothecary",
+                    "baseType": "The Apothecary",
+                    "stackSize": 2,
+                    "frameType": 6,
+                    "properties": [{"name": "Stack Size", "values": [["2/5", 0]], "displayMode": 0}],
+                    "explicitMods": ["<uniqueitem>{Mageblood}"],
+                    "flavourText": ["Some things are better left bottled."]
+                },
+                {
+                    "id": "flask1",
+                    "name": "",
+                    "typeLine": "Quicksilver Flask",
+                    "baseType": "Quicksilver Flask",
+                    "frameType": 0,
+                    "ilvl": 84,
+                    "properties": [{"name": "Lasts {0} Seconds", "values": [["6.00", 0]], "displayMode": 3}],
+                    "requirements": [{"name": "Level", "values": [["4", 0]], "displayMode": 0}],
+                    "descrText": "Right click to drink."
+                }
+            ]
+        }"#;
+        let (_, items) = parse_stash_response(json, 0, Some("Cards")).expect("tooltip parse");
+        assert_eq!(items[0].tooltip.properties, vec!["Stack Size: 2/5"]);
+        assert_eq!(items[0].tooltip.explicit_mods, vec!["Mageblood"]);
+        assert_eq!(
+            items[0].tooltip.flavour_text,
+            vec!["Some things are better left bottled."]
+        );
+        assert_eq!(
+            items[1].tooltip.properties,
+            vec!["Lasts 6.00 Seconds", "Item Level: 84"]
+        );
+        assert_eq!(items[1].tooltip.requirements, vec!["Requires Level 4"]);
+        assert_eq!(items[1].tooltip.descr_text, "Right click to drink.");
     }
 }
