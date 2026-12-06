@@ -16,13 +16,12 @@ jobs:
     name: Windows x86_64 (MSVC + WebView2)
     runs-on: windows-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Setup MSVC developer environment (link.exe + rc.exe)
-        uses: ilammy/msvc-dev-cmd@v1
+      - name: Checkout SHA-256 repository
+        shell: bash
+        run: |
+          git clone --no-checkout "https://github.com/${{ github.repository }}.git" .
+          git fetch origin "${{ github.ref }}"
+          git checkout "${{ github.sha }}"
 
       - name: Setup Rust stable (MSVC)
         uses: dtolnay/rust-toolchain@stable
@@ -30,7 +29,7 @@ jobs:
           components: clippy
 
       - name: Cache Cargo registry & target
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/bin/
@@ -62,7 +61,7 @@ jobs:
           Get-FileHash dist/poe-wealth-windows-x86_64/poe-wealth.exe -Algorithm SHA256
 
       - name: Upload Windows MSVC artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: poe-wealth-windows-x86_64-msvc
           path: dist/poe-wealth-windows-x86_64.zip
@@ -72,10 +71,12 @@ jobs:
     name: Linux x86_64 (Wayland/X11)
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      - name: Checkout SHA-256 repository
+        shell: bash
+        run: |
+          git clone --no-checkout "https://github.com/${{ github.repository }}.git" .
+          git fetch origin "${{ github.ref }}"
+          git checkout "${{ github.sha }}"
 
       - name: Install system libraries
         run: |
@@ -94,7 +95,7 @@ jobs:
           components: clippy
 
       - name: Cache Cargo registry & target
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/bin/
@@ -123,7 +124,7 @@ jobs:
           sha256sum dist/poe-wealth-linux-x86_64/poe-wealth
 
       - name: Upload Linux artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: poe-wealth-linux-x86_64
           path: dist/poe-wealth-linux-x86_64.tar.gz
