@@ -39,6 +39,8 @@ fn main() -> Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("PoE Wealth")
         .with_app_id("local.poe.wealth")
+        .with_decorations(false)
+        .with_resizable(true)
         .with_inner_size([win_geom.width, win_geom.height])
         .with_min_inner_size([860.0, 560.0])
         .with_maximized(win_geom.maximized);

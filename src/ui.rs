@@ -127,6 +127,7 @@ pub struct PoeWealthApp {
     window_geom: WindowGeometry,
     window_geom_dirty: bool,
     last_window_change: Instant,
+    window_controls_rect: egui::Rect,
 
     // Disk-cached async Path of Exile item/currency icon textures
     icons: IconCache,
@@ -530,10 +531,10 @@ fn build_list_card_frame_shapes(
         (1.0_f32, BORDER_SUBTLE)
     };
     egui::Shape::Vec(vec![
-        egui::Shape::rect_filled(rect, CornerRadius::same(5), fill),
+        egui::Shape::rect_filled(rect, CornerRadius::same(3), fill),
         egui::Shape::rect_stroke(
             rect,
-            CornerRadius::same(5),
+            CornerRadius::same(3),
             Stroke::new(stroke_w, border),
             egui::StrokeKind::Inside,
         ),
@@ -867,6 +868,7 @@ impl PoeWealthApp {
             window_geom,
             window_geom_dirty: false,
             last_window_change: Instant::now(),
+            window_controls_rect: egui::Rect::NOTHING,
             icons,
             tab_anim_start: Instant::now() - Duration::from_secs(1),
             tab_lip_from: None,
@@ -1041,6 +1043,9 @@ impl eframe::App for PoeWealthApp {
         if self.active_tab != NavTab::Inventory {
             self.stash_hover_key = None;
         }
+
+        // Custom frameless window chrome: 1px outer frame hairline + 8-direction Wayland resize handles
+        self.handle_frameless_window_chrome(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1058,14 +1063,19 @@ impl PoeWealthApp {
     }
 
     fn render_top_panels(&mut self, ctx: &egui::Context, state: &TrackerState) {
-        // 1. Compact Command & Sync Progress Bar (with underscored character selector under brand)
+        // 1. Custom Frameless App Header (SVG logo + POE WEALTH + drag/double-click + Sync + Min/Max/Close)
         egui::TopBottomPanel::top("top_command_bar")
             .exact_height(62.0)
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(BG_RAIL)
-                    .inner_margin(Margin::symmetric(20, 7)),
+                    .inner_margin(Margin {
+                        left: 16,
+                        right: 12,
+                        top: 7,
+                        bottom: 7,
+                    }),
             )
             .show(ctx, |ui| {
                 self.render_top_bar(ui, state);
@@ -1133,7 +1143,7 @@ impl PoeWealthApp {
                 egui::Frame::new()
                     .fill(Color32::from_rgba_unmultiplied(15, 19, 27, 248))
                     .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(7))
+                    .corner_radius(CornerRadius::same(4))
                     .shadow(egui::Shadow {
                         offset: [0, 8],
                         blur: 22,
@@ -1560,7 +1570,7 @@ impl PoeWealthApp {
                 egui::Frame::new()
                     .fill(Color32::from_rgba_unmultiplied(15, 19, 27, 248))
                     .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(7))
+                    .corner_radius(CornerRadius::same(4))
                     .shadow(egui::Shadow {
                         offset: [0, 8],
                         blur: 22,
@@ -2059,7 +2069,7 @@ impl PoeWealthApp {
                 egui::Frame::new()
                     .fill(Color32::from_rgba_unmultiplied(15, 19, 27, 252))
                     .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
-                    .corner_radius(CornerRadius::same(7))
+                    .corner_radius(CornerRadius::same(4))
                     .shadow(egui::Shadow {
                         offset: [0, 10],
                         blur: 24,
@@ -2274,6 +2284,20 @@ impl PoeWealthApp {
         let full_rect = ui.max_rect();
         let shelf_y = full_rect.bottom();
 
+        // Allow dragging / double-clicking empty space on the folder tab strip to move/maximize window
+        let strip_drag = ui.interact(
+            full_rect.expand2(Vec2::new(20.0, 2.0)),
+            egui::Id::new("window_tabstrip_drag"),
+            egui::Sense::click_and_drag(),
+        );
+        if strip_drag.double_clicked() {
+            let is_max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+        } else if strip_drag.drag_started_by(egui::PointerButton::Primary) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+
         let tabs = [
             (NavTab::Overview, "Overview"),
             (NavTab::Inventory, "Stash"),
@@ -2318,8 +2342,8 @@ impl PoeWealthApp {
                 };
 
                 let rounding = CornerRadius {
-                    nw: 6,
-                    ne: 6,
+                    nw: 4,
+                    ne: 4,
                     sw: 0,
                     se: 0,
                 };
@@ -2468,23 +2492,122 @@ impl PoeWealthApp {
         }
     }
 
+    /// Paints a crisp 1px outer border when unmaximized and handles 8-direction Wayland/X11
+    /// perimeter resize drag gestures so the frameless window resizes natively from every edge.
+    fn handle_frameless_window_chrome(&self, ctx: &egui::Context) {
+        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        if is_maximized {
+            return;
+        }
+        let screen = ctx.screen_rect();
+        if screen.width() < 100.0 || screen.height() < 100.0 {
+            return;
+        }
+
+        // Crisp 1px obsidian perimeter hairline defining the frameless window edge
+        let border_layer = egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("frameless_window_outer_border"),
+        );
+        ctx.layer_painter(border_layer).rect_stroke(
+            screen,
+            CornerRadius::ZERO,
+            Stroke::new(1.0_f32, Color32::from_rgb(46, 54, 70)),
+            egui::StrokeKind::Inside,
+        );
+
+        let (hover_pos, primary_pressed, any_down) = ctx.input(|i| {
+            (
+                i.pointer.hover_pos(),
+                i.pointer.primary_pressed(),
+                i.pointer.any_down(),
+            )
+        });
+        let Some(pos) = hover_pos else {
+            return;
+        };
+        // Never hijack clicks over the top-right window control buttons
+        if self.window_controls_rect.contains(pos) {
+            return;
+        }
+
+        let edge = 6.0_f32;
+        let on_left = pos.x <= screen.left() + edge;
+        let on_right = pos.x >= screen.right() - edge;
+        let on_top = pos.y <= screen.top() + edge;
+        let on_bottom = pos.y >= screen.bottom() - edge;
+
+        let resize = match (on_left, on_right, on_top, on_bottom) {
+            (true, false, true, false) => Some((
+                egui::ResizeDirection::NorthWest,
+                egui::CursorIcon::ResizeNorthWest,
+            )),
+            (false, true, true, false) => Some((
+                egui::ResizeDirection::NorthEast,
+                egui::CursorIcon::ResizeNorthEast,
+            )),
+            (true, false, false, true) => Some((
+                egui::ResizeDirection::SouthWest,
+                egui::CursorIcon::ResizeSouthWest,
+            )),
+            (false, true, false, true) => Some((
+                egui::ResizeDirection::SouthEast,
+                egui::CursorIcon::ResizeSouthEast,
+            )),
+            (true, false, false, false) => {
+                Some((egui::ResizeDirection::West, egui::CursorIcon::ResizeWest))
+            }
+            (false, true, false, false) => {
+                Some((egui::ResizeDirection::East, egui::CursorIcon::ResizeEast))
+            }
+            (false, false, true, false) => Some((
+                egui::ResizeDirection::North,
+                egui::CursorIcon::ResizeNorth,
+            )),
+            (false, false, false, true) => Some((
+                egui::ResizeDirection::South,
+                egui::CursorIcon::ResizeSouth,
+            )),
+            _ => None,
+        };
+
+        if let Some((dir, cursor)) = resize {
+            if !any_down || primary_pressed {
+                ctx.set_cursor_icon(cursor);
+            }
+            if primary_pressed {
+                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+            }
+        }
+    }
+
     fn render_top_bar(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
+        // Background drag & double-click maximize handler across the entire custom app header
+        let bar_rect = ui.max_rect().expand2(Vec2::new(16.0, 7.0));
+        let title_drag = ui.interact(
+            bar_rect,
+            egui::Id::new("custom_window_titlebar_drag"),
+            egui::Sense::click_and_drag(),
+        );
+        if title_drag.double_clicked() {
+            let is_max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+        } else if title_drag.drag_started_by(egui::PointerButton::Primary) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+
         ui.horizontal_centered(|ui| {
-            // Left column: POE WEALTH + League tag, with underscored active character switcher cleanly beneath
+            // Top-left corner: PoE Wealth SVG vector icon + brand title + league badge + character switcher
+            let (logo_rect, _) =
+                ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::hover());
+            paint_poe_wealth_logo(ui.painter(), logo_rect);
+            ui.add_space(6.0);
+
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.add_space(1.0);
                 ui.horizontal(|ui| {
-                    let (rect, _) =
-                        ui.allocate_exact_size(Vec2::new(6.0, 18.0), egui::Sense::hover());
-                    ui.painter().rect_filled(
-                        egui::Rect::from_min_size(
-                            rect.min + Vec2::new(0.0, 2.0),
-                            Vec2::new(3.0, 14.0),
-                        ),
-                        CornerRadius::same(1),
-                        ACCENT_GOLD,
-                    );
                     ui.label(
                         RichText::new("POE WEALTH")
                             .font(Self::font_poe_bold(15.5))
@@ -2493,7 +2616,7 @@ impl PoeWealthApp {
                     ui.add_space(6.0);
                     egui::Frame::new()
                         .fill(BG_CARD)
-                        .corner_radius(CornerRadius::same(4))
+                        .corner_radius(CornerRadius::same(3))
                         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                         .inner_margin(Margin::symmetric(7, 2))
                         .show(ui, |ui| {
@@ -2507,7 +2630,6 @@ impl PoeWealthApp {
 
                 // Underscored character name directly beneath POE WEALTH (no box, no arrow, no border)
                 ui.horizontal(|ui| {
-                    ui.add_space(14.0);
                     let char_label = if !state.config.character_name.is_empty() {
                         state.config.character_name.as_str()
                     } else {
@@ -2571,11 +2693,144 @@ impl PoeWealthApp {
                     resp.on_hover_text("Click to switch active character");
                 });
             });
-            ui.add_space(16.0);
+            ui.add_space(14.0);
 
-            // Allocate right-side action buttons first so the status line & animated progress bar
-            // dynamically expand to 100% of whatever horizontal width remains as the window resizes.
+            // Allocate right-side window controls & action buttons first so the status line &
+            // animated progress bar dynamically expand to 100% of whatever horizontal width remains.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Custom Frameless Window Controls: Close, Maximize/Restore, Minimize (vector-crisp)
+                let win_btn_sz = Vec2::new(32.0, 28.0);
+                let is_max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+
+                // 1. Close button (far right)
+                let (close_r, close_resp) =
+                    ui.allocate_exact_size(win_btn_sz, egui::Sense::click());
+                let close_bg = if close_resp.is_pointer_button_down_on() {
+                    Color32::from_rgb(164, 38, 46)
+                } else if close_resp.hovered() {
+                    Color32::from_rgb(192, 50, 58)
+                } else {
+                    Color32::TRANSPARENT
+                };
+                let close_fg = if close_resp.hovered() || close_resp.is_pointer_button_down_on() {
+                    Color32::WHITE
+                } else {
+                    TEXT_SECONDARY
+                };
+                if close_bg != Color32::TRANSPARENT {
+                    ui.painter()
+                        .rect_filled(close_r, CornerRadius::same(3), close_bg);
+                }
+                let cc = close_r.center();
+                let cr = 4.5_f32;
+                ui.painter().line_segment(
+                    [egui::pos2(cc.x - cr, cc.y - cr), egui::pos2(cc.x + cr, cc.y + cr)],
+                    Stroke::new(1.35_f32, close_fg),
+                );
+                ui.painter().line_segment(
+                    [egui::pos2(cc.x + cr, cc.y - cr), egui::pos2(cc.x - cr, cc.y + cr)],
+                    Stroke::new(1.35_f32, close_fg),
+                );
+                if close_resp.on_hover_text("Close").clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+
+                ui.add_space(2.0);
+
+                // 2. Maximize / Restore button
+                let (max_r, max_resp) = ui.allocate_exact_size(win_btn_sz, egui::Sense::click());
+                if max_resp.hovered() || max_resp.is_pointer_button_down_on() {
+                    ui.painter()
+                        .rect_filled(max_r, CornerRadius::same(3), BG_HOVER);
+                }
+                let max_fg = if max_resp.hovered() {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_SECONDARY
+                };
+                let mc = max_r.center();
+                if is_max {
+                    // Classic overlapping restore squares
+                    let front = egui::Rect::from_center_size(
+                        egui::pos2(mc.x - 1.5, mc.y + 1.5),
+                        Vec2::splat(7.5),
+                    );
+                    ui.painter().rect_stroke(
+                        front,
+                        CornerRadius::same(1),
+                        Stroke::new(1.25_f32, max_fg),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(front.left() + 2.0, front.top() - 2.5),
+                            egui::pos2(front.right() + 2.5, front.top() - 2.5),
+                        ],
+                        Stroke::new(1.2_f32, max_fg),
+                    );
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(front.right() + 2.5, front.top() - 2.5),
+                            egui::pos2(front.right() + 2.5, front.bottom() - 2.0),
+                        ],
+                        Stroke::new(1.2_f32, max_fg),
+                    );
+                } else {
+                    let sq = egui::Rect::from_center_size(mc, Vec2::splat(9.0));
+                    ui.painter().rect_stroke(
+                        sq,
+                        CornerRadius::same(1),
+                        Stroke::new(1.25_f32, max_fg),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                let max_tip = if is_max { "Restore" } else { "Maximize" };
+                if max_resp.on_hover_text(max_tip).clicked() {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                }
+
+                ui.add_space(2.0);
+
+                // 3. Minimize button
+                let (min_r, min_resp) = ui.allocate_exact_size(win_btn_sz, egui::Sense::click());
+                if min_resp.hovered() || min_resp.is_pointer_button_down_on() {
+                    ui.painter()
+                        .rect_filled(min_r, CornerRadius::same(3), BG_HOVER);
+                }
+                let min_fg = if min_resp.hovered() {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_SECONDARY
+                };
+                let nc = min_r.center();
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(nc.x - 5.0, nc.y + 3.0),
+                        egui::pos2(nc.x + 5.0, nc.y + 3.0),
+                    ],
+                    Stroke::new(1.35_f32, min_fg),
+                );
+                if min_resp.on_hover_text("Minimize").clicked() {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+
+                self.window_controls_rect = close_r.union(max_r).union(min_r).expand(4.0);
+
+                // Subtle vertical hairline separating window controls from app actions
+                ui.add_space(6.0);
+                let (sep_r, _) =
+                    ui.allocate_exact_size(Vec2::new(1.0, 20.0), egui::Sense::hover());
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(sep_r.center().x, sep_r.top()),
+                        egui::pos2(sep_r.center().x, sep_r.bottom()),
+                    ],
+                    Stroke::new(1.0_f32, BORDER_SUBTLE),
+                );
+                ui.add_space(6.0);
+
                 let sync_running = self.handle.is_stash_sync_running();
                 let busy = state.busy_message.is_some();
 
@@ -2587,7 +2842,7 @@ impl PoeWealthApp {
                     )
                     .fill(BG_CARD)
                     .stroke(Stroke::new(1.0_f32, ACCENT_RED))
-                    .corner_radius(CornerRadius::same(5))
+                    .corner_radius(CornerRadius::same(3))
                     .min_size(Vec2::new(92.0, 30.0));
                     if ui.add(stop_btn).clicked() {
                         self.handle.cancel_stash_sync();
@@ -2603,7 +2858,7 @@ impl PoeWealthApp {
                         1.0_f32,
                         if busy { BORDER_SUBTLE } else { ACCENT_GOLD_DIM },
                     ))
-                    .corner_radius(CornerRadius::same(5))
+                    .corner_radius(CornerRadius::same(3))
                     .min_size(Vec2::new(96.0, 30.0));
 
                     if ui.add_enabled(!busy, sync_stash_btn).clicked() {
@@ -2622,7 +2877,7 @@ impl PoeWealthApp {
                     1.0_f32,
                     if busy { BORDER_SUBTLE } else { ACCENT_GOLD_DIM },
                 ))
-                .corner_radius(CornerRadius::same(5))
+                .corner_radius(CornerRadius::same(3))
                 .min_size(Vec2::new(108.0, 30.0));
                 let price_tip = if state.config.auto_price_refresh_mins == 0 {
                     "Fetch latest poe.ninja prices for all tabs (auto-refresh off)".to_string()
@@ -3544,7 +3799,7 @@ impl PoeWealthApp {
                         let bg_idx = ui.painter().add(egui::Shape::Noop);
                         let frame_resp = egui::Frame::new()
                             .fill(Color32::TRANSPARENT)
-                            .corner_radius(CornerRadius::same(5))
+                            .corner_radius(CornerRadius::same(3))
                             .stroke(Stroke::NONE)
                             .inner_margin(Margin::symmetric(8, 5))
                             .show(ui, |ui| {
@@ -4543,7 +4798,7 @@ impl PoeWealthApp {
 
                                                     let adv_resp = egui::Frame::new()
                                                         .fill(Color32::from_rgb(20, 22, 30))
-                                                        .corner_radius(CornerRadius::same(6))
+                                                        .corner_radius(CornerRadius::same(3))
                                                         .stroke(Stroke::new(
                                                             1.0_f32,
                                                             Color32::from_rgba_unmultiplied(
@@ -5839,7 +6094,7 @@ impl PoeWealthApp {
                                     let bg_idx = ui.painter().add(egui::Shape::Noop);
                                     let frame_resp = egui::Frame::new()
                                         .fill(Color32::TRANSPARENT)
-                                        .corner_radius(CornerRadius::same(5))
+                                        .corner_radius(CornerRadius::same(3))
                                         .stroke(Stroke::NONE)
                                         .inner_margin(Margin::symmetric(8, 6))
                                         .show(ui, |ui| {
@@ -6438,7 +6693,7 @@ impl PoeWealthApp {
                             // Stack 2: Budget / Target Cost <-> Surplus or Remaining
                             egui::Frame::new()
                                 .fill(BG_CARD_ALT)
-                                .corner_radius(CornerRadius::same(5))
+                                .corner_radius(CornerRadius::same(3))
                                 .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                                 .inner_margin(Margin::symmetric(10, 8))
                                 .show(ui, |ui| {
@@ -7251,7 +7506,7 @@ impl PoeWealthApp {
                 1.0_f32,
                 if busy { BORDER_SUBTLE } else { ACCENT_GOLD_DIM },
             ))
-            .corner_radius(CornerRadius::same(5))
+            .corner_radius(CornerRadius::same(3))
             .min_size(Vec2::new(ui.available_width(), 34.0));
             if ui.add_enabled(!busy, login_btn).clicked() {
                 self.handle.send(TrackerCommand::LaunchWebLogin);
@@ -7898,7 +8153,7 @@ fn column_card(
             ui.set_max_width(w);
             egui::Frame::new()
                 .fill(BG_CARD)
-                .corner_radius(CornerRadius::same(7))
+                .corner_radius(CornerRadius::same(3))
                 .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                 .inner_margin(Margin::same(14))
                 .show(ui, |ui| {
@@ -7910,6 +8165,82 @@ fn column_card(
                     ui.vertical(add_contents);
                 });
         },
+    );
+}
+
+/// Paints the exact `local.poe.wealth.svg` app emblem (`viewBox="0 0 128 128"`) directly as
+/// anti-aliased vectors so it stays razor-sharp at every display scale factor.
+fn paint_poe_wealth_logo(painter: &egui::Painter, rect: egui::Rect) {
+    let side = rect.width().min(rect.height());
+    let origin = egui::pos2(
+        rect.center().x - side * 0.5,
+        rect.center().y - side * 0.5,
+    );
+    let s = side / 128.0;
+    let pt = |x: f32, y: f32| egui::pos2(origin.x + x * s, origin.y + y * s);
+
+    // Rounded dark obsidian tile (`x=6..122, y=6..122, rx=24`)
+    let tile = egui::Rect::from_min_max(pt(6.0, 6.0), pt(122.0, 122.0));
+    let rx = (24.0 * s).round().clamp(3.0, 12.0) as u8;
+    painter.rect_filled(tile, CornerRadius::same(rx), Color32::from_rgb(17, 21, 29));
+    // Subtle top sheen echoing the SVG's `#171b24 -> #0b0d11` diagonal gradient
+    let sheen = egui::Rect::from_min_max(tile.min, egui::pos2(tile.max.x, tile.center().y));
+    painter.rect_filled(
+        sheen,
+        CornerRadius {
+            nw: rx,
+            ne: rx,
+            sw: 0,
+            se: 0,
+        },
+        Color32::from_rgba_unmultiplied(36, 44, 60, 42),
+    );
+    painter.rect_stroke(
+        tile,
+        CornerRadius::same(rx),
+        Stroke::new((3.0 * s).max(1.0), Color32::from_rgb(44, 52, 69)),
+        egui::StrokeKind::Inside,
+    );
+
+    // Inner translucent gold diamond (`64,42 82,64 64,86 46,64`, opacity 0.22)
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            pt(64.0, 42.0),
+            pt(82.0, 64.0),
+            pt(64.0, 86.0),
+            pt(46.0, 64.0),
+        ],
+        Color32::from_rgba_unmultiplied(216, 177, 100, 56),
+        Stroke::NONE,
+    ));
+
+    // Outer gold diamond (`64,24 98,64 64,104 30,64`, stroke-width 6)
+    painter.add(egui::Shape::closed_line(
+        vec![
+            pt(64.0, 24.0),
+            pt(98.0, 64.0),
+            pt(64.0, 104.0),
+            pt(30.0, 64.0),
+        ],
+        Stroke::new((6.0 * s).max(1.5), Color32::from_rgb(218, 177, 100)),
+    ));
+
+    // Crisp ascending trend polyline (`38,76 54,60 66,70 88,46`, stroke-width 5.5)
+    painter.add(egui::Shape::line(
+        vec![
+            pt(38.0, 76.0),
+            pt(54.0, 60.0),
+            pt(66.0, 70.0),
+            pt(88.0, 46.0),
+        ],
+        Stroke::new((5.5 * s).max(1.35), Color32::from_rgb(236, 239, 244)),
+    ));
+
+    // Gold peak dot (`cx=88, cy=46, r=4.5`)
+    painter.circle_filled(
+        pt(88.0, 46.0),
+        (4.5 * s).max(1.4),
+        Color32::from_rgb(212, 169, 91),
     );
 }
 
@@ -8217,10 +8548,10 @@ fn render_net_worth_chart(
             .clamp(plot_rect.top() + 4.0, (plot_rect.bottom() - tip_h - 4.0).max(plot_rect.top() + 4.0));
         let tip_rect = egui::Rect::from_min_size(egui::pos2(tip_x, tip_y), Vec2::new(tip_w, tip_h));
 
-        painter.rect_filled(tip_rect, CornerRadius::same(5), BG_CANVAS);
+        painter.rect_filled(tip_rect, CornerRadius::same(3), BG_CANVAS);
         painter.rect_stroke(
             tip_rect,
-            CornerRadius::same(5),
+            CornerRadius::same(3),
             Stroke::new(1.0_f32, ACCENT_GOLD_DIM),
             egui::StrokeKind::Inside,
         );
@@ -8469,7 +8800,7 @@ fn render_goal_7d_mini_chart(
     let box_h = height.max(62.0);
     egui::Frame::new()
         .fill(BG_CARD_ALT)
-        .corner_radius(CornerRadius::same(5))
+        .corner_radius(CornerRadius::same(3))
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
         .inner_margin(Margin::symmetric(10, 7))
         .show(ui, |ui| {
@@ -8901,10 +9232,10 @@ fn render_goal_price_chart(
             (plot_rect.bottom() - tip_h - 4.0).max(plot_rect.top() + 4.0),
         );
         let tip_rect = egui::Rect::from_min_size(egui::pos2(tip_x, tip_y), Vec2::new(tip_w, tip_h));
-        painter.rect_filled(tip_rect, CornerRadius::same(5), BG_CANVAS);
+        painter.rect_filled(tip_rect, CornerRadius::same(3), BG_CANVAS);
         painter.rect_stroke(
             tip_rect,
-            CornerRadius::same(5),
+            CornerRadius::same(3),
             Stroke::new(1.0_f32, ACCENT_GOLD_DIM),
             egui::StrokeKind::Inside,
         );
@@ -9288,18 +9619,18 @@ fn apply_obsidian_theme(ctx: &egui::Context) {
     visuals.widgets.inactive.weak_bg_fill = BG_CARD_ALT;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(5);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(3);
 
     visuals.widgets.hovered.bg_fill = BG_HOVER;
     visuals.widgets.hovered.weak_bg_fill = BG_HOVER;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BORDER_STRONG);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(5);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(3);
 
     visuals.widgets.active.bg_fill = BG_HOVER;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT_GOLD);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.active.corner_radius = CornerRadius::same(5);
+    visuals.widgets.active.corner_radius = CornerRadius::same(3);
 
     ctx.set_visuals(visuals);
 
@@ -9357,6 +9688,7 @@ mod tests {
             window_geom: WindowGeometry::default(),
             window_geom_dirty: false,
             last_window_change: Instant::now(),
+            window_controls_rect: egui::Rect::NOTHING,
             icons: IconCache::new(),
             tab_anim_start: Instant::now() - Duration::from_secs(1),
             tab_lip_from: None,
@@ -11134,5 +11466,103 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn custom_frameless_header_renders_logo_controls_and_resizes_cleanly() {
+        let ctx = egui::Context::default();
+        install_crisp_fonts(&ctx);
+        apply_obsidian_theme(&ctx);
+        let mut app = make_test_app();
+        app.active_tab = NavTab::Overview;
+        let state = app.handle.state.lock().clone();
+
+        for size in [Vec2::new(1440.0, 900.0), Vec2::new(860.0, 560.0)] {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.render_top_panels(ctx, &state);
+                    app.handle_frameless_window_chrome(ctx);
+                },
+            );
+            assert!(
+                app.window_controls_rect.width() >= 96.0
+                    && app.window_controls_rect.right() <= size.x,
+                "Window controls must sit cleanly inside top-right header at {:?}; rect={:?}",
+                size,
+                app.window_controls_rect
+            );
+            // Verify vector SVG logo polygon + polyline shapes were emitted in the top-left header
+            let has_logo_poly = out.shapes.iter().any(|cs| {
+                matches!(&cs.shape, egui::Shape::Path(p) if !p.points.is_empty() && p.points[0].x < 60.0 && p.points[0].y < 60.0)
+            });
+            assert!(
+                has_logo_poly,
+                "Expected vector PoE Wealth SVG logo in top-left corner at {:?}",
+                size
+            );
+        }
+
+        // Verify clicking Close button (rightmost inside window_controls_rect) dispatches ViewportCommand::Close
+        // without accidentally triggering StartDrag!
+        let click_sz = Vec2::new(1280.0, 720.0);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, click_sz)),
+                ..Default::default()
+            },
+            |ctx| app.render_top_panels(ctx, &state),
+        );
+        let close_pos = egui::pos2(
+            app.window_controls_rect.right() - 18.0,
+            app.window_controls_rect.center().y,
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, click_sz)),
+                events: vec![egui::Event::PointerMoved(close_pos)],
+                ..Default::default()
+            },
+            |ctx| app.render_top_panels(ctx, &state),
+        );
+        let out_click = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, click_sz)),
+                events: vec![
+                    egui::Event::PointerButton {
+                        pos: close_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: close_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| app.render_top_panels(ctx, &state),
+        );
+        let root_cmds = &out_click.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(
+            root_cmds
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::Close)),
+            "Clicking custom Close button must dispatch ViewportCommand::Close; got {:?}",
+            root_cmds
+        );
+        assert!(
+            !root_cmds
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::StartDrag)),
+            "Clicking Close button must NEVER fire StartDrag; got {:?}",
+            root_cmds
+        );
     }
 }
