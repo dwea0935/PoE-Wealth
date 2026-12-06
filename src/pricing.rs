@@ -142,7 +142,7 @@ impl PriceTable {
         );
         let resp = client
             .get(&url)
-            .header("User-Agent", "poe-wealth/0.1.0")
+            .header("User-Agent", crate::app_info::USER_AGENT)
             .send()
             .await
             .context("Failed reaching poe.ninja")?;
@@ -163,7 +163,7 @@ impl PriceTable {
         );
         if let Ok(ic_resp) = client
             .get(&icon_url)
-            .header("User-Agent", "poe-wealth/0.1.0")
+            .header("User-Agent", crate::app_info::USER_AGENT)
             .send()
             .await
         {
@@ -852,7 +852,7 @@ pub async fn fetch_active_leagues() -> Result<Vec<String>> {
         .build()?;
     let resp = client
         .get("https://poe.ninja/poe1/api/data/index-state")
-        .header("User-Agent", "poe-wealth/0.1.0")
+        .header("User-Agent", crate::app_info::USER_AGENT)
         .send()
         .await?;
     let root: IndexStateRoot = resp.json().await?;

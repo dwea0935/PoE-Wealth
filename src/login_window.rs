@@ -145,7 +145,7 @@ pub fn run_login_window() -> anyhow::Result<()> {
             popup_view.connect_ready_to_show(move |_| {
                 win_show.present();
             });
-            let win_close = popup_win.clone();
+            let win_close = popup_win;
             popup_view.connect_close(move |_| {
                 win_close.close();
             });
@@ -193,11 +193,9 @@ pub fn run_login_window() -> anyhow::Result<()> {
 
         let run_probe = {
             let webview = webview.clone();
-            let session = session.clone();
             let window = window.clone();
             let app = app.clone();
             let emitted = emitted.clone();
-            let status_lbl = status_lbl.clone();
 
             move |manual: bool| {
                 if emitted.get() {
@@ -337,8 +335,8 @@ pub fn run_login_window() -> anyhow::Result<()> {
 
         // Lightweight periodic check only while on an authenticated pathofexile.com page
         // (handles SPA/client-side transitions after OAuth redirects).
-        let probe_timer = run_probe.clone();
-        let emitted_timer = emitted.clone();
+        let probe_timer = run_probe;
+        let emitted_timer = emitted;
         glib::timeout_add_local(std::time::Duration::from_millis(1200), move || {
             if emitted_timer.get() {
                 return glib::ControlFlow::Break;

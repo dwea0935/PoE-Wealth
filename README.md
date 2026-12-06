@@ -1,16 +1,24 @@
 # PoE Wealth
 
-Standalone native Rust (`eframe`/`egui`) net-worth & per-run profit tracker for Path of Exile on Linux Wayland.
+**Version 1.0.0 — Developed by Dwea**
 
-## Design Goals
-- **Zero GGG rate-limit issues:** Dynamically parses `X-Rate-Limit-Account`, `X-Rate-Limit-Account-State`, and `Retry-After` headers on every response, preserving a conservative safety buffer so concurrent trading never triggers HTTP 429s.
-- **1-call per-run profit tracking:** Watches Path of Exile's `Client.txt` via `inotify` (distinguishing Azurite Mine Encampment from actual Delve combat depths) and diffs your backpack (`get-items`) on zone entry and return to Hideout/Camp.
-- **Zero game-time overhead:** Repaints on demand only (`0%` CPU / GPU when idle on a second monitor).
-- **In-app Path of Exile sign-in:** Launches an isolated ephemeral GTK4 + WebKitGTK login window (`--login-window`) supporting Steam, Epic, and email/2FA login, automatically capturing `POESESSID` (`0600` local file) and auto-filling your `AccountName#discriminator` without DevTools.
-- **Local-only SQLite persistence:** Stores synced stash items, backpack items, tab metadata, characters, net-worth snapshots, and per-run profit ledgers in `~/.config/poe-wealth/poe-wealth.db` (SQLite 3, WAL mode), disk-cached PoE item/currency icons in `~/.config/poe-wealth/icons/`, window geometry in `~/.config/poe-wealth/config.ini`, and `POESESSID` isolated in `~/.config/poe-wealth/session.key` (`0600` permissions).
+Standalone native Rust (`eframe`/`egui`) net-worth, stash valuation, economy snapshot, and goal tracker for Path of Exile on Linux Wayland.
 
-## Build & Run
+## Features
+- **GGG Rate-Limit Safe:** Dynamically parses `X-Rate-Limit-Account`, `X-Rate-Limit-Account-State`, and `Retry-After` headers on every response with a conservative safety buffer so trading never triggers HTTP 429s.
+- **Full-Economy Snapshots (`Item Flow` & `Price Changes`):** Tracks physical stack gains/spends separately from held-item market price shifts on `poe.ninja`, with SQLite persistence and rolling baseline deduplication.
+- **Accurate Stash Valuation & In-Game Tooltips:** Supports quality-aware Skill Gems, Viscera implicit modifiers, endgame maps, and authentic in-game Divination Card tooltips with official frames and artwork, while skipping noise items (Portal Scrolls, Scrolls of Wisdom, Scroll Fragments).
+- **Goals & Farming ETA:** Track any league item with live `poe.ninja` price history, `poedb.tw` item details, desktop arrival alerts, and snapshot-locked Divine/hr ETA.
+- **Native Frameless Wayland UI:** Custom window chrome, drag-and-drop reorderable tabs with persisted layout, smooth overscroll physics, and on-demand rendering (`0%` idle CPU/GPU overhead).
+- **In-App Path of Exile Sign-In:** Launches an isolated ephemeral GTK4 + WebKitGTK login window (`--login-window`) supporting Steam, Epic, and email/2FA login, storing `POESESSID` isolated in `~/.config/poe-wealth/session.key` (`0600`).
+
+## Build & CLI
 ```bash
 cargo build --release
+./target/release/poe-wealth --version
+./target/release/poe-wealth --help
 ./target/release/poe-wealth
 ```
+
+## License
+MIT License — Copyright (c) 2026 Dwea.

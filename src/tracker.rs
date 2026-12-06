@@ -209,20 +209,20 @@ pub struct TrackerState {
     pub config: AppConfig,
     pub poesessid_configured: bool,
     pub available_leagues: Vec<String>,
-    pub characters: Vec<CharacterSummary>,
-    pub stash_tabs: Vec<StashTabMeta>,
+    pub characters: Arc<Vec<CharacterSummary>>,
+    pub stash_tabs: Arc<Vec<StashTabMeta>>,
     /// Cached item row count per `tab_id` from SQLite (used to badge tabs & power `Non-empty`).
-    pub tab_item_counts: HashMap<String, usize>,
-    pub prices: PriceTable,
-    pub items: Vec<PricedItemRow>,
+    pub tab_item_counts: Arc<HashMap<String, usize>>,
+    pub prices: Arc<PriceTable>,
+    pub items: Arc<Vec<PricedItemRow>>,
     pub category_totals: Vec<(String, f64)>,
     pub stash_chaos: f64,
     pub backpack_chaos: f64,
     pub total_chaos: f64,
     pub character_item_count: usize,
-    pub net_worth_history: Vec<NetWorthPoint>,
-    pub snapshots: Vec<EconomySnapshot>,
-    pub goals: Vec<TrackedGoal>,
+    pub net_worth_history: Arc<Vec<NetWorthPoint>>,
+    pub snapshots: Arc<Vec<EconomySnapshot>>,
+    pub goals: Arc<Vec<TrackedGoal>>,
     pub session_started_at: DateTime<Utc>,
     pub session_baseline_chaos: f64,
     pub session_profit_chaos: f64,
@@ -354,7 +354,7 @@ impl TrackerHandle {
             config: test_cfg,
             poesessid_configured: false,
             available_leagues: vec!["Covens".to_string(), "Standard".to_string()],
-            characters: vec![
+            characters: Arc::new(vec![
                 CharacterSummary {
                     name: "DweatideBrand".to_string(),
                     league: "Covens".to_string(),
@@ -367,8 +367,8 @@ impl TrackerHandle {
                     class: "Juggernaut".to_string(),
                     level: 100,
                 },
-            ],
-            stash_tabs: vec![
+            ]),
+            stash_tabs: Arc::new(vec![
                 StashTabMeta {
                     id: "t1".to_string(),
                     name: "Currency".to_string(),
@@ -385,9 +385,9 @@ impl TrackerHandle {
                     colour: None,
                     hidden: false,
                 },
-            ],
-            tab_item_counts: test_tab_counts,
-            prices: {
+            ]),
+            tab_item_counts: Arc::new(test_tab_counts),
+            prices: Arc::new({
                 let mut by_name = HashMap::new();
                 by_name.insert(
                     "mageblood".to_string(),
@@ -451,8 +451,8 @@ impl TrackerHandle {
                     by_name,
                     ..PriceTable::default()
                 }
-            },
-            items: vec![
+            }),
+            items: Arc::new(vec![
                 PricedItemRow {
                     name: "Uzaza's Valley".to_string(),
                     base_type: "Sapphire Ring".to_string(),
@@ -501,7 +501,7 @@ impl TrackerHandle {
                     icon: String::new(),
                     tooltip: ItemTooltipData::default(),
                 },
-            ],
+            ]),
             category_totals: vec![
                 ("Currency".to_string(), 17900.0),
                 ("Delve".to_string(), 8230.0),
@@ -515,7 +515,7 @@ impl TrackerHandle {
             backpack_chaos: 380.0,
             total_chaos: 24320.0,
             character_item_count: 14,
-            net_worth_history: vec![
+            net_worth_history: Arc::new(vec![
                 NetWorthPoint {
                     timestamp: now - chrono::Duration::minutes(30),
                     total_chaos: 20000.0,
@@ -532,8 +532,8 @@ impl TrackerHandle {
                     divine_chaos: 190.0,
                     item_count: 2,
                 },
-            ],
-            snapshots: vec![
+            ]),
+            snapshots: Arc::new(vec![
                 EconomySnapshot {
                     id: 1,
                     timestamp: now - chrono::Duration::minutes(20),
@@ -587,8 +587,8 @@ impl TrackerHandle {
                         icon: String::new(),
                     }],
                 },
-            ],
-            goals: vec![TrackedGoal {
+            ]),
+            goals: Arc::new(vec![TrackedGoal {
                 id: 1,
                 league: "Covens".to_string(),
                 name: "Mageblood".to_string(),
@@ -634,7 +634,7 @@ impl TrackerHandle {
                         listing_count: 148,
                     },
                 ],
-            }],
+            }]),
             session_started_at: now - chrono::Duration::minutes(30),
             session_baseline_chaos: 20000.0,
             session_profit_chaos: 4320.0,
@@ -740,19 +740,19 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
     let mut init_state = TrackerState {
         poesessid_configured: !sess.is_empty(),
         available_leagues: vec![config.league.clone(), "Standard".to_string()],
-        characters,
-        stash_tabs,
-        tab_item_counts,
-        prices: cached_prices,
-        items: Vec::new(),
+        characters: Arc::new(characters),
+        stash_tabs: Arc::new(stash_tabs),
+        tab_item_counts: Arc::new(tab_item_counts),
+        prices: Arc::new(cached_prices),
+        items: Arc::new(Vec::new()),
         category_totals: Vec::new(),
         stash_chaos: 0.0,
         backpack_chaos: 0.0,
         total_chaos: 0.0,
         character_item_count: 0,
-        net_worth_history,
-        snapshots,
-        goals,
+        net_worth_history: Arc::new(net_worth_history),
+        snapshots: Arc::new(snapshots),
+        goals: Arc::new(goals),
         session_started_at: initial_session_start,
         session_baseline_chaos: initial_session_baseline,
         session_profit_chaos: 0.0,
@@ -814,7 +814,7 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
     let handle = TrackerHandle {
         state: Arc::clone(&state),
         cmd_tx: cmd_tx.clone(),
-        limiter: limiter.clone(),
+        limiter,
         repaint_ctx: Arc::clone(&repaint_ctx),
         sync_cancel: Arc::clone(&sync_cancel),
         sync_running: Arc::clone(&sync_running),
@@ -845,9 +845,10 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
 fn reload_valuation_from_db(g: &mut TrackerState, db: &WealthDb) {
     // Valuate strictly the user-selected (checked) stash tabs so Overview, Stash,
     // and Snapshots all reflect the exact queried stash set (zero character inventory calls).
-    g.tab_item_counts = db
-        .load_tab_item_counts(&g.config.league)
-        .unwrap_or_default();
+    g.tab_item_counts = Arc::new(
+        db.load_tab_item_counts(&g.config.league)
+            .unwrap_or_default(),
+    );
     let allowed: HashSet<String> = g.config.tracked_tab_ids.iter().cloned().collect();
     let stash = db
         .load_stash_items_for_tabs(&g.config.league, Some(&allowed))
@@ -862,7 +863,7 @@ fn check_and_fire_goal_notifications(g: &mut TrackerState, db: &WealthDb) {
     let mut fired_titles: Vec<(i64, String, u32, f64)> = Vec::new();
     let mut reset_ids: Vec<i64> = Vec::new();
 
-    for goal in &g.goals {
+    for goal in g.goals.iter() {
         if !goal.notify_on_reach {
             continue;
         }
@@ -886,14 +887,14 @@ fn check_and_fire_goal_notifications(g: &mut TrackerState, db: &WealthDb) {
 
     for id in reset_ids {
         let _ = db.set_goal_notified_reached(id, false);
-        if let Some(goal) = g.goals.iter_mut().find(|x| x.id == id) {
+        if let Some(goal) = Arc::make_mut(&mut g.goals).iter_mut().find(|x| x.id == id) {
             goal.notified_reached = false;
         }
     }
 
     for (id, name, qty, target_chaos) in fired_titles {
         let _ = db.set_goal_notified_reached(id, true);
-        if let Some(goal) = g.goals.iter_mut().find(|x| x.id == id) {
+        if let Some(goal) = Arc::make_mut(&mut g.goals).iter_mut().find(|x| x.id == id) {
             goal.notified_reached = true;
         }
         let qty_pfx = if qty > 1 { format!("{qty}x ") } else { String::new() };
@@ -957,7 +958,7 @@ async fn run_tracker_loop(
                                     "Loaded {} {} prices from cache (1 div = {:.1}c)",
                                     cached.total_entries, cached.league, cached.divine_chaos
                                 );
-                                g.prices = cached;
+                                g.prices = Arc::new(cached);
                                 g.next_price_refresh_at = (price_mins > 0).then(|| {
                                     Utc::now() + chrono::Duration::minutes(price_mins as i64)
                                 });
@@ -976,7 +977,7 @@ async fn run_tracker_loop(
                                     table.total_entries, table.league, table.divine_chaos
                                 );
                                 g.last_error = None;
-                                g.prices = table;
+                                g.prices = Arc::new(table);
                                 g.next_price_refresh_at = (price_mins > 0).then(|| {
                                     Utc::now() + chrono::Duration::minutes(price_mins as i64)
                                 });
@@ -1024,7 +1025,7 @@ async fn run_tracker_loop(
                                     g.config.league,
                                     chars.len()
                                 );
-                                g.characters = chars;
+                                g.characters = Arc::new(chars);
                                 g.last_error = None;
                             }
                             Err(err) => {
@@ -1080,7 +1081,7 @@ async fn run_tracker_loop(
                                         g.config.tracked_tab_ids.len()
                                     )
                                 };
-                                g.stash_tabs = tabs;
+                                g.stash_tabs = Arc::new(tabs);
                                 g.last_error = None;
                                 reload_valuation_from_db(&mut g, &db);
                             }
@@ -1125,7 +1126,8 @@ async fn run_tracker_loop(
                         let mut g = handle.state.lock();
                         let league = g.config.league.clone();
                         let db_p = PathBuf::from(&g.db_path);
-                        g.snapshots = db.load_economy_snapshots(&league, 1000).unwrap_or_default();
+                        g.snapshots =
+                            Arc::new(db.load_economy_snapshots(&league, 1000).unwrap_or_default());
                         recompute_session_from_snapshots(&mut g);
                         g.db_stats = db.db_stats(&league, Some(&db_p));
                         g.status_banner = "Deleted snapshot from SQLite history.".to_string();
@@ -1140,8 +1142,9 @@ async fn run_tracker_loop(
                         match db.maintain_snapshots(&league, Utc::now(), Some(&db_p), true) {
                             Ok(stats) => {
                                 let mut g = handle.state.lock();
-                                g.snapshots =
-                                    db.load_economy_snapshots(&league, 1000).unwrap_or_default();
+                                g.snapshots = Arc::new(
+                                    db.load_economy_snapshots(&league, 1000).unwrap_or_default(),
+                                );
                                 recompute_session_from_snapshots(&mut g);
                                 let mb = stats.db_size_bytes as f64 / (1024.0 * 1024.0);
                                 g.status_banner = format!(
@@ -1231,12 +1234,15 @@ async fn run_tracker_loop(
                             }
                             if league_changed {
                                 let db_p = PathBuf::from(&g.db_path);
-                                g.stash_tabs = db.load_stash_tabs(&config.league).unwrap_or_default();
-                                g.snapshots = db
-                                    .load_economy_snapshots(&config.league, 1000)
-                                    .unwrap_or_default();
+                                g.stash_tabs =
+                                    Arc::new(db.load_stash_tabs(&config.league).unwrap_or_default());
+                                g.snapshots = Arc::new(
+                                    db.load_economy_snapshots(&config.league, 1000)
+                                        .unwrap_or_default(),
+                                );
                                 recompute_session_from_snapshots(&mut g);
-                                g.goals = db.load_goals(&config.league).unwrap_or_default();
+                                g.goals =
+                                    Arc::new(db.load_goals(&config.league).unwrap_or_default());
                                 g.last_stash_sync = db.last_stash_sync_time(&config.league);
                                 g.db_stats = db.db_stats(&config.league, Some(&db_p));
                             }
@@ -1391,7 +1397,7 @@ async fn run_tracker_loop(
                                     let _ = db.update_goal_details(id, &seed);
                                 }
                                 let mut g = handle.state.lock();
-                                g.goals = db.load_goals(&league).unwrap_or_default();
+                                g.goals = Arc::new(db.load_goals(&league).unwrap_or_default());
                                 g.status_banner =
                                     format!("Added \"{name}\" to tracked goals — loading poe.ninja stats...");
                                 drop(g);
@@ -1409,7 +1415,7 @@ async fn run_tracker_loop(
                         let league = handle.state.lock().config.league.clone();
                         let _ = db.delete_goal(id);
                         let mut g = handle.state.lock();
-                        g.goals = db.load_goals(&league).unwrap_or_default();
+                        g.goals = Arc::new(db.load_goals(&league).unwrap_or_default());
                         drop(g);
                         handle.request_repaint();
                     }
@@ -1417,7 +1423,7 @@ async fn run_tracker_loop(
                         let league = handle.state.lock().config.league.clone();
                         let _ = db.set_active_goal(&league, id);
                         let mut g = handle.state.lock();
-                        g.goals = db.load_goals(&league).unwrap_or_default();
+                        g.goals = Arc::new(db.load_goals(&league).unwrap_or_default());
                         drop(g);
                         handle.request_repaint();
                     }
@@ -1425,7 +1431,7 @@ async fn run_tracker_loop(
                         let league = handle.state.lock().config.league.clone();
                         let _ = db.set_goal_qty(id, qty);
                         let mut g = handle.state.lock();
-                        g.goals = db.load_goals(&league).unwrap_or_default();
+                        g.goals = Arc::new(db.load_goals(&league).unwrap_or_default());
                         check_and_fire_goal_notifications(&mut g, &db);
                         drop(g);
                         handle.request_repaint();
@@ -1443,7 +1449,7 @@ async fn run_tracker_loop(
                         };
                         let _ = db.set_goal_notify(id, next_enabled);
                         let mut g = handle.state.lock();
-                        g.goals = db.load_goals(&league).unwrap_or_default();
+                        g.goals = Arc::new(db.load_goals(&league).unwrap_or_default());
                         if let Some(goal) = g.goals.iter().find(|x| x.id == id) {
                             g.status_banner = if next_enabled {
                                 format!(
@@ -1487,7 +1493,7 @@ async fn run_tracker_loop(
                         let league = handle.state.lock().config.league.clone();
                         let _ = db.update_goal_details(id, &payload);
                         let mut g = handle.state.lock();
-                        g.goals = db.load_goals(&league).unwrap_or_default();
+                        g.goals = Arc::new(db.load_goals(&league).unwrap_or_default());
                         if let Some(goal) = g.goals.iter().find(|x| x.id == id) {
                             g.status_banner = format!(
                                 "Updated goal details for {} ({} historic points)",
@@ -1739,21 +1745,21 @@ async fn refresh_tracked_stash_flow(
 
     let _ = db.replace_stash_tabs(&cfg.league, &tabs);
 
-    let playable_tabs: Vec<StashTabMeta> = tabs
-        .iter()
-        .filter(|t| !t.hidden && !t.tab_type.eq_ignore_ascii_case("Folder"))
-        .cloned()
-        .collect();
-
     let targets: Vec<StashTabMeta> = {
         let mut g = handle.state.lock();
         g.quota = api.limiter().snapshot();
-        g.stash_tabs = tabs.clone();
-        let selected: HashSet<String> = g.config.tracked_tab_ids.iter().cloned().collect();
-        playable_tabs
-            .into_iter()
-            .filter(|t| selected.contains(&t.id))
-            .collect()
+        let selected: HashSet<&str> = g.config.tracked_tab_ids.iter().map(String::as_str).collect();
+        let matched: Vec<StashTabMeta> = tabs
+            .iter()
+            .filter(|t| {
+                !t.hidden
+                    && !t.tab_type.eq_ignore_ascii_case("Folder")
+                    && selected.contains(t.id.as_str())
+            })
+            .cloned()
+            .collect();
+        g.stash_tabs = Arc::new(tabs);
+        matched
     };
 
     let total_targets = targets.len();
@@ -1937,7 +1943,7 @@ async fn refresh_tracked_stash_flow(
             .unwrap_or_default();
 
         let mut g = handle.state.lock();
-        g.snapshots = reloaded;
+        g.snapshots = Arc::new(reloaded);
         recompute_session_from_snapshots(&mut g);
         g.db_stats = stats;
         g.status_banner = if cancelled {
@@ -1996,11 +2002,12 @@ fn detect_active_session_anchor(
 }
 
 fn recompute_session_from_snapshots(g: &mut TrackerState) {
-    g.net_worth_history = g
-        .snapshots
-        .iter()
-        .map(EconomySnapshot::to_net_worth_point)
-        .collect();
+    g.net_worth_history = Arc::new(
+        g.snapshots
+            .iter()
+            .map(EconomySnapshot::to_net_worth_point)
+            .collect(),
+    );
 
     let in_session: Vec<&EconomySnapshot> = g
         .snapshots
@@ -2397,7 +2404,7 @@ fn recompute_valuation(g: &mut TrackerState, stash_items: &[NormalizedItem]) {
     g.backpack_chaos = 0.0;
     g.total_chaos = stash_chaos;
     g.character_item_count = 0;
-    g.items = rows;
+    g.items = Arc::new(rows);
     g.category_totals = cats;
 }
 
@@ -2566,7 +2573,7 @@ mod tests {
             tooltip: ItemTooltipData::default(),
         };
         let mut st = TrackerHandle::dummy_for_test().state.lock().clone();
-        st.prices = prices;
+        st.prices = Arc::new(prices);
         let stash = vec![make_item("Divine Orb", 10, "", "Currency")];
         recompute_valuation(&mut st, &stash);
         assert!((st.stash_chaos - 1900.0).abs() < 0.01);
@@ -2593,12 +2600,12 @@ mod tests {
         };
 
         let mut st = TrackerHandle::dummy_for_test().state.lock().clone();
-        st.prices.divine_chaos = 190.0;
-        st.snapshots = vec![
+        Arc::make_mut(&mut st.prices).divine_chaos = 190.0;
+        st.snapshots = Arc::new(vec![
             mk(1, 90, 1000.0),
             mk(2, 60, 1380.0),
             mk(3, 30, 1570.0),
-        ];
+        ]);
 
         // Auto-detected play session anchors at snapshot 1 (90m ago -> 30m ago = 1h span, +570c = +3 div/hr)
         let (anchor_ts, anchor_base) = detect_active_session_anchor(&st.snapshots, now);
@@ -2610,13 +2617,13 @@ mod tests {
         assert!((st.session_div_per_hour() - 3.0).abs() < 0.01);
 
         // Adding a new snapshot immediately updates Session profit & div/hr in lockstep
-        st.snapshots.push(mk(4, 0, 1950.0));
+        Arc::make_mut(&mut st.snapshots).push(mk(4, 0, 1950.0));
         recompute_session_from_snapshots(&mut st);
         assert!((st.session_profit_chaos - 950.0).abs() < 0.01);
         assert_eq!(st.session_elapsed_secs, 5400);
 
         // Deleting the oldest snapshot re-anchors cleanly to snapshot 2 (1380 -> 1950 = +570c / 1h = 3 div/hr)
-        st.snapshots.remove(0);
+        Arc::make_mut(&mut st.snapshots).remove(0);
         recompute_session_from_snapshots(&mut st);
         assert!((st.session_profit_chaos - 570.0).abs() < 0.01);
         assert_eq!(st.session_elapsed_secs, 3600);
@@ -2746,7 +2753,7 @@ mod tests {
         let handle = TrackerHandle::dummy_for_test();
         let mut g = handle.state.lock().clone();
         g.config.min_item_chaos = 1.0;
-        g.prices.by_name.insert(
+        Arc::make_mut(&mut g.prices).by_name.insert(
             "penance brand of dissipation".into(),
             vec![
                 PriceEntry {
@@ -2775,7 +2782,7 @@ mod tests {
                 },
             ],
         );
-        g.prices.by_name.insert(
+        Arc::make_mut(&mut g.prices).by_name.insert(
             "greater gemling torso".into(),
             vec![
                 PriceEntry {

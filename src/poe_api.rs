@@ -10,7 +10,7 @@ use crate::rate_limit::GggRateLimiter;
 pub const SYNC_CANCELLED_ERR: &str = "SYNC_CANCELLED";
 
 const POE_BASE_URL: &str = "https://www.pathofexile.com";
-const APP_USER_AGENT: &str = "OAuth poe-wealth-local/0.1.0 (personal local tracker)";
+const APP_USER_AGENT: &str = crate::app_info::GGG_USER_AGENT;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CharacterSummary {

@@ -5062,13 +5062,13 @@ impl PoeWealthApp {
                         return false;
                     }
                     if !q.is_empty()
-                        && !r.name.to_ascii_lowercase().contains(&q)
-                        && !r.variant_label.to_ascii_lowercase().contains(&q)
+                        && !contains_ascii_case_insensitive(&r.name, &q)
+                        && !contains_ascii_case_insensitive(&r.variant_label, &q)
                         && !r
                             .tooltip
                             .implicit_mods
                             .iter()
-                            .any(|m| m.to_ascii_lowercase().contains(&q))
+                            .any(|m| contains_ascii_case_insensitive(m, &q))
                     {
                         return false;
                     }
@@ -6875,7 +6875,7 @@ impl PoeWealthApp {
                             let out = sa.show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.y = 5.0;
                                 let sel_blend = self.goal_dissolve.selection_blend(ui.ctx());
-                                for goal in &state.goals {
+                                for goal in state.goals.iter() {
                                     let is_sel = selected_effective == Some(goal.id);
                                     let live_unit = state
                                         .lookup_goal_price(goal)
@@ -8253,6 +8253,15 @@ impl PoeWealthApp {
                     ui.add_space(gap);
                     self.render_settings_tracking_card(ui, state, col_w, 0.0);
                 }
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(crate::app_info::about_footer_line())
+                            .font(Self::font_mono(10.5))
+                            .color(TEXT_MUTED),
+                    );
+                });
             });
     }
 
@@ -9384,6 +9393,20 @@ fn render_net_worth_chart(
             TEXT_SECONDARY,
         );
     }
+}
+
+/// Zero-allocation ASCII case-insensitive substring check (`needle_lower` must already be ASCII-lowercase).
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len())
+        .any(|w| w.iter().zip(n).all(|(&a, &b)| a.to_ascii_lowercase() == b))
 }
 
 fn format_price_change_pair(
@@ -11293,12 +11316,14 @@ mod tests {
         app.char_picker_open = true;
         let mut many_chars_state = state.clone();
         for idx in 0..7 {
-            many_chars_state.characters.push(crate::poe_api::CharacterSummary {
-                name: format!("ExileRunner{idx}"),
-                league: "Covens".to_string(),
-                class: "Deadeye".to_string(),
-                level: 95 - idx,
-            });
+            std::sync::Arc::make_mut(&mut many_chars_state.characters).push(
+                crate::poe_api::CharacterSummary {
+                    name: format!("ExileRunner{idx}"),
+                    league: "Covens".to_string(),
+                    class: "Deadeye".to_string(),
+                    level: 95 - idx,
+                },
+            );
         }
         let mut last_out = Vec::new();
         for _ in 0..2 {
@@ -11505,10 +11530,13 @@ mod tests {
                 });
             prices.total_entries += 1;
         };
-        add_entry(&mut state.prices, "Mirror of Kalandra", "", "Currency", 230_000.0);
-        add_entry(&mut state.prices, "Mageblood", "4 Flasks", "UniqueAccessory", 55_000.0);
-        add_entry(&mut state.prices, "Mageblood", "2 Flasks", "UniqueAccessory", 30_000.0);
-        add_entry(&mut state.prices, "Headhunter", "", "UniqueAccessory", 18_000.0);
+        {
+            let prices_mut = std::sync::Arc::make_mut(&mut state.prices);
+            add_entry(prices_mut, "Mirror of Kalandra", "", "Currency", 230_000.0);
+            add_entry(prices_mut, "Mageblood", "4 Flasks", "UniqueAccessory", 55_000.0);
+            add_entry(prices_mut, "Mageblood", "2 Flasks", "UniqueAccessory", 30_000.0);
+            add_entry(prices_mut, "Headhunter", "", "UniqueAccessory", 18_000.0);
+        }
 
         app.ensure_goal_search_index(&state.prices);
 
@@ -11836,9 +11864,10 @@ mod tests {
         let mut state = app.handle.state.lock().clone();
 
         // Populate enough stash tabs and valuation rows so both scroll areas actually scroll
-        state.stash_tabs.clear();
+        let tabs_mut = std::sync::Arc::make_mut(&mut state.stash_tabs);
+        tabs_mut.clear();
         for i in 0..24 {
-            state.stash_tabs.push(crate::poe_api::StashTabMeta {
+            tabs_mut.push(crate::poe_api::StashTabMeta {
                 id: format!("tab_{i}"),
                 name: format!("TabRow{i:02}"),
                 index: i,
@@ -11851,9 +11880,10 @@ mod tests {
                 }),
             });
         }
-        state.items.clear();
+        let items_mut = std::sync::Arc::make_mut(&mut state.items);
+        items_mut.clear();
         for i in 0..28 {
-            state.items.push(PricedItemRow {
+            items_mut.push(PricedItemRow {
                 name: format!("TestItem{i:02}"),
                 base_type: format!("TestItem{i:02}"),
                 category: "Currency".to_string(),
@@ -12044,7 +12074,7 @@ mod tests {
         second.name = "Headhunter".to_string();
         second.base_type = "Leather Belt".to_string();
         second.is_active_goal = false;
-        state.goals.push(second);
+        std::sync::Arc::make_mut(&mut state.goals).push(second);
 
         let size = Vec2::new(1180.0, 740.0);
         let pass1 = ctx.run(
@@ -12188,7 +12218,7 @@ mod tests {
         let mut app = make_test_app();
         app.active_tab = NavTab::Inventory;
         let mut state = app.handle.state.lock().clone();
-        state.items[0].tooltip = crate::poe_api::ItemTooltipData {
+        std::sync::Arc::make_mut(&mut state.items)[0].tooltip = crate::poe_api::ItemTooltipData {
             properties: vec!["Item Level: 84".to_string()],
             requirements: vec!["Requires Level 49".to_string()],
             implicit_mods: vec!["+28% to Cold Resistance".to_string()],
@@ -12342,7 +12372,7 @@ mod tests {
         app.active_tab = NavTab::Inventory;
 
         let mut state = app.handle.state.lock().clone();
-        state.items = vec![
+        state.items = std::sync::Arc::new(vec![
             PricedItemRow {
                 name: "Penance Brand of Dissipation".to_string(),
                 base_type: "Penance Brand of Dissipation".to_string(),
@@ -12437,7 +12467,7 @@ mod tests {
                     ..Default::default()
                 },
             },
-        ];
+        ]);
         app.icons.insert_test_texture(
             &ctx,
             "https://web.poecdn.com/image/divination-card/TheApothecary.png",
@@ -12719,7 +12749,7 @@ mod tests {
 
         let mut state = app.handle.state.lock().clone();
         state.config.tracked_tab_ids.clear();
-        state.items.clear();
+        std::sync::Arc::make_mut(&mut state.items).clear();
 
         for size in [Vec2::new(1440.0, 900.0), Vec2::new(1024.0, 640.0)] {
             let out = ctx.run(
@@ -13101,7 +13131,9 @@ mod tests {
         let mut state = app.handle.state.lock().clone();
 
         // Simulate a pure market-price loss snapshot (0 physical item changes, -158c)
-        let last = state.snapshots.last_mut().unwrap();
+        let last = std::sync::Arc::make_mut(&mut state.snapshots)
+            .last_mut()
+            .unwrap();
         last.delta_chaos = -158.0;
         last.deltas.clear();
         last.price_deltas = vec![crate::tracker::SnapshotPriceDelta {
@@ -13205,22 +13237,24 @@ mod tests {
         let mut state = app.handle.state.lock().clone();
 
         // 1. Verify Goals Search Dropdown scrollbar never overlaps row price text when scrollable
-        for i in 0..14 {
-            let name = format!("Mana-Infused Staff #{i}");
-            state
-                .prices
-                .by_name
-                .entry(name.to_ascii_lowercase())
-                .or_default()
-                .push(crate::pricing::PriceEntry {
-                    name,
-                    category: "ImbuedGem".to_string(),
-                    variant: "Elemental Focus".to_string(),
-                    chaos: 12_000.0 - (i as f64) * 300.0,
-                    change_7d_pct: Some(2.0),
-                    sparkline: vec![1.0, 2.0],
-                });
-            state.prices.total_entries += 1;
+        {
+            let prices_mut = std::sync::Arc::make_mut(&mut state.prices);
+            for i in 0..14 {
+                let name = format!("Mana-Infused Staff #{i}");
+                prices_mut
+                    .by_name
+                    .entry(name.to_ascii_lowercase())
+                    .or_default()
+                    .push(crate::pricing::PriceEntry {
+                        name,
+                        category: "ImbuedGem".to_string(),
+                        variant: "Elemental Focus".to_string(),
+                        chaos: 12_000.0 - (i as f64) * 300.0,
+                        change_7d_pct: Some(2.0),
+                        sparkline: vec![1.0, 2.0],
+                    });
+                prices_mut.total_entries += 1;
+            }
         }
         app.ensure_goal_search_index(&state.prices);
         app.goal_search_query = "mana".to_string();
@@ -13285,7 +13319,9 @@ mod tests {
         }
 
         // 2. Verify Snapshots Price Changes scrollbar never overlaps right-aligned chaos deltas
-        let last_snap = state.snapshots.last_mut().unwrap();
+        let last_snap = std::sync::Arc::make_mut(&mut state.snapshots)
+            .last_mut()
+            .unwrap();
         last_snap.price_deltas = (0..26)
             .map(|i| crate::tracker::SnapshotPriceDelta {
                 name: format!("Support Gem #{i}"),

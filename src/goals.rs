@@ -275,7 +275,7 @@ pub async fn fetch_goal_item_details(
 ) -> Result<GoalDetailsPayload> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
-        .user_agent("poe-wealth/0.1.0")
+        .user_agent(crate::app_info::USER_AGENT)
         .build()?;
 
     let mut payload = if is_exchange_category(raw_category) {

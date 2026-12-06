@@ -41,7 +41,7 @@ impl IconCache {
             rt.spawn(async move {
                 let http = reqwest::Client::builder()
                     .timeout(Duration::from_secs(12))
-                    .user_agent("poe-wealth-local/0.1.0")
+                    .user_agent(crate::app_info::USER_AGENT)
                     .build()
                     .unwrap_or_default();
                 let sem = Arc::new(Semaphore::new(6));
@@ -250,7 +250,8 @@ impl IconCache {
 async fn load_or_fetch_icon(http: &reqwest::Client, dir: &Path, url: &str) -> Option<ColorImage> {
     let path = cache_file_path(dir, url);
     if let Ok(bytes) = tokio::fs::read(&path).await {
-        if let Some(img) = decode_image_bytes(&bytes) {
+        if let Ok(Some(img)) = tokio::task::spawn_blocking(move || decode_image_bytes(&bytes)).await
+        {
             return Some(img);
         }
     }
@@ -260,7 +261,10 @@ async fn load_or_fetch_icon(http: &reqwest::Client, dir: &Path, url: &str) -> Op
         return None;
     }
     let bytes = resp.bytes().await.ok()?;
-    let img = decode_image_bytes(&bytes)?;
+    let decode_bytes = bytes.clone();
+    let img = tokio::task::spawn_blocking(move || decode_image_bytes(&decode_bytes))
+        .await
+        .ok()??;
 
     let tmp = path.with_extension("tmp");
     if tokio::fs::write(&tmp, &bytes).await.is_ok() {

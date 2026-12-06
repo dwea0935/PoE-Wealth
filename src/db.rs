@@ -45,6 +45,8 @@ impl WealthDb {
             PRAGMA foreign_keys = ON;
             PRAGMA busy_timeout = 5000;
             PRAGMA auto_vacuum = INCREMENTAL;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -8000;
 
             CREATE TABLE IF NOT EXISTS characters (
                 league      TEXT NOT NULL,

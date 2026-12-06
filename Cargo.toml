@@ -1,8 +1,18 @@
 [package]
 name = "poe-wealth"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
-description = "Lightweight native Rust Wayland net-worth & per-run profit tracker for Path of Exile"
+authors = ["Dwea"]
+license = "MIT"
+description = "Native Linux Wayland Path of Exile net-worth, stash valuation, and goal tracker — developed by Dwea"
+keywords = ["path-of-exile", "poe", "wealth", "tracker", "wayland"]
+categories = ["games", "gui"]
+default-run = "poe-wealth"
+build = "build.rs"
+
+[[bin]]
+name = "poe-wealth"
+path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0"
@@ -28,4 +38,4 @@ webkit6 = { version = "0.4", features = ["v2_42"] }
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-strip = true
+strip = "symbols"
