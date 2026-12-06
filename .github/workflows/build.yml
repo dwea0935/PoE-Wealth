@@ -87,6 +87,9 @@ jobs:
             libsqlite3-dev \
             libxkbcommon-dev \
             libwayland-dev \
+            fonts-noto-core \
+            fonts-liberation \
+            fonts-dejavu-core \
             pkg-config
 
       - name: Setup Rust stable

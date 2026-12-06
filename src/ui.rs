@@ -10774,19 +10774,33 @@ fn install_crisp_fonts(ctx: &egui::Context) {
     let (reg_paths, semi_paths, mono_paths, mono_bold_paths) = (
         vec![
             std::path::PathBuf::from("/usr/share/fonts/noto/NotoSans-Regular.ttf"),
+            std::path::PathBuf::from("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
+            std::path::PathBuf::from("/usr/share/fonts/google-noto/NotoSans-Regular.ttf"),
             std::path::PathBuf::from("/usr/share/fonts/liberation/LiberationSans-Regular.ttf"),
+            std::path::PathBuf::from("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
+            std::path::PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
         ],
         vec![
             std::path::PathBuf::from("/usr/share/fonts/noto/NotoSans-Medium.ttf"),
             std::path::PathBuf::from("/usr/share/fonts/noto/NotoSans-Bold.ttf"),
+            std::path::PathBuf::from("/usr/share/fonts/truetype/noto/NotoSans-Medium.ttf"),
+            std::path::PathBuf::from("/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"),
+            std::path::PathBuf::from("/usr/share/fonts/google-noto/NotoSans-Bold.ttf"),
             std::path::PathBuf::from("/usr/share/fonts/liberation/LiberationSans-Bold.ttf"),
+            std::path::PathBuf::from("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"),
+            std::path::PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
         ],
         vec![
             std::path::PathBuf::from("/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf"),
             std::path::PathBuf::from("/usr/share/fonts/TTF/DejaVuSansMono.ttf"),
+            std::path::PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"),
+            std::path::PathBuf::from("/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf"),
         ],
         vec![
             std::path::PathBuf::from("/usr/share/fonts/Adwaita/AdwaitaMono-Bold.ttf"),
+            std::path::PathBuf::from("/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf"),
+            std::path::PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf"),
+            std::path::PathBuf::from("/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf"),
             std::path::PathBuf::from("/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf"),
         ],
     );
@@ -10800,23 +10814,22 @@ fn install_crisp_fonts(ctx: &egui::Context) {
             .insert(0, "ui_regular".into());
     }
 
+    let prop_fallback = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
     if let Some(semibold) = load_font(&semi_paths) {
         fonts
             .font_data
             .insert("ui_semibold".into(), semibold.into());
-        fonts.families.insert(
-            FontFamily::Name("SemiBold".into()),
-            vec!["ui_semibold".into(), "ui_regular".into()],
-        );
+        let mut chain = vec!["ui_semibold".into()];
+        chain.extend(prop_fallback);
+        fonts.families.insert(FontFamily::Name("SemiBold".into()), chain);
     } else {
-        fonts.families.insert(
-            FontFamily::Name("SemiBold".into()),
-            fonts
-                .families
-                .get(&FontFamily::Proportional)
-                .cloned()
-                .unwrap_or_default(),
-        );
+        fonts
+            .families
+            .insert(FontFamily::Name("SemiBold".into()), prop_fallback);
     }
 
     if let Some(mono) = load_font(&mono_paths) {
@@ -10828,23 +10841,22 @@ fn install_crisp_fonts(ctx: &egui::Context) {
             .insert(0, "ui_mono".into());
     }
 
+    let mono_fallback = fonts
+        .families
+        .get(&FontFamily::Monospace)
+        .cloned()
+        .unwrap_or_default();
     if let Some(mono_bold) = load_font(&mono_bold_paths) {
         fonts
             .font_data
             .insert("ui_mono_bold".into(), mono_bold.into());
-        fonts.families.insert(
-            FontFamily::Name("MonoBold".into()),
-            vec!["ui_mono_bold".into(), "ui_mono".into()],
-        );
+        let mut chain = vec!["ui_mono_bold".into()];
+        chain.extend(mono_fallback);
+        fonts.families.insert(FontFamily::Name("MonoBold".into()), chain);
     } else {
-        fonts.families.insert(
-            FontFamily::Name("MonoBold".into()),
-            fonts
-                .families
-                .get(&FontFamily::Monospace)
-                .cloned()
-                .unwrap_or_default(),
-        );
+        fonts
+            .families
+            .insert(FontFamily::Name("MonoBold".into()), mono_fallback);
     }
 
     // Bundle authentic in-game Path of Exile Fontin typefaces (embedded at compile time)
