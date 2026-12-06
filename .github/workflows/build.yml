@@ -143,3 +143,78 @@ jobs:
           name: poe-wealth-linux-x86_64
           path: dist/poe-wealth-linux-x86_64.tar.gz
           if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [windows-msvc, linux-x86_64]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums and release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          WIN_ZIP="release-assets/poe-wealth-windows-x86_64.zip"
+          LIN_TGZ="release-assets/poe-wealth-linux-x86_64.tar.gz"
+
+          WIN_ZIP_SHA=$(sha256sum "$WIN_ZIP" | awk '{print $1}')
+          LIN_TGZ_SHA=$(sha256sum "$LIN_TGZ" | awk '{print $1}')
+          WIN_BIN_SHA=$(unzip -p "$WIN_ZIP" poe-wealth.exe | sha256sum | awk '{print $1}')
+          LIN_BIN_SHA=$(tar -xOzf "$LIN_TGZ" poe-wealth-linux-x86_64/poe-wealth | sha256sum | awk '{print $1}')
+
+          cat > release-assets/SHA256SUMS.txt <<EOF
+          ${WIN_ZIP_SHA}  poe-wealth-windows-x86_64.zip
+          ${LIN_TGZ_SHA}  poe-wealth-linux-x86_64.tar.gz
+          ${WIN_BIN_SHA}  poe-wealth.exe
+          ${LIN_BIN_SHA}  poe-wealth
+          EOF
+
+          cat > release-notes.md <<EOF
+          ## PoE Wealth ${TAG}
+
+          Standalone native Path of Exile net-worth, stash valuation, economy snapshot, and goal tracker for **Windows (x86_64)** and **Linux (x86_64 Wayland/X11)**.
+
+          ### Downloads
+          - **Windows:** \`poe-wealth-windows-x86_64.zip\` — extract and run \`poe-wealth.exe\` (DirectX 12 / Vulkan / WARP, static CRT, embedded WebView2, zero extra DLLs required)
+          - **Linux:** \`poe-wealth-linux-x86_64.tar.gz\` — extract and run \`./poe-wealth\` (optional \`.desktop\` and \`.svg\` icon included)
+
+          ### SHA-256 Checksums
+          \`\`\`text
+          ${WIN_ZIP_SHA}  poe-wealth-windows-x86_64.zip
+          ${LIN_TGZ_SHA}  poe-wealth-linux-x86_64.tar.gz
+          ${WIN_BIN_SHA}  poe-wealth.exe
+          ${LIN_BIN_SHA}  poe-wealth
+          \`\`\`
+          EOF
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release edit "$TAG" --repo "$GH_REPO" --title "PoE Wealth ${TAG}" --notes-file release-notes.md --latest
+            gh release upload "$TAG" --repo "$GH_REPO" --clobber \
+              release-assets/poe-wealth-windows-x86_64.zip \
+              release-assets/poe-wealth-linux-x86_64.tar.gz \
+              release-assets/SHA256SUMS.txt
+          else
+            gh release create "$TAG" --repo "$GH_REPO" \
+              --title "PoE Wealth ${TAG}" \
+              --notes-file release-notes.md \
+              --latest \
+              release-assets/poe-wealth-windows-x86_64.zip \
+              release-assets/poe-wealth-linux-x86_64.tar.gz \
+              release-assets/SHA256SUMS.txt
+          fi
