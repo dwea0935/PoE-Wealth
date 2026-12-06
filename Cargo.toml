@@ -41,6 +41,9 @@ webkit6 = { version = "0.4", features = ["v2_42"] }
 [target.'cfg(windows)'.dependencies]
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+# eframe 0.31 enables wgpu with `default-features = false` (omitting `dx12`); enable it
+# explicitly so Windows builds include the DirectX 12 + WARP backend alongside Vulkan.
+wgpu = { version = "24", default-features = false, features = ["dx12"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_System_Console",
