@@ -3346,6 +3346,8 @@ impl PoeWealthApp {
                     }
                     if btn_resp.clicked() {
                         self.handle.send(TrackerCommand::RefreshTrackedStash);
+                        // First-run sync: jump straight to Overview so the user watches net worth populate live.
+                        self.switch_tab(NavTab::Overview);
                     }
                 } else {
                     let sync_stash_btn = egui::Button::new(
@@ -5012,6 +5014,7 @@ impl PoeWealthApp {
                 .iter()
                 .filter(|t| checked_set.contains(t.id.as_str()))
                 .count();
+            let has_any_cached_items = state.tab_item_counts.values().any(|&c| c > 0);
             column_card(ui, left_w, avail_h, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
@@ -5038,12 +5041,13 @@ impl PoeWealthApp {
                         self.handle
                             .send(TrackerCommand::UpdateTrackedTabs(all_ids));
                     }
-                    if ui
-                        .small_button("Non-empty")
-                        .on_hover_text(
-                            "Check only tabs with cached items (skips empty tabs to save GGG API quota)",
-                        )
-                        .clicked()
+                    if has_any_cached_items
+                        && ui
+                            .small_button("Non-empty")
+                            .on_hover_text(
+                                "Check only tabs with cached items (skips empty tabs to save GGG API quota)",
+                            )
+                            .clicked()
                     {
                         let non_empty: Vec<String> = playable_tabs
                             .iter()
@@ -5187,11 +5191,14 @@ impl PoeWealthApp {
                                 self.icons
                                     .paint_icon_in_rect(&painter, icon_rect, tab_icon_url);
 
-                                // Subtle right-aligned item count (or `sub` for MapStash/UniqueStash)
+                                // Subtle right-aligned item count (or `sub` for MapStash/UniqueStash).
+                                // Before any sync has populated local items, hide misleading `0` counts.
                                 let badge_str = if is_substash_tab && cached_cnt == 0 {
                                     "sub".to_string()
-                                } else {
+                                } else if has_any_cached_items {
                                     cached_cnt.to_string()
+                                } else {
+                                    String::new()
                                 };
                                 let badge_col = Color32::from_rgba_unmultiplied(
                                     text_col.r(),
@@ -5586,13 +5593,16 @@ impl PoeWealthApp {
                                                     );
 
                                                     ui.add_space(12.0);
+                                                    let tip_msg = if has_any_cached_items {
+                                                        "Tip: Enable only active wealth tabs (Currency, Fragments, Divination Cards, Essences, Gems, Delve, Blight, Viscera), or click Non-empty above the tab list."
+                                                    } else {
+                                                        "Tip: Enable only active wealth tabs (Currency, Fragments, Divination Cards, Essences, Gems, Delve, Blight, Viscera), then click Sync Stash in the top-right corner."
+                                                    };
                                                     ui.add(
                                                         egui::Label::new(
-                                                            RichText::new(
-                                                                "Tip: Enable only active wealth tabs (Currency, Fragments, Divination Cards, Essences, Gems, Delve, Blight, Viscera), or click Non-empty above the tab list.",
-                                                            )
-                                                            .font(FontId::proportional(12.5))
-                                                            .color(TEXT_MUTED),
+                                                            RichText::new(tip_msg)
+                                                                .font(FontId::proportional(12.5))
+                                                                .color(TEXT_MUTED),
                                                         )
                                                         .wrap(),
                                                     );
@@ -9192,16 +9202,54 @@ impl PoeWealthApp {
                                 .color(TEXT_PRIMARY),
                         );
                         ui.add_space(4.0);
+                        // When signed in with loaded characters, only display leagues where
+                        // the player actually has at least one character (still sorted strictly
+                        // by relevance!) and show the character count in brackets inside the dropdown only.
+                        let dropdown_leagues: Vec<(String, usize)> = if !state.characters.is_empty()
+                        {
+                            let mut filtered: Vec<(String, usize)> = state
+                                .available_leagues
+                                .iter()
+                                .filter_map(|l| {
+                                    let cnt = state
+                                        .characters
+                                        .iter()
+                                        .filter(|c| c.league.eq_ignore_ascii_case(l))
+                                        .count();
+                                    (cnt > 0).then(|| (l.clone(), cnt))
+                                })
+                                .collect();
+                            if filtered.is_empty() {
+                                filtered = state
+                                    .available_leagues
+                                    .iter()
+                                    .map(|l| (l.clone(), 0))
+                                    .collect();
+                            }
+                            filtered
+                        } else {
+                            state
+                                .available_leagues
+                                .iter()
+                                .map(|l| (l.clone(), 0))
+                                .collect()
+                        };
+
                         egui::ComboBox::from_id_salt("league_cb")
                             .selected_text(&self.draft_cfg.league)
                             .width((half_w - 6.0).max(80.0))
                             .show_ui(ui, |ui| {
-                                for l in &state.available_leagues {
+                                for (l, char_cnt) in &dropdown_leagues {
+                                    let menu_label = if *char_cnt > 0 {
+                                        format!("{l} ({char_cnt})")
+                                    } else {
+                                        l.clone()
+                                    };
                                     if ui
                                         .selectable_value(
                                             &mut self.draft_cfg.league,
                                             l.clone(),
-                                            l,
+                                            menu_label,
                                         )
                                         .changed()
                                     {
@@ -14490,18 +14538,25 @@ mod tests {
         assert!(t1.iter().any(|s| s == "GitHub"));
 
         // 2. Bind account -> auto-jumps to Stash tab showing empty selection + GGG API QUOTA ADVISORY
+        //    and hiding Non-empty button before any sync has populated local tab items.
         {
             let mut g = app.handle.state.lock();
             g.poesessid_configured = true;
             g.config.account_name = "Exile#0000".to_string();
+            g.tab_item_counts = std::sync::Arc::new(HashMap::new());
             g.onboarding_jump_to_stash_seq += 1;
         }
         let out2 = run_frame(&mut app, &ctx, 1.2, Vec::new());
         assert_eq!(app.active_tab, NavTab::Inventory);
         let t2 = collect_texts(&out2);
         assert!(t2.iter().any(|s| s.contains("GGG API QUOTA ADVISORY")));
+        assert!(
+            !t2.iter().any(|s| s == "Non-empty"),
+            "Non-empty button must stay hidden on first run when zero cached items exist"
+        );
 
-        // 3. Select tabs while DB has 0 snapshots -> Sync Stash glows golden & instant hover shows empty-DB notice
+        // 3. Select tabs while DB has 0 snapshots -> Sync Stash glows golden, instant hover shows
+        //    empty-DB notice, and clicking it switches immediately to Overview!
         {
             let mut g = app.handle.state.lock();
             g.config.tracked_tab_ids = vec!["t1".to_string()];
@@ -14532,6 +14587,41 @@ mod tests {
             "Hovering glowing Sync Stash at {:?} must immediately show empty database notice; texts={:?}",
             sync_rect,
             t3h
+        );
+
+        // Click glowing Sync Stash -> immediately transitions to Overview
+        let _ = run_frame(
+            &mut app,
+            &ctx,
+            1.45,
+            vec![
+                egui::Event::PointerMoved(sync_rect.center()),
+                egui::Event::PointerButton {
+                    pos: sync_rect.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_frame(
+            &mut app,
+            &ctx,
+            1.50,
+            vec![
+                egui::Event::PointerMoved(sync_rect.center()),
+                egui::Event::PointerButton {
+                    pos: sync_rect.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(
+            app.active_tab,
+            NavTab::Overview,
+            "Clicking glowing first-run Sync Stash must jump straight to Overview"
         );
 
         // 4. Open Changelog & Credits modals cleanly (2 frames to complete Area sizing pass)

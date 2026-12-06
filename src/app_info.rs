@@ -28,11 +28,12 @@ pub const CHANGELOG: &[ChangelogEntry] = &[
         date: "2026-12-06",
         title: "Full League Support, Guided Onboarding & Credits",
         changes: &[
-            "Parse all available Path of Exile leagues — including SSF, Hardcore, Ruthless, Private Leagues, Standard, and outdated character leagues — sorted strictly by relevance (Current & variations -> Private -> Standard -> Outdated).",
-            "Automatically map SSF, Ruthless, and Private Leagues to their matching poe.ninja reference trade league so valuation and price trends still work seamlessly.",
-            "Added first-start onboarding flow: opens on Settings with an account-binding prompt when unbound, auto-jumps to Stash tab selection immediately after binding, and glows the top-right Sync Stash button golden (with instant empty-database tooltip) once tabs are picked before the first snapshot.",
-            "Added Disconnect Account in Settings (with confirmation) to revoke the local session and reset local database and settings cleanly back to default state.",
-            "Added interactive v1.1.0 Changelog window, Credits & Attribution window, and direct GitHub repository link.",
+            "Parse all available Path of Exile leagues — including SSF, Hardcore, Ruthless, Private Leagues, Standard, and outdated character leagues — showing only leagues with characters (with character counts in the dropdown) sorted strictly by relevance.",
+            "Map SSF & Ruthless leagues to the matching regular trade league on poe.ninja, and query Private Leagues against their own poe.ninja economy with automatic trade-league fallback.",
+            "Aligned top-left league badge directly with the league selected in Settings.",
+            "Added first-start onboarding flow: opens on Settings when unbound, auto-jumps to Stash tab selection on sign-in (with zero pre-queried tabs), glows Sync Stash golden with an instant empty-database tooltip once tabs are selected, and jumps to Overview on first sync.",
+            "Added Disconnect Account in Settings (with confirmation) to revoke the local session and reset the database and settings cleanly back to default state.",
+            "Added interactive v1.1.0 Changelog window, Credits & External Sources window, and direct GitHub repository link.",
         ],
     },
     ChangelogEntry {

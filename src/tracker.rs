@@ -1201,11 +1201,10 @@ async fn run_tracker_loop(
                             .fetch_stash_tab(&cfg.account_name, &cfg.league, &cfg.realm, 0, None, true, &poesessid)
                             .await
                         {
-                            Ok((tabs, first_items)) => {
+                            Ok((tabs, _first_items)) => {
+                                // Only persist tab metadata on discovery — never pre-populate tab 0's
+                                // items before the user selects tabs and runs Sync Stash!
                                 let _ = db.replace_stash_tabs(&cfg.league, &tabs);
-                                if let Some(tab0) = tabs.iter().find(|t| t.index == 0 && !t.hidden) {
-                                    let _ = db.upsert_tab_items(&cfg.league, &tab0.id, &first_items);
-                                }
                                 let mut g = handle.state.lock();
                                 g.quota = api.limiter().snapshot();
                                 let playable_tabs: Vec<&StashTabMeta> = tabs
