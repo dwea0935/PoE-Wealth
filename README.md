@@ -12,13 +12,10 @@ Standalone native Rust (`eframe`/`egui`) net-worth, stash valuation, economy sna
 - **Native Frameless UI:** Custom window chrome, drag-and-drop reorderable tabs with persisted layout, smooth overscroll physics, and on-demand rendering (`0%` idle CPU/GPU overhead).
 - **In-App Path of Exile Sign-In:** Launches an isolated ephemeral login window (`--login-window`) — GTK4 + WebKitGTK on Linux, native embedded WebView2 (incognito mode) on Windows MSVC — supporting Steam, Epic, and email/2FA login and storing `POESESSID` locally.
 
-## VirusTotal Verification (`v1.0.0` — CI Build `d0e41a3`)
-Official release binaries are built reproducibly via [GitHub Actions](https://github.com/dwea0935/PoE-Wealth/actions/runs/47611822722) with static CRT linking and zero third-party runtime DLLs:
-
-| Platform | Binary | SHA-256 | VirusTotal |
-| :--- | :--- | :--- | :--- |
-| **Windows x86_64** (MSVC + WebView2 + DX12/WARP) | `poe-wealth.exe` | `88ead86fb7a07f23af4614db53331777caad48860987ba33dde55a0a4b79ed01` | [0 detections — View Report](https://www.virustotal.com/gui/file/88ead86fb7a07f23af4614db53331777caad48860987ba33dde55a0a4b79ed01) |
-| **Linux x86_64** (Wayland / X11) | `poe-wealth` | `228225dbb2160b8fd095f98f70eae5903c78d9548f3d705bbc35b9d2c33c7d96` | [0 detections — View Report](https://www.virustotal.com/gui/file/228225dbb2160b8fd095f98f70eae5903c78d9548f3d705bbc35b9d2c33c7d96) |
+## VirusTotal (`v1.0.0`)
+CI build [`d0e41a3`](https://github.com/dwea0935/PoE-Wealth/actions/runs/47611822722) — **0 detections**:
+- **Windows (`poe-wealth.exe`):** [VirusTotal Report](https://www.virustotal.com/gui/file/88ead86fb7a07f23af4614db53331777caad48860987ba33dde55a0a4b79ed01)
+- **Linux (`poe-wealth`):** [VirusTotal Report](https://www.virustotal.com/gui/file/228225dbb2160b8fd095f98f70eae5903c78d9548f3d705bbc35b9d2c33c7d96)
 
 ## Build, Install & CLI
 
