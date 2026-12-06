@@ -9,6 +9,7 @@ use crate::goals::{GoalDetailsPayload, GoalHistoryPoint, TrackedGoal};
 use crate::poe_api::{CharacterSummary, ItemTooltipData, NormalizedItem, StashTabMeta, TabColour};
 use crate::tracker::{
     BaselineStack, DbMaintenanceStats, EconomySnapshot, NetWorthPoint, SnapshotItemDelta,
+    SnapshotPriceDelta,
 };
 
 /// Persistent SQLite storage (`~/.config/poe-wealth/poe-wealth.db`, WAL mode)
@@ -173,14 +174,16 @@ impl WealthDb {
             CREATE INDEX IF NOT EXISTS idx_econ_snap_league_ts ON economy_snapshots (league, timestamp);
 
             CREATE TABLE IF NOT EXISTS snapshot_deltas (
-                id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                snapshot_id INTEGER NOT NULL REFERENCES economy_snapshots(id) ON DELETE CASCADE,
-                name        TEXT NOT NULL,
-                category    TEXT NOT NULL,
-                quantity    INTEGER NOT NULL,
-                unit_chaos  REAL NOT NULL,
-                total_chaos REAL NOT NULL,
-                icon        TEXT NOT NULL DEFAULT ''
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                snapshot_id     INTEGER NOT NULL REFERENCES economy_snapshots(id) ON DELETE CASCADE,
+                name            TEXT NOT NULL,
+                category        TEXT NOT NULL,
+                quantity        INTEGER NOT NULL,
+                unit_chaos      REAL NOT NULL,
+                total_chaos     REAL NOT NULL,
+                icon            TEXT NOT NULL DEFAULT '',
+                delta_kind      TEXT NOT NULL DEFAULT 'flow',
+                prev_unit_chaos REAL NOT NULL DEFAULT 0.0
             );
             CREATE INDEX IF NOT EXISTS idx_snap_deltas_snap ON snapshot_deltas (snapshot_id);
 
@@ -236,6 +239,8 @@ impl WealthDb {
             "ALTER TABLE stash_items ADD COLUMN map_hint TEXT",
             "ALTER TABLE stash_items ADD COLUMN tooltip_json TEXT",
             "ALTER TABLE backpack_items ADD COLUMN map_hint TEXT",
+            "ALTER TABLE snapshot_deltas ADD COLUMN delta_kind TEXT NOT NULL DEFAULT 'flow'",
+            "ALTER TABLE snapshot_deltas ADD COLUMN prev_unit_chaos REAL NOT NULL DEFAULT 0.0",
         ] {
             let _ = conn.execute(ddl, []);
         }
@@ -646,8 +651,8 @@ impl WealthDb {
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO snapshot_deltas
-                 (snapshot_id, name, category, quantity, unit_chaos, total_chaos, icon)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 (snapshot_id, name, category, quantity, unit_chaos, total_chaos, icon, delta_kind, prev_unit_chaos)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?;
             for d in snap.deltas.iter().take(120) {
                 stmt.execute(params![
@@ -658,6 +663,21 @@ impl WealthDb {
                     d.unit_chaos,
                     d.total_chaos,
                     d.icon,
+                    "flow",
+                    0.0_f64,
+                ])?;
+            }
+            for pd in snap.price_deltas.iter().take(120) {
+                stmt.execute(params![
+                    snap_id,
+                    pd.name,
+                    pd.category,
+                    pd.quantity as i64,
+                    pd.curr_unit_chaos,
+                    pd.total_chaos,
+                    pd.icon,
+                    "price",
+                    pd.prev_unit_chaos,
                 ])?;
             }
         }
@@ -738,7 +758,7 @@ impl WealthDb {
              ORDER BY timestamp ASC, id ASC",
         )?;
         let mut delta_stmt = conn.prepare(
-            "SELECT name, category, quantity, unit_chaos, total_chaos, icon
+            "SELECT name, category, quantity, unit_chaos, total_chaos, icon, delta_kind, prev_unit_chaos
              FROM snapshot_deltas
              WHERE snapshot_id = ?1
              ORDER BY (total_chaos >= 0) DESC, ABS(total_chaos) DESC",
@@ -752,21 +772,41 @@ impl WealthDb {
             let timestamp = DateTime::parse_from_rfc3339(&ts_s)
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
-            let deltas = delta_stmt
-                .query_map(params![id], |dr| {
-                    Ok(SnapshotItemDelta {
-                        name: dr.get(0)?,
-                        category: dr.get(1)?,
-                        quantity: dr
-                            .get::<_, i64>(2)?
-                            .clamp(i32::MIN as i64, i32::MAX as i64)
-                            as i32,
-                        unit_chaos: dr.get(3)?,
-                        total_chaos: dr.get(4)?,
-                        icon: dr.get::<_, Option<String>>(5)?.unwrap_or_default(),
-                    })
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut deltas = Vec::new();
+            let mut price_deltas = Vec::new();
+            let mut drows = delta_stmt.query(params![id])?;
+            while let Some(dr) = drows.next()? {
+                let name: String = dr.get(0)?;
+                let category: String = dr.get(1)?;
+                let qty: i64 = dr.get(2)?;
+                let unit_chaos: f64 = dr.get(3)?;
+                let total_chaos: f64 = dr.get(4)?;
+                let icon: String = dr.get::<_, Option<String>>(5)?.unwrap_or_default();
+                let kind: String = dr
+                    .get::<_, Option<String>>(6)?
+                    .unwrap_or_else(|| "flow".to_string());
+                let prev_unit_chaos: f64 = dr.get::<_, Option<f64>>(7)?.unwrap_or(0.0);
+                if kind == "price" {
+                    price_deltas.push(SnapshotPriceDelta {
+                        name,
+                        category,
+                        quantity: qty.max(0).min(u32::MAX as i64) as u32,
+                        prev_unit_chaos,
+                        curr_unit_chaos: unit_chaos,
+                        total_chaos,
+                        icon,
+                    });
+                } else {
+                    deltas.push(SnapshotItemDelta {
+                        name,
+                        category,
+                        quantity: qty.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                        unit_chaos,
+                        total_chaos,
+                        icon,
+                    });
+                }
+            }
 
             out.push(EconomySnapshot {
                 id,
@@ -782,6 +822,7 @@ impl WealthDb {
                     .get::<_, Option<String>>(9)?
                     .unwrap_or_else(|| "manual".to_string()),
                 deltas,
+                price_deltas,
             });
         }
         Ok(out)
@@ -1177,6 +1218,7 @@ impl WealthDb {
                             item_count: pt.item_count,
                             trigger_kind: "manual".to_string(),
                             deltas: Vec::new(),
+                            price_deltas: Vec::new(),
                         };
                         let _ = self.insert_economy_snapshot(league, &snap);
                         prev = Some((pt.timestamp, pt.total_chaos));
@@ -1273,6 +1315,15 @@ mod tests {
                     icon: String::new(),
                 },
             ],
+            price_deltas: vec![SnapshotPriceDelta {
+                name: "Divine Orb".into(),
+                category: "Currency".into(),
+                quantity: 18,
+                prev_unit_chaos: 192.0,
+                curr_unit_chaos: 190.0,
+                total_chaos: -36.0,
+                icon: String::new(),
+            }],
         };
         let sid = db.insert_economy_snapshot("Covens", &snap1).unwrap();
         let loaded_snaps = db.load_economy_snapshots("Covens", 50).unwrap();
@@ -1280,6 +1331,10 @@ mod tests {
         assert_eq!(loaded_snaps[0].id, sid);
         assert_eq!(loaded_snaps[0].deltas[0].name, "Uzaza's Valley");
         assert_eq!(loaded_snaps[0].deltas[1].quantity, -2);
+        assert_eq!(loaded_snaps[0].price_deltas.len(), 1);
+        assert_eq!(loaded_snaps[0].price_deltas[0].name, "Divine Orb");
+        assert!((loaded_snaps[0].price_deltas[0].prev_unit_chaos - 192.0).abs() < 0.01);
+        assert!((loaded_snaps[0].price_deltas[0].total_chaos - (-36.0)).abs() < 0.01);
 
         // Rolling baseline replacement never grows unboundedly
         let mut baseline = std::collections::HashMap::new();
@@ -1317,6 +1372,7 @@ mod tests {
                     item_count: 5,
                     trigger_kind: "manual".into(),
                     deltas: Vec::new(),
+                    price_deltas: Vec::new(),
                 },
             )
             .unwrap();
@@ -1335,6 +1391,7 @@ mod tests {
                     item_count: 6,
                     trigger_kind: "auto".into(),
                     deltas: Vec::new(),
+                    price_deltas: Vec::new(),
                 },
             )
             .unwrap();
@@ -1353,6 +1410,7 @@ mod tests {
                     item_count: 7,
                     trigger_kind: "auto".into(),
                     deltas: Vec::new(),
+                    price_deltas: Vec::new(),
                 },
             )
             .unwrap();
@@ -1386,6 +1444,7 @@ mod tests {
                 total_chaos: 10.0,
                 icon: String::new(),
             }],
+            price_deltas: Vec::new(),
         };
         // 3 recent (<48h) -> keep all 3 + deltas
         for m in [30, 20, 10] {

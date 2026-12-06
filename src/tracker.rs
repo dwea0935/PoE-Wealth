@@ -123,6 +123,20 @@ pub struct SnapshotItemDelta {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotPriceDelta {
+    pub name: String,
+    pub category: String,
+    /// Quantity held across the snapshot boundary (`prev.quantity`).
+    pub quantity: u32,
+    pub prev_unit_chaos: f64,
+    pub curr_unit_chaos: f64,
+    /// Signed total market shift: `(curr_unit_chaos - prev_unit_chaos) * quantity`.
+    pub total_chaos: f64,
+    #[serde(default)]
+    pub icon: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EconomySnapshot {
     pub id: i64,
     pub timestamp: DateTime<Utc>,
@@ -136,8 +150,11 @@ pub struct EconomySnapshot {
     pub item_count: usize,
     /// `"auto"` or `"manual"`
     pub trigger_kind: String,
-    /// Only items whose quantity changed since the previous snapshot (top 120 largest changes).
+    /// Physical item stack quantity changes since the previous snapshot (`Item Flow`, top 120).
     pub deltas: Vec<SnapshotItemDelta>,
+    /// Held-item unit price shifts since the previous snapshot (`Price Changes`, top 120).
+    #[serde(default)]
+    pub price_deltas: Vec<SnapshotPriceDelta>,
 }
 
 impl EconomySnapshot {
@@ -529,6 +546,7 @@ impl TrackerHandle {
                     item_count: 2,
                     trigger_kind: "manual".to_string(),
                     deltas: Vec::new(),
+                    price_deltas: Vec::new(),
                 },
                 EconomySnapshot {
                     id: 2,
@@ -559,6 +577,15 @@ impl TrackerHandle {
                             icon: String::new(),
                         },
                     ],
+                    price_deltas: vec![SnapshotPriceDelta {
+                        name: "Divine Orb".to_string(),
+                        category: "Currency".to_string(),
+                        quantity: 45,
+                        prev_unit_chaos: 190.9,
+                        curr_unit_chaos: 190.5,
+                        total_chaos: -18.0,
+                        icon: String::new(),
+                    }],
                 },
             ],
             goals: vec![TrackedGoal {
@@ -1845,10 +1872,17 @@ async fn refresh_tracked_stash_flow(
                 .load_stash_items_for_tabs(&cfg.league, Some(&allowed))
                 .unwrap_or_default();
             let curr_base = build_raw_economy_baseline(&curr_raw_stash, &g.prices);
-            let deltas = if prev_baseline.is_empty() {
-                Vec::new()
+            let (deltas, price_deltas) = if prev_baseline.is_empty() {
+                (Vec::new(), Vec::new())
             } else {
-                diff_economy_snapshots(&prev_baseline, &curr_base, g.config.min_item_chaos)
+                (
+                    diff_economy_snapshots(&prev_baseline, &curr_base, g.config.min_item_chaos),
+                    diff_economy_price_changes(
+                        &prev_baseline,
+                        &curr_base,
+                        g.config.min_item_chaos,
+                    ),
+                )
             };
 
             let prev_snap = g.snapshots.last();
@@ -1882,6 +1916,7 @@ async fn refresh_tracked_stash_flow(
                 item_count: g.items.len(),
                 trigger_kind: if is_auto { "auto" } else { "manual" }.to_string(),
                 deltas,
+                price_deltas,
             };
             (curr_base, snap, skip_idle, PathBuf::from(&g.db_path))
         };
@@ -2201,6 +2236,58 @@ pub fn diff_economy_snapshots(
     deltas
 }
 
+/// Computes exact per-item market price shifts on held stacks (`q0 * (p1 - p0)`) so
+/// `Item Flow + Price Changes` reconciles cleanly against total snapshot net worth delta.
+pub fn diff_economy_price_changes(
+    prev: &HashMap<String, BaselineStack>,
+    curr: &HashMap<String, BaselineStack>,
+    min_item_chaos: f64,
+) -> Vec<SnapshotPriceDelta> {
+    let threshold = min_item_chaos.max(0.5);
+    let mut shifts = Vec::new();
+    for (key, p) in prev {
+        if p.quantity == 0 {
+            continue;
+        }
+        let Some(c) = curr.get(key) else {
+            continue;
+        };
+        let unit_diff = c.unit_chaos - p.unit_chaos;
+        if !unit_diff.is_finite() || unit_diff.abs() < 0.01 {
+            continue;
+        }
+        let total_chaos = unit_diff * (p.quantity as f64);
+        if !total_chaos.is_finite() || total_chaos.abs() < threshold {
+            continue;
+        }
+        shifts.push(SnapshotPriceDelta {
+            name: c.name.clone(),
+            category: if !c.category.is_empty() {
+                c.category.clone()
+            } else {
+                p.category.clone()
+            },
+            quantity: p.quantity,
+            prev_unit_chaos: p.unit_chaos,
+            curr_unit_chaos: c.unit_chaos,
+            total_chaos,
+            icon: if !c.icon.is_empty() {
+                c.icon.clone()
+            } else {
+                p.icon.clone()
+            },
+        });
+    }
+    shifts.sort_by(|a, b| match (a.total_chaos >= 0.0, b.total_chaos >= 0.0) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (true, true) => b.total_chaos.total_cmp(&a.total_chaos),
+        (false, false) => a.total_chaos.total_cmp(&b.total_chaos),
+    });
+    shifts.truncate(120);
+    shifts
+}
+
 fn compute_item_variant_label(item: &NormalizedItem, matched: &PricedMatch) -> String {
     if item.frame_type == 4 {
         let lvl = item.gem_level.unwrap_or(1);
@@ -2496,6 +2583,7 @@ mod tests {
             item_count: 10,
             trigger_kind: "manual".into(),
             deltas: Vec::new(),
+            price_deltas: Vec::new(),
         };
 
         let mut st = TrackerHandle::dummy_for_test().state.lock().clone();
@@ -2631,6 +2719,20 @@ mod tests {
         assert_eq!(deltas[0].quantity, 41);
         assert_eq!(deltas[1].name, "Divine Orb");
         assert_eq!(deltas[1].quantity, -1);
+
+        // Verify pure price shift on held items produces exact Price Changes with zero Item Flow
+        let mut price_before = prev_base.clone();
+        let mut price_after = prev_base.clone();
+        price_before.get_mut("divine orb|ft5").unwrap().unit_chaos = 190.9;
+        price_after.get_mut("divine orb|ft5").unwrap().unit_chaos = 190.5;
+        price_before.get_mut("divine orb|ft5").unwrap().quantity = 100;
+        price_after.get_mut("divine orb|ft5").unwrap().quantity = 100;
+        assert!(diff_economy_snapshots(&price_before, &price_after, 1.0).is_empty());
+        let p_changes = diff_economy_price_changes(&price_before, &price_after, 1.0);
+        assert_eq!(p_changes.len(), 1);
+        assert_eq!(p_changes[0].name, "Divine Orb");
+        assert_eq!(p_changes[0].quantity, 100);
+        assert!((p_changes[0].total_chaos - (-40.0)).abs() < 0.01);
     }
 
     #[test]

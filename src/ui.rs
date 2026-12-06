@@ -108,6 +108,12 @@ enum CurrencyUnit {
     Chaos,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotDiffTab {
+    ItemFlow,
+    PriceChanges,
+}
+
 #[derive(Debug, Clone)]
 struct GoalSearchItem {
     name: String,
@@ -130,6 +136,7 @@ pub struct PoeWealthApp {
     sort_col: SortColumn,
     sort_desc: bool,
     selected_snapshot_id: Option<i64>,
+    snapshot_diff_tab: SnapshotDiffTab,
 
     // Goals tab UI state (pre-indexed O(1)-alloc per-keystroke search + animated borderless dropdown)
     goal_search_query: String,
@@ -889,6 +896,7 @@ impl PoeWealthApp {
             sort_col: SortColumn::Total,
             sort_desc: true,
             selected_snapshot_id: None,
+            snapshot_diff_tab: SnapshotDiffTab::ItemFlow,
             goal_search_query: String::new(),
             goal_search_index: Vec::new(),
             goal_search_index_stamp: None,
@@ -3392,19 +3400,44 @@ impl PoeWealthApp {
         } else {
             TEXT_PRIMARY
         };
-        let last_snap_sub = match last_snap {
+        let (last_snap_age_hdr, last_snap_sub, last_snap_sub_tip) = match last_snap {
             Some(s) => {
                 // Keep the relative age readout fresh (~0% CPU: at most once every 30s)
                 ui.ctx().request_repaint_after(Duration::from_secs(30));
+                let age_hdr = format!("taken {}", format_relative_age(s.timestamp, Utc::now()));
                 let sign = if s.delta_chaos >= 0.0 { "+" } else { "" };
                 let alt_val = if s.delta_chaos.abs() >= last_div_rate.max(20.0) * 0.95 {
                     format!("{sign}{:.0} c", s.delta_chaos)
                 } else {
                     format!("{sign}{:.2} div", s.delta_chaos / last_div_rate.max(20.0))
                 };
-                format!("{alt_val}  (taken {})", format_relative_age(s.timestamp, Utc::now()))
+                if s.duration_secs == 0 {
+                    (Some(age_hdr), "Baseline snapshot".to_string(), None)
+                } else if s.deltas.is_empty() && s.delta_chaos < -0.05 {
+                    (
+                        Some(age_hdr),
+                        format!("{alt_val} · Loss purely from price changes"),
+                        Some(
+                            "No items were lost — this value decrease is entirely from market price shifts on held items.",
+                        ),
+                    )
+                } else if s.deltas.is_empty() && s.delta_chaos > 0.05 {
+                    (
+                        Some(age_hdr),
+                        format!("{alt_val} · Gain purely from price changes"),
+                        Some(
+                            "No item stacks changed — this value increase is entirely from market price shifts on held items.",
+                        ),
+                    )
+                } else if !s.deltas.is_empty() {
+                    let n = s.deltas.len();
+                    let word = if n == 1 { "item change" } else { "item changes" };
+                    (Some(age_hdr), format!("{alt_val} · {n} {word}"), None)
+                } else {
+                    (Some(age_hdr), format!("{alt_val} · No changes"), None)
+                }
             }
-            None => "No snapshots yet".to_string(),
+            None => (None, "No snapshots yet".to_string(), None),
         };
         let div_hr = state.session_div_per_hour();
         let chaos_hr = state.session_chaos_per_hour();
@@ -3437,13 +3470,15 @@ impl PoeWealthApp {
                                 state.items.len()
                             ),
                         );
-                        render_kpi_card(
+                        render_kpi_card_ext(
                             ui,
                             card_w,
                             "LAST SNAPSHOT",
+                            last_snap_age_hdr.as_deref(),
                             &last_snap_val,
                             last_snap_col,
                             &last_snap_sub,
+                            last_snap_sub_tip,
                         );
                         render_kpi_card(
                             ui,
@@ -3471,13 +3506,15 @@ impl PoeWealthApp {
                                 state.items.len()
                             ),
                         );
-                        render_kpi_card(
+                        render_kpi_card_ext(
                             ui,
                             card_w,
                             "LAST SNAPSHOT",
+                            last_snap_age_hdr.as_deref(),
                             &last_snap_val,
                             last_snap_col,
                             &last_snap_sub,
+                            last_snap_sub_tip,
                         );
                     });
                     ui.add_space(gap);
@@ -4248,6 +4285,11 @@ impl PoeWealthApp {
                             self.selected_snapshot_id = Some(snap.id);
                             selected_id = Some(snap.id);
                             self.snap_dissolve.sync_key(snap.id);
+                            if snap.deltas.is_empty() && !snap.price_deltas.is_empty() {
+                                self.snapshot_diff_tab = SnapshotDiffTab::PriceChanges;
+                            } else if !snap.deltas.is_empty() && snap.price_deltas.is_empty() {
+                                self.snapshot_diff_tab = SnapshotDiffTab::ItemFlow;
+                            }
                         }
                         let is_visual_sel = selected || row_clicked;
                         ui.painter().set(
@@ -4353,133 +4395,316 @@ impl PoeWealthApp {
                     );
                     let item_flow_chaos: f64 = snap.deltas.iter().map(|d| d.total_chaos).sum();
                     let market_shift_chaos = snap.delta_chaos - item_flow_chaos;
-                    let show_reconcile =
-                        !snap.deltas.is_empty() && market_shift_chaos.abs() >= 5.0;
-                    if show_reconcile {
-                        ui.add_space(2.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!(
-                                    "Item Flow: {}   |   Price Shift: {}",
-                                    format_signed_chaos_or_div(
-                                        item_flow_chaos,
-                                        snap.divine_chaos
-                                    ),
-                                    format_signed_chaos_or_div(
-                                        market_shift_chaos,
-                                        snap.divine_chaos
-                                    )
-                                ))
-                                .font(Self::font_mono(10.0))
-                                .color(TEXT_MUTED),
-                            )
-                            .truncate(),
-                        );
-                    }
-                    ui.add_space(10.0);
-
-                    if snap.deltas.is_empty() {
-                        let empty_msg = if snap.duration_secs == 0 {
-                            format!(
-                                "Baseline snapshot captured ({} across {} valued stacks). Your next snapshot will diff every gained and spent item against this economy state.",
-                                format_chaos_or_div(snap.total_chaos, snap.divine_chaos),
-                                snap.item_count
-                            )
-                        } else if snap.delta_chaos.abs() >= 1.0 {
-                            format!(
-                                "No item stack quantity changes recorded for this snapshot. The {} net worth change reflects poe.ninja market price movement on held items (or an older snapshot recorded before per-item baseline seeding). All new snapshots automatically track every real stack change.",
-                                format_signed_chaos_or_div(snap.delta_chaos, snap.divine_chaos)
-                            )
-                        } else {
-                            "No item stack changes recorded for this snapshot (or detailed deltas pruned after 7 days)."
-                                .to_string()
-                        };
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(empty_msg)
-                                    .font(FontId::proportional(11.5))
-                                    .color(TEXT_MUTED),
-                            )
-                            .wrap(),
-                        );
+                    let price_list_chaos: f64 =
+                        snap.price_deltas.iter().map(|d| d.total_chaos).sum();
+                    let shown_price_shift = if snap.price_deltas.is_empty() {
+                        market_shift_chaos
                     } else {
-                        let diff_h =
-                            (list_h - if show_reconcile { 106.0 } else { 88.0 }).max(140.0);
-                        let diff_offset = self
-                            .scroll_feels
-                            .entry("snapshot_diff")
-                            .or_default()
-                            .begin(ui.ctx(), ui.layer_id());
-                        let mut sa = egui::ScrollArea::vertical()
-                            .id_salt("snapshot_diff_scroll")
-                            .auto_shrink([false, false])
-                            .max_height(diff_h);
-                        if let Some(off) = diff_offset {
-                            sa = sa.vertical_scroll_offset(off);
+                        price_list_chaos
+                    };
+
+                    // Sub-tabs splitting physical stack changes (`Item Flow`) from held-item repricing (`Price Changes`)
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let render_sub_tab =
+                            |ui: &mut egui::Ui, active: bool, label: String| -> bool {
+                                let btn = egui::Button::new(
+                                    RichText::new(label)
+                                        .font(if active {
+                                            Self::font_semibold(11.0)
+                                        } else {
+                                            FontId::proportional(11.0)
+                                        })
+                                        .color(if active { ACCENT_GOLD } else { TEXT_SECONDARY }),
+                                )
+                                .fill(if active {
+                                    Color32::from_rgba_unmultiplied(
+                                        ACCENT_GOLD.r(),
+                                        ACCENT_GOLD.g(),
+                                        ACCENT_GOLD.b(),
+                                        24,
+                                    )
+                                } else {
+                                    BG_CARD_ALT
+                                })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if active {
+                                        ACCENT_GOLD_DIM
+                                    } else {
+                                        BORDER_SUBTLE
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(3))
+                                .min_size(Vec2::new(0.0, 24.0));
+                                ui.add(btn).clicked()
+                            };
+
+                        if render_sub_tab(
+                            ui,
+                            self.snapshot_diff_tab == SnapshotDiffTab::ItemFlow,
+                            format!("Item Flow ({})", snap.deltas.len()),
+                        ) {
+                            self.snapshot_diff_tab = SnapshotDiffTab::ItemFlow;
                         }
-                        let diff_out = sa.show(ui, |ui| {
-                            for item in &snap.deltas {
-                                ui.horizontal(|ui| {
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            let is_spent = item.quantity < 0;
-                                            ui.label(
-                                                RichText::new(format_signed_chaos_or_div(
-                                                    item.total_chaos,
-                                                    snap.divine_chaos,
-                                                ))
-                                                .font(Self::font_mono_bold(12.0))
-                                                .color(if is_spent {
-                                                    ACCENT_RED
-                                                } else {
-                                                    ACCENT_GOLD
-                                                }),
-                                            );
-                                            ui.add_space(8.0);
+                        if render_sub_tab(
+                            ui,
+                            self.snapshot_diff_tab == SnapshotDiffTab::PriceChanges,
+                            format!("Price Changes ({})", snap.price_deltas.len()),
+                        ) {
+                            self.snapshot_diff_tab = SnapshotDiffTab::PriceChanges;
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (active_val, active_lbl) = match self.snapshot_diff_tab {
+                                SnapshotDiffTab::ItemFlow => (item_flow_chaos, "Flow"),
+                                SnapshotDiffTab::PriceChanges => (shown_price_shift, "Shift"),
+                            };
+                            let col = if active_val > 0.05 {
+                                ACCENT_GREEN
+                            } else if active_val < -0.05 {
+                                ACCENT_RED
+                            } else {
+                                TEXT_MUTED
+                            };
+                            ui.label(
+                                RichText::new(format!(
+                                    "{active_lbl}: {}",
+                                    format_signed_chaos_or_div(active_val, snap.divine_chaos)
+                                ))
+                                .font(Self::font_mono(10.5))
+                                .color(col),
+                            );
+                        });
+                    });
+                    ui.add_space(8.0);
+
+                    let diff_h = (list_h - 122.0).max(130.0);
+                    match self.snapshot_diff_tab {
+                        SnapshotDiffTab::ItemFlow => {
+                            if snap.deltas.is_empty() {
+                                let empty_msg = if snap.duration_secs == 0 {
+                                    format!(
+                                        "Baseline snapshot captured ({} across {} valued stacks). Your next snapshot will diff every gained and spent item against this economy state.",
+                                        format_chaos_or_div(snap.total_chaos, snap.divine_chaos),
+                                        snap.item_count
+                                    )
+                                } else if snap.delta_chaos.abs() >= 1.0 {
+                                    format!(
+                                        "No item stack quantity changes recorded for this snapshot. The {} net worth change came purely from market price changes on held items — switch to Price Changes to inspect.",
+                                        format_signed_chaos_or_div(
+                                            snap.delta_chaos,
+                                            snap.divine_chaos
+                                        )
+                                    )
+                                } else {
+                                    "No item stack changes recorded for this snapshot (or detailed deltas pruned after 7 days)."
+                                        .to_string()
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(empty_msg)
+                                            .font(FontId::proportional(11.5))
+                                            .color(TEXT_MUTED),
+                                    )
+                                    .wrap(),
+                                );
+                            } else {
+                                let diff_offset = self
+                                    .scroll_feels
+                                    .entry("snapshot_diff")
+                                    .or_default()
+                                    .begin(ui.ctx(), ui.layer_id());
+                                let mut sa = egui::ScrollArea::vertical()
+                                    .id_salt("snapshot_diff_scroll")
+                                    .auto_shrink([false, false])
+                                    .max_height(diff_h);
+                                if let Some(off) = diff_offset {
+                                    sa = sa.vertical_scroll_offset(off);
+                                }
+                                let diff_out = sa.show(ui, |ui| {
+                                    for item in &snap.deltas {
+                                        ui.horizontal(|ui| {
                                             ui.with_layout(
-                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
-                                                    self.icons.paint_icon(ui, &item.icon, 20.0);
-                                                    ui.add_space(4.0);
-                                                    let qty_txt = if item.quantity > 0 {
-                                                        format!("+{}x", item.quantity)
-                                                    } else {
-                                                        format!("{}x", item.quantity)
-                                                    };
+                                                    let is_spent = item.quantity < 0;
                                                     ui.label(
-                                                        RichText::new(qty_txt)
-                                                            .font(Self::font_mono(11.5))
-                                                            .color(if is_spent {
-                                                                ACCENT_RED
-                                                            } else {
-                                                                ACCENT_GREEN
-                                                            }),
+                                                        RichText::new(format_signed_chaos_or_div(
+                                                            item.total_chaos,
+                                                            snap.divine_chaos,
+                                                        ))
+                                                        .font(Self::font_mono_bold(12.0))
+                                                        .color(if is_spent {
+                                                            ACCENT_RED
+                                                        } else {
+                                                            ACCENT_GOLD
+                                                        }),
                                                     );
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(&item.name)
-                                                                .font(FontId::proportional(12.5))
-                                                                .color(if is_spent {
-                                                                    TEXT_SECONDARY
-                                                                } else {
-                                                                    TEXT_PRIMARY
-                                                                }),
-                                                        )
-                                                        .truncate(),
+                                                    ui.add_space(8.0);
+                                                    ui.with_layout(
+                                                        egui::Layout::left_to_right(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            self.icons
+                                                                .paint_icon(ui, &item.icon, 20.0);
+                                                            ui.add_space(4.0);
+                                                            let qty_txt = if item.quantity > 0 {
+                                                                format!("+{}x", item.quantity)
+                                                            } else {
+                                                                format!("{}x", item.quantity)
+                                                            };
+                                                            ui.label(
+                                                                RichText::new(qty_txt)
+                                                                    .font(Self::font_mono(11.5))
+                                                                    .color(if is_spent {
+                                                                        ACCENT_RED
+                                                                    } else {
+                                                                        ACCENT_GREEN
+                                                                    }),
+                                                            );
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(&item.name)
+                                                                        .font(FontId::proportional(
+                                                                            12.5,
+                                                                        ))
+                                                                        .color(if is_spent {
+                                                                            TEXT_SECONDARY
+                                                                        } else {
+                                                                            TEXT_PRIMARY
+                                                                        }),
+                                                                )
+                                                                .truncate(),
+                                                            );
+                                                        },
                                                     );
                                                 },
                                             );
-                                        },
-                                    );
+                                        });
+                                        ui.separator();
+                                    }
                                 });
-                                ui.separator();
+                                self.scroll_feels
+                                    .entry("snapshot_diff")
+                                    .or_default()
+                                    .end(ui.ctx(), &diff_out, ui.painter());
                             }
-                        });
-                        self.scroll_feels
-                            .entry("snapshot_diff")
-                            .or_default()
-                            .end(ui.ctx(), &diff_out, ui.painter());
+                        }
+                        SnapshotDiffTab::PriceChanges => {
+                            if snap.price_deltas.is_empty() {
+                                let empty_msg = if snap.duration_secs == 0 {
+                                    "Baseline snapshot — subsequent snapshots record per-item market price changes on all held stacks.".to_string()
+                                } else if market_shift_chaos.abs() >= 1.0 {
+                                    format!(
+                                        "Net market price shift was {}, but per-item price rows were not yet recorded for this earlier snapshot. All new snapshots track every held item's price change automatically.",
+                                        format_signed_chaos_or_div(
+                                            market_shift_chaos,
+                                            snap.divine_chaos
+                                        )
+                                    )
+                                } else {
+                                    "No significant market price shifts on held items for this snapshot.".to_string()
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(empty_msg)
+                                            .font(FontId::proportional(11.5))
+                                            .color(TEXT_MUTED),
+                                    )
+                                    .wrap(),
+                                );
+                            } else {
+                                let p_offset = self
+                                    .scroll_feels
+                                    .entry("snapshot_price_diff")
+                                    .or_default()
+                                    .begin(ui.ctx(), ui.layer_id());
+                                let mut sa = egui::ScrollArea::vertical()
+                                    .id_salt("snapshot_price_diff_scroll")
+                                    .auto_shrink([false, false])
+                                    .max_height(diff_h);
+                                if let Some(off) = p_offset {
+                                    sa = sa.vertical_scroll_offset(off);
+                                }
+                                let p_out = sa.show(ui, |ui| {
+                                    for item in &snap.price_deltas {
+                                        ui.horizontal(|ui| {
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    let is_drop = item.total_chaos < 0.0;
+                                                    ui.label(
+                                                        RichText::new(format_signed_chaos_or_div(
+                                                            item.total_chaos,
+                                                            snap.divine_chaos,
+                                                        ))
+                                                        .font(Self::font_mono_bold(12.0))
+                                                        .color(if is_drop {
+                                                            ACCENT_RED
+                                                        } else {
+                                                            ACCENT_GREEN
+                                                        }),
+                                                    );
+                                                    ui.add_space(10.0);
+                                                    let range_txt = format_price_change_pair(
+                                                        &item.name,
+                                                        item.prev_unit_chaos,
+                                                        item.curr_unit_chaos,
+                                                        snap.divine_chaos,
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(range_txt)
+                                                            .font(Self::font_mono(10.5))
+                                                            .color(TEXT_MUTED),
+                                                    );
+                                                    ui.add_space(8.0);
+                                                    ui.with_layout(
+                                                        egui::Layout::left_to_right(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            self.icons
+                                                                .paint_icon(ui, &item.icon, 20.0);
+                                                            ui.add_space(4.0);
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "{}x",
+                                                                    item.quantity
+                                                                ))
+                                                                .font(Self::font_mono(11.0))
+                                                                .color(TEXT_MUTED),
+                                                            );
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(&item.name)
+                                                                        .font(FontId::proportional(
+                                                                            12.5,
+                                                                        ))
+                                                                        .color(if is_drop {
+                                                                            TEXT_SECONDARY
+                                                                        } else {
+                                                                            TEXT_PRIMARY
+                                                                        }),
+                                                                )
+                                                                .truncate(),
+                                                            );
+                                                        },
+                                                    );
+                                                },
+                                            );
+                                        });
+                                        ui.separator();
+                                    }
+                                });
+                                self.scroll_feels
+                                    .entry("snapshot_price_diff")
+                                    .or_default()
+                                    .end(ui.ctx(), &p_out, ui.painter());
+                            }
+                        }
                     }
                     let e0 = next_shape_idx(ui.ctx(), ui.layer_id());
                     snap_slots.push((s0, e0, c0));
@@ -9126,6 +9351,47 @@ fn render_net_worth_chart(
     }
 }
 
+fn format_price_change_pair(
+    item_name: &str,
+    prev_chaos: f64,
+    curr_chaos: f64,
+    divine_chaos: f64,
+) -> String {
+    let div = divine_chaos.max(20.0);
+    let max_c = prev_chaos.abs().max(curr_chaos.abs());
+    let is_divine_orb = item_name.eq_ignore_ascii_case("Divine Orb");
+    if !is_divine_orb && max_c >= div * 0.95 {
+        let p_d = prev_chaos / div;
+        let c_d = curr_chaos / div;
+        let (ps, cs) = if p_d.abs().max(c_d.abs()) >= 100.0 {
+            let a = format!("{p_d:.1} div");
+            let b = format!("{c_d:.1} div");
+            if a != b {
+                (a, b)
+            } else {
+                (format!("{p_d:.2} div"), format!("{c_d:.2} div"))
+            }
+        } else {
+            (format!("{p_d:.2} div"), format!("{c_d:.2} div"))
+        };
+        if ps != cs {
+            return format!("{ps} -> {cs}");
+        }
+    }
+    let both_near_int = (prev_chaos - prev_chaos.round()).abs() < 0.05
+        && (curr_chaos - curr_chaos.round()).abs() < 0.05;
+    if max_c >= 20.0 && both_near_int && prev_chaos.round() != curr_chaos.round() {
+        return format!("{prev_chaos:.0}c -> {curr_chaos:.0}c");
+    }
+    let p1 = format!("{prev_chaos:.1}c");
+    let c1 = format!("{curr_chaos:.1}c");
+    if p1 != c1 {
+        format!("{p1} -> {c1}")
+    } else {
+        format!("{prev_chaos:.2}c -> {curr_chaos:.2}c")
+    }
+}
+
 fn format_signed_chaos_or_div(chaos: f64, divine_chaos: f64) -> String {
     if chaos > 0.05 {
         format!("+{}", format_chaos_or_div(chaos, divine_chaos))
@@ -9895,6 +10161,20 @@ fn render_kpi_card(
     value_color: Color32,
     sub: &str,
 ) {
+    render_kpi_card_ext(ui, width, eyebrow, None, value, value_color, sub, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_kpi_card_ext(
+    ui: &mut egui::Ui,
+    width: f32,
+    eyebrow: &str,
+    header_right: Option<&str>,
+    value: &str,
+    value_color: Color32,
+    sub: &str,
+    sub_hover: Option<&str>,
+) {
     column_card(ui, width, 104.0, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         let inner_w = ui.available_width();
@@ -9907,6 +10187,18 @@ fn render_kpi_card(
                         .font(PoeWealthApp::font_semibold(10.0))
                         .color(TEXT_MUTED),
                 );
+                if let Some(hr) = header_right {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(hr)
+                                    .font(FontId::proportional(10.0))
+                                    .color(TEXT_MUTED),
+                            )
+                            .truncate(),
+                        );
+                    });
+                }
             },
         );
         ui.add_space(8.0);
@@ -9929,7 +10221,7 @@ fn render_kpi_card(
             Vec2::new(inner_w, 16.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                ui.add(
+                let resp = ui.add(
                     egui::Label::new(
                         RichText::new(sub)
                             .font(FontId::proportional(11.0))
@@ -9937,6 +10229,9 @@ fn render_kpi_card(
                     )
                     .truncate(),
                 );
+                if let Some(tip) = sub_hover {
+                    resp.on_hover_text(tip);
+                }
             },
         );
     });
@@ -10290,6 +10585,7 @@ mod tests {
             sort_col: SortColumn::Total,
             sort_desc: true,
             selected_snapshot_id: None,
+            snapshot_diff_tab: SnapshotDiffTab::ItemFlow,
             goal_search_query: String::new(),
             goal_search_index: Vec::new(),
             goal_search_index_stamp: None,
@@ -12460,6 +12756,110 @@ mod tests {
             NavTab::Snapshots,
             "Dragging pre-last tab right onto last slot must place it at index 4; got {:?}",
             app.tab_order
+        );
+    }
+
+    #[test]
+    fn overview_last_snapshot_header_timer_price_note_and_snapshot_subtabs_work_cleanly() {
+        let ctx = egui::Context::default();
+        install_crisp_fonts(&ctx);
+        apply_obsidian_theme(&ctx);
+        let mut app = make_test_app();
+        let mut state = app.handle.state.lock().clone();
+
+        // Simulate a pure market-price loss snapshot (0 physical item changes, -158c)
+        let last = state.snapshots.last_mut().unwrap();
+        last.delta_chaos = -158.0;
+        last.deltas.clear();
+        last.price_deltas = vec![crate::tracker::SnapshotPriceDelta {
+            name: "Divine Orb".to_string(),
+            category: "Currency".to_string(),
+            quantity: 100,
+            prev_unit_chaos: 190.9,
+            curr_unit_chaos: 190.5,
+            total_chaos: -40.0,
+            icon: String::new(),
+        }];
+
+        let size = Vec2::new(1360.0, 760.0);
+        let out_ov = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_overview(ui, &state);
+                });
+            },
+        );
+        let rects_ov: Vec<(String, egui::Rect)> = out_ov
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) => Some((
+                    t.galley.text().trim().to_string(),
+                    cs.shape.visual_bounding_rect(),
+                )),
+                _ => None,
+            })
+            .collect();
+        let hdr_r = rects_ov
+            .iter()
+            .find(|(s, _)| s == "LAST SNAPSHOT")
+            .map(|(_, r)| *r)
+            .expect("LAST SNAPSHOT header visible");
+        let age_r = rects_ov
+            .iter()
+            .find(|(s, _)| s.starts_with("taken "))
+            .map(|(_, r)| *r)
+            .expect("Last snapshot taken timer visible in header");
+        assert!(
+            (hdr_r.center().y - age_r.center().y).abs() <= 2.5 && age_r.left() > hdr_r.right(),
+            "Taken timer must sit in the LAST SNAPSHOT card header row (hdr={:?}, age={:?})",
+            hdr_r,
+            age_r
+        );
+        assert!(
+            rects_ov
+                .iter()
+                .any(|(s, _)| s.contains("Loss purely from price changes")),
+            "Overview LAST SNAPSHOT card must explain pure price-change loss; saw: {:?}",
+            rects_ov.iter().map(|(s, _)| s).collect::<Vec<_>>()
+        );
+
+        // Verify Snapshots view renders Item Flow + Price Changes sub-tabs and displays price shift rows
+        app.snapshot_diff_tab = SnapshotDiffTab::PriceChanges;
+        let out_sn = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_snapshots(ui, &state);
+                });
+            },
+        );
+        let texts_sn: Vec<String> = out_sn
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().trim().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts_sn.iter().any(|s| s == "Item Flow (0)")
+                && texts_sn.iter().any(|s| s == "Price Changes (1)"),
+            "Snapshots breakdown must display Item Flow and Price Changes sub-tabs; saw: {:?}",
+            texts_sn
+        );
+        assert!(
+            texts_sn.iter().any(|s| s == "Divine Orb")
+                && texts_sn.iter().any(|s| s == "190.9c -> 190.5c"),
+            "Price Changes sub-tab must display exact chaos before -> now unit prices for Divine Orb; saw: {:?}",
+            texts_sn
         );
     }
 }
