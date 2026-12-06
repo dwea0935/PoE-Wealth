@@ -7246,43 +7246,8 @@ impl PoeWealthApp {
                                                         ACCENT_GOLD,
                                                     );
 
-                                                    // Bottom line: GOAL / ALERT / subtitle centered cleanly on the EXACT same `bot_cy`!
-                                                    let mut cur_x = text_left;
-                                                    if goal.is_active_goal {
-                                                        let g = p.layout_no_wrap(
-                                                            "GOAL".to_string(),
-                                                            Self::font_mono_bold(9.5),
-                                                            ACCENT_GOLD,
-                                                        );
-                                                        let w = g.size().x;
-                                                        p.galley(
-                                                            egui::pos2(
-                                                                cur_x,
-                                                                bot_cy - g.size().y * 0.5,
-                                                            ),
-                                                            g,
-                                                            ACCENT_GOLD,
-                                                        );
-                                                        cur_x += w + 8.0;
-                                                    }
-                                                    if goal.notify_on_reach {
-                                                        let g = p.layout_no_wrap(
-                                                            "ALERT".to_string(),
-                                                            Self::font_mono_bold(9.5),
-                                                            ACCENT_GREEN,
-                                                        );
-                                                        let w = g.size().x;
-                                                        p.galley(
-                                                            egui::pos2(
-                                                                cur_x,
-                                                                bot_cy - g.size().y * 0.5,
-                                                            ),
-                                                            g,
-                                                            ACCENT_GREEN,
-                                                        );
-                                                        cur_x += w + 8.0;
-                                                    }
-
+                                                    // Bottom line: single shared-baseline LayoutJob combining GOAL / ALERT / subtitle
+                                                    // so monospace badges and proportional category text sit on the exact same baseline!
                                                     let mut sub_parts: Vec<String> = Vec::new();
                                                     if goal.target_qty > 1 {
                                                         sub_parts
@@ -7297,33 +7262,61 @@ impl PoeWealthApp {
                                                     {
                                                         sub_parts.push(goal.base_type.clone());
                                                     }
+
+                                                    let mut bot_job = egui::text::LayoutJob::default();
+                                                    let mut has_prefix = false;
+                                                    if goal.is_active_goal {
+                                                        bot_job.append(
+                                                            "GOAL",
+                                                            0.0,
+                                                            egui::TextFormat {
+                                                                font_id: Self::font_mono_bold(9.5),
+                                                                color: ACCENT_GOLD,
+                                                                ..Default::default()
+                                                            },
+                                                        );
+                                                        has_prefix = true;
+                                                    }
+                                                    if goal.notify_on_reach {
+                                                        bot_job.append(
+                                                            "ALERT",
+                                                            if has_prefix { 8.0 } else { 0.0 },
+                                                            egui::TextFormat {
+                                                                font_id: Self::font_mono_bold(9.5),
+                                                                color: ACCENT_GREEN,
+                                                                ..Default::default()
+                                                            },
+                                                        );
+                                                        has_prefix = true;
+                                                    }
                                                     if !sub_parts.is_empty() {
-                                                        let sub_max_w =
-                                                            (main_r.right() - cur_x - 2.0).max(24.0);
-                                                        let mut sub_job =
-                                                            egui::text::LayoutJob::single_section(
-                                                                sub_parts.join("  |  "),
-                                                                egui::TextFormat {
-                                                                    font_id: FontId::proportional(
-                                                                        10.0,
-                                                                    ),
-                                                                    color: TEXT_MUTED,
-                                                                    ..Default::default()
-                                                                },
-                                                            );
-                                                        sub_job.wrap = egui::text::TextWrapping {
-                                                            max_width: sub_max_w,
+                                                        bot_job.append(
+                                                            &sub_parts.join("  |  "),
+                                                            if has_prefix { 8.0 } else { 0.0 },
+                                                            egui::TextFormat {
+                                                                font_id: FontId::proportional(10.0),
+                                                                color: TEXT_MUTED,
+                                                                ..Default::default()
+                                                            },
+                                                        );
+                                                    }
+                                                    if !bot_job.sections.is_empty() {
+                                                        let bot_max_w =
+                                                            (main_r.right() - text_left - 2.0)
+                                                                .max(24.0);
+                                                        bot_job.wrap = egui::text::TextWrapping {
+                                                            max_width: bot_max_w,
                                                             max_rows: 1,
                                                             break_anywhere: true,
                                                             overflow_character: Some('.'),
                                                         };
-                                                        let sub_g = p.layout_job(sub_job);
+                                                        let bot_g = p.layout_job(bot_job);
                                                         p.galley(
                                                             egui::pos2(
-                                                                cur_x,
-                                                                bot_cy - sub_g.size().y * 0.5,
+                                                                text_left,
+                                                                bot_cy - bot_g.size().y * 0.5,
                                                             ),
-                                                            sub_g,
+                                                            bot_g,
                                                             TEXT_MUTED,
                                                         );
                                                     }
@@ -8605,44 +8598,52 @@ impl PoeWealthApp {
         });
     }
 
-    /// Subtle brighter inline hyperlink that highlights gold with a crisp 1px underline on hover.
-    fn render_hyperlink_text(ui: &mut egui::Ui, label: &str, tip: &str) -> bool {
-        let font = Self::font_mono(10.5);
-        let measured = ui
-            .painter()
-            .layout_no_wrap(label.to_string(), font.clone(), TEXT_PRIMARY)
-            .size();
-        let (rect, resp) = ui.allocate_exact_size(
-            Vec2::new(measured.x + 2.0, measured.y + 4.0),
-            egui::Sense::click(),
-        );
+    /// Inline hyperlink aligned pixel-identically with `ui.label(...)`: delegates directly to
+    /// `egui::Label::layout_in_ui` (0.0px vertical offset in every layout) and paints a crisp
+    /// 1px underline + pointer cursor on hover.
+    fn render_styled_hyperlink(
+        ui: &mut egui::Ui,
+        label: &str,
+        font: FontId,
+        rest_col: Color32,
+        hover_col: Color32,
+        tip: &str,
+    ) -> bool {
+        let (pos, galley, resp) =
+            egui::Label::new(RichText::new(label).font(font).color(rest_col))
+                .selectable(false)
+                .sense(egui::Sense::click())
+                .layout_in_ui(ui);
         let hovered = resp.hovered();
-        let link_col = if hovered {
-            ACCENT_GOLD
-        } else {
-            Color32::from_rgb(196, 206, 222)
-        };
-        let galley = ui
-            .painter()
-            .layout_no_wrap(label.to_string(), font, link_col);
-        ui.painter().galley(
-            egui::pos2(rect.left() + 1.0, rect.center().y - galley.size().y * 0.5),
-            galley,
-            link_col,
-        );
         if hovered {
+            ui.painter()
+                .galley_with_override_text_color(pos, galley, hover_col);
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             ui.painter().line_segment(
                 [
-                    egui::pos2(rect.left() + 1.0, rect.bottom() - 1.5),
-                    egui::pos2(rect.right() - 1.0, rect.bottom() - 1.5),
+                    egui::pos2(resp.rect.left(), resp.rect.bottom() + 0.5),
+                    egui::pos2(resp.rect.right(), resp.rect.bottom() + 0.5),
                 ],
-                Stroke::new(1.0_f32, ACCENT_GOLD),
+                Stroke::new(1.0_f32, hover_col),
             );
+        } else {
+            ui.painter().galley(pos, galley, rest_col);
         }
         let clicked = resp.clicked();
         resp.on_hover_text(tip);
         clicked
+    }
+
+    /// Subtle brighter inline hyperlink that highlights gold with a crisp 1px underline on hover.
+    fn render_hyperlink_text(ui: &mut egui::Ui, label: &str, tip: &str) -> bool {
+        Self::render_styled_hyperlink(
+            ui,
+            label,
+            Self::font_mono(10.5),
+            Color32::from_rgb(196, 206, 222),
+            ACCENT_GOLD,
+            tip,
+        )
     }
 
     fn render_about_footer_bar(&mut self, ui: &mut egui::Ui) {
@@ -9019,23 +9020,17 @@ impl PoeWealthApp {
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
-                                                    if ui
-                                                        .add(
-                                                            egui::Button::new(
-                                                                RichText::new("GitHub")
-                                                                    .font(Self::font_mono_bold(10.5))
-                                                                    .color(ACCENT_GOLD),
-                                                            )
-                                                            .fill(BG_CARD_ALT)
-                                                            .stroke(Stroke::new(
-                                                                1.0_f32,
-                                                                ACCENT_GOLD_DIM,
-                                                            ))
-                                                            .min_size(Vec2::new(62.0, 22.0)),
-                                                        )
-                                                        .on_hover_text(crate::app_info::APP_REPO_URL)
-                                                        .clicked()
-                                                    {
+                                                    let repo_display = crate::app_info::APP_REPO_URL
+                                                        .trim_start_matches("https://")
+                                                        .trim_start_matches("http://");
+                                                    if Self::render_hyperlink_text(
+                                                        ui,
+                                                        repo_display,
+                                                        &format!(
+                                                            "Open {}",
+                                                            crate::app_info::APP_REPO_URL
+                                                        ),
+                                                    ) {
                                                         ui.ctx().open_url(egui::OpenUrl::new_tab(
                                                             crate::app_info::APP_REPO_URL,
                                                         ));
@@ -9060,29 +9055,50 @@ impl PoeWealthApp {
                                         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                                         .inner_margin(Margin::same(11))
                                         .show(ui, |ui| {
-                                            ui.set_width(card_w);
+                                            ui.set_min_width(card_w);
+                                            ui.set_max_width(card_w);
                                             ui.horizontal(|ui| {
-                                                let proj_btn = ui.add(
-                                                    egui::Button::new(
-                                                        RichText::new(entry.project)
-                                                            .font(Self::font_semibold(12.0))
-                                                            .color(ACCENT_GOLD),
-                                                    )
-                                                    .frame(false),
-                                                );
-                                                if proj_btn.clicked() {
+                                                let open_tip = format!("Open {}", entry.url);
+                                                if Self::render_styled_hyperlink(
+                                                    ui,
+                                                    entry.project,
+                                                    Self::font_semibold(12.0),
+                                                    ACCENT_GOLD,
+                                                    Color32::from_rgb(245, 208, 128),
+                                                    &open_tip,
+                                                ) {
                                                     ui.ctx().open_url(egui::OpenUrl::new_tab(
                                                         entry.url,
                                                     ));
                                                 }
-                                                proj_btn.on_hover_text(format!(
-                                                    "Open {}",
-                                                    entry.url
-                                                ));
                                                 ui.label(
                                                     RichText::new(format!("by {}", entry.author))
-                                                        .font(FontId::proportional(11.5))
+                                                        .font(FontId::proportional(12.0))
                                                         .color(TEXT_PRIMARY),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        let host = entry
+                                                            .url
+                                                            .trim_start_matches("https://")
+                                                            .trim_start_matches("http://")
+                                                            .trim_start_matches("www.")
+                                                            .split('/')
+                                                            .next()
+                                                            .unwrap_or(entry.url);
+                                                        if Self::render_hyperlink_text(
+                                                            ui,
+                                                            host,
+                                                            &open_tip,
+                                                        ) {
+                                                            ui.ctx().open_url(
+                                                                egui::OpenUrl::new_tab(entry.url),
+                                                            );
+                                                        }
+                                                    },
                                                 );
                                             });
                                             ui.add_space(3.0);
@@ -9105,7 +9121,8 @@ impl PoeWealthApp {
                                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                                     .inner_margin(Margin::same(11))
                                     .show(ui, |ui| {
-                                        ui.set_width(card_w);
+                                        ui.set_min_width(card_w);
+                                        ui.set_max_width(card_w);
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(crate::app_info::FAIR_USE_DISCLAIMER)
@@ -15506,10 +15523,30 @@ mod tests {
             "Onboarding banner must stay compact (ACCOUNT & AUTHENTICATION rendered at y={auth_hdr_y})"
         );
         assert!(t1.iter().any(|s| s == "SSF COVENS"));
-        assert!(t1.iter().any(|s| *s == format!("v{}", crate::app_info::APP_VERSION)));
+        let ver_str = format!("v{}", crate::app_info::APP_VERSION);
+        assert!(t1.iter().any(|s| *s == ver_str));
         assert!(t1.iter().any(|s| s == "Credits"));
         assert!(t1.iter().any(|s| s == "Privacy Policy"));
         assert!(t1.iter().any(|s| s == "GitHub"));
+
+        // Verify footer hyperlinks sit on the exact same vertical line as non-hyperlinked labels
+        let footer_y = |needle: &str| -> f32 {
+            out1.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == needle => Some(t.pos.y),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("footer text '{needle}' not found"))
+        };
+        let base_footer_y = footer_y("PoE Wealth");
+        for link in [ver_str.as_str(), "Credits", "Privacy Policy", "GitHub"] {
+            let ly = footer_y(link);
+            assert!(
+                (ly - base_footer_y).abs() <= 0.5,
+                "Footer hyperlink '{link}' misaligned vertically: y={ly} vs 'PoE Wealth' y={base_footer_y}"
+            );
+        }
 
         // 2. Bind account -> auto-jumps to Stash tab showing empty selection + GGG API QUOTA ADVISORY
         //    and hiding Non-empty button before any sync has populated local tab items.
@@ -15604,7 +15641,7 @@ mod tests {
         let out_cl = run_frame(&mut app, &ctx, 1.8, Vec::new());
         let tcl = collect_texts(&out_cl);
         assert!(tcl.iter().any(|s| s == "CHANGELOG"));
-        assert!(tcl.iter().any(|s| s == "v1.1.3"));
+        assert!(tcl.iter().any(|s| s == "v1.1.4"));
         assert!(tcl.iter().any(|s| s == "v1.1.0"));
 
         app.changelog_open = false;
@@ -15613,8 +15650,33 @@ mod tests {
         let out_cr = run_frame(&mut app, &ctx, 2.2, Vec::new());
         let tcr = collect_texts(&out_cr);
         assert!(tcr.iter().any(|s| s.contains("CREDITS")));
+        assert!(tcr.iter().any(|s| s == "github.com/dwea0935/PoE-Wealth"));
+        assert!(tcr.iter().any(|s| s == "pathofexile.com"));
         assert!(tcr.iter().any(|s| s == "poe.ninja"));
-        assert!(tcr.iter().any(|s| s == "PoEDB"));
+        assert!(tcr.iter().any(|s| s == "poedb.tw"));
+        assert!(tcr.iter().any(|s| s == "exljbris.com"));
+        let poe_y = out_cr
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Path of Exile" => Some(t.pos.y),
+                _ => None,
+            })
+            .expect("Path of Exile credit link found");
+        let ggg_y = out_cr
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "by Grinding Gear Games" => {
+                    Some(t.pos.y)
+                }
+                _ => None,
+            })
+            .expect("by Grinding Gear Games label found");
+        assert!(
+            (poe_y - ggg_y).abs() <= 0.5,
+            "Credits hyperlink misaligned with author label: Path of Exile y={poe_y} vs author y={ggg_y}"
+        );
 
         app.credits_open = false;
         app.privacy_open = true;
