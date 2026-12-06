@@ -28,13 +28,14 @@ pub struct ChangelogEntry {
 
 pub const CHANGELOG: &[ChangelogEntry] = &[
     ChangelogEntry {
-        version: "1.1.4",
+        version: "1.1.5",
         date: "2026-12-06",
-        title: "Window Layout Sizing, Scroll-Free Overview, Tabbed Privacy/Signing & Link Alignment",
+        title: "Window Layout Sizing, Scroll-Free Overview, Tabbed Privacy/Signing & Auto-Fade Modal Scrollbars",
         changes: &[
             "Increased default window size to 1480x940 and enforced a 1240x860 minimum resize threshold so Overview and Settings fit all cards cleanly without spawning outer scrollbars.",
             "Removed the outer vertical scrollbar from Overview, corrected TOP HOLDINGS table height math to eliminate bottom-edge overflow, and made the tab-switch settle animation height-invariant so switching tabs never jerks or flashes a scrollbar.",
-            "Added a tabbed Privacy Policy & Code Signing modal (opened from the Settings footer Privacy Policy link) matching the main folder-tab style, with direct PRIVACY.md and CODE_SIGNING.md online document hyperlinks next to Close and pixel-aligned slim floating scrollbars across all modals.",
+            "Added a tabbed Privacy Policy & Code Signing modal (opened from the Settings footer Privacy Policy link) matching the main folder-tab style, with direct PRIVACY.md and CODE_SIGNING.md online document hyperlinks next to Close.",
+            "Replaced modal scrollbars with a slim gutter-centered scrollbar positioned midway between the content cards and the outer modal border that only appears while scrolling and smoothly fades out when idle.",
             "Fixed baseline alignment on inline footer/header hyperlinks and Goals card GOAL/ALERT/category rows, and added consistent hover-underlined domain hyperlinks across the Credits window.",
             "Published repository PRIVACY.md and SignPath Foundation CODE_SIGNING.md policies in preparation for signed Windows releases and GGG OAuth verification.",
         ],
@@ -301,7 +302,7 @@ mod tests {
         assert_eq!(APP_NAME, "PoE Wealth");
         assert_eq!(APP_DEVELOPER, "Dwea");
         assert_eq!(APP_ID, "local.poe.wealth");
-        assert_eq!(APP_VERSION, "1.1.4");
+        assert_eq!(APP_VERSION, "1.1.5");
         assert!(APP_REPO_URL.contains("PoE-Wealth"));
         assert!(APP_PRIVACY_URL.ends_with("/PRIVACY.md"));
         assert!(APP_CODE_SIGNING_URL.ends_with("/CODE_SIGNING.md"));

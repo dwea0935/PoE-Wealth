@@ -129,6 +129,17 @@ impl PolicyTab {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct ModalScrollAnim {
+    initialized: bool,
+    last_offset: f32,
+    last_active_time: f64,
+    alpha: f32,
+    dragging: bool,
+    drag_grab_offset_y: f32,
+    drag_target: Option<f32>,
+}
+
 #[derive(Debug, Clone)]
 struct GoalSearchItem {
     name: String,
@@ -204,6 +215,7 @@ pub struct PoeWealthApp {
     policy_tab_anim_start: Instant,
     policy_tab_lip_from: Option<(f32, f32)>,
     policy_tab_last_bounds: Option<(f32, f32)>,
+    modal_scroll_anims: HashMap<&'static str, ModalScrollAnim>,
 
     // Persisted window geometry (`~/.config/poe-wealth/config.ini`)
     window_geom: WindowGeometry,
@@ -975,6 +987,7 @@ impl PoeWealthApp {
             policy_tab_anim_start: Instant::now() - Duration::from_secs(1),
             policy_tab_lip_from: None,
             policy_tab_last_bounds: None,
+            modal_scroll_anims: HashMap::new(),
             window_geom,
             window_geom_dirty: false,
             last_window_change: Instant::now(),
@@ -8725,33 +8738,143 @@ impl PoeWealthApp {
         });
     }
 
-    /// Configures a sleek 4px translucent floating scrollbar that occupies zero horizontal
-    /// layout space so modal cards stay pixel-aligned with the modal header and outer frame.
-    fn configure_slim_floating_scrollbar(ui: &mut egui::Ui) {
-        let sc = &mut ui.style_mut().spacing.scroll;
-        sc.floating = true;
-        sc.bar_width = 5.0;
-        sc.floating_width = 4.0;
-        sc.floating_allocated_width = 0.0;
-        sc.bar_inner_margin = 4.0;
-        sc.bar_outer_margin = 2.0;
-        sc.handle_min_length = 24.0;
-        sc.foreground_color = true;
-        sc.dormant_background_opacity = 0.0;
-        sc.active_background_opacity = 0.0;
-        sc.interact_background_opacity = 0.18;
-        sc.dormant_handle_opacity = 0.35;
-        sc.active_handle_opacity = 0.65;
-        sc.interact_handle_opacity = 0.92;
+    /// Renders a scrollable modal viewport with egui's built-in scrollbar hidden and paints a
+    /// sleek 4px indicator dead-center in the 18px right gutter between the cards and the outer
+    /// modal border (`7px` gap on both sides). Invisible when idle, fades in while scrolling,
+    /// and smoothly fades out once scrolling stops.
+    fn render_modal_scroll_area(
+        &mut self,
+        ui: &mut egui::Ui,
+        scroll_id: &'static str,
+        max_height: f32,
+        add_contents: impl FnOnce(&mut egui::Ui),
+    ) {
+        let forced_offset = self
+            .modal_scroll_anims
+            .entry(scroll_id)
+            .or_default()
+            .drag_target
+            .take();
 
-        let vis = ui.visuals_mut();
-        vis.extreme_bg_color = Color32::TRANSPARENT;
-        vis.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(148, 160, 180, 72);
-        vis.widgets.inactive.bg_stroke = Stroke::NONE;
-        vis.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(212, 169, 91, 145);
-        vis.widgets.hovered.bg_stroke = Stroke::NONE;
-        vis.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(212, 169, 91, 200);
-        vis.widgets.active.bg_stroke = Stroke::NONE;
+        let mut sa = egui::ScrollArea::vertical()
+            .id_salt(scroll_id)
+            .max_height(max_height)
+            .auto_shrink([false, true])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+        if let Some(off) = forced_offset {
+            sa = sa.vertical_scroll_offset(off);
+        }
+
+        let out = sa.show(ui, add_contents);
+        let viewport_h = out.inner_rect.height();
+        let content_h = out.content_size.y;
+        let max_scroll = (content_h - viewport_h).max(0.0);
+
+        let anim = self.modal_scroll_anims.entry(scroll_id).or_default();
+        if max_scroll <= 4.0 {
+            anim.alpha = 0.0;
+            anim.dragging = false;
+            anim.last_offset = out.state.offset.y;
+            anim.initialized = true;
+            return;
+        }
+
+        let (now, dt, primary_down, interact_pos) = ui.ctx().input(|i| {
+            (
+                i.time,
+                i.stable_dt.clamp(0.001, 0.05),
+                i.pointer.primary_down(),
+                i.pointer.interact_pos(),
+            )
+        });
+        let offset_y = out.state.offset.y.clamp(0.0, max_scroll);
+        let scrolled_now = anim.initialized && (offset_y - anim.last_offset).abs() > 0.25;
+        anim.initialized = true;
+        anim.last_offset = offset_y;
+
+        // Dead-center inside the 18px right margin: inner_rect.right() + 9.0
+        // (7px clearance from cards on the left, 7px clearance from outer golden border on the right)
+        let track_cx = out.inner_rect.right() + 9.0;
+        let track_top = out.inner_rect.top() + 2.0;
+        let track_bot = (out.inner_rect.bottom() - 2.0).max(track_top + 28.0);
+        let track_h = track_bot - track_top;
+        let thumb_h = ((viewport_h / content_h.max(1.0)) * track_h).clamp(28.0, track_h);
+        let travel = (track_h - thumb_h).max(1.0);
+        let frac = (offset_y / max_scroll).clamp(0.0, 1.0);
+        let thumb_top = track_top + frac * travel;
+        let thumb_rect = egui::Rect::from_min_max(
+            egui::pos2(track_cx - 2.0, thumb_top),
+            egui::pos2(track_cx + 2.0, thumb_top + thumb_h),
+        );
+
+        let hit_rect = egui::Rect::from_min_max(
+            egui::pos2(track_cx - 6.0, track_top),
+            egui::pos2(track_cx + 6.0, track_bot),
+        );
+        let resp = ui.interact(
+            hit_rect,
+            ui.make_persistent_id((scroll_id, "modal_gutter_sb")),
+            egui::Sense::click_and_drag(),
+        );
+        if resp.drag_started_by(egui::PointerButton::Primary) {
+            anim.dragging = true;
+            anim.drag_grab_offset_y = interact_pos
+                .filter(|p| thumb_rect.expand(4.0).contains(*p))
+                .map(|p| p.y - thumb_top)
+                .unwrap_or(thumb_h * 0.5);
+        }
+        if anim.dragging {
+            if !primary_down {
+                anim.dragging = false;
+            } else if let Some(pos) = interact_pos {
+                let new_top = (pos.y - anim.drag_grab_offset_y).clamp(track_top, track_bot - thumb_h);
+                let new_off = ((new_top - track_top) / travel * max_scroll).clamp(0.0, max_scroll);
+                anim.drag_target = Some(new_off);
+                anim.last_offset = new_off;
+                ui.ctx().request_repaint();
+            }
+        }
+
+        let active_hover = anim.alpha > 0.05 && resp.hovered();
+        if scrolled_now || anim.dragging || active_hover {
+            anim.last_active_time = now;
+            anim.alpha = (anim.alpha + dt / 0.08).min(1.0);
+            if anim.alpha < 1.0 || scrolled_now || anim.dragging {
+                ui.ctx().request_repaint();
+            }
+        } else if anim.alpha > 0.0 {
+            let idle = (now - anim.last_active_time).max(0.0) as f32;
+            const HOLD_SECS: f32 = 0.18;
+            const FADE_SECS: f32 = 0.38;
+            if idle <= HOLD_SECS {
+                ui.ctx().request_repaint();
+            } else {
+                let fade_t = ((idle - HOLD_SECS) / FADE_SECS).clamp(0.0, 1.0);
+                anim.alpha = (1.0 - fade_t).powi(2);
+                if anim.alpha > 0.005 {
+                    ui.ctx().request_repaint();
+                } else {
+                    anim.alpha = 0.0;
+                }
+            }
+        }
+
+        if anim.alpha > 0.005 {
+            if active_hover || anim.dragging {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let paint_clip = ui.clip_rect().expand2(Vec2::new(20.0, 0.0));
+            let p = ui.painter().with_clip_rect(paint_clip);
+            let (r, g, b, max_a) = if anim.dragging {
+                (228, 184, 102, 235.0)
+            } else if active_hover {
+                (212, 169, 91, 210.0)
+            } else {
+                (164, 176, 196, 185.0)
+            };
+            let col = Color32::from_rgba_unmultiplied(r, g, b, (max_a * anim.alpha).round() as u8);
+            p.rect_filled(thumb_rect, CornerRadius::same(2), col);
+        }
     }
 
     fn render_changelog_modal(&mut self, ctx: &egui::Context) {
@@ -8835,12 +8958,11 @@ impl PoeWealthApp {
                         ui.separator();
                         ui.add_space(10.0);
 
-                        Self::configure_slim_floating_scrollbar(ui);
-                        egui::ScrollArea::vertical()
-                            .id_salt("changelog_modal_scroll")
-                            .max_height(modal_max_h - 86.0)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
+                        self.render_modal_scroll_area(
+                            ui,
+                            "changelog_modal_scroll",
+                            modal_max_h - 86.0,
+                            |ui| {
                                 let card_inner_w = (modal_w - 24.0).max(240.0);
                                 for (idx, rel) in crate::app_info::CHANGELOG.iter().enumerate() {
                                     if idx > 0 {
@@ -8932,8 +9054,8 @@ impl PoeWealthApp {
                 }
             });
 
-        let modal_w = (screen.width() - 64.0).clamp(520.0, 720.0);
-        let modal_max_h = (screen.height() - 48.0).clamp(320.0, 760.0);
+        let modal_w = (screen.width() - 64.0).clamp(520.0, 740.0);
+        let modal_max_h = (screen.height() - 40.0).clamp(320.0, 810.0);
 
         egui::Area::new(egui::Id::new("credits_modal_window"))
             .order(egui::Order::Foreground)
@@ -8980,12 +9102,11 @@ impl PoeWealthApp {
                         ui.separator();
                         ui.add_space(10.0);
 
-                        Self::configure_slim_floating_scrollbar(ui);
-                        egui::ScrollArea::vertical()
-                            .id_salt("credits_modal_scroll")
-                            .max_height(modal_max_h - 86.0)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
+                        self.render_modal_scroll_area(
+                            ui,
+                            "credits_modal_scroll",
+                            modal_max_h - 80.0,
+                            |ui| {
                                 let card_w_12 = (modal_w - 26.0).max(240.0);
                                 let card_w = (modal_w - 24.0).max(240.0);
 
@@ -9433,7 +9554,7 @@ impl PoeWealthApp {
                             }
                         }
 
-                        // Tab Content Area (exact `modal_w`, symmetric 18px margins, slim floating scrollbar)
+                        // Tab Content Area (exact `modal_w`, symmetric 18px margins, gutter auto-fade scrollbar)
                         let body_w = modal_w - 36.0;
                         egui::Frame::new()
                             .fill(BG_CANVAS)
@@ -9447,7 +9568,6 @@ impl PoeWealthApp {
                             .show(ui, |ui| {
                                 ui.set_min_width(body_w);
                                 ui.set_max_width(body_w);
-                                Self::configure_slim_floating_scrollbar(ui);
                                 let (scroll_id, sum_title, sum_badge, sum_body, sections) =
                                     match self.policy_tab {
                                         PolicyTab::Privacy => (
@@ -9469,11 +9589,11 @@ impl PoeWealthApp {
                                         ),
                                     };
 
-                                egui::ScrollArea::vertical()
-                                    .id_salt(scroll_id)
-                                    .max_height(modal_max_h - 80.0)
-                                    .auto_shrink([false, true])
-                                    .show(ui, |ui| {
+                                self.render_modal_scroll_area(
+                                    ui,
+                                    scroll_id,
+                                    modal_max_h - 80.0,
+                                    |ui| {
                                         let sum_inner_w = (body_w - 26.0).max(240.0);
                                         let sec_inner_w = (body_w - 24.0).max(240.0);
 
@@ -12861,6 +12981,7 @@ mod tests {
             policy_tab_anim_start: Instant::now() - Duration::from_secs(1),
             policy_tab_lip_from: None,
             policy_tab_last_bounds: None,
+            modal_scroll_anims: HashMap::new(),
             window_geom: WindowGeometry::default(),
             window_geom_dirty: false,
             last_window_change: Instant::now(),
@@ -15641,13 +15762,125 @@ mod tests {
         let out_cl = run_frame(&mut app, &ctx, 1.8, Vec::new());
         let tcl = collect_texts(&out_cl);
         assert!(tcl.iter().any(|s| s == "CHANGELOG"));
-        assert!(tcl.iter().any(|s| s == "v1.1.4"));
+        assert!(tcl.iter().any(|s| s == "v1.1.5"));
         assert!(tcl.iter().any(|s| s == "v1.1.0"));
+        // At rest (before scrolling), modal scrollbar alpha must be 0.0 (completely hidden)
+        assert_eq!(
+            app.modal_scroll_anims
+                .get("changelog_modal_scroll")
+                .map(|a| a.alpha)
+                .unwrap_or(0.0),
+            0.0,
+            "Changelog scrollbar must stay hidden at rest before scrolling"
+        );
+        // Scroll inside Changelog -> scrollbar fades in cleanly in the 18px right gutter (never touching cards!)
+        let cl_modal_rect = out_cl
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r)
+                    if r.fill == BG_CANVAS
+                        && r.stroke.color == ACCENT_GOLD_DIM
+                        && r.rect.width() >= 500.0 =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .max_by(|a, b| a.area().total_cmp(&b.area()))
+            .expect("Changelog modal outer rect found");
+        let cl_card_right = out_cl
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r)
+                    if r.fill == BG_CARD
+                        && r.rect.width() >= 450.0
+                        && r.rect.left() >= cl_modal_rect.left()
+                        && r.rect.right() <= cl_modal_rect.right() =>
+                {
+                    Some(r.rect.right())
+                }
+                _ => None,
+            })
+            .fold(0.0_f32, f32::max);
+        let _ = run_frame(
+            &mut app,
+            &ctx,
+            1.85,
+            vec![
+                egui::Event::PointerMoved(cl_modal_rect.center()),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, -80.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let out_cl_scroll = run_frame(&mut app, &ctx, 1.90, Vec::new());
+        let active_alpha = app
+            .modal_scroll_anims
+            .get("changelog_modal_scroll")
+            .map(|a| a.alpha)
+            .unwrap_or(0.0);
+        assert!(
+            active_alpha > 0.1,
+            "Changelog scrollbar must appear when scrolling (alpha={active_alpha})"
+        );
+        let sb_thumb = out_cl_scroll
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r)
+                    if (r.rect.width() - 4.0).abs() <= 0.5
+                        && r.rect.height() >= 25.0
+                        && r.rect.left() > cl_card_right =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .next()
+            .expect("Gutter scrollbar pill must render between card right border and modal outer right border");
+        assert!(
+            sb_thumb.left() >= cl_card_right + 5.0
+                && sb_thumb.right() <= cl_modal_rect.right() - 5.0,
+            "Scrollbar must sit centered in the 18px right gutter: card_right={cl_card_right}, sb={:?}, modal_right={}",
+            sb_thumb,
+            cl_modal_rect.right()
+        );
+        // Pump realistic 60Hz frames until egui's smooth wheel momentum finishes settling
+        let mut t_sim = 1.92_f64;
+        for _ in 0..16 {
+            t_sim += 0.016;
+            let _ = run_frame(&mut app, &ctx, t_sim, Vec::new());
+        }
+        // Mid-fade (~0.35s after scroll settled): alpha must be partway between 0.0 and 1.0
+        let _ = run_frame(&mut app, &ctx, t_sim + 0.35, Vec::new());
+        let mid_alpha = app
+            .modal_scroll_anims
+            .get("changelog_modal_scroll")
+            .map(|a| a.alpha)
+            .unwrap_or(0.0);
+        assert!(
+            mid_alpha > 0.0 && mid_alpha < 1.0,
+            "Changelog scrollbar should be mid-fade at +0.35s (alpha={mid_alpha})"
+        );
+        // Past HOLD + FADE (~0.70s after scroll settled): alpha returns cleanly to 0.0
+        let _ = run_frame(&mut app, &ctx, t_sim + 0.70, Vec::new());
+        assert_eq!(
+            app.modal_scroll_anims
+                .get("changelog_modal_scroll")
+                .map(|a| a.alpha)
+                .unwrap_or(1.0),
+            0.0,
+            "Changelog scrollbar must smoothly fade back to 0.0 after scrolling stops"
+        );
 
         app.changelog_open = false;
         app.credits_open = true;
-        let _ = run_frame(&mut app, &ctx, 2.0, Vec::new());
-        let out_cr = run_frame(&mut app, &ctx, 2.2, Vec::new());
+        let _ = run_frame(&mut app, &ctx, t_sim + 0.80, Vec::new());
+        let out_cr = run_frame(&mut app, &ctx, t_sim + 0.90, Vec::new());
         let tcr = collect_texts(&out_cr);
         assert!(tcr.iter().any(|s| s.contains("CREDITS")));
         assert!(tcr.iter().any(|s| s == "github.com/dwea0935/PoE-Wealth"));
@@ -15655,6 +15888,14 @@ mod tests {
         assert!(tcr.iter().any(|s| s == "poe.ninja"));
         assert!(tcr.iter().any(|s| s == "poedb.tw"));
         assert!(tcr.iter().any(|s| s == "exljbris.com"));
+        assert_eq!(
+            app.modal_scroll_anims
+                .get("credits_modal_scroll")
+                .map(|a| a.alpha)
+                .unwrap_or(0.0),
+            0.0,
+            "Credits modal must fit cleanly without any scrollbar"
+        );
         let poe_y = out_cr
             .shapes
             .iter()
@@ -15681,8 +15922,8 @@ mod tests {
         app.credits_open = false;
         app.privacy_open = true;
         app.policy_tab = PolicyTab::Privacy;
-        let _ = run_frame(&mut app, &ctx, 2.3, Vec::new());
-        let out_pr = run_frame(&mut app, &ctx, 2.4, Vec::new());
+        let _ = run_frame(&mut app, &ctx, 3.55, Vec::new());
+        let out_pr = run_frame(&mut app, &ctx, 3.65, Vec::new());
         let tpr = collect_texts(&out_pr);
         assert!(tpr.iter().any(|s| s == "Privacy Policy"));
         assert!(tpr.iter().any(|s| s == "Code Signing"));
@@ -15771,7 +16012,7 @@ mod tests {
         let _ = run_frame(
             &mut app,
             &ctx,
-            2.45,
+            3.75,
             vec![
                 egui::Event::PointerMoved(cs_tab_rect.center()),
                 egui::Event::PointerButton {
@@ -15785,7 +16026,7 @@ mod tests {
         let _ = run_frame(
             &mut app,
             &ctx,
-            2.48,
+            3.80,
             vec![
                 egui::Event::PointerMoved(cs_tab_rect.center()),
                 egui::Event::PointerButton {
@@ -15797,8 +16038,8 @@ mod tests {
             ],
         );
         assert_eq!(app.policy_tab, PolicyTab::CodeSigning);
-        let _ = run_frame(&mut app, &ctx, 2.52, Vec::new());
-        let out_cs = run_frame(&mut app, &ctx, 2.6, Vec::new());
+        let _ = run_frame(&mut app, &ctx, 3.85, Vec::new());
+        let out_cs = run_frame(&mut app, &ctx, 3.95, Vec::new());
         let tcs = collect_texts(&out_cs);
         assert!(tcs.iter().any(|s| s == "SIGNPATH FOUNDATION CODE SIGNING"));
         assert!(tcs.iter().any(|s| s == "1. Signing Scope"));
@@ -15813,7 +16054,7 @@ mod tests {
             g.config.account_name.clear();
             g.account_reset_seq += 1;
         }
-        let _ = run_frame(&mut app, &ctx, 2.8, Vec::new());
+        let _ = run_frame(&mut app, &ctx, 4.10, Vec::new());
         assert_eq!(app.active_tab, NavTab::Settings);
     }
 }
