@@ -8765,7 +8765,10 @@ impl PoeWealthApp {
             sa = sa.vertical_scroll_offset(off);
         }
 
-        let out = sa.show(ui, add_contents);
+        let out = sa.show(ui, |ui| {
+            add_contents(ui);
+            ui.add_space(4.0);
+        });
         let viewport_h = out.inner_rect.height();
         let content_h = out.content_size.y;
         let max_scroll = (content_h - viewport_h).max(0.0);
@@ -9054,13 +9057,11 @@ impl PoeWealthApp {
                 }
             });
 
-        let modal_w = (screen.width() - 64.0).clamp(520.0, 740.0);
-        let modal_max_h = (screen.height() - 40.0).clamp(320.0, 810.0);
+        let modal_w = (screen.width() - 64.0).clamp(520.0, 760.0);
 
         egui::Area::new(egui::Id::new("credits_modal_window"))
             .order(egui::Order::Foreground)
             .fade_in(false)
-            .default_size(Vec2::new(modal_w + 36.0, modal_max_h))
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 egui::Frame::new()
@@ -9102,157 +9103,144 @@ impl PoeWealthApp {
                         ui.separator();
                         ui.add_space(10.0);
 
-                        self.render_modal_scroll_area(
-                            ui,
-                            "credits_modal_scroll",
-                            modal_max_h - 80.0,
-                            |ui| {
-                                let card_w_12 = (modal_w - 26.0).max(240.0);
-                                let card_w = (modal_w - 24.0).max(240.0);
+                        let card_w_12 = (modal_w - 26.0).max(240.0);
+                        let card_w = (modal_w - 24.0).max(240.0);
 
-                                // Author & Repository card
-                                egui::Frame::new()
-                                    .fill(BG_CARD)
-                                    .corner_radius(CornerRadius::same(4))
-                                    .stroke(Stroke::new(1.0_f32, ACCENT_GOLD_DIM))
-                                    .inner_margin(Margin::same(12))
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(card_w_12);
-                                        ui.set_max_width(card_w_12);
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{} v{}",
-                                                    crate::app_info::APP_NAME,
-                                                    crate::app_info::APP_VERSION
-                                                ))
-                                                .font(Self::font_semibold(12.5))
+                        // Author & Repository card
+                        egui::Frame::new()
+                            .fill(BG_CARD)
+                            .corner_radius(CornerRadius::same(4))
+                            .stroke(Stroke::new(1.0_f32, ACCENT_GOLD_DIM))
+                            .inner_margin(Margin::same(12))
+                            .show(ui, |ui| {
+                                ui.set_min_width(card_w_12);
+                                ui.set_max_width(card_w_12);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} v{}",
+                                            crate::app_info::APP_NAME,
+                                            crate::app_info::APP_VERSION
+                                        ))
+                                        .font(Self::font_semibold(12.5))
+                                        .color(TEXT_PRIMARY),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "— {} ({} License)",
+                                            crate::app_info::APP_CREDIT,
+                                            crate::app_info::APP_LICENSE
+                                        ))
+                                        .font(FontId::proportional(11.5))
+                                        .color(TEXT_SECONDARY),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let repo_display = crate::app_info::APP_REPO_URL
+                                                .trim_start_matches("https://")
+                                                .trim_start_matches("http://");
+                                            if Self::render_hyperlink_text(
+                                                ui,
+                                                repo_display,
+                                                &format!(
+                                                    "Open {}",
+                                                    crate::app_info::APP_REPO_URL
+                                                ),
+                                            ) {
+                                                ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                                    crate::app_info::APP_REPO_URL,
+                                                ));
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new("DATA SOURCES, ASSETS & CREATORS")
+                                .font(Self::font_semibold(10.5))
+                                .color(TEXT_MUTED),
+                        );
+                        ui.add_space(6.0);
+
+                        for entry in crate::app_info::CREDITS {
+                            egui::Frame::new()
+                                .fill(BG_CARD)
+                                .corner_radius(CornerRadius::same(4))
+                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .inner_margin(Margin::same(11))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(card_w);
+                                    ui.set_max_width(card_w);
+                                    ui.horizontal(|ui| {
+                                        let open_tip = format!("Open {}", entry.url);
+                                        if Self::render_styled_hyperlink(
+                                            ui,
+                                            entry.project,
+                                            Self::font_semibold(12.0),
+                                            ACCENT_GOLD,
+                                            Color32::from_rgb(245, 208, 128),
+                                            &open_tip,
+                                        ) {
+                                            ui.ctx().open_url(egui::OpenUrl::new_tab(entry.url));
+                                        }
+                                        ui.label(
+                                            RichText::new(format!("by {}", entry.author))
+                                                .font(FontId::proportional(12.0))
                                                 .color(TEXT_PRIMARY),
-                                            );
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "— {} ({} License)",
-                                                    crate::app_info::APP_CREDIT,
-                                                    crate::app_info::APP_LICENSE
-                                                ))
-                                                .font(FontId::proportional(11.5))
-                                                .color(TEXT_SECONDARY),
-                                            );
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    let repo_display = crate::app_info::APP_REPO_URL
-                                                        .trim_start_matches("https://")
-                                                        .trim_start_matches("http://");
-                                                    if Self::render_hyperlink_text(
-                                                        ui,
-                                                        repo_display,
-                                                        &format!(
-                                                            "Open {}",
-                                                            crate::app_info::APP_REPO_URL
-                                                        ),
-                                                    ) {
-                                                        ui.ctx().open_url(egui::OpenUrl::new_tab(
-                                                            crate::app_info::APP_REPO_URL,
-                                                        ));
-                                                    }
-                                                },
-                                            );
-                                        });
-                                    });
-
-                                ui.add_space(10.0);
-                                ui.label(
-                                    RichText::new("DATA SOURCES, ASSETS & CREATORS")
-                                        .font(Self::font_semibold(10.5))
-                                        .color(TEXT_MUTED),
-                                );
-                                ui.add_space(6.0);
-
-                                for entry in crate::app_info::CREDITS {
-                                    egui::Frame::new()
-                                        .fill(BG_CARD)
-                                        .corner_radius(CornerRadius::same(4))
-                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                        .inner_margin(Margin::same(11))
-                                        .show(ui, |ui| {
-                                            ui.set_min_width(card_w);
-                                            ui.set_max_width(card_w);
-                                            ui.horizontal(|ui| {
-                                                let open_tip = format!("Open {}", entry.url);
-                                                if Self::render_styled_hyperlink(
-                                                    ui,
-                                                    entry.project,
-                                                    Self::font_semibold(12.0),
-                                                    ACCENT_GOLD,
-                                                    Color32::from_rgb(245, 208, 128),
-                                                    &open_tip,
-                                                ) {
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let host = entry
+                                                    .url
+                                                    .trim_start_matches("https://")
+                                                    .trim_start_matches("http://")
+                                                    .trim_start_matches("www.")
+                                                    .split('/')
+                                                    .next()
+                                                    .unwrap_or(entry.url);
+                                                if Self::render_hyperlink_text(ui, host, &open_tip)
+                                                {
                                                     ui.ctx().open_url(egui::OpenUrl::new_tab(
                                                         entry.url,
                                                     ));
                                                 }
-                                                ui.label(
-                                                    RichText::new(format!("by {}", entry.author))
-                                                        .font(FontId::proportional(12.0))
-                                                        .color(TEXT_PRIMARY),
-                                                );
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        let host = entry
-                                                            .url
-                                                            .trim_start_matches("https://")
-                                                            .trim_start_matches("http://")
-                                                            .trim_start_matches("www.")
-                                                            .split('/')
-                                                            .next()
-                                                            .unwrap_or(entry.url);
-                                                        if Self::render_hyperlink_text(
-                                                            ui,
-                                                            host,
-                                                            &open_tip,
-                                                        ) {
-                                                            ui.ctx().open_url(
-                                                                egui::OpenUrl::new_tab(entry.url),
-                                                            );
-                                                        }
-                                                    },
-                                                );
-                                            });
-                                            ui.add_space(3.0);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(entry.role)
-                                                        .font(FontId::proportional(11.5))
-                                                        .color(TEXT_SECONDARY),
-                                                )
-                                                .wrap(),
-                                            );
-                                        });
-                                    ui.add_space(6.0);
-                                }
-
-                                ui.add_space(4.0);
-                                egui::Frame::new()
-                                    .fill(Color32::from_rgb(17, 20, 28))
-                                    .corner_radius(CornerRadius::same(4))
-                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                    .inner_margin(Margin::same(11))
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(card_w);
-                                        ui.set_max_width(card_w);
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(crate::app_info::FAIR_USE_DISCLAIMER)
-                                                    .font(FontId::proportional(11.0))
-                                                    .color(TEXT_MUTED),
-                                            )
-                                            .wrap(),
+                                            },
                                         );
                                     });
+                                    ui.add_space(3.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(entry.role)
+                                                .font(FontId::proportional(11.5))
+                                                .color(TEXT_SECONDARY),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                            ui.add_space(6.0);
+                        }
+
+                        ui.add_space(4.0);
+                        egui::Frame::new()
+                            .fill(Color32::from_rgb(17, 20, 28))
+                            .corner_radius(CornerRadius::same(4))
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .inner_margin(Margin::same(11))
+                            .show(ui, |ui| {
+                                ui.set_min_width(card_w);
+                                ui.set_max_width(card_w);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(crate::app_info::FAIR_USE_DISCLAIMER)
+                                            .font(FontId::proportional(11.0))
+                                            .color(TEXT_MUTED),
+                                    )
+                                    .wrap(),
+                                );
                             });
                     });
             });
@@ -15888,13 +15876,42 @@ mod tests {
         assert!(tcr.iter().any(|s| s == "poe.ninja"));
         assert!(tcr.iter().any(|s| s == "poedb.tw"));
         assert!(tcr.iter().any(|s| s == "exljbris.com"));
-        assert_eq!(
-            app.modal_scroll_anims
-                .get("credits_modal_scroll")
-                .map(|a| a.alpha)
-                .unwrap_or(0.0),
-            0.0,
-            "Credits modal must fit cleanly without any scrollbar"
+        // Verify Credits renders uncropped with full disclaimer card inside the modal frame
+        let cr_modal_rect = out_cr
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r)
+                    if r.fill == BG_CANVAS
+                        && r.stroke.color == ACCENT_GOLD_DIM
+                        && r.rect.width() >= 500.0 =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .max_by(|a, b| a.area().total_cmp(&b.area()))
+            .expect("Credits modal outer rect found");
+        let cr_disclaimer = out_cr
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r)
+                    if r.fill == Color32::from_rgb(17, 20, 28)
+                        && r.rect.width() >= 450.0 =>
+                {
+                    Some((r.rect, cs.clip_rect))
+                }
+                _ => None,
+            })
+            .expect("Credits disclaimer card found");
+        assert!(
+            cr_disclaimer.1.bottom() >= cr_disclaimer.0.bottom() - 0.5
+                && cr_disclaimer.0.bottom() <= cr_modal_rect.bottom() - 16.0,
+            "Credits disclaimer card must be completely unclipped inside modal: card={:?}, clip={:?}, modal={:?}",
+            cr_disclaimer.0,
+            cr_disclaimer.1,
+            cr_modal_rect
         );
         let poe_y = out_cr
             .shapes
