@@ -28,6 +28,16 @@ pub struct ChangelogEntry {
 
 pub const CHANGELOG: &[ChangelogEntry] = &[
     ChangelogEntry {
+        version: "1.2.6",
+        date: "2026-12-07",
+        title: "Snapshots Action Bar Alignment, SQLite DB Size Readout & Fullscreen Character Scaling",
+        changes: &[
+            "Unified the Snapshots header action buttons (Compact DB, Reset Session, and Take Snapshot) with pixel-identical 112x24 dimensions, matching golden borders/text, identical 11.5pt semibold typography, and exact vertical Y alignment with zero layout drift.",
+            "Added a live SQLite DB size readout (with hover snapshot & delta row breakdown) directly beside Compact DB in the Full-Economy Snapshots header card, matching Settings.",
+            "Scaled the Character tab cleanly up to fullscreen resolutions (1080p, 1440p, 4K, and ultrawide): both GEAR/GEM ESTIMATES and INVENTORY cards now fill the full vertical workspace with zero bottom or top dead space, while the Path of Exile equipment paper-doll, socket/gem/link sprites, weapon-swap tabs, flasks, and passive jewels scale proportionally.",
+        ],
+    },
+    ChangelogEntry {
         version: "1.2.5",
         date: "2026-12-06",
         title: "Normalized 1-Hour Divine/hr & Goal ETA, SQLite Schema Upgrade Fix, and Automated Release Provenance",
@@ -377,12 +387,13 @@ mod tests {
         assert_eq!(APP_NAME, "PoE Wealth");
         assert_eq!(APP_DEVELOPER, "Dwea");
         assert_eq!(APP_ID, "local.poe.wealth");
-        assert_eq!(APP_VERSION, "1.2.5");
+        assert_eq!(APP_VERSION, "1.2.6");
         assert!(APP_REPO_URL.contains("PoE-Wealth"));
         assert!(APP_PRIVACY_URL.ends_with("/PRIVACY.md"));
         assert!(APP_CODE_SIGNING_URL.ends_with("/CODE_SIGNING.md"));
         assert!(!CHANGELOG.is_empty());
         assert_eq!(CHANGELOG[0].version, APP_VERSION);
+        assert!(CHANGELOG.iter().any(|c| c.version == "1.2.5"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.4"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.3"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.2"));

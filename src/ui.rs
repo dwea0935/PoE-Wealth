@@ -4704,77 +4704,128 @@ impl PoeWealthApp {
 
         // Top Summary & Control Strip
         column_card(ui, avail_w, 0.0, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("FULL-ECONOMY SNAPSHOTS")
-                        .font(Self::font_semibold(10.0))
-                        .color(TEXT_MUTED),
+            let snap_btn_size = Vec2::new(112.0, 24.0);
+            let btn_font = Self::font_semibold(11.5);
+            let paint_snap_btn = |ui: &mut egui::Ui,
+                                  label: &str,
+                                  enabled: bool,
+                                  fg_enabled: Color32,
+                                  border_enabled: Color32,
+                                  tip: Option<&str>|
+             -> bool {
+                let sense = if enabled {
+                    egui::Sense::click()
+                } else {
+                    egui::Sense::hover()
+                };
+                let (rect, resp) = ui.allocate_exact_size(snap_btn_size, sense);
+                let hov = enabled && resp.hovered();
+                let down = enabled && resp.is_pointer_button_down_on();
+                if hov {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let fill = if down {
+                    Color32::from_rgb(28, 32, 42)
+                } else if hov {
+                    BG_HOVER
+                } else {
+                    BG_CARD_ALT
+                };
+                let stroke_col = if !enabled {
+                    BORDER_SUBTLE
+                } else if hov || down {
+                    ACCENT_GOLD
+                } else {
+                    border_enabled
+                };
+                let fg = if enabled { fg_enabled } else { TEXT_MUTED };
+                let p = ui.painter();
+                p.rect(
+                    rect,
+                    CornerRadius::same(4),
+                    fill,
+                    Stroke::new(1.0_f32, stroke_col),
+                    egui::StrokeKind::Inside,
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if sync_running {
-                        let stop_btn = egui::Button::new(
-                            RichText::new("Stop Sync")
-                                .font(Self::font_semibold(11.5))
-                                .color(ACCENT_RED),
-                        )
-                        .fill(BG_CARD_ALT)
-                        .stroke(Stroke::new(1.0_f32, ACCENT_RED))
-                        .corner_radius(CornerRadius::same(4))
-                        .min_size(Vec2::new(82.0, 24.0));
-                        if ui.add(stop_btn).clicked() {
-                            self.handle.cancel_stash_sync();
-                        }
-                    } else {
-                        let snap_btn = egui::Button::new(
-                            RichText::new("Take Snapshot")
-                                .font(Self::font_semibold(11.5))
-                                .color(if busy { TEXT_MUTED } else { ACCENT_GOLD }),
-                        )
-                        .fill(BG_CARD_ALT)
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            if busy { BORDER_SUBTLE } else { ACCENT_GOLD_DIM },
-                        ))
-                        .corner_radius(CornerRadius::same(4))
-                        .min_size(Vec2::new(104.0, 24.0));
-                        if ui.add_enabled(!busy, snap_btn).clicked() {
+                let galley = p.layout_no_wrap(label.to_string(), btn_font.clone(), fg);
+                let gx = (rect.center().x - galley.size().x * 0.5).round();
+                let gy = (rect.center().y - galley.size().y * 0.5).round();
+                p.galley(egui::pos2(gx, gy), galley, fg);
+                let clicked = resp.clicked();
+                if let Some(t) = tip {
+                    resp.on_hover_text(t);
+                }
+                enabled && clicked
+            };
+
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), snap_btn_size.y),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.label(
+                        RichText::new("FULL-ECONOMY SNAPSHOTS")
+                            .font(Self::font_semibold(10.0))
+                            .color(TEXT_MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if sync_running {
+                            if paint_snap_btn(
+                                ui,
+                                "Stop Sync",
+                                true,
+                                ACCENT_RED,
+                                ACCENT_RED,
+                                Some("Stop the running stash sync"),
+                            ) {
+                                self.handle.cancel_stash_sync();
+                            }
+                        } else if paint_snap_btn(
+                            ui,
+                            "Take Snapshot",
+                            !busy,
+                            ACCENT_GOLD,
+                            ACCENT_GOLD_DIM,
+                            Some("Sync tracked stash tabs and record a full-economy snapshot"),
+                        ) {
                             self.handle.send(TrackerCommand::RefreshTrackedStash);
                         }
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Reset Session")
-                                    .font(FontId::proportional(11.5))
-                                    .color(TEXT_SECONDARY),
-                            )
-                            .corner_radius(CornerRadius::same(4))
-                            .min_size(Vec2::new(92.0, 24.0)),
+
+                        if paint_snap_btn(
+                            ui,
+                            "Reset Session",
+                            true,
+                            ACCENT_GOLD,
+                            ACCENT_GOLD_DIM,
+                            Some("Reset active session baseline and normalized 1h div/hr rate"),
+                        ) {
+                            self.handle.send(TrackerCommand::ResetSession);
+                        }
+
+                        if paint_snap_btn(
+                            ui,
+                            "Compact DB",
+                            true,
+                            ACCENT_GOLD,
+                            ACCENT_GOLD_DIM,
+                            Some("Run tiered retention (48h full / 14d hourly / 180d daily) and SQLite VACUUM"),
+                        ) {
+                            self.handle.send(TrackerCommand::CompactDatabase);
+                        }
+
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("SQLite DB: {db_mb:.2} MB"))
+                                .font(Self::font_mono(11.0))
+                                .color(TEXT_SECONDARY),
                         )
-                        .clicked()
-                    {
-                        self.handle.send(TrackerCommand::ResetSession);
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Compact DB")
-                                    .font(FontId::proportional(11.0))
-                                    .color(TEXT_MUTED),
-                            )
-                            .corner_radius(CornerRadius::same(4))
-                            .min_size(Vec2::new(82.0, 24.0)),
-                        )
-                        .on_hover_text(
-                            "Run tiered retention (48h full / 14d hourly / 180d daily) and SQLite VACUUM",
-                        )
-                        .clicked()
-                    {
-                        self.handle.send(TrackerCommand::CompactDatabase);
-                    }
-                });
-            });
+                        .on_hover_text(format!(
+                            "Local SQLite database ({} snapshots, {} delta rows)",
+                            state.db_stats.total_snapshots, state.db_stats.total_delta_rows
+                        ));
+                    });
+                },
+            );
             ui.add_space(5.0);
             let last_delta = state.snapshots.last().map(|s| s.delta_chaos).unwrap_or(0.0);
             let next_str = if state.config.auto_snapshot_mins == 0 {
@@ -4792,13 +4843,12 @@ impl PoeWealthApp {
                 format!("Auto: every {}m", state.config.auto_snapshot_mins)
             };
             let summary = format!(
-                "Snapshots: {}   |   Last: {}   |   Best Gain: {}   |   Rate: {:.2} div/hr   |   {}   |   DB: {:.2} MB",
+                "Snapshots: {}   |   Last: {}   |   Best Gain: {}   |   Rate: {:.2} div/hr   |   {}",
                 total_snaps,
                 format_signed_chaos_or_div(last_delta, div_rate),
                 format_signed_chaos_or_div(best_delta, div_rate),
                 state.session_div_per_hour(),
                 next_str,
-                db_mb
             );
             ui.add(
                 egui::Label::new(
@@ -16718,6 +16768,8 @@ mod tests {
         );
 
         // Verify Snapshots view renders Item Flow + Price Changes sub-tabs and displays price shift rows
+        state.busy_message = None;
+        state.sync_progress = None;
         app.snapshot_diff_tab = SnapshotDiffTab::PriceChanges;
         let out_sn = ctx.run(
             egui::RawInput {
@@ -16750,6 +16802,66 @@ mod tests {
                 && texts_sn.iter().any(|s| s == "190.9c -> 190.5c"),
             "Price Changes sub-tab must display exact chaos before -> now unit prices for Divine Orb; saw: {:?}",
             texts_sn
+        );
+        assert!(
+            texts_sn.iter().any(|s| s.starts_with("SQLite DB:")),
+            "Snapshots top bar must display SQLite DB size next to Compact DB; saw: {:?}",
+            texts_sn
+        );
+
+        // Verify `Compact DB`, `Reset Session`, and `Take Snapshot` buttons share identical
+        // golden styling, identical font height, identical outer rect size (`112x24`), and even Y alignment!
+        let mut snap_btn_rects: Vec<egui::Rect> = Vec::new();
+        for lbl in ["Compact DB", "Reset Session", "Take Snapshot"] {
+            let txt_shape = out_sn
+                .shapes
+                .iter()
+                .find_map(|cs| match &cs.shape {
+                    egui::Shape::Text(t) if t.galley.text().trim() == lbl => Some(t),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("Missing button label {lbl}"));
+            let txt_center = egui::Rect::from_min_size(txt_shape.pos, txt_shape.galley.size()).center();
+            assert_eq!(
+                txt_shape.galley.job.sections[0].format.color,
+                ACCENT_GOLD,
+                "Button {lbl} must use golden ACCENT_GOLD text color"
+            );
+            let candidate_rects: Vec<egui::Rect> = out_sn
+                .shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::Shape::Rect(r) if r.rect.contains(txt_center) && r.rect.height() <= 40.0 => {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let btn_rect = candidate_rects
+                .into_iter()
+                .find(|rc| (rc.height() - 24.0).abs() <= 2.5 && rc.width() >= 90.0 && rc.width() <= 140.0)
+                .unwrap_or_else(|| {
+                    let all_containing: Vec<egui::Rect> = out_sn
+                        .shapes
+                        .iter()
+                        .filter_map(|cs| match &cs.shape {
+                            egui::Shape::Rect(r) if r.rect.contains(txt_center) => Some(r.rect),
+                            _ => None,
+                        })
+                        .collect();
+                    panic!("Missing button rect around {lbl} (center={txt_center:?}); containing={all_containing:?}")
+                });
+            snap_btn_rects.push(btn_rect);
+        }
+        assert!(
+            (snap_btn_rects[0].width() - snap_btn_rects[1].width()).abs() <= 0.5
+                && (snap_btn_rects[1].width() - snap_btn_rects[2].width()).abs() <= 0.5
+                && (snap_btn_rects[0].height() - snap_btn_rects[1].height()).abs() <= 0.5
+                && (snap_btn_rects[1].height() - snap_btn_rects[2].height()).abs() <= 0.5
+                && (snap_btn_rects[0].top() - snap_btn_rects[1].top()).abs() <= 0.5
+                && (snap_btn_rects[1].top() - snap_btn_rects[2].top()).abs() <= 0.5,
+            "All 3 Snapshots action buttons must have identical size & Y alignment: {:?}",
+            snap_btn_rects
         );
 
         // Verify Gear Upgrades sub-tab renders both `This Snapshot` and `All History` cleanly
@@ -17307,8 +17419,10 @@ mod tests {
         let out_cl = run_frame(&mut app, &ctx, 1.8, Vec::new());
         let tcl = collect_texts(&out_cl);
         assert!(tcl.iter().any(|s| s == "CHANGELOG"));
-        assert!(tcl.iter().any(|s| s == "v1.2.4"));
-        assert!(tcl.iter().any(|s| s == "v1.2.3"));
+        let latest_ver_tag = format!("v{}", crate::app_info::CHANGELOG[0].version);
+        let prev_ver_tag = format!("v{}", crate::app_info::CHANGELOG[1].version);
+        assert!(tcl.iter().any(|s| s == &latest_ver_tag));
+        assert!(tcl.iter().any(|s| s == &prev_ver_tag));
         // At rest (before scrolling), modal scrollbar alpha must be 0.0 (completely hidden)
         assert_eq!(
             app.modal_scroll_anims
