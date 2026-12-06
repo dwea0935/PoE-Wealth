@@ -1342,9 +1342,18 @@ fn normalize_raw_item(raw: RawPoeItem, source_tab: String) -> NormalizedItem {
 
 /// Strips GGG rich-text markup tags (`<uniqueitem>{Headhunter}`, `<size:26>{<default>{Corrupted}}`,
 /// `<<set:MS>>`) while keeping clean readable inner text.
+/// Strips GGG's markup syntax from item strings:
+/// - `<<set:MS>>` localization prefixes
+/// - `<tag>` formatting wrappers and `{...}` braces
+/// - PoE 3.26+/3.29 hyperlinked keyword/skill/notable/keystone tags:
+///   - `[internal_id|Display Text]` -> `Display Text` (e.g.
+///     `[affliction_notable_blanketed_snow|Blanketed Snow]`,
+///     `[AspectOfTheSpider::30|Aspect of the Spider]`,
+///     `[KeystoneColdPurist|Bitter Frost]`)
+///   - `[Keyword]` -> `Keyword` (e.g. `[Unnerve]`, `[Cold Exposure]`)
 pub fn strip_poe_markup(input: &str) -> String {
     let base = strip_loc_tags(input);
-    let mut out = String::with_capacity(base.len());
+    let mut no_angle = String::with_capacity(base.len());
     let mut chars = base.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '<' {
@@ -1362,9 +1371,31 @@ pub fn strip_poe_markup(input: &str) -> String {
         } else if c == '{' || c == '}' {
             continue;
         } else {
-            out.push(c);
+            no_angle.push(c);
         }
     }
+
+    // Resolve `[internal_id|Display Text]` and `[Keyword]` highlightable tooltip tokens
+    let mut out = String::with_capacity(no_angle.len());
+    let mut rest = no_angle.as_str();
+    while let Some(open_idx) = rest.find('[') {
+        out.push_str(&rest[..open_idx]);
+        let after_open = &rest[open_idx + 1..];
+        if let Some(close_rel) = after_open.find(']') {
+            let inner = &after_open[..close_rel];
+            let display = match inner.rfind('|') {
+                Some(pipe_idx) => &inner[pipe_idx + 1..],
+                None => inner,
+            };
+            out.push_str(display);
+            rest = &after_open[close_rel + 1..];
+        } else {
+            // Unclosed `[` — preserve literally rather than dropping trailing text
+            out.push('[');
+            rest = after_open;
+        }
+    }
+    out.push_str(rest);
     out.replace('\r', "").trim().to_string()
 }
 
@@ -1855,6 +1886,31 @@ mod tests {
         assert_eq!(
             strip_poe_markup("<size:26>{<uniqueitem>{Headhunter}}\r\n<corrupted>{Corrupted}"),
             "Headhunter\nCorrupted"
+        );
+        // PoE 3.26+/3.29 hyperlinked notable, skill, keystone, and keyword markup
+        assert_eq!(
+            strip_poe_markup("1 Added Passive Skill is [affliction_notable_blanketed_snow|Blanketed Snow]"),
+            "1 Added Passive Skill is Blanketed Snow"
+        );
+        assert_eq!(
+            strip_poe_markup("1 Added Passive Skill is [affliction_notable_doryani's_lesson|Doryani's Lesson]"),
+            "1 Added Passive Skill is Doryani's Lesson"
+        );
+        assert_eq!(
+            strip_poe_markup("Grants Level 30 [AspectOfTheSpider::30|Aspect of the Spider]"),
+            "Grants Level 30 Aspect of the Spider"
+        );
+        assert_eq!(
+            strip_poe_markup("[KeystoneColdPurist|Bitter Frost]"),
+            "Bitter Frost"
+        );
+        assert_eq!(
+            strip_poe_markup("<default>{15% chance to [Unnerve] Enemies for 4 seconds on [HitDamage|Hit]}"),
+            "15% chance to Unnerve Enemies for 4 seconds on Hit"
+        );
+        assert_eq!(
+            strip_poe_markup("Unclosed [bracket stays safe"),
+            "Unclosed [bracket stays safe"
         );
         let json = r#"{
             "tabs": [],

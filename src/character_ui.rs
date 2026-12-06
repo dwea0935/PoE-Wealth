@@ -37,11 +37,51 @@ pub(super) struct CharacterTabUiState {
     pub weapon_set_two: bool,
     /// Tracks which character name we already auto-requested once so failed syncs don't loop.
     pub auto_requested_char: Option<String>,
-    /// Last measured floating tooltip size for vertical screen-edge clamping without flicker.
+    /// Tracks which hovered item `hover_tooltip_size` was measured for so switching between
+    /// short and tall items never uses a stale height estimate.
+    pub hover_tooltip_key: Option<CharItemRef>,
+    /// Last measured floating tooltip size for vertical confinement without flicker.
     pub hover_tooltip_size: Vec2,
     /// Optional forced preview item used by headless UI tests.
     #[cfg(test)]
     pub test_hover_override: Option<(CharItemRef, egui::Rect)>,
+}
+
+fn clean_tooltip_line(raw: &str) -> std::borrow::Cow<'_, str> {
+    if raw.contains('[') || raw.contains('<') || raw.contains('{') {
+        std::borrow::Cow::Owned(crate::poe_api::strip_poe_markup(raw))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    }
+}
+
+/// Fast pre-layout height estimate used on the first frame of hovering a new item so
+/// tooltips never jump vertically on frame 2.
+fn estimate_tooltip_height(item: &CharacterItem, scale: f32) -> f32 {
+    let tt = &item.tooltip;
+    let header_h = if item.subtitle_line().is_empty() {
+        42.0
+    } else {
+        60.0
+    };
+    let line_count = tt.properties.len()
+        + tt.requirements.len()
+        + usize::from(!tt.sec_descr_text.is_empty()) * 2
+        + tt.enchant_mods.len()
+        + tt.implicit_mods.len()
+        + tt.fractured_mods.len()
+        + tt.explicit_mods.len()
+        + tt.crafted_mods.len()
+        + tt.veiled_mods.len()
+        + tt.crucible_mods.len()
+        + usize::from(!tt.hybrid_title.is_empty()) * 2
+        + tt.hybrid_properties.len()
+        + tt.hybrid_explicit_mods.len()
+        + tt.flavour_text.len()
+        + usize::from(!tt.descr_text.is_empty()) * 2
+        + usize::from(!item.sockets.is_empty())
+        + 3; // section separators & flags
+    (header_h + 24.0 + line_count as f32 * 21.5) * scale
 }
 
 fn slot_display_label(inventory_id: &str) -> &'static str {
@@ -426,6 +466,7 @@ fn format_socket_summary(sockets: &[ItemSocket], links: u8) -> String {
 
 impl PoeWealthApp {
     pub(super) fn render_character(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
+        let tab_bounds = ui.max_rect();
         let avail_w = (ui.available_width() - 2.0).max(320.0);
 
         // Auto-load gear once when entering the Character tab for a bound character
@@ -898,12 +939,20 @@ impl PoeWealthApp {
             }
         }
 
-        // 3. Crisp floating authentic Path of Exile hover tooltip (positioned cleanly to the left
-        //    of the hovered slot/gem into the open left area so it never blocks adjacent slots!)
+        // 3. Crisp floating authentic Path of Exile hover tooltip strictly confined within the
+        //    Character tab workspace bounds (`tab_bounds`) so it never covers the top tabs bar!
         if let Some((item_ref, anchor_rect)) = hovered_tooltip {
             if let Some((item, _slot_lbl)) = resolve_char_item(snap, &item_ref) {
-                self.render_character_floating_tooltip(ui.ctx(), item, anchor_rect);
+                self.render_character_floating_tooltip(
+                    ui.ctx(),
+                    item,
+                    &item_ref,
+                    anchor_rect,
+                    tab_bounds,
+                );
             }
+        } else {
+            self.char_ui.hover_tooltip_key = None;
         }
     }
 
@@ -1254,37 +1303,73 @@ impl PoeWealthApp {
         &mut self,
         ctx: &egui::Context,
         item: &CharacterItem,
+        item_ref: &CharItemRef,
         anchor_rect: egui::Rect,
+        tab_bounds: egui::Rect,
     ) {
-        let screen = ctx.screen_rect();
-        let plate_w = 356.0_f32.min((screen.width() - 28.0).max(240.0));
-        let est_h = self
-            .char_ui
-            .hover_tooltip_size
-            .y
-            .clamp(120.0, screen.height() - 24.0);
+        // Strictly confine floating tooltips inside the Character tab workspace so they NEVER
+        // overlap the top command header or folder tabs bar (`Overview / Stash / ... / Settings`).
+        let bounds = tab_bounds.shrink2(Vec2::new(4.0, 4.0));
+        let max_h = bounds.height().max(200.0);
+        let plate_w = 436.0_f32.min((bounds.width() - 16.0).max(280.0));
+
+        let same_item = self.char_ui.hover_tooltip_key.as_ref() == Some(item_ref);
+        let natural_est_h = estimate_tooltip_height(item, 1.0);
+        let measured_h = if same_item && self.char_ui.hover_tooltip_size.y > 40.0 {
+            self.char_ui.hover_tooltip_size.y
+        } else {
+            natural_est_h
+        };
+        // If an unusually long tooltip (e.g. Vaal Hybrid Gem on an 860px window) would exceed
+        // the Character tab's available height, smoothly tighten font scale so it still fits 100% inside.
+        let font_scale = if measured_h > max_h - 4.0 {
+            ((max_h - 8.0) / measured_h.max(1.0)).clamp(0.78, 0.96)
+        } else {
+            1.0
+        };
+        let est_h = (if same_item && self.char_ui.hover_tooltip_size.y > 40.0 {
+            self.char_ui.hover_tooltip_size.y
+        } else {
+            estimate_tooltip_height(item, font_scale)
+        })
+        .clamp(120.0, max_h);
 
         // Prefer opening cleanly to the LEFT of the hovered item (into the clean open left side!)
         let mut x = anchor_rect.left() - plate_w - 14.0;
-        if x < screen.left() + 12.0 {
-            x = (anchor_rect.right() + 14.0).min(screen.right() - plate_w - 12.0);
+        if x < bounds.left() {
+            let right_x = anchor_rect.right() + 14.0;
+            if right_x + plate_w <= bounds.right() {
+                x = right_x;
+            } else {
+                x = bounds.left();
+            }
         }
-        let max_y = (screen.bottom() - est_h - 12.0).max(screen.top() + 12.0);
-        let y = (anchor_rect.center().y - est_h * 0.5).clamp(screen.top() + 12.0, max_y);
+        x = x.clamp(bounds.left(), (bounds.right() - plate_w).max(bounds.left()));
+
+        let max_y = (bounds.bottom() - est_h).max(bounds.top());
+        let y = (anchor_rect.center().y - est_h * 0.5).clamp(bounds.top(), max_y);
 
         let area_resp = egui::Area::new(egui::Id::new("char_gear_hover_tooltip"))
             .order(egui::Order::Tooltip)
             .fixed_pos(egui::pos2(x.round(), y.round()))
+            .constrain_to(bounds)
             .interactable(false)
             .fade_in(false)
             .show(ctx, |ui| {
                 ui.set_min_width(plate_w);
                 ui.set_max_width(plate_w);
-                self.render_character_item_tooltip_plate(ui, item, plate_w);
+                ui.set_max_height(max_h);
+                self.render_character_item_tooltip_plate(ui, item, plate_w, font_scale);
             });
         let measured = area_resp.response.rect.size();
+        self.char_ui.hover_tooltip_key = Some(item_ref.clone());
         if measured.x > 60.0 && measured.y > 40.0 {
-            self.char_ui.hover_tooltip_size = measured;
+            // Store normalized (1.0-scale) height estimate when scaled down, or exact height at 1.0
+            self.char_ui.hover_tooltip_size = if font_scale < 0.99 {
+                Vec2::new(measured.x, (measured.y / font_scale).min(max_h * 1.4))
+            } else {
+                measured
+            };
         }
     }
 
@@ -1350,13 +1435,15 @@ impl PoeWealthApp {
     }
 
     /// Renders an authentic in-game Path of Exile item tooltip plate for any equipped item,
-    /// flask, or socketed gem (zero pricing footer).
+    /// flask, passive jewel, or socketed gem (zero pricing footer).
     fn render_character_item_tooltip_plate(
         &mut self,
         ui: &mut egui::Ui,
         item: &CharacterItem,
         plate_w: f32,
+        font_scale: f32,
     ) {
+        let fs = |base: f32| (base * font_scale).max(10.0);
         let item_class = item.effective_item_class();
         let (title_col, border_col, header_bg) = poe_rarity_palette(item_class);
         let poe_mod_blue = Color32::from_rgb(136, 136, 255);
@@ -1373,11 +1460,12 @@ impl PoeWealthApp {
         let poe_bg = Color32::from_rgb(6, 7, 10);
 
         let paint_sep = |ui: &mut egui::Ui, icons: &mut IconCache| {
-            ui.add_space(3.0);
+            ui.add_space((3.5 * font_scale).max(2.0));
             let w = ui.available_width().max(60.0);
-            let (r, _) = ui.allocate_exact_size(Vec2::new(w, 9.0), egui::Sense::hover());
+            let (r, _) =
+                ui.allocate_exact_size(Vec2::new(w, (10.0 * font_scale).max(7.0)), egui::Sense::hover());
             icons.paint_poe_separator(ui.painter(), r, item_class, border_col);
-            ui.add_space(3.0);
+            ui.add_space((3.5 * font_scale).max(2.0));
         };
 
         egui::Frame::new()
@@ -1401,7 +1489,7 @@ impl PoeWealthApp {
                 // Official 3-piece GGG rarity header
                 let sub_base = item.subtitle_line();
                 let has_sub = !sub_base.is_empty();
-                let endcap_pad = (if has_sub { 44.0_f32 } else { 30.0_f32 }).min(plate_w * 0.24);
+                let endcap_pad = (if has_sub { 50.0_f32 } else { 34.0_f32 }).min(plate_w * 0.24);
                 let title_max_w = (plate_w - endcap_pad * 2.0).max(80.0);
 
                 let layout_centered = |ui: &egui::Ui, text: &str, font: FontId, col: Color32| {
@@ -1420,16 +1508,22 @@ impl PoeWealthApp {
 
                 let name_g = layout_centered(
                     ui,
-                    &item.name,
-                    Self::font_poe_smallcaps(15.5),
+                    &clean_tooltip_line(&item.name),
+                    Self::font_poe_smallcaps(fs(18.5)),
                     title_col,
                 );
                 let sub_g = has_sub.then(|| {
-                    layout_centered(ui, sub_base, Self::font_poe_smallcaps(12.5), title_col)
+                    layout_centered(
+                        ui,
+                        &clean_tooltip_line(sub_base),
+                        Self::font_poe_smallcaps(fs(15.0)),
+                        title_col,
+                    )
                 });
                 let text_block_h =
                     name_g.size().y + sub_g.as_ref().map(|g| 2.0 + g.size().y).unwrap_or(0.0);
-                let header_h = (text_block_h + 14.0).max(if has_sub { 50.0 } else { 34.0 });
+                let header_h = (text_block_h + 16.0)
+                    .max((if has_sub { 58.0 } else { 40.0 }) * font_scale);
 
                 let (header_rect, _) =
                     ui.allocate_exact_size(Vec2::new(plate_w, header_h), egui::Sense::hover());
@@ -1454,11 +1548,11 @@ impl PoeWealthApp {
 
                 // Tooltip Body
                 egui::Frame::new()
-                    .inner_margin(Margin::symmetric(12, 8))
+                    .inner_margin(Margin::symmetric(16, (10.0 * font_scale).round() as i8))
                     .show(ui, |ui| {
-                        ui.set_min_width((plate_w - 24.0).max(100.0));
+                        ui.set_min_width((plate_w - 32.0).max(100.0));
                         ui.vertical_centered(|ui| {
-                            ui.spacing_mut().item_spacing.y = 1.5;
+                            ui.spacing_mut().item_spacing.y = (2.2 * font_scale).max(1.2);
 
                             let mut has_section = false;
                             let tt = &item.tooltip;
@@ -1472,8 +1566,8 @@ impl PoeWealthApp {
                                 for prop in &props {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(prop)
-                                                .font(Self::font_poe_smallcaps(12.0))
+                                            RichText::new(clean_tooltip_line(prop).as_ref())
+                                                .font(Self::font_poe_smallcaps(fs(14.5)))
                                                 .color(poe_prop_col),
                                         )
                                         .wrap(),
@@ -1482,8 +1576,8 @@ impl PoeWealthApp {
                                 for req in &tt.requirements {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(req)
-                                                .font(Self::font_poe_smallcaps(12.0))
+                                            RichText::new(clean_tooltip_line(req).as_ref())
+                                                .font(Self::font_poe_smallcaps(fs(14.5)))
                                                 .color(poe_prop_col),
                                         )
                                         .wrap(),
@@ -1498,8 +1592,8 @@ impl PoeWealthApp {
                                 }
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(&tt.sec_descr_text)
-                                            .font(Self::font_poe_smallcaps(12.0))
+                                        RichText::new(clean_tooltip_line(&tt.sec_descr_text).as_ref())
+                                            .font(Self::font_poe_smallcaps(fs(14.0)))
                                             .color(poe_gem_desc_col),
                                     )
                                     .wrap(),
@@ -1514,8 +1608,8 @@ impl PoeWealthApp {
                                 for m in &tt.enchant_mods {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(m)
-                                                .font(Self::font_poe_smallcaps(12.5))
+                                            RichText::new(clean_tooltip_line(m).as_ref())
+                                                .font(Self::font_poe_smallcaps(fs(15.0)))
                                                 .color(poe_enchant_col),
                                         )
                                         .wrap(),
@@ -1531,8 +1625,8 @@ impl PoeWealthApp {
                                 for m in &tt.implicit_mods {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(m)
-                                                .font(Self::font_poe_smallcaps(12.5))
+                                            RichText::new(clean_tooltip_line(m).as_ref())
+                                                .font(Self::font_poe_smallcaps(fs(15.0)))
                                                 .color(poe_mod_blue),
                                         )
                                         .wrap(),
@@ -1553,8 +1647,8 @@ impl PoeWealthApp {
                                 for m in &tt.fractured_mods {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(m)
-                                                .font(Self::font_poe_smallcaps(12.5))
+                                            RichText::new(clean_tooltip_line(m).as_ref())
+                                                .font(Self::font_poe_smallcaps(fs(15.0)))
                                                 .color(poe_fractured_col),
                                         )
                                         .wrap(),
@@ -1563,8 +1657,8 @@ impl PoeWealthApp {
                                 for m in &tt.explicit_mods {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(m)
-                                                .font(Self::font_poe_smallcaps(12.5))
+                                            RichText::new(clean_tooltip_line(m).as_ref())
+                                                .font(Self::font_poe_smallcaps(fs(15.0)))
                                                 .color(poe_mod_blue),
                                         )
                                         .wrap(),
@@ -1573,8 +1667,8 @@ impl PoeWealthApp {
                                 for m in &tt.crafted_mods {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(m)
-                                                .font(Self::font_poe_smallcaps(12.5))
+                                            RichText::new(clean_tooltip_line(m).as_ref())
+                                                .font(Self::font_poe_smallcaps(fs(15.0)))
                                                 .color(poe_crafted_col),
                                         )
                                         .wrap(),
@@ -1583,8 +1677,8 @@ impl PoeWealthApp {
                                 for m in &tt.veiled_mods {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(m)
-                                                .font(Self::font_poe_smallcaps(12.5))
+                                            RichText::new(clean_tooltip_line(m).as_ref())
+                                                .font(Self::font_poe_smallcaps(fs(15.0)))
                                                 .color(poe_veiled_col),
                                         )
                                         .wrap(),
@@ -1593,8 +1687,8 @@ impl PoeWealthApp {
                                 for m in &tt.crucible_mods {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(m)
-                                                .font(Self::font_poe_smallcaps(12.5))
+                                            RichText::new(clean_tooltip_line(m).as_ref())
+                                                .font(Self::font_poe_smallcaps(fs(15.0)))
                                                 .color(poe_crucible_col),
                                         )
                                         .wrap(),
@@ -1612,15 +1706,15 @@ impl PoeWealthApp {
                                     paint_sep(ui, &mut self.icons);
                                 }
                                 ui.label(
-                                    RichText::new(&tt.hybrid_title)
-                                        .font(Self::font_poe_smallcaps(13.5))
+                                    RichText::new(clean_tooltip_line(&tt.hybrid_title).as_ref())
+                                        .font(Self::font_poe_smallcaps(fs(16.0)))
                                         .color(title_col),
                                 );
                                 for hp in &tt.hybrid_properties {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(hp)
-                                                .font(Self::font_poe_smallcaps(11.5))
+                                            RichText::new(clean_tooltip_line(hp).as_ref())
+                                                .font(Self::font_poe_smallcaps(fs(13.5)))
                                                 .color(poe_prop_col),
                                         )
                                         .wrap(),
@@ -1629,8 +1723,8 @@ impl PoeWealthApp {
                                 if !tt.hybrid_sec_descr.is_empty() {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(&tt.hybrid_sec_descr)
-                                                .font(Self::font_poe_smallcaps(11.5))
+                                            RichText::new(clean_tooltip_line(&tt.hybrid_sec_descr).as_ref())
+                                                .font(Self::font_poe_smallcaps(fs(13.5)))
                                                 .color(poe_gem_desc_col),
                                         )
                                         .wrap(),
@@ -1639,8 +1733,8 @@ impl PoeWealthApp {
                                 for hm in &tt.hybrid_explicit_mods {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(hm)
-                                                .font(Self::font_poe_smallcaps(12.0))
+                                            RichText::new(clean_tooltip_line(hm).as_ref())
+                                                .font(Self::font_poe_smallcaps(fs(14.5)))
                                                 .color(poe_mod_blue),
                                         )
                                         .wrap(),
@@ -1696,7 +1790,7 @@ impl PoeWealthApp {
                                 for (txt, col) in flag_lines {
                                     ui.label(
                                         RichText::new(txt)
-                                            .font(Self::font_poe_smallcaps(12.5))
+                                            .font(Self::font_poe_smallcaps(fs(15.0)))
                                             .color(col),
                                     );
                                 }
@@ -1710,8 +1804,8 @@ impl PoeWealthApp {
                                 for fl in &tt.flavour_text {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(fl)
-                                                .font(Self::font_poe_italic(12.0))
+                                            RichText::new(clean_tooltip_line(fl).as_ref())
+                                                .font(Self::font_poe_italic(fs(14.0)))
                                                 .color(poe_flavour_col),
                                         )
                                         .wrap(),
@@ -1726,8 +1820,8 @@ impl PoeWealthApp {
                                 }
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(&tt.descr_text)
-                                            .font(Self::font_poe_italic(11.5))
+                                        RichText::new(clean_tooltip_line(&tt.descr_text).as_ref())
+                                            .font(Self::font_poe_italic(fs(13.5)))
                                             .color(Color32::from_rgb(154, 154, 162)),
                                     )
                                     .wrap(),
@@ -1742,7 +1836,7 @@ impl PoeWealthApp {
                                 }
                                 ui.label(
                                     RichText::new(sock_summary)
-                                        .font(Self::font_mono(10.5))
+                                        .font(Self::font_mono(fs(12.0)))
                                         .color(TEXT_SECONDARY),
                                 );
                             }
@@ -1985,28 +2079,46 @@ mod tests {
             }
         }
 
-        let anchor = egui::Rect::from_min_size(egui::pos2(900.0, 260.0), Vec2::new(120.0, 180.0));
-        app.char_ui.test_hover_override = Some((CharItemRef::Slot("BodyArmour".to_string()), anchor));
+        // Hover a tall item anchored near the VERY TOP of the Character tab (like Weapon/Helm)
+        // with the full top header + folder tabs rendered, and assert the tooltip stays STRICTLY
+        // inside the Character tab workspace (`y >= tab_rect.top()` and `y <= tab_rect.bottom()`),
+        // never covering the folder tabs bar!
+        let top_anchor = egui::Rect::from_min_size(egui::pos2(900.0, 120.0), Vec2::new(120.0, 240.0));
+        app.char_ui.test_hover_override = Some((CharItemRef::Slot("BodyArmour".to_string()), top_anchor));
         let mut tip_txt = String::new();
-        for _ in 0..2 {
+        let mut tip_tab_rect = egui::Rect::NOTHING;
+        let mut last_tip_shapes = Vec::new();
+        for _ in 0..3 {
             let out = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
-                        Vec2::new(1480.0, 940.0),
+                        Vec2::new(
+                            crate::config::MIN_WINDOW_WIDTH,
+                            crate::config::MIN_WINDOW_HEIGHT,
+                        ),
                     )),
                     ..Default::default()
                 },
                 |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        app.render_character(ui, &state);
-                    });
+                    app.render_top_panels(ctx, &state);
+                    egui::CentralPanel::default()
+                        .frame(
+                            egui::Frame::new()
+                                .fill(BG_CANVAS)
+                                .inner_margin(Margin::symmetric(20, 16)),
+                        )
+                        .show(ctx, |ui| {
+                            tip_tab_rect = ui.max_rect();
+                            app.render_character(ui, &state);
+                        });
                 },
             );
             tip_txt.clear();
             for cs in &out.shapes {
                 collect_shape_text(&cs.shape, &mut tip_txt);
             }
+            last_tip_shapes = out.shapes;
         }
         assert!(tip_txt.contains("Bramble Shroud"), "BodyArmour floating tooltip missing");
         assert!(tip_txt.contains("Vaal Regalia"), "BodyArmour base type missing in floating tooltip");
@@ -2015,6 +2127,26 @@ mod tests {
             !tip_txt.contains("Unit ") && !tip_txt.contains("Total ("),
             "Floating tooltip must have zero pricing lines"
         );
+        // Verify tooltip top/bottom stay strictly confined within the Character tab (`tip_tab_rect`)
+        for needle in ["Vaal Regalia", "Sockets: 6 (6-Link)"] {
+            let r = last_tip_shapes
+                .iter()
+                .find_map(|cs| match &cs.shape {
+                    egui::Shape::Text(t) if t.galley.text().contains(needle) => {
+                        Some(cs.shape.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("Expected tooltip text '{needle}'"));
+            assert!(
+                r.top() >= tip_tab_rect.top() - 1.0 && r.bottom() <= tip_tab_rect.bottom() + 1.0,
+                "Tooltip text '{needle}' escaped Character tab bounds: {:?} vs tab {:?}",
+                r,
+                tip_tab_rect
+            );
+        }
+
+        let anchor = egui::Rect::from_min_size(egui::pos2(900.0, 260.0), Vec2::new(120.0, 180.0));
 
         // Verify socketed gem floating tooltip
         app.char_ui.test_hover_override = Some((
