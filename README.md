@@ -4,6 +4,14 @@
 
 Standalone native Rust (`eframe`/`egui`) net-worth, stash valuation, economy snapshot, and goal tracker for Path of Exile on **Linux (Wayland/X11)** and **Windows (x86_64)**.
 
+![PoE Wealth Overview](assets/screenshots/overview.jpg)
+
+| Stash Valuation | Goal Tracking & Price History |
+| :---: | :---: |
+| ![Stash](assets/screenshots/stash.jpg) | ![Goals](assets/screenshots/goals.jpg) |
+| **Economy Snapshots (`Item Flow` & `Price Changes`)** | **Settings & Native Sign-In** |
+| ![Snapshots](assets/screenshots/snapshots.jpg) | ![Settings](assets/screenshots/settings.jpg) |
+
 ## Features
 - **GGG Rate-Limit Safe:** Dynamically parses `X-Rate-Limit-Account`, `X-Rate-Limit-Account-State`, and `Retry-After` headers on every response with a conservative safety buffer so trading never triggers HTTP 429s.
 - **Full-Economy Snapshots (`Item Flow` & `Price Changes`):** Tracks physical stack gains/spends separately from held-item market price shifts on `poe.ninja`, with SQLite persistence and rolling baseline deduplication.
