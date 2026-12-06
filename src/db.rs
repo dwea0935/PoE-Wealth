@@ -412,8 +412,6 @@ impl WealthDb {
                 ON character_gear_events (league, character_name, new_item_id);
             CREATE INDEX IF NOT EXISTS idx_char_gear_events_snap
                 ON character_gear_events (snapshot_id);
-            CREATE INDEX IF NOT EXISTS idx_char_gear_events_queued
-                ON character_gear_events (league, queued) WHERE queued = 1;
             ",
         )
         .context("Failed initializing SQLite schema")?;
@@ -459,11 +457,12 @@ impl WealthDb {
                 [],
             );
         }
-        let _ = conn.execute(
+        conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_char_gear_events_queued
              ON character_gear_events (league, queued) WHERE queued = 1",
             [],
-        );
+        )
+        .context("Failed creating idx_char_gear_events_queued index")?;
 
         // Purge ignored basic scrolls/scraps from cached tables and rolling baseline
         // so they neither inflate valuation nor fabricate phantom negative snapshot diffs.
@@ -2958,5 +2957,71 @@ mod tests {
         assert!(saved_p.match_base_type);
         assert_eq!(saved_p.mods.len(), 1);
         assert!(saved_p.mods[0].selected && saved_p.mods[0].exact_roll);
+    }
+
+    #[test]
+    fn upgrades_v123_database_without_queued_column_cleanly() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Simulate pre-v1.2.4 `character_gear_events` schema (no `queued` column yet)
+        conn.execute_batch(
+            "
+            CREATE TABLE economy_snapshots (
+                id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                league            TEXT NOT NULL,
+                timestamp         TEXT NOT NULL,
+                duration_secs     INTEGER NOT NULL DEFAULT 0,
+                total_chaos       REAL NOT NULL,
+                delta_chaos       REAL NOT NULL DEFAULT 0.0,
+                divine_chaos      REAL NOT NULL,
+                stash_chaos       REAL NOT NULL,
+                backpack_chaos    REAL NOT NULL,
+                item_count        INTEGER NOT NULL,
+                trigger_kind      TEXT NOT NULL DEFAULT 'manual'
+            );
+            INSERT INTO economy_snapshots (id, league, timestamp, total_chaos, divine_chaos, stash_chaos, backpack_chaos, item_count)
+            VALUES (1, 'Mirage', '2026-12-06T12:00:00Z', 1000.0, 190.0, 1000.0, 0.0, 10);
+
+            CREATE TABLE character_gear_events (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                league          TEXT NOT NULL,
+                character_name  TEXT NOT NULL,
+                timestamp       TEXT NOT NULL,
+                event_kind      TEXT NOT NULL,
+                item_kind       TEXT NOT NULL DEFAULT 'gear',
+                slot_id         TEXT NOT NULL,
+                new_item_id     TEXT NOT NULL DEFAULT '',
+                new_name        TEXT NOT NULL DEFAULT '',
+                new_base_type   TEXT NOT NULL DEFAULT '',
+                new_frame_type  INTEGER NOT NULL DEFAULT 0,
+                new_icon        TEXT NOT NULL DEFAULT '',
+                old_item_id     TEXT NOT NULL DEFAULT '',
+                old_name        TEXT NOT NULL DEFAULT '',
+                old_est_chaos   REAL NOT NULL DEFAULT 0.0,
+                new_est_chaos   REAL NOT NULL DEFAULT 0.0,
+                paid_chaos      REAL,
+                paid_currency   TEXT,
+                divine_chaos    REAL NOT NULL DEFAULT 190.0,
+                snapshot_id     INTEGER REFERENCES economy_snapshots(id) ON DELETE SET NULL
+            );
+            INSERT INTO character_gear_events (league, character_name, timestamp, event_kind, slot_id, new_item_id, new_name, snapshot_id)
+            VALUES ('Mirage', 'Exile', '2026-12-06T12:00:00Z', 'equipped', 'Amulet', 'amu1', 'Ashes', 1);
+            INSERT INTO character_gear_events (league, character_name, timestamp, event_kind, slot_id, new_item_id, new_name, snapshot_id)
+            VALUES ('Mirage', 'Exile', '2026-12-06T12:05:00Z', 'equipped', 'Belt', 'belt1', 'Mageblood', NULL);
+            ",
+        )
+        .unwrap();
+
+        let db = WealthDb::init_conn(conn).expect("v1.2.3 schema should upgrade cleanly to v1.2.4");
+        assert_eq!(db.count_queued_character_gear_events("Mirage"), 1);
+        let idx_exists: i64 = db
+            .conn
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_char_gear_events_queued'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx_exists, 1);
     }
 }

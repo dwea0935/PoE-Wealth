@@ -41,6 +41,6 @@ This program will not transfer any information to other networked systems unless
 
 ## Integrity Verification & Incident Response
 
-- **Checksum Verification:** Every GitHub Release includes `SHA256SUMS.txt` containing SHA-256 hashes for both the release archives and the extracted binaries (`poe-wealth.exe` and `poe-wealth`).
+- **Checksum & Provenance Verification:** Every GitHub Release includes `SHA256SUMS.txt` and `release-manifest.json` containing SHA-256 hashes, CI workflow provenance, and VirusTotal report links for both the release archives and the extracted binaries (`poe-wealth.exe` and `poe-wealth`).
 - **Reporting Security Issues:** If you believe a release binary does not match the public source code or has been compromised, please contact [dwea@poewealth.cc](mailto:dwea@poewealth.cc), report it via [GitHub Security Advisories](https://github.com/dwea0935/PoE-Wealth/security), and/or contact SignPath Support at [support@signpath.io](mailto:support@signpath.io).
 - **Response Procedure:** Upon any suspected compromise of build credentials or signing pipelines, SignPath API tokens will be revoked immediately, automated signing will be disabled, affected releases will be flagged or withdrawn, and a public security advisory will be published.

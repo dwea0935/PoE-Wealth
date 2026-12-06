@@ -274,6 +274,8 @@ pub struct TrackerState {
     pub session_profit_chaos: f64,
     /// Snapshot-locked elapsed seconds for the current session (updates strictly on snapshots).
     pub session_elapsed_secs: u64,
+    /// Normalized 1-hour physical `Item Flow` farming rate in Chaos/hr over `[last_snapshot - 60m, last_snapshot]`.
+    pub hourly_rate_chaos: f64,
     pub current_zone: String,
     pub in_safe_zone: bool,
     pub next_auto_snapshot_at: Option<DateTime<Utc>>,
@@ -317,18 +319,19 @@ impl TrackerState {
         self.prices.divine_chaos.max(1.0)
     }
 
-    /// Farming rate in Divine/hr — locked strictly to completed snapshot intervals
-    /// (updates in exact lockstep whenever a snapshot is taken, deleted, or session is reset).
+    /// Normalized 1-hour farming rate in Divine/hr over the trailing 60-minute window
+    /// (`[last_snapshot - 60m, last_snapshot]`), isolating physical `Item Flow` with a 1-hour
+    /// minimum denominator so short snapshot intervals never spike.
     pub fn session_div_per_hour(&self) -> f64 {
         self.session_chaos_per_hour() / self.divine_chaos()
     }
 
-    /// Farming rate in Chaos/hr — locked strictly to completed snapshot intervals.
+    /// Normalized 1-hour farming rate in Chaos/hr over `[last_snapshot - 60m, last_snapshot]`.
     pub fn session_chaos_per_hour(&self) -> f64 {
-        if self.session_elapsed_secs < 10 || self.session_profit_chaos <= 0.0 {
+        if self.session_elapsed_secs == 0 || self.hourly_rate_chaos <= 0.0 {
             return 0.0;
         }
-        self.session_profit_chaos / (self.session_elapsed_secs as f64 / 3600.0)
+        self.hourly_rate_chaos
     }
 
     pub fn lookup_goal_price(&self, goal: &TrackedGoal) -> Option<&PriceEntry> {
@@ -976,6 +979,7 @@ impl TrackerHandle {
             session_baseline_chaos: 20000.0,
             session_profit_chaos: 4320.0,
             session_elapsed_secs: 1200,
+            hourly_rate_chaos: 4320.0,
             current_zone: "Azurite Mine Encampment".to_string(),
             in_safe_zone: true,
             next_auto_snapshot_at: Some(now + chrono::Duration::minutes(10)),
@@ -1669,6 +1673,7 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         session_baseline_chaos: initial_session_baseline,
         session_profit_chaos: 0.0,
         session_elapsed_secs: 0,
+        hourly_rate_chaos: 0.0,
         current_zone: "Waiting for Client.txt...".to_string(),
         in_safe_zone: true,
         next_auto_snapshot_at,
@@ -2403,6 +2408,7 @@ async fn run_tracker_loop(
                             .unwrap_or(g.total_chaos);
                         g.session_profit_chaos = 0.0;
                         g.session_elapsed_secs = 0;
+                        g.hourly_rate_chaos = 0.0;
                         g.status_banner = "Session profit & div/hr timer reset.".to_string();
                         drop(g);
                         handle.request_repaint();
@@ -2477,6 +2483,10 @@ async fn run_tracker_loop(
                                 );
                                 reload_gear_events_state(&mut g, &db, &config.league);
                                 g.char_snapshot_queued = g.queued_gear_snapshot_events > 0;
+                                let (anchor_ts, anchor_base) =
+                                    detect_active_session_anchor(&g.snapshots, Utc::now());
+                                g.session_started_at = anchor_ts;
+                                g.session_baseline_chaos = anchor_base;
                                 recompute_session_from_snapshots(&mut g);
                                 g.goals =
                                     Arc::new(db.load_goals(&config.league).unwrap_or_default());
@@ -3707,6 +3717,7 @@ async fn run_tracker_loop(
                             g.session_baseline_chaos = 0.0;
                             g.session_profit_chaos = 0.0;
                             g.session_elapsed_secs = 0;
+                            g.hourly_rate_chaos = 0.0;
                             g.last_stash_sync = None;
                             g.busy_message = None;
                             g.sync_progress = None;
@@ -4233,6 +4244,37 @@ fn detect_active_session_anchor(
     )
 }
 
+fn snapshot_physical_flow_chaos(snap: &EconomySnapshot, prev_total_chaos: f64) -> f64 {
+    if !snap.deltas.is_empty() && snap.deltas.len() < 120 {
+        snap.deltas.iter().map(|d| d.total_chaos).sum()
+    } else if snap.deltas.is_empty() && !snap.price_deltas.is_empty() {
+        0.0
+    } else {
+        let price_shift: f64 = snap.price_deltas.iter().map(|p| p.total_chaos).sum();
+        (snap.total_chaos - prev_total_chaos) - price_shift
+    }
+}
+
+fn accumulate_rolling_hour_interval(
+    window_start: DateTime<Utc>,
+    a: DateTime<Utc>,
+    b: DateTime<Utc>,
+    flow_gain: f64,
+) -> f64 {
+    if b <= window_start {
+        return 0.0;
+    }
+    let dur_secs = b.signed_duration_since(a).num_seconds();
+    let weight = if dur_secs <= 0 {
+        1.0
+    } else {
+        let overlap_start = a.max(window_start);
+        let overlap_secs = b.signed_duration_since(overlap_start).num_seconds().max(0) as f64;
+        (overlap_secs / (dur_secs as f64)).clamp(0.0, 1.0)
+    };
+    weight * flow_gain
+}
+
 fn recompute_session_from_snapshots(g: &mut TrackerState) {
     g.net_worth_history = Arc::new(
         g.snapshots
@@ -4249,6 +4291,7 @@ fn recompute_session_from_snapshots(g: &mut TrackerState) {
     if in_session.is_empty() {
         g.session_profit_chaos = 0.0;
         g.session_elapsed_secs = 0;
+        g.hourly_rate_chaos = 0.0;
         return;
     }
 
@@ -4259,46 +4302,65 @@ fn recompute_session_from_snapshots(g: &mut TrackerState) {
         .iter()
         .any(|s| s.timestamp < g.session_started_at);
 
-    if first.timestamp == g.session_started_at {
-        // Anchored directly to an existing snapshot (auto-detected play session):
-        // profit & elapsed span strictly from `first` to `last`.
+    let anchored_to_first = if first.timestamp == g.session_started_at {
         g.session_baseline_chaos = first.total_chaos;
-        if in_session.len() >= 2 {
-            g.session_profit_chaos = last.total_chaos - first.total_chaos;
-            g.session_elapsed_secs = last
-                .timestamp
-                .signed_duration_since(first.timestamp)
-                .num_seconds()
-                .max(1) as u64;
-        } else {
-            g.session_profit_chaos = 0.0;
-            g.session_elapsed_secs = 0;
-        }
+        true
     } else if has_prior_snapshot {
-        // Explicit `Reset Session` taken after prior snapshots: measure against the reset baseline & time.
+        false
+    } else {
+        // Original baseline snapshot was deleted (no earlier snapshot exists): re-anchor cleanly
+        // to the earliest surviving session snapshot so Session & div/hr update live.
+        g.session_started_at = first.timestamp;
+        g.session_baseline_chaos = first.total_chaos;
+        true
+    };
+
+    if anchored_to_first && in_session.len() < 2 {
+        g.session_profit_chaos = 0.0;
+        g.session_elapsed_secs = 0;
+        g.hourly_rate_chaos = 0.0;
+        return;
+    }
+
+    if anchored_to_first {
+        g.session_profit_chaos = last.total_chaos - first.total_chaos;
+        g.session_elapsed_secs = last
+            .timestamp
+            .signed_duration_since(first.timestamp)
+            .num_seconds()
+            .max(1) as u64;
+    } else {
         g.session_profit_chaos = last.total_chaos - g.session_baseline_chaos;
         g.session_elapsed_secs = last
             .timestamp
             .signed_duration_since(g.session_started_at)
             .num_seconds()
             .max(1) as u64;
-    } else {
-        // Original baseline snapshot was deleted (no earlier snapshot exists): re-anchor cleanly
-        // to the earliest surviving session snapshot so Session & div/hr update live.
-        g.session_started_at = first.timestamp;
-        g.session_baseline_chaos = first.total_chaos;
-        if in_session.len() >= 2 {
-            g.session_profit_chaos = last.total_chaos - first.total_chaos;
-            g.session_elapsed_secs = last
-                .timestamp
-                .signed_duration_since(first.timestamp)
-                .num_seconds()
-                .max(1) as u64;
-        } else {
-            g.session_profit_chaos = 0.0;
-            g.session_elapsed_secs = 0;
-        }
     }
+
+    // Trailing 60-minute normalized `Item Flow` window (`[last - 60m, last]`):
+    // - Sub-hour sessions normalize over a full 1.0-hour unit (preventing +20 div/hr spikes on 3m gaps).
+    // - Multi-hour sessions slide smoothly over the trailing 60 minutes, linearly weighting straddling intervals.
+    // - Market repricings (`price_deltas`) are excluded so `poe.ninja` swings never inflate farming speed.
+    let window_start = (last.timestamp - chrono::Duration::seconds(3600)).max(g.session_started_at);
+    let mut window_chaos = 0.0;
+    if !anchored_to_first {
+        let first_gain = snapshot_physical_flow_chaos(first, g.session_baseline_chaos);
+        window_chaos += accumulate_rolling_hour_interval(
+            window_start,
+            g.session_started_at,
+            first.timestamp,
+            first_gain,
+        );
+    }
+    for pair in in_session.windows(2) {
+        let prev = pair[0];
+        let curr = pair[1];
+        let gain = snapshot_physical_flow_chaos(curr, prev.total_chaos);
+        window_chaos +=
+            accumulate_rolling_hour_interval(window_start, prev.timestamp, curr.timestamp, gain);
+    }
+    g.hourly_rate_chaos = window_chaos.max(0.0);
 }
 
 fn fallback_raw_category(item: &NormalizedItem) -> &'static str {
@@ -5037,6 +5099,111 @@ mod tests {
         assert_eq!(st.session_profit_chaos, 0.0);
         assert_eq!(st.session_elapsed_secs, 0);
         assert_eq!(st.session_div_per_hour(), 0.0);
+    }
+
+    #[test]
+    fn hourly_rate_normalizes_short_snapshots_slides_60m_and_ignores_price_swings() {
+        let now = Utc::now();
+        let mk_snap = |id: i64,
+                       mins_ago: i64,
+                       total_chaos: f64,
+                       delta_chaos: f64,
+                       flow: Vec<SnapshotItemDelta>,
+                       prices: Vec<SnapshotPriceDelta>| EconomySnapshot {
+            id,
+            timestamp: now - chrono::Duration::minutes(mins_ago),
+            duration_secs: 0,
+            total_chaos,
+            delta_chaos,
+            divine_chaos: 190.0,
+            stash_chaos: total_chaos,
+            backpack_chaos: 0.0,
+            item_count: 10,
+            trigger_kind: "manual".into(),
+            deltas: flow,
+            price_deltas: prices,
+            build_chaos: 0.0,
+            build_delta_chaos: 0.0,
+            gear_chaos: 0.0,
+            gems_chaos: 0.0,
+            gear_events: Vec::new(),
+        };
+
+        let mut st = TrackerHandle::dummy_for_test().state.lock().clone();
+        Arc::make_mut(&mut st.prices).divine_chaos = 190.0;
+
+        // 1. Short 3-minute snapshot (+190c = +1 div): normalized over 1h -> 1.00 div/hr (NEVER +20.00 div/hr!)
+        st.snapshots = Arc::new(vec![
+            mk_snap(1, 3, 1000.0, 0.0, Vec::new(), Vec::new()),
+            mk_snap(
+                2,
+                0,
+                1190.0,
+                190.0,
+                vec![SnapshotItemDelta {
+                    name: "Divine Orb".into(),
+                    category: "Currency".into(),
+                    quantity: 1,
+                    unit_chaos: 190.0,
+                    total_chaos: 190.0,
+                    icon: String::new(),
+                }],
+                Vec::new(),
+            ),
+        ]);
+        st.session_started_at = st.snapshots[0].timestamp;
+        st.session_baseline_chaos = 1000.0;
+        recompute_session_from_snapshots(&mut st);
+        assert!(
+            (st.session_div_per_hour() - 1.0).abs() < 0.01,
+            "3-minute +1 div drop must normalize to 1.00 div/hr, got {}",
+            st.session_div_per_hour()
+        );
+
+        // 2. Market repricing (+1900c price_deltas with zero physical item flow) -> 0.00 div/hr!
+        st.snapshots = Arc::new(vec![
+            mk_snap(1, 20, 1000.0, 0.0, Vec::new(), Vec::new()),
+            mk_snap(
+                2,
+                0,
+                2900.0,
+                1900.0,
+                Vec::new(),
+                vec![SnapshotPriceDelta {
+                    name: "Mageblood".into(),
+                    category: "Unique".into(),
+                    quantity: 1,
+                    prev_unit_chaos: 1000.0,
+                    curr_unit_chaos: 2900.0,
+                    total_chaos: 1900.0,
+                    icon: String::new(),
+                }],
+            ),
+        ]);
+        st.session_started_at = st.snapshots[0].timestamp;
+        st.session_baseline_chaos = 1000.0;
+        recompute_session_from_snapshots(&mut st);
+        assert_eq!(
+            st.session_div_per_hour(),
+            0.0,
+            "Held-item poe.ninja price swings must not inflate div/hr"
+        );
+
+        // 3. Sliding 60-minute window: [90m -> 45m] +380c (+2 div), [45m -> 0m] +570c (+3 div)
+        // Trailing 60m [60m -> 0m] captures (15/45)*2 div + 3 div = 3.6667 div/hr!
+        st.snapshots = Arc::new(vec![
+            mk_snap(1, 90, 1000.0, 0.0, Vec::new(), Vec::new()),
+            mk_snap(2, 45, 1380.0, 380.0, Vec::new(), Vec::new()),
+            mk_snap(3, 0, 1950.0, 570.0, Vec::new(), Vec::new()),
+        ]);
+        st.session_started_at = st.snapshots[0].timestamp;
+        st.session_baseline_chaos = 1000.0;
+        recompute_session_from_snapshots(&mut st);
+        assert!(
+            (st.session_div_per_hour() - (11.0 / 3.0)).abs() < 0.02,
+            "Expected ~3.67 div/hr over trailing 60m window, got {}",
+            st.session_div_per_hour()
+        );
     }
 
     #[test]
