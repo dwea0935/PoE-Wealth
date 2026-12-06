@@ -216,7 +216,6 @@ pub enum TrackerCommand {
     FetchStashTabList,
     RefreshTrackedStash,
     TakeAutoSnapshot,
-    SnapshotBackpackNow,
     DeleteSnapshot(i64),
     CompactDatabase,
     ResetSession,
@@ -1034,9 +1033,6 @@ async fn run_tracker_loop(
                             h.request_repaint();
                         });
                     }
-                    TrackerCommand::SnapshotBackpackNow => {
-                        snapshot_backpack_flow(&handle, &api, &db, &poesessid).await;
-                    }
                     TrackerCommand::DeleteSnapshot(snap_id) => {
                         let _ = db.delete_economy_snapshot(snap_id);
                         let mut g = handle.state.lock();
@@ -1285,17 +1281,10 @@ async fn run_tracker_loop(
                                             icon: fallback_icon,
                                             base_type: String::new(),
                                             level_required: None,
-                                            item_class: if raw_category.starts_with("Unique") {
-                                                3
-                                            } else if raw_category == "DivinationCard" {
-                                                6
-                                            } else if raw_category == "SkillGem"
-                                                || raw_category == "ImbuedGem"
-                                            {
-                                                4
-                                            } else {
-                                                5
-                                            },
+                                            item_class: crate::goals::canonical_item_class(
+                                                &raw_category,
+                                                None,
+                                            ),
                                             properties: Vec::new(),
                                             implicit_mods: Vec::new(),
                                             explicit_mods: Vec::new(),

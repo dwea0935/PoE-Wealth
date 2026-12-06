@@ -288,8 +288,8 @@ pub fn poe_tooltip_art_urls(
     item_class: u8,
 ) -> (&'static str, &'static str, &'static str, &'static str) {
     match item_class {
-        // Unique / Relic
-        3 | 9 => (
+        // Unique / Relic / Foil / Foulborn Unique
+        3 | 9 | 10 => (
             "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsHeaderUniqueLeft.webp",
             "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsHeaderUniqueMiddle.webp",
             "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsHeaderUniqueRight.webp",
@@ -302,14 +302,21 @@ pub fn poe_tooltip_art_urls(
             "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsHeaderGemRight.webp",
             "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsSeparatorGem.webp",
         ),
-        // Divination Card / Normal
+        // Magic
+        1 => (
+            "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsHeaderMagicLeft.webp",
+            "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsHeaderMagicMiddle.webp",
+            "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsHeaderMagicRight.webp",
+            "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsSeparatorMagic.webp",
+        ),
+        // Divination Card / Normal / Map
         0 | 6 => (
             "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsHeaderWhiteLeft.webp",
             "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsHeaderWhiteMiddle.webp",
             "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsHeaderWhiteRight.webp",
             "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsSeparatorWhite.webp",
         ),
-        // Rare
+        // Rare / Valdo Map / Cluster Jewel
         2 => (
             "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsHeaderRareLeft.webp",
             "https://cdn.poedb.tw/image/Art/2DArt/UIImages/InGame/ItemsHeaderRareMiddle.webp",

@@ -41,6 +41,16 @@ pub struct TrackedGoal {
     pub history: Vec<GoalHistoryPoint>,
 }
 
+impl TrackedGoal {
+    /// Returns the canonical Path of Exile item frame class (`0`=Normal, `1`=Magic, `2`=Rare,
+    /// `3`=Unique, `4`=Gem, `5`=Currency, `6`=Divination Card) reconciled against `raw_category`
+    /// so Foil/Relic/Foulborn uniques reported by `poe.ninja` as `itemClass: 9/10` (e.g. Death's Door)
+    /// always render with authentic Unique frame art and bronze-orange text.
+    pub fn effective_item_class(&self) -> u8 {
+        canonical_item_class(&self.raw_category, Some(self.item_class))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GoalDetailsPayload {
     pub icon: String,
@@ -469,12 +479,12 @@ async fn fetch_stash_item_details(
         .and_then(|v| v.as_u64())
         .filter(|&lv| lv > 0)
         .map(|lv| lv as u32);
-    let item_class = src
+    let raw_reported = src
         .get("itemClass")
         .or_else(|| matched.get("itemClass"))
         .and_then(|v| v.as_u64())
-        .map(|c| c.min(255) as u8)
-        .unwrap_or_else(|| guess_item_class(raw_category));
+        .map(|c| c.min(255) as u8);
+    let item_class = canonical_item_class(raw_category, raw_reported);
     let implicit_mods = extract_mod_texts(src.get("implicitModifiers"));
     let explicit_mods = extract_mod_texts(src.get("explicitModifiers"));
     let flavour_text = src
@@ -899,16 +909,45 @@ fn extract_mod_texts(val: Option<&serde_json::Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn guess_item_class(raw_cat: &str) -> u8 {
-    if raw_cat.starts_with("Unique") || raw_cat == "ForbiddenJewel" {
-        3
-    } else if raw_cat == "SkillGem" || raw_cat == "ImbuedGem" {
-        4
-    } else if raw_cat == "DivinationCard" {
-        6
-    } else {
-        5
+pub fn canonical_item_class(raw_cat: &str, reported_class: Option<u8>) -> u8 {
+    let cat = raw_cat.trim();
+    if cat.starts_with("Unique")
+        || matches!(cat, "ForbiddenJewel" | "ShrineBelt")
+    {
+        return 3;
     }
+    if matches!(cat, "SkillGem" | "ImbuedGem") {
+        return 4;
+    }
+    if cat == "DivinationCard" {
+        return 6;
+    }
+    if matches!(
+        cat,
+        "ValdoMap" | "ClusterJewel" | "IncursionTemple" | "Beast" | "Viscera"
+    ) {
+        return 2;
+    }
+    if matches!(
+        cat,
+        "Map" | "BlightedMap" | "BlightRavagedMap" | "Invitation" | "BaseType" | "Flask" | "Corpse"
+    ) {
+        return reported_class.filter(|c| (1..=3).contains(c)).unwrap_or(0);
+    }
+    if is_exchange_category(cat)
+        || matches!(cat, "Thread" | "Astrolabe" | "ScryingOrb" | "Wombgift")
+    {
+        return 5;
+    }
+    match reported_class {
+        Some(c @ 0..=6) => c,
+        Some(9 | 10) => 3,
+        _ => 5,
+    }
+}
+
+fn guess_item_class(raw_cat: &str) -> u8 {
+    canonical_item_class(raw_cat, None)
 }
 
 pub fn build_history_from_sparkline(current_chaos: f64, sparkline: &[f32]) -> Vec<GoalHistoryPoint> {
@@ -1017,5 +1056,31 @@ mod tests {
         assert_eq!(mb.implicit_mods, vec!["+(25-35) to Strength"]);
         assert_eq!(mb.explicit_mods.len(), 2);
         assert_eq!(mb.flavour_text, "Rivers of power course through your veins.");
+    }
+
+    #[test]
+    fn canonical_item_class_matches_every_poe_item_type_including_foil_uniques() {
+        // Death's Door / Foil / Foulborn uniques (`itemClass: 10` in poe.ninja) must resolve to Unique (`3`)
+        assert_eq!(canonical_item_class("UniqueArmour", Some(10)), 3);
+        assert_eq!(canonical_item_class("UniqueAccessory", Some(9)), 3);
+        assert_eq!(canonical_item_class("UniqueWeapon", Some(3)), 3);
+        assert_eq!(canonical_item_class("UniqueMap", Some(10)), 3);
+        assert_eq!(canonical_item_class("ForbiddenJewel", None), 3);
+        // Skill Gems & Imbued Gems -> Gem (`4`)
+        assert_eq!(canonical_item_class("SkillGem", None), 4);
+        assert_eq!(canonical_item_class("ImbuedGem", Some(5)), 4);
+        // Divination Cards -> DivCard (`6`)
+        assert_eq!(canonical_item_class("DivinationCard", None), 6);
+        // Valdo's Maps, Cluster Jewels, Beasts, Viscera -> Rare (`2`)
+        assert_eq!(canonical_item_class("ValdoMap", None), 2);
+        assert_eq!(canonical_item_class("ClusterJewel", None), 2);
+        // Standard Maps / Blighted / Invitations -> Normal (`0`) unless reported Magic/Rare/Unique
+        assert_eq!(canonical_item_class("Map", None), 0);
+        assert_eq!(canonical_item_class("BlightedMap", None), 0);
+        assert_eq!(canonical_item_class("Map", Some(2)), 2);
+        // Currencies & Exchange stackables -> Currency (`5`)
+        assert_eq!(canonical_item_class("Currency", None), 5);
+        assert_eq!(canonical_item_class("Fragment", None), 5);
+        assert_eq!(canonical_item_class("Scarab", None), 5);
     }
 }

@@ -1186,6 +1186,9 @@ impl PoeWealthApp {
                                         let price_x = row_r.right() - 8.0 - price_g.size().x;
                                         let name_max_w = (price_x - text_left - 8.0).max(60.0);
 
+                                        let (item_rarity_col, _, _) = poe_rarity_palette(
+                                            crate::goals::canonical_item_class(&entry.category, None),
+                                        );
                                         let mut name_job = egui::text::LayoutJob::single_section(
                                             entry.name.clone(),
                                             egui::TextFormat {
@@ -1194,11 +1197,7 @@ impl PoeWealthApp {
                                                 } else {
                                                     FontId::proportional(11.5)
                                                 },
-                                                color: if is_hi {
-                                                    ACCENT_GOLD
-                                                } else {
-                                                    TEXT_PRIMARY
-                                                },
+                                                color: item_rarity_col,
                                                 ..Default::default()
                                             },
                                         );
@@ -2127,7 +2126,7 @@ impl PoeWealthApp {
                         if busy { BORDER_SUBTLE } else { ACCENT_GOLD_DIM },
                     ))
                     .corner_radius(CornerRadius::same(5))
-                    .min_size(Vec2::new(92.0, 30.0));
+                    .min_size(Vec2::new(96.0, 30.0));
 
                     if ui.add_enabled(!busy, sync_stash_btn).clicked() {
                         self.handle.send(TrackerCommand::RefreshTrackedStash);
@@ -2135,29 +2134,18 @@ impl PoeWealthApp {
                 }
 
                 ui.add_space(6.0);
-                let sync_bag_btn = egui::Button::new(
-                    RichText::new("Sync Bag")
-                        .font(FontId::proportional(12.0))
-                        .color(if busy { TEXT_MUTED } else { TEXT_PRIMARY }),
-                )
-                .fill(BG_CARD_ALT)
-                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(5))
-                .min_size(Vec2::new(82.0, 30.0));
-                if ui.add_enabled(!busy, sync_bag_btn).clicked() {
-                    self.handle.send(TrackerCommand::SnapshotBackpackNow);
-                }
-
-                ui.add_space(6.0);
                 let prices_btn = egui::Button::new(
                     RichText::new("Update Prices")
-                        .font(FontId::proportional(12.0))
-                        .color(if busy { TEXT_MUTED } else { TEXT_SECONDARY }),
+                        .font(Self::font_semibold(12.0))
+                        .color(if busy { TEXT_MUTED } else { ACCENT_GOLD }),
                 )
-                .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .fill(BG_CARD)
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if busy { BORDER_SUBTLE } else { ACCENT_GOLD_DIM },
+                ))
                 .corner_radius(CornerRadius::same(5))
-                .min_size(Vec2::new(100.0, 30.0));
+                .min_size(Vec2::new(108.0, 30.0));
                 let price_tip = if state.config.auto_price_refresh_mins == 0 {
                     "Fetch latest poe.ninja prices for all tabs (auto-refresh off)".to_string()
                 } else if let Some(next_p) = state.next_price_refresh_at {
@@ -2397,19 +2385,13 @@ impl PoeWealthApp {
         let last_snap_sub = match last_snap {
             Some(s) => {
                 let sign = if s.delta_chaos >= 0.0 { "+" } else { "" };
-                let hhmm = s.timestamp.with_timezone(&Local).format("%H:%M");
-                if s.duration_secs == 0 {
-                    format!("Baseline snapshot ({hhmm})")
+                if s.delta_chaos.abs() >= last_div_rate.max(20.0) * 0.95 {
+                    format!("{sign}{:.0} c", s.delta_chaos)
                 } else {
-                    let span = if s.duration_secs < 3600 {
-                        format!("{}m", (s.duration_secs / 60).max(1))
-                    } else {
-                        format!("{:.1}h", s.duration_secs as f64 / 3600.0)
-                    };
-                    format!("{sign}{:.0} c  |  {span} span ({hhmm})", s.delta_chaos)
+                    format!("{sign}{:.2} div", s.delta_chaos / last_div_rate.max(20.0))
                 }
             }
-            None => "Take a snapshot to track gains".to_string(),
+            None => "0 c".to_string(),
         };
         let div_hr = state.session_div_per_hour();
         let chaos_hr = state.session_chaos_per_hour();
@@ -4300,6 +4282,7 @@ impl PoeWealthApp {
                                         .map(|g| g.id)
                                 });
 
+                            let mut delete_goal_id: Option<i64> = None;
                             let out = sa.show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.y = 5.0 * step.row_scale;
                                 for goal in &state.goals {
@@ -4312,7 +4295,8 @@ impl PoeWealthApp {
                                         .or_else(|| goal.history.last().map(|p| p.chaos_value))
                                         .unwrap_or(0.0);
                                     let live_total = live_unit * goal.target_qty.max(1) as f64;
-                                    let (rarity_col, _, _) = poe_rarity_palette(goal.item_class);
+                                    let (rarity_col, _, _) =
+                                        poe_rarity_palette(goal.effective_item_class());
 
                                     let bg = if is_sel { BG_HOVER } else { BG_CARD_ALT };
                                     let border = if goal.is_active_goal {
@@ -4323,146 +4307,232 @@ impl PoeWealthApp {
                                         BORDER_SUBTLE
                                     };
 
-                                    let mut delete_clicked = false;
-                                    let row_resp = egui::Frame::new()
+                                    egui::Frame::new()
                                         .fill(bg)
                                         .corner_radius(CornerRadius::same(5))
                                         .stroke(Stroke::new(1.0_f32, border))
                                         .inner_margin(Margin::symmetric(8, 6))
                                         .show(ui, |ui| {
-                                            ui.set_width(ui.available_width());
-                                            ui.horizontal(|ui| {
-                                                self.icons.paint_icon(ui, &goal.icon, 26.0);
-                                                ui.add_space(4.0);
+                                            let inner_row_w = ui.available_width();
+                                            let del_w = 20.0_f32;
+                                            let click_w = (inner_row_w - del_w - 4.0).max(80.0);
+                                            let row_h = 34.0_f32;
 
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(egui::Align::Center),
-                                                    |ui| {
-                                                        if ui
-                                                            .add(
-                                                                egui::Button::new(
-                                                                    RichText::new("x")
-                                                                        .font(Self::font_mono(10.5))
-                                                                        .color(TEXT_MUTED),
-                                                                )
-                                                                .frame(false)
-                                                                .min_size(Vec2::new(16.0, 18.0)),
-                                                            )
-                                                            .on_hover_text("Remove from tracked list")
-                                                            .clicked()
-                                                        {
-                                                            delete_clicked = true;
-                                                        }
+                                            // Non-overlapping sibling rects: left rect selects goal, right rect deletes it!
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(inner_row_w, row_h),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                                    let (main_r, main_resp) =
+                                                        ui.allocate_exact_size(
+                                                            Vec2::new(click_w, row_h),
+                                                            egui::Sense::click(),
+                                                        );
+                                                    if main_resp.hovered() && !is_sel {
+                                                        ui.painter().rect_filled(
+                                                            main_r,
+                                                            CornerRadius::same(3),
+                                                            Color32::from_rgba_unmultiplied(
+                                                                255, 255, 255, 8,
+                                                            ),
+                                                        );
+                                                    }
 
-                                                        ui.vertical(|ui| {
-                                                            ui.spacing_mut().item_spacing.y = 1.0;
-                                                            ui.with_layout(
-                                                                egui::Layout::right_to_left(
-                                                                    egui::Align::Center,
-                                                                ),
-                                                                |ui| {
-                                                                    ui.label(
-                                                                        RichText::new(
-                                                                            format_chaos_or_div(
-                                                                                live_total,
-                                                                                div_rate,
-                                                                            ),
-                                                                        )
-                                                                        .font(Self::font_mono_bold(11.0))
-                                                                        .color(ACCENT_GOLD),
-                                                                    );
-                                                                    ui.add_space(4.0);
-                                                                    ui.with_layout(
-                                                                        egui::Layout::left_to_right(
-                                                                            egui::Align::Center,
-                                                                        ),
-                                                                        |ui| {
-                                                                            ui.add(
-                                                                                egui::Label::new(
-                                                                                    RichText::new(&goal.name)
-                                                                                        .font(if is_sel {
-                                                                                            Self::font_semibold(12.0)
-                                                                                        } else {
-                                                                                            FontId::proportional(12.0)
-                                                                                        })
-                                                                                        .color(rarity_col),
-                                                                                )
-                                                                                .truncate(),
-                                                                            );
-                                                                        },
-                                                                    );
+                                                    // Left icon centered vertically
+                                                    let icon_r = egui::Rect::from_center_size(
+                                                        egui::pos2(
+                                                            main_r.left() + 13.0,
+                                                            main_r.center().y,
+                                                        ),
+                                                        Vec2::splat(26.0),
+                                                    );
+                                                    self.icons.paint_icon_in_rect(
+                                                        ui.painter(),
+                                                        icon_r,
+                                                        &goal.icon,
+                                                    );
+
+                                                    let text_left = main_r.left() + 32.0;
+                                                    let top_cy = main_r.top() + 9.5;
+                                                    let bot_cy = main_r.bottom() - 8.5;
+                                                    let p = ui.painter_at(main_r);
+
+                                                    // Top line: right-aligned gold total price + left-aligned rarity-colored name
+                                                    let price_g = p.layout_no_wrap(
+                                                        format_chaos_or_div(live_total, div_rate),
+                                                        Self::font_mono_bold(11.0),
+                                                        ACCENT_GOLD,
+                                                    );
+                                                    let price_x =
+                                                        main_r.right() - price_g.size().x - 2.0;
+                                                    let name_max_w =
+                                                        (price_x - text_left - 6.0).max(40.0);
+
+                                                    let mut name_job =
+                                                        egui::text::LayoutJob::single_section(
+                                                            goal.name.clone(),
+                                                            egui::TextFormat {
+                                                                font_id: if is_sel {
+                                                                    Self::font_semibold(12.0)
+                                                                } else {
+                                                                    FontId::proportional(12.0)
+                                                                },
+                                                                color: rarity_col,
+                                                                ..Default::default()
+                                                            },
+                                                        );
+                                                    name_job.wrap = egui::text::TextWrapping {
+                                                        max_width: name_max_w,
+                                                        max_rows: 1,
+                                                        break_anywhere: true,
+                                                        overflow_character: Some('.'),
+                                                    };
+                                                    let name_g = p.layout_job(name_job);
+                                                    p.galley(
+                                                        egui::pos2(
+                                                            text_left,
+                                                            top_cy - name_g.size().y * 0.5,
+                                                        ),
+                                                        name_g,
+                                                        rarity_col,
+                                                    );
+                                                    p.galley(
+                                                        egui::pos2(
+                                                            price_x,
+                                                            top_cy - price_g.size().y * 0.5,
+                                                        ),
+                                                        price_g,
+                                                        ACCENT_GOLD,
+                                                    );
+
+                                                    // Bottom line: GOAL / ALERT / subtitle centered cleanly on the EXACT same `bot_cy`!
+                                                    let mut cur_x = text_left;
+                                                    if goal.is_active_goal {
+                                                        let g = p.layout_no_wrap(
+                                                            "GOAL".to_string(),
+                                                            Self::font_mono_bold(9.5),
+                                                            ACCENT_GOLD,
+                                                        );
+                                                        let w = g.size().x;
+                                                        p.galley(
+                                                            egui::pos2(
+                                                                cur_x,
+                                                                bot_cy - g.size().y * 0.5,
+                                                            ),
+                                                            g,
+                                                            ACCENT_GOLD,
+                                                        );
+                                                        cur_x += w + 8.0;
+                                                    }
+                                                    if goal.notify_on_reach {
+                                                        let g = p.layout_no_wrap(
+                                                            "ALERT".to_string(),
+                                                            Self::font_mono_bold(9.5),
+                                                            ACCENT_GREEN,
+                                                        );
+                                                        let w = g.size().x;
+                                                        p.galley(
+                                                            egui::pos2(
+                                                                cur_x,
+                                                                bot_cy - g.size().y * 0.5,
+                                                            ),
+                                                            g,
+                                                            ACCENT_GREEN,
+                                                        );
+                                                        cur_x += w + 8.0;
+                                                    }
+
+                                                    let mut sub_parts: Vec<String> = Vec::new();
+                                                    if goal.target_qty > 1 {
+                                                        sub_parts
+                                                            .push(format!("{}x", goal.target_qty));
+                                                    }
+                                                    if !goal.variant.is_empty() {
+                                                        sub_parts.push(goal.variant.clone());
+                                                    } else if !goal.base_type.is_empty()
+                                                        && !goal
+                                                            .base_type
+                                                            .eq_ignore_ascii_case(&goal.name)
+                                                    {
+                                                        sub_parts.push(goal.base_type.clone());
+                                                    }
+                                                    if !sub_parts.is_empty() {
+                                                        let sub_max_w =
+                                                            (main_r.right() - cur_x - 2.0).max(24.0);
+                                                        let mut sub_job =
+                                                            egui::text::LayoutJob::single_section(
+                                                                sub_parts.join("  |  "),
+                                                                egui::TextFormat {
+                                                                    font_id: FontId::proportional(
+                                                                        10.0,
+                                                                    ),
+                                                                    color: TEXT_MUTED,
+                                                                    ..Default::default()
                                                                 },
                                                             );
-                                                            ui.horizontal(|ui| {
-                                                                if goal.is_active_goal {
-                                                                    ui.label(
-                                                                        RichText::new("GOAL")
-                                                                            .font(Self::font_mono_bold(9.5))
-                                                                            .color(ACCENT_GOLD),
-                                                                    );
-                                                                }
-                                                                if goal.notify_on_reach {
-                                                                    ui.label(
-                                                                        RichText::new("ALERT")
-                                                                            .font(Self::font_mono_bold(9.5))
-                                                                            .color(ACCENT_GREEN),
-                                                                    );
-                                                                }
-                                                                let mut sub_parts: Vec<String> =
-                                                                    Vec::new();
-                                                                if goal.target_qty > 1 {
-                                                                    sub_parts.push(format!(
-                                                                        "{}x",
-                                                                        goal.target_qty
-                                                                    ));
-                                                                }
-                                                                if !goal.variant.is_empty() {
-                                                                    sub_parts
-                                                                        .push(goal.variant.clone());
-                                                                } else if !goal.base_type.is_empty()
-                                                                    && !goal
-                                                                        .base_type
-                                                                        .eq_ignore_ascii_case(
-                                                                            &goal.name,
-                                                                        )
-                                                                {
-                                                                    sub_parts.push(
-                                                                        goal.base_type.clone(),
-                                                                    );
-                                                                }
-                                                                if !sub_parts.is_empty() {
-                                                                    ui.add(
-                                                                        egui::Label::new(
-                                                                            RichText::new(
-                                                                                sub_parts
-                                                                                    .join("  |  "),
-                                                                            )
-                                                                            .font(FontId::proportional(10.0))
-                                                                            .color(TEXT_MUTED),
-                                                                        )
-                                                                        .truncate(),
-                                                                    );
-                                                                }
-                                                            });
-                                                        });
-                                                    },
-                                                );
-                                            });
-                                        })
-                                        .response
-                                        .interact(egui::Sense::click());
+                                                        sub_job.wrap = egui::text::TextWrapping {
+                                                            max_width: sub_max_w,
+                                                            max_rows: 1,
+                                                            break_anywhere: true,
+                                                            overflow_character: Some('.'),
+                                                        };
+                                                        let sub_g = p.layout_job(sub_job);
+                                                        p.galley(
+                                                            egui::pos2(
+                                                                cur_x,
+                                                                bot_cy - sub_g.size().y * 0.5,
+                                                            ),
+                                                            sub_g,
+                                                            TEXT_MUTED,
+                                                        );
+                                                    }
 
-                                    if delete_clicked {
-                                        if self.selected_goal_id == Some(goal.id) {
-                                            self.selected_goal_id = None;
-                                        }
-                                        self.handle
-                                            .send(TrackerCommand::RemoveTrackedGoal(goal.id));
-                                    } else if row_resp.clicked() {
-                                        self.selected_goal_id = Some(goal.id);
-                                    }
+                                                    if main_resp.clicked() {
+                                                        self.selected_goal_id = Some(goal.id);
+                                                    }
+
+                                                    // Independent non-overlapping `x` delete button (zero click interception!)
+                                                    let (del_r, del_resp) = ui.allocate_exact_size(
+                                                        Vec2::new(del_w, row_h),
+                                                        egui::Sense::click(),
+                                                    );
+                                                    if del_resp.hovered() {
+                                                        ui.painter().rect_filled(
+                                                            del_r.shrink2(Vec2::new(1.0, 7.0)),
+                                                            CornerRadius::same(3),
+                                                            Color32::from_rgba_unmultiplied(
+                                                                217, 107, 107, 36,
+                                                            ),
+                                                        );
+                                                    }
+                                                    ui.painter().text(
+                                                        del_r.center(),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        "x",
+                                                        Self::font_mono_bold(11.0),
+                                                        if del_resp.hovered() {
+                                                            ACCENT_RED
+                                                        } else {
+                                                            TEXT_MUTED
+                                                        },
+                                                    );
+                                                    if del_resp.clicked() {
+                                                        delete_goal_id = Some(goal.id);
+                                                    }
+                                                    del_resp
+                                                        .on_hover_text("Remove from tracked list");
+                                                },
+                                            );
+                                        });
                                 }
                             });
+                            if let Some(gid) = delete_goal_id {
+                                if self.selected_goal_id == Some(gid) {
+                                    self.selected_goal_id = None;
+                                }
+                                self.handle.send(TrackerCommand::RemoveTrackedGoal(gid));
+                            }
                             self.scroll_feels
                                 .entry("goals_list")
                                 .or_default()
@@ -4528,7 +4598,7 @@ impl PoeWealthApp {
                         &state.net_worth_history,
                         state.session_chaos_per_hour(),
                     );
-                    let (rarity_col, _, _) = poe_rarity_palette(goal.item_class);
+                    let (rarity_col, _, _) = poe_rarity_palette(goal.effective_item_class());
 
                     // TOP ROW: Goal Tracking Card (left) + Authentic Item Tooltip Card (right), exact same dynamic height!
                     ui.horizontal_top(|ui| {
@@ -4918,125 +4988,8 @@ impl PoeWealthApp {
                                     );
                                 });
 
-                            // Optional 3-column Market Snapshot strip when the expanded card has vertical room
-                            let show_market_strip = inner_h >= 256.0;
-                            if show_market_strip {
-                                ui.add_space(10.0);
-                                egui::Frame::new()
-                                    .fill(BG_CARD_ALT)
-                                    .corner_radius(CornerRadius::same(5))
-                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                    .inner_margin(Margin::symmetric(10, 8))
-                                    .show(ui, |ui| {
-                                        let box_w = (inner_w - 22.0).max(120.0);
-                                        let col_w = ((box_w - 16.0) / 3.0).floor().max(34.0);
-                                        ui.set_min_width(box_w);
-                                        ui.set_max_width(box_w);
-                                        ui.allocate_ui_with_layout(
-                                            Vec2::new(box_w, 34.0),
-                                            egui::Layout::left_to_right(egui::Align::Center),
-                                            |ui| {
-                                                ui.spacing_mut().item_spacing.x = 8.0;
-                                                // Col 1: Unit Price
-                                                ui.allocate_ui_with_layout(
-                                                    Vec2::new(col_w, 34.0),
-                                                    egui::Layout::top_down(egui::Align::LEFT),
-                                                    |ui| {
-                                                        ui.set_max_width(col_w);
-                                                        ui.spacing_mut().item_spacing.y = 2.0;
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                RichText::new("UNIT PRICE")
-                                                                    .font(Self::font_semibold(9.0))
-                                                                    .color(TEXT_MUTED),
-                                                            )
-                                                            .truncate(),
-                                                        );
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                RichText::new(format_chaos_or_div(
-                                                                    unit_chaos, div_rate,
-                                                                ))
-                                                                .font(Self::font_mono_bold(11.5))
-                                                                .color(ACCENT_GOLD),
-                                                            )
-                                                            .truncate(),
-                                                        );
-                                                    },
-                                                );
-
-                                                // Col 2: 7d Change
-                                                ui.allocate_ui_with_layout(
-                                                    Vec2::new(col_w, 34.0),
-                                                    egui::Layout::top_down(egui::Align::LEFT),
-                                                    |ui| {
-                                                        ui.set_max_width(col_w);
-                                                        ui.spacing_mut().item_spacing.y = 2.0;
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                RichText::new("7D TREND")
-                                                                    .font(Self::font_semibold(9.0))
-                                                                    .color(TEXT_MUTED),
-                                                            )
-                                                            .truncate(),
-                                                        );
-                                                        let (t_str, t_col) = match change_7d {
-                                                            Some(p) if p > 0.5 => {
-                                                                (format!("+{p:.1}%"), ACCENT_GREEN)
-                                                            }
-                                                            Some(p) if p < -0.5 => {
-                                                                (format!("{p:.1}%"), ACCENT_RED)
-                                                            }
-                                                            Some(_) => ("0.0%".to_string(), TEXT_MUTED),
-                                                            None => ("--".to_string(), TEXT_MUTED),
-                                                        };
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                RichText::new(t_str)
-                                                                    .font(Self::font_mono_bold(11.5))
-                                                                    .color(t_col),
-                                                            )
-                                                            .truncate(),
-                                                        );
-                                                    },
-                                                );
-
-                                                // Col 3: Chaos Total
-                                                ui.allocate_ui_with_layout(
-                                                    Vec2::new(col_w, 34.0),
-                                                    egui::Layout::top_down(egui::Align::RIGHT),
-                                                    |ui| {
-                                                        ui.set_max_width(col_w);
-                                                        ui.spacing_mut().item_spacing.y = 2.0;
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                RichText::new("TARGET CHAOS")
-                                                                    .font(Self::font_semibold(9.0))
-                                                                    .color(TEXT_MUTED),
-                                                            )
-                                                            .truncate(),
-                                                        );
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                RichText::new(format!(
-                                                                    "{:.0} c",
-                                                                    target_chaos
-                                                                ))
-                                                                .font(Self::font_mono_bold(11.5))
-                                                                .color(TEXT_SECONDARY),
-                                                            )
-                                                            .truncate(),
-                                                        );
-                                                    },
-                                                );
-                                            },
-                                        );
-                                    });
-                            }
-
-                            // Small 7-Day Trend Mini-Graph utilizing middle vertical space cleanly!
-                            let market_h = if show_market_strip { 62.0 } else { 0.0 };
-                            let used_before_trend = 24.0 + 10.0 + 48.0 + 12.0 + 58.0 + market_h;
+                            // 7-Day Trend Graph expands smoothly into all remaining middle vertical space
+                            let used_before_trend = 24.0 + 10.0 + 48.0 + 12.0 + 58.0;
                             let progress_reserve = 30.0;
                             let avail_mid_h = (inner_h - used_before_trend - progress_reserve).floor();
 
@@ -5063,9 +5016,9 @@ impl PoeWealthApp {
                                     }
                                 });
 
-                            if avail_mid_h >= 78.0 && trend_pts.len() >= 2 {
+                            if avail_mid_h >= 72.0 && trend_pts.len() >= 2 {
                                 ui.add_space(10.0);
-                                let trend_box_h = (avail_mid_h - 20.0).clamp(62.0, 176.0).floor();
+                                let trend_box_h = (avail_mid_h - 20.0).clamp(64.0, 260.0).floor();
                                 render_goal_7d_mini_chart(
                                     ui,
                                     inner_w,
@@ -5380,13 +5333,13 @@ impl PoeWealthApp {
         div_rate: f64,
         change_7d: Option<f64>,
     ) {
-        let (title_col, border_col, header_bg) = poe_rarity_palette(goal.item_class);
+        let item_class = goal.effective_item_class();
+        let (title_col, border_col, header_bg) = poe_rarity_palette(item_class);
         let poe_mod_blue = Color32::from_rgb(136, 136, 255);
         let poe_flavour_col = Color32::from_rgb(175, 96, 37);
         let poe_prop_col = Color32::from_rgb(142, 142, 150);
         let poe_bg = Color32::from_rgb(5, 6, 9);
 
-        let item_class = goal.item_class;
         let paint_sep = |ui: &mut egui::Ui, icons: &mut IconCache| {
             ui.add_space(4.0);
             let w = ui.available_width().max(60.0);
@@ -5566,7 +5519,7 @@ impl PoeWealthApp {
                                 if has_meta {
                                     paint_sep(ui, &mut self.icons);
                                 }
-                                let exp_col = if goal.item_class == 6 {
+                                let exp_col = if item_class == 6 {
                                     Color32::from_rgb(199, 114, 52)
                                 } else {
                                     poe_mod_blue
@@ -6040,13 +5993,28 @@ impl PoeWealthApp {
                 .filter(|t| !t.hidden && !t.tab_type.eq_ignore_ascii_case("Folder"))
                 .count();
             let checked_cnt = state.config.tracked_tab_ids.len();
-            ui.label(
-                RichText::new(format!(
-                    "Queried stash tabs: {checked_cnt} / {playable_cnt} selected (configure checkboxes in Stash & Bag)"
-                ))
-                .font(FontId::proportional(11.5))
-                .color(TEXT_SECONDARY),
-            );
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Queried stash tabs ({checked_cnt} / {playable_cnt} selected)"
+                    ))
+                    .font(FontId::proportional(12.0))
+                    .color(TEXT_SECONDARY),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button(
+                            RichText::new("Configure")
+                                .font(FontId::proportional(11.5))
+                                .color(ACCENT_GOLD),
+                        )
+                        .on_hover_text("Open Stash & Bag to check or uncheck queried stash tabs")
+                        .clicked()
+                    {
+                        self.switch_tab(NavTab::Inventory);
+                    }
+                });
+            });
             ui.add_space(6.0);
             if ui
                 .checkbox(
@@ -6315,129 +6283,6 @@ impl PoeWealthApp {
                 self.draft_cfg.currency_rate_pairs = pairs.clone();
                 self.handle
                     .send(TrackerCommand::UpdateCurrencyRatePairs(pairs));
-            }
-
-            ui.add_space(12.0);
-            ui.separator();
-            ui.add_space(10.0);
-
-            let playable_count = state
-                .stash_tabs
-                .iter()
-                .filter(|t| !t.hidden && !t.tab_type.eq_ignore_ascii_case("Folder"))
-                .count();
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "QUERIED STASH TABS ({}/{playable_count} SELECTED)",
-                        state.config.tracked_tab_ids.len()
-                    ))
-                    .font(Self::font_semibold(10.0))
-                    .color(TEXT_MUTED),
-                );
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        if ui.small_button("Clear").clicked() {
-                            self.draft_cfg.tracked_tab_ids.clear();
-                            self.handle
-                                .send(TrackerCommand::UpdateTrackedTabs(Vec::new()));
-                        }
-                        if ui
-                            .small_button("Non-empty")
-                            .on_hover_text("Select only tabs with cached items")
-                            .clicked()
-                        {
-                            let non_empty: Vec<String> = state
-                                .stash_tabs
-                                .iter()
-                                .filter(|t| {
-                                    !t.hidden
-                                        && !t.tab_type.eq_ignore_ascii_case("Folder")
-                                        && state.tab_item_counts.get(&t.id).copied().unwrap_or(0)
-                                            > 0
-                                })
-                                .map(|t| t.id.clone())
-                                .collect();
-                            self.draft_cfg.tracked_tab_ids = non_empty.clone();
-                            self.handle
-                                .send(TrackerCommand::UpdateTrackedTabs(non_empty));
-                        }
-                        if ui.small_button("All").clicked() {
-                            let all_ids: Vec<String> = state
-                                .stash_tabs
-                                .iter()
-                                .filter(|t| {
-                                    !t.hidden && !t.tab_type.eq_ignore_ascii_case("Folder")
-                                })
-                                .map(|t| t.id.clone())
-                                .collect();
-                            self.draft_cfg.tracked_tab_ids = all_ids.clone();
-                            self.handle
-                                .send(TrackerCommand::UpdateTrackedTabs(all_ids));
-                        }
-                    },
-                );
-            });
-            ui.add_space(8.0);
-
-            if state.stash_tabs.is_empty() {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(
-                            "Sign in with Path of Exile, then click Load Stash Tabs to list all tabs (all start unchecked until you pick the ones to query).",
-                        )
-                        .font(FontId::proportional(11.5))
-                        .color(TEXT_MUTED),
-                    )
-                    .wrap(),
-                );
-            } else {
-                egui::ScrollArea::vertical()
-                    .id_salt("tabs_pick_scroll")
-                    .auto_shrink([false, false])
-                    .max_height(190.0)
-                    .show(ui, |ui| {
-                        for tab in &state.stash_tabs {
-                            if tab.hidden || tab.tab_type.eq_ignore_ascii_case("Folder") {
-                                continue;
-                            }
-                            let mut checked =
-                                state.config.tracked_tab_ids.contains(&tab.id);
-                            let cnt = state.tab_item_counts.get(&tab.id).copied().unwrap_or(0);
-                            ui.horizontal(|ui| {
-                                let (sw, _) = ui.allocate_exact_size(
-                                    Vec2::splat(10.0),
-                                    egui::Sense::hover(),
-                                );
-                                let col = tab
-                                    .colour
-                                    .as_ref()
-                                    .map(|c| Color32::from_rgb(c.r, c.g, c.b))
-                                    .unwrap_or(BORDER_STRONG);
-                                ui.painter().rect_filled(sw, CornerRadius::same(2), col);
-                                if ui
-                                    .checkbox(
-                                        &mut checked,
-                                        format!("{}  ({}, {} items)", tab.name, tab.tab_type, cnt),
-                                    )
-                                    .changed()
-                                {
-                                    let mut next_ids = state.config.tracked_tab_ids.clone();
-                                    if checked {
-                                        if !next_ids.contains(&tab.id) {
-                                            next_ids.push(tab.id.clone());
-                                        }
-                                    } else {
-                                        next_ids.retain(|id| id != &tab.id);
-                                    }
-                                    self.draft_cfg.tracked_tab_ids = next_ids.clone();
-                                    self.handle
-                                        .send(TrackerCommand::UpdateTrackedTabs(next_ids));
-                                }
-                            });
-                        }
-                    });
             }
 
             ui.add_space(12.0);
@@ -6954,8 +6799,26 @@ fn paint_bell_button(painter: &egui::Painter, rect: egui::Rect, active: bool, ho
 
 fn poe_rarity_palette(item_class: u8) -> (Color32, Color32, Color32) {
     match item_class {
-        // Unique (warm authentic PoE bronze/orange)
-        3 | 9 => (
+        // Normal / Map / Invitation / Flask (crisp PoE white)
+        0 => (
+            Color32::from_rgb(208, 210, 218),
+            Color32::from_rgb(104, 108, 120),
+            Color32::from_rgb(26, 28, 34),
+        ),
+        // Magic (PoE sapphire blue)
+        1 => (
+            Color32::from_rgb(136, 136, 255),
+            Color32::from_rgb(64, 78, 152),
+            Color32::from_rgb(15, 20, 42),
+        ),
+        // Rare / Valdo Map / Cluster Jewel / Beast (PoE golden yellow)
+        2 => (
+            Color32::from_rgb(235, 224, 118),
+            Color32::from_rgb(132, 118, 48),
+            Color32::from_rgb(38, 34, 15),
+        ),
+        // Unique / Relic / Foil / Foulborn Unique (warm authentic PoE bronze/orange)
+        3 | 9 | 10 => (
             Color32::from_rgb(199, 114, 52),
             Color32::from_rgb(122, 68, 30),
             Color32::from_rgb(36, 20, 11),
@@ -8569,6 +8432,85 @@ mod tests {
         match cmd {
             TrackerCommand::DeleteSnapshot(id) => assert_eq!(id, 2),
             other => panic!("Expected DeleteSnapshot(2), got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn goals_list_x_button_dispatches_remove_command_directly() {
+        let ctx = egui::Context::default();
+        install_crisp_fonts(&ctx);
+        apply_obsidian_theme(&ctx);
+
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = make_test_app();
+        app.handle.cmd_tx = cmd_tx;
+        app.active_tab = NavTab::Goals;
+        let state = app.handle.state.lock().clone();
+        let size = Vec2::new(1180.0, 740.0);
+
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_goals(ui, &state);
+                });
+            },
+        );
+        let mut x_rects = Vec::new();
+        fn find_x(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text().trim() == "x" => {
+                    out.push(shape.visual_bounding_rect());
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        find_x(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &out.shapes {
+            find_x(&cs.shape, &mut x_rects);
+        }
+        assert!(
+            !x_rects.is_empty(),
+            "Expected tracked goal row with `x` delete button"
+        );
+        let click_pos = x_rects[0].center();
+
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    events: vec![
+                        egui::Event::PointerMoved(click_pos),
+                        egui::Event::PointerButton {
+                            pos: click_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.render_goals(ui, &state);
+                    });
+                },
+            );
+        }
+
+        let cmd = cmd_rx
+            .try_recv()
+            .expect("Clicking `x` on tracked goal row must dispatch TrackerCommand::RemoveTrackedGoal");
+        match cmd {
+            TrackerCommand::RemoveTrackedGoal(id) => assert_eq!(id, state.goals[0].id),
+            other => panic!("Expected RemoveTrackedGoal, got {:?}", other),
         }
     }
 }
