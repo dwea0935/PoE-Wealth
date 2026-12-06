@@ -27,10 +27,10 @@ Standalone native Rust (`eframe`/`egui`) net-worth, stash valuation, economy sna
 Download the latest `v1.2.5` build for **Windows** or **Linux** from **[poewealth.cc](https://poewealth.cc)** or [GitHub Releases](https://github.com/dwea0935/PoE-Wealth/releases/latest), extract, and run. Every release includes `SHA256SUMS.txt` and `release-manifest.json` for both archives and extracted binaries (`poe-wealth.exe` and `poe-wealth`).
 
 <!-- VIRUSTOTAL_START -->
-### Integrity & VirusTotal (`v1.2.4`)
-CI build [`61da8ca`](https://github.com/dwea0935/PoE-Wealth/actions/runs/47708098076) (`SHA256SUMS.txt` on [GitHub Releases](https://github.com/dwea0935/PoE-Wealth/releases/tag/v1.2.4)):
-- **Windows (`poe-wealth.exe`):** `e72b8de955380dc9d6b03342f2c8e4fe7c396254a9eeb7ef256cccc4bee04a5d` ([VirusTotal Lookup](https://www.virustotal.com/gui/file/e72b8de955380dc9d6b03342f2c8e4fe7c396254a9eeb7ef256cccc4bee04a5d))
-- **Linux (`poe-wealth`):** `52d8abb7ac8d56ae830b7a6e734f7d546a368af587dc5c897170fd730caacca9` ([VirusTotal Lookup](https://www.virustotal.com/gui/file/52d8abb7ac8d56ae830b7a6e734f7d546a368af587dc5c897170fd730caacca9))
+### Integrity & VirusTotal (`v1.2.5`)
+CI build [`eabe517`](https://github.com/dwea0935/PoE-Wealth/actions/runs/47712118247) (`SHA256SUMS.txt` on [GitHub Releases](https://github.com/dwea0935/PoE-Wealth/releases/tag/v1.2.5)):
+- **Windows (`poe-wealth.exe`):** `95748164030e4150a1ceb73c8404d6076d82dab9dac62ca6a61f6aa9b35dac5a` ([VirusTotal Lookup](https://www.virustotal.com/gui/file/95748164030e4150a1ceb73c8404d6076d82dab9dac62ca6a61f6aa9b35dac5a))
+- **Linux (`poe-wealth`):** `bcc338030a093df62c3f8dfe0c39e2372d7d12f841cc679c4c0c0b8daf8e3ef0` ([VirusTotal Lookup](https://www.virustotal.com/gui/file/bcc338030a093df62c3f8dfe0c39e2372d7d12f841cc679c4c0c0b8daf8e3ef0))
 - **Prior `v1.2.3` Baseline (0 detections):** [Windows `poe-wealth.exe` (0/68)](https://www.virustotal.com/gui/file/6258e59af36610eec200572014639bf7d6903c97cf4ad948e1c9cba9dcc95ac3) · [Linux `poe-wealth` (0/58)](https://www.virustotal.com/gui/file/a736279b68ef0ae36008f5b8684632fc070e9f37c14efda3cfd6c906db11a0bb)
 <!-- VIRUSTOTAL_END -->
 
