@@ -1,6 +1,7 @@
 # PoE Wealth
 
-**Version 1.1.6 — Developed by Dwea**
+**Version 1.1.6 — Developed by Dwea**  
+**Website:** [poewealth.cc](https://poewealth.cc) · [Changelog](https://poewealth.cc/changelog) · [Privacy Policy](https://poewealth.cc/privacy) · [Code Signing](https://poewealth.cc/code-signing)
 
 Standalone native Rust (`eframe`/`egui`) net-worth, stash valuation, economy snapshot, and goal tracker for Path of Exile on **Linux (Wayland/X11)** and **Windows (x86_64)**.
 
@@ -19,7 +20,7 @@ Standalone native Rust (`eframe`/`egui`) net-worth, stash valuation, economy sna
 - **Goals & Farming ETA:** Track target items with live `poe.ninja` price history, `poedb.tw` details, desktop arrival alerts, and farming ETA.
 
 ## Download
-Download the latest build for **Windows** or **Linux** from [Releases](https://github.com/dwea0935/PoE-Wealth/releases/latest), extract, and run.
+Download the latest build for **Windows** or **Linux** from **[poewealth.cc](https://poewealth.cc)** or [GitHub Releases](https://github.com/dwea0935/PoE-Wealth/releases/latest), extract, and run.
 
 ### VirusTotal (`v1.1.0`)
 CI build [`5f92acd`](https://github.com/dwea0935/PoE-Wealth/actions/runs/47620439094) — **0 detections**:
@@ -64,8 +65,8 @@ install -Dm644 assets/local.poe.wealth.desktop ~/.local/share/applications/local
 *PoE Wealth is a free, open-source, non-commercial community tool and is not affiliated with or endorsed by Grinding Gear Games, poe.ninja, or PoEDB; all game assets, trademarks, and API data remain the property of their respective owners and are used fairly with local caching and rate-limit compliance.*
 
 ## Privacy & Code Signing
-- **[Privacy Policy](PRIVACY.md):** PoE Wealth collects zero telemetry or analytics, runs no developer backend, and keeps all data and credentials strictly local on your device.
-- **[Code Signing Policy](CODE_SIGNING.md):** Free Windows code signing policy prepared for [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+- **Privacy Policy** ([`PRIVACY.md`](PRIVACY.md) · [poewealth.cc/privacy](https://poewealth.cc/privacy)): PoE Wealth collects zero telemetry or analytics, runs no developer backend, and keeps all data and credentials strictly local on your device.
+- **Code Signing Policy** ([`CODE_SIGNING.md`](CODE_SIGNING.md) · [poewealth.cc/code-signing](https://poewealth.cc/code-signing)): Free Windows code signing policy prepared for [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
 
 ## License
 MIT License — Copyright (c) 2026 Dwea (dwea0935).

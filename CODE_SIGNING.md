@@ -19,6 +19,7 @@
 ## Source & Build Provenance
 
 - **Official Repository:** https://github.com/dwea0935/PoE-Wealth (MIT License).
+- **Official Website:** https://poewealth.cc ([poewealth.cc/code-signing](https://poewealth.cc/code-signing)).
 - **Automated Public CI:** Release binaries are compiled exclusively on GitHub-hosted runners (`windows-latest` / `ubuntu-latest`) via [`.github/workflows/build.yml`](.github/workflows/build.yml).
 - **Versioned Tags:** Official releases correspond strictly to versioned Git tags (`vMAJOR.MINOR.PATCH`).
 - **Key Security:** Private signing keys are generated and stored exclusively inside SignPath's Hardware Security Module (HSM) and are never exported to developer machines, repositories, or CI logs.
@@ -36,7 +37,7 @@ Operational safeguards:
 
 ## Privacy Policy
 
-PoE Wealth collects **zero telemetry or analytics**, runs **no developer backend server**, and stores all user data strictly locally. See [`PRIVACY.md`](PRIVACY.md) for the complete Privacy Policy.
+PoE Wealth collects **zero telemetry or analytics**, runs **no developer backend server**, and stores all user data strictly locally. See the complete **Privacy Policy** in [`PRIVACY.md`](PRIVACY.md) or at [poewealth.cc/privacy](https://poewealth.cc/privacy).
 
 ## Integrity Verification & Incident Response
 

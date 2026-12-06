@@ -1,7 +1,8 @@
 # Privacy Policy
 
 **Effective Date:** December 6, 2026  
-**Application:** PoE Wealth (`https://github.com/dwea0935/PoE-Wealth`)  
+**Application:** PoE Wealth ([github.com/dwea0935/PoE-Wealth](https://github.com/dwea0935/PoE-Wealth))  
+**Website:** [poewealth.cc/privacy](https://poewealth.cc/privacy)  
 **Maintainer:** Dwea (`dwea0935`)
 
 ## Summary
@@ -50,6 +51,6 @@ You have complete control over your local data at all times:
 - **In-App Reset:** Click **Disconnect Account** in the **Settings** tab (with confirmation) to immediately delete `session.key`, wipe and vacuum all tables in `poe-wealth.db`, remove local history files, and reset configuration back to defaults.
 - **Full Manual Removal:** Delete the local data directory (`~/.config/poe-wealth/` on Linux or `%APPDATA%\poe-wealth\` on Windows) to remove all stored data, cached icons, and settings.
 
-## 5. Changes & Contact
+## 5. Changes, Related Policies & Contact
 
-Updates to this Privacy Policy will be published in this file and reflected in the in-app **Privacy Policy** viewer. Questions or privacy/security concerns can be submitted via [GitHub Issues](https://github.com/dwea0935/PoE-Wealth/issues) or [GitHub Security Advisories](https://github.com/dwea0935/PoE-Wealth/security).
+Updates to this Privacy Policy are published in this file ([`PRIVACY.md`](PRIVACY.md)), on the official website at [poewealth.cc/privacy](https://poewealth.cc/privacy), and inside the in-app **Privacy Policy** viewer. See also the **Code Signing Policy** ([`CODE_SIGNING.md`](CODE_SIGNING.md) · [poewealth.cc/code-signing](https://poewealth.cc/code-signing)). Questions or privacy/security concerns can be submitted via [GitHub Issues](https://github.com/dwea0935/PoE-Wealth/issues) or [GitHub Security Advisories](https://github.com/dwea0935/PoE-Wealth/security).
