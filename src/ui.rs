@@ -16241,6 +16241,7 @@ mod tests {
         let out_cl = run_frame(&mut app, &ctx, 1.8, Vec::new());
         let tcl = collect_texts(&out_cl);
         assert!(tcl.iter().any(|s| s == "CHANGELOG"));
+        assert!(tcl.iter().any(|s| s == "v1.2.0"));
         assert!(tcl.iter().any(|s| s == "v1.1.6"));
         assert!(tcl.iter().any(|s| s == "v1.1.0"));
         // At rest (before scrolling), modal scrollbar alpha must be 0.0 (completely hidden)

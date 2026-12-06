@@ -28,6 +28,18 @@ pub struct ChangelogEntry {
 
 pub const CHANGELOG: &[ChangelogEntry] = &[
     ChangelogEntry {
+        version: "1.2.0",
+        date: "2026-12-06",
+        title: "Character Equipment Viewer, Official PoE Sockets & Unified Command Header",
+        changes: &[
+            "Added the Character tab with an authentic Path of Exile inventory paper-doll on the right (equipment slots, flush I | II weapon swap tabs with dimmed 2H offhand silhouettes, unified 5-Flask tray, and dynamic center-aligned Passive Tree Jewel rows fitting up to 10 jewels per row with balanced multi-row wrapping).",
+            "Rendered official Path of Exile socket, active/support gem, Abyssal Jewel, and horizontal/vertical link sprites cached from GGG's CDN, with per-socket gem hover inspection.",
+            "Added readable floating in-game Path of Exile hover tooltips confined strictly within the Character tab bounds so tooltips never obscure the top navigation bar.",
+            "Redesigned the top command header into a pixel-aligned 2-row layout featuring a larger app icon, refined PoE Wealth typography, clickable League link opening the Settings league dropdown, character level/ascendancy beside the character switcher, Sync Char next to Sync Stash, and an auto-hiding sync progress bar.",
+            "Upgraded the PoE markup parser to cleanly resolve GGG's hyperlinked [internal_id|Display Text] and [Keyword] tags (Cluster Jewel notables, granted skills such as Aspect of the Spider, keystones, and keywords) across tooltips.",
+        ],
+    },
+    ChangelogEntry {
         version: "1.1.6",
         date: "2026-12-06",
         title: "Window Layout Sizing, Scroll-Free Overview, Tabbed Privacy/Signing & Auto-Fade Modal Scrollbars",
@@ -302,12 +314,13 @@ mod tests {
         assert_eq!(APP_NAME, "PoE Wealth");
         assert_eq!(APP_DEVELOPER, "Dwea");
         assert_eq!(APP_ID, "local.poe.wealth");
-        assert_eq!(APP_VERSION, "1.1.6");
+        assert_eq!(APP_VERSION, "1.2.0");
         assert!(APP_REPO_URL.contains("PoE-Wealth"));
         assert!(APP_PRIVACY_URL.ends_with("/PRIVACY.md"));
         assert!(APP_CODE_SIGNING_URL.ends_with("/CODE_SIGNING.md"));
         assert!(!CHANGELOG.is_empty());
         assert_eq!(CHANGELOG[0].version, APP_VERSION);
+        assert!(CHANGELOG.iter().any(|c| c.version == "1.1.6"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.1.0"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.0.0"));
         assert!(CREDITS.len() >= 4);
