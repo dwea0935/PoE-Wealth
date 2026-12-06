@@ -25,10 +25,10 @@ Standalone native Rust (`eframe`/`egui`) net-worth, stash valuation, economy sna
 ## Download
 Download the latest build for **Windows** or **Linux** from **[poewealth.cc](https://poewealth.cc)** or [GitHub Releases](https://github.com/dwea0935/PoE-Wealth/releases/latest), extract, and run.
 
-### VirusTotal (`v1.1.0`)
-CI build [`5f92acd`](https://github.com/dwea0935/PoE-Wealth/actions/runs/47620439094) — **0 detections**:
-- **Windows (`poe-wealth.exe`):** [VirusTotal Report](https://www.virustotal.com/gui/file/0131358470fb25780e30be8bb26aa05a744d50c4e660538f9b2a4a586a7be9ca)
-- **Linux (`poe-wealth`):** [VirusTotal Report](https://www.virustotal.com/gui/file/78342f327ce178daa05b21c56845b679a3ca87e703615f911983a3233ff800c3)
+### VirusTotal (`v1.2.3`)
+CI build [`bd91de8`](https://github.com/dwea0935/PoE-Wealth/actions/runs/47675315488) — **0 detections**:
+- **Windows (`poe-wealth.exe` — 0/68):** [VirusTotal Report](https://www.virustotal.com/gui/file/6258e59af36610eec200572014639bf7d6903c97cf4ad948e1c9cba9dcc95ac3)
+- **Linux (`poe-wealth` — 0/58):** [VirusTotal Report](https://www.virustotal.com/gui/file/a736279b68ef0ae36008f5b8684632fc070e9f37c14efda3cfd6c906db11a0bb)
 
 <details>
 <summary><strong>Build from Source &amp; Optional Linux Desktop Install</strong></summary>
