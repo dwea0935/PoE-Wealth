@@ -63,5 +63,9 @@ install -Dm644 assets/local.poe.wealth.desktop ~/.local/share/applications/local
 
 *PoE Wealth is a free, open-source, non-commercial community tool and is not affiliated with or endorsed by Grinding Gear Games, poe.ninja, or PoEDB; all game assets, trademarks, and API data remain the property of their respective owners and are used fairly with local caching and rate-limit compliance.*
 
+## Privacy & Code Signing
+- **[Privacy Policy](PRIVACY.md):** PoE Wealth collects zero telemetry or analytics, runs no developer backend, and keeps all data and credentials strictly local on your device.
+- **[Code Signing Policy](CODE_SIGNING.md):** Free Windows code signing policy prepared for [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
 ## License
 MIT License — Copyright (c) 2026 Dwea (dwea0935).
