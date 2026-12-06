@@ -1,25 +1,25 @@
 use super::*;
 use crate::poe_api::{CharacterGearSnapshot, CharacterItem, ItemSocket};
 
-/// Stable selection identifier for any inspectable item on the Character tab
-/// (equipped slot, flask, passive jewel, or socketed gem/Abyssal Jewel).
+/// Stable identifier for any hoverable/inspectable item on the Character Inventory card
+/// (equipped slot, flask, or individual socketed gem / Abyssal Jewel).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum CharItemRef {
     Slot(String),
     Flask(u16),
-    PassiveJewel(usize),
     Socketed { slot: String, index: usize },
 }
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct CharacterTabUiState {
     pub weapon_set_two: bool,
-    pub pinned_item: Option<CharItemRef>,
-    pub hovered_item: Option<CharItemRef>,
-    pub hovered_gem: Option<CharItemRef>,
-    pub show_all_gems: bool,
     /// Tracks which character name we already auto-requested once so failed syncs don't loop.
     pub auto_requested_char: Option<String>,
+    /// Last measured floating tooltip size for vertical screen-edge clamping without flicker.
+    pub hover_tooltip_size: Vec2,
+    /// Optional forced preview item used by headless UI tests.
+    #[cfg(test)]
+    pub test_hover_override: Option<(CharItemRef, egui::Rect)>,
 }
 
 fn slot_display_label(inventory_id: &str) -> &'static str {
@@ -36,22 +36,49 @@ fn slot_display_label(inventory_id: &str) -> &'static str {
         "Amulet" => "Amulet",
         "Ring" => "Left Ring",
         "Ring2" => "Right Ring",
-        "Trinket" => "Trinket",
         "Flask" => "Flask",
-        "PassiveJewels" => "Passive Jewel",
         _ => "Gear",
     }
 }
 
-fn socket_color_rgb(colour: &str) -> Color32 {
+fn socket_palette(colour: &str) -> (Color32, Color32, Color32) {
+    // Returns (rim_mid, rim_highlight, gem_core)
     match colour.trim().to_ascii_uppercase().as_str() {
-        "R" | "S" => Color32::from_rgb(214, 72, 68),
-        "G" | "D" => Color32::from_rgb(76, 194, 108),
-        "B" | "I" => Color32::from_rgb(82, 146, 232),
-        "W" => Color32::from_rgb(232, 234, 240),
-        "A" => Color32::from_rgb(54, 60, 72),
-        "DV" => Color32::from_rgb(196, 168, 92),
-        _ => Color32::from_rgb(180, 186, 198),
+        "R" | "S" => (
+            Color32::from_rgb(176, 46, 42),
+            Color32::from_rgb(236, 114, 98),
+            Color32::from_rgb(220, 44, 48),
+        ),
+        "G" | "D" => (
+            Color32::from_rgb(44, 152, 68),
+            Color32::from_rgb(122, 226, 134),
+            Color32::from_rgb(44, 204, 88),
+        ),
+        "B" | "I" => (
+            Color32::from_rgb(48, 108, 206),
+            Color32::from_rgb(124, 184, 250),
+            Color32::from_rgb(66, 162, 248),
+        ),
+        "W" => (
+            Color32::from_rgb(194, 198, 208),
+            Color32::from_rgb(246, 248, 252),
+            Color32::from_rgb(232, 236, 244),
+        ),
+        "A" => (
+            Color32::from_rgb(76, 82, 92),
+            Color32::from_rgb(168, 144, 96),
+            Color32::from_rgb(62, 164, 144),
+        ),
+        "DV" => (
+            Color32::from_rgb(178, 148, 82),
+            Color32::from_rgb(236, 206, 136),
+            Color32::from_rgb(218, 182, 98),
+        ),
+        _ => (
+            Color32::from_rgb(148, 154, 166),
+            Color32::from_rgb(212, 218, 228),
+            Color32::from_rgb(178, 186, 198),
+        ),
     }
 }
 
@@ -67,83 +94,169 @@ fn influence_display_name(raw: &str) -> &'static str {
     }
 }
 
-/// Computes deterministic pixel rectangles for the authentic Path of Exile paper-doll
-/// equipment layout (5 columns, top-aligned `Weapon / Helm / Offhand`, bottom-aligned
-/// `Gloves / Belt / Boots`, total width `8u + 4g`, total height `6u + 2g`).
-pub(super) fn paper_doll_slot_rects(
+fn is_two_handed_weapon(item: &CharacterItem) -> bool {
+    let check = |s: &str| {
+        let l = s.to_ascii_lowercase();
+        l.contains("two handed")
+            || l.contains("two hand")
+            || l.contains("staff")
+            || l.contains("warstaff")
+            || l.contains("bow")
+    };
+    item.tooltip.properties.iter().any(|p| check(p))
+        || check(&item.base_type)
+        || check(&item.type_line)
+}
+
+/// Complete geometric layout of the authentic in-game Path of Exile Inventory card
+/// (derived directly from the real in-game slot proportions).
+pub(super) struct PoeInventoryLayout {
+    pub slots: [(&'static str, egui::Rect); 10],
+    pub weapon_swap_tabs: (egui::Rect, egui::Rect),
+    pub offhand_swap_tabs: (egui::Rect, egui::Rect),
+    pub flask_tray_rect: egui::Rect,
+    pub flask_rects: [egui::Rect; 5],
+    pub total_bounds: egui::Rect,
+}
+
+/// Computes pixel-accurate rectangles matching the authentic Path of Exile Inventory screen:
+/// - Center column (`2u` wide): `Helm (2x2)` -> `BodyArmour (2x3)` -> `Belt (2x1)`
+/// - Inner-left / Inner-right (`1u` wide): `Amulet` beside top of Body, `Ring` & `Ring2` mirrored below
+/// - `Gloves (2x2)` right-aligned under `Ring`, bottom flush with `Belt`; `Boots (2x2)` left-aligned under `Ring2`, bottom flush with `Belt`
+/// - `Weapon (2x4)` & `Offhand (2x4)` on the outer flanks with `I | II` swap tabs mounted directly above each
+/// - Unified 5-Flask tray spanning cleanly from `Ring.left` to `Ring2.right` directly below `Belt`
+pub(super) fn compute_poe_inventory_layout(
     origin: egui::Pos2,
     u: f32,
-    g: f32,
     weapon_set_two: bool,
-) -> [(&'static str, egui::Rect); 11] {
-    let col0 = origin.x;
-    let col1 = col0 + 2.0 * u + g;
-    let col2 = col1 + u + g;
-    let col3 = col2 + 2.0 * u + g;
-    let col4 = col3 + u + g;
+) -> PoeInventoryLayout {
+    let g = (u * 0.17).round().max(6.0); // standard vertical gap between Helm/Body/Belt & Ring/Gloves
+    let g_side = (u * 0.36).round().max(12.0); // horizontal gap between Center column and Rings/Gloves/Boots
+    let g_weap = (u * 0.40).round().max(14.0); // horizontal gap between Weapon/Offhand and Rings
+
+    let total_w = 8.0 * u + 2.0 * g_side + 2.0 * g_weap;
+    let cx = origin.x + total_w * 0.5;
     let y0 = origin.y;
+
+    // Center column (`2u` wide): Helm -> BodyArmour -> Belt
+    let center_x = (cx - u).round();
+    let helm_rect = egui::Rect::from_min_size(egui::pos2(center_x, y0), Vec2::new(2.0 * u, 2.0 * u));
+    let body_rect = egui::Rect::from_min_size(
+        egui::pos2(center_x, helm_rect.bottom() + g),
+        Vec2::new(2.0 * u, 3.0 * u),
+    );
+    let belt_rect = egui::Rect::from_min_size(
+        egui::pos2(center_x, body_rect.bottom() + g),
+        Vec2::new(2.0 * u, u),
+    );
+    let gear_bottom = belt_rect.bottom();
+
+    // Gloves (left, bottom flush with Belt, right edge = center_x - g_side)
+    let gloves_right = center_x - g_side;
+    let gloves_rect = egui::Rect::from_min_size(
+        egui::pos2(gloves_right - 2.0 * u, gear_bottom - 2.0 * u),
+        Vec2::new(2.0 * u, 2.0 * u),
+    );
+
+    // Boots (right, exact mirror of Gloves: left edge = center_x + 2u + g_side)
+    let boots_left = center_x + 2.0 * u + g_side;
+    let boots_rect = egui::Rect::from_min_size(
+        egui::pos2(boots_left, gear_bottom - 2.0 * u),
+        Vec2::new(2.0 * u, 2.0 * u),
+    );
+
+    // Left Ring (directly above right half of Gloves) & Right Ring (directly above left half of Boots)
+    let ring_bottom = gloves_rect.top() - g;
+    let ring_l_rect = egui::Rect::from_min_size(
+        egui::pos2(gloves_right - u, ring_bottom - u),
+        Vec2::new(u, u),
+    );
+    let ring_r_rect = egui::Rect::from_min_size(
+        egui::pos2(boots_left, ring_bottom - u),
+        Vec2::new(u, u),
+    );
+
+    // Amulet (directly above Right Ring, aligned beside top of Body Armour)
+    let amulet_rect = egui::Rect::from_min_size(
+        egui::pos2(boots_left, ring_r_rect.top() - g - u),
+        Vec2::new(u, u),
+    );
+
+    // Weapon (far left, 2u x 4u, bottom strictly `g` above Gloves top; `I | II` tabs mounted flush on top!)
+    let weapon_right = ring_l_rect.left() - g_weap;
+    let weapon_x = weapon_right - 2.0 * u;
+    let tab_h = (u * 0.34).round().clamp(18.0, 24.0);
+    let weapon_y = gloves_rect.top() - g - 4.0 * u;
+    let weapon_rect =
+        egui::Rect::from_min_size(egui::pos2(weapon_x, weapon_y), Vec2::new(2.0 * u, 4.0 * u));
+
+    // Offhand (far right, exact mirror of Weapon)
+    let offhand_x = ring_r_rect.right() + g_weap;
+    let offhand_rect =
+        egui::Rect::from_min_size(egui::pos2(offhand_x, weapon_y), Vec2::new(2.0 * u, 4.0 * u));
+
+    // `I | II` swap tab pairs mounted flush on top of Weapon and Offhand slots
+    let pair_tab_w = (u * 0.44).round().clamp(22.0, 32.0);
+    let make_swap_pair = |slot_r: egui::Rect| {
+        let pair_x = (slot_r.center().x - pair_tab_w).round();
+        let pair_y = slot_r.top() - tab_h;
+        let t1 = egui::Rect::from_min_size(egui::pos2(pair_x, pair_y), Vec2::new(pair_tab_w, tab_h));
+        let t2 = egui::Rect::from_min_size(
+            egui::pos2(pair_x + pair_tab_w, pair_y),
+            Vec2::new(pair_tab_w, tab_h),
+        );
+        (t1, t2)
+    };
+    let weapon_swap_tabs = make_swap_pair(weapon_rect);
+    let offhand_swap_tabs = make_swap_pair(offhand_rect);
+
+    // Unified 5-Flask Tray directly beneath Belt, spanning cleanly from Left Ring left -> Right Ring right
+    let tray_top = gear_bottom + (g * 1.25).round();
+    let tray_pad = 4.0_f32;
+    let tray_x = ring_l_rect.left();
+    let tray_w = ring_r_rect.right() - ring_l_rect.left();
+    let flask_h = (u * 1.78).round();
+    let tray_h = flask_h + tray_pad * 2.0;
+    let flask_tray_rect =
+        egui::Rect::from_min_size(egui::pos2(tray_x, tray_top), Vec2::new(tray_w, tray_h));
+
+    let inner_tray_w = tray_w - tray_pad * 2.0;
+    let cell_w = inner_tray_w / 5.0;
+    let flask_rects = std::array::from_fn(|i| {
+        let fx = tray_x + tray_pad + i as f32 * cell_w;
+        egui::Rect::from_min_size(
+            egui::pos2(fx, tray_top + tray_pad),
+            Vec2::new(cell_w, flask_h),
+        )
+    });
 
     let weapon_id = if weapon_set_two { "Weapon2" } else { "Weapon" };
     let offhand_id = if weapon_set_two { "Offhand2" } else { "Offhand" };
 
-    [
-        (
-            weapon_id,
-            egui::Rect::from_min_size(egui::pos2(col0, y0), Vec2::new(2.0 * u, 4.0 * u)),
-        ),
-        (
-            "Gloves",
-            egui::Rect::from_min_size(
-                egui::pos2(col0, y0 + 4.0 * u + 2.0 * g),
-                Vec2::new(2.0 * u, 2.0 * u),
-            ),
-        ),
-        (
-            "Trinket",
-            egui::Rect::from_min_size(egui::pos2(col1, y0 + 2.0 * u + g), Vec2::new(u, u)),
-        ),
-        (
-            "Ring",
-            egui::Rect::from_min_size(egui::pos2(col1, y0 + 4.0 * u + g), Vec2::new(u, u)),
-        ),
-        (
-            "Helm",
-            egui::Rect::from_min_size(egui::pos2(col2, y0), Vec2::new(2.0 * u, 2.0 * u)),
-        ),
-        (
-            "BodyArmour",
-            egui::Rect::from_min_size(
-                egui::pos2(col2, y0 + 2.0 * u + g),
-                Vec2::new(2.0 * u, 3.0 * u),
-            ),
-        ),
-        (
-            "Belt",
-            egui::Rect::from_min_size(
-                egui::pos2(col2, y0 + 5.0 * u + 2.0 * g),
-                Vec2::new(2.0 * u, u),
-            ),
-        ),
-        (
-            "Amulet",
-            egui::Rect::from_min_size(egui::pos2(col3, y0 + 2.0 * u + g), Vec2::new(u, u)),
-        ),
-        (
-            "Ring2",
-            egui::Rect::from_min_size(egui::pos2(col3, y0 + 4.0 * u + g), Vec2::new(u, u)),
-        ),
-        (
-            offhand_id,
-            egui::Rect::from_min_size(egui::pos2(col4, y0), Vec2::new(2.0 * u, 4.0 * u)),
-        ),
-        (
-            "Boots",
-            egui::Rect::from_min_size(
-                egui::pos2(col4, y0 + 4.0 * u + 2.0 * g),
-                Vec2::new(2.0 * u, 2.0 * u),
-            ),
-        ),
-    ]
+    let total_bounds = egui::Rect::from_min_max(
+        egui::pos2(weapon_rect.left(), y0.min(weapon_swap_tabs.0.top())),
+        egui::pos2(offhand_rect.right(), flask_tray_rect.bottom()),
+    );
+
+    PoeInventoryLayout {
+        slots: [
+            (weapon_id, weapon_rect),
+            ("Helm", helm_rect),
+            ("BodyArmour", body_rect),
+            ("Amulet", amulet_rect),
+            ("Ring", ring_l_rect),
+            ("Ring2", ring_r_rect),
+            ("Gloves", gloves_rect),
+            ("Belt", belt_rect),
+            ("Boots", boots_rect),
+            (offhand_id, offhand_rect),
+        ],
+        weapon_swap_tabs,
+        offhand_swap_tabs,
+        flask_tray_rect,
+        flask_rects,
+        total_bounds,
+    }
 }
 
 fn resolve_char_item<'a>(
@@ -157,10 +270,6 @@ fn resolve_char_item<'a>(
         CharItemRef::Flask(idx) => snap
             .flask_in_slot(*idx)
             .map(|i| (i, format!("Flask {}", idx + 1))),
-        CharItemRef::PassiveJewel(idx) => snap
-            .passive_jewels
-            .get(*idx)
-            .map(|i| (i, "Passive Tree Jewel".to_string())),
         CharItemRef::Socketed { slot, index } => {
             let parent = snap.item_in_slot(slot)?;
             let child = parent.socketed_items.get(*index)?;
@@ -174,74 +283,36 @@ fn resolve_char_item<'a>(
     }
 }
 
-fn default_selected_item(
-    snap: &CharacterGearSnapshot,
-    weapon_set_two: bool,
-) -> Option<CharItemRef> {
-    let preferred = if weapon_set_two {
-        [
-            "BodyArmour",
-            "Weapon2",
-            "Offhand2",
-            "Helm",
-            "Gloves",
-            "Boots",
-            "Belt",
-            "Amulet",
-            "Ring",
-            "Ring2",
-            "Trinket",
-        ]
-    } else {
-        [
-            "BodyArmour",
-            "Weapon",
-            "Offhand",
-            "Helm",
-            "Gloves",
-            "Boots",
-            "Belt",
-            "Amulet",
-            "Ring",
-            "Ring2",
-            "Trinket",
-        ]
-    };
-    for slot in preferred {
-        if snap.item_in_slot(slot).is_some() {
-            return Some(CharItemRef::Slot(slot.to_string()));
-        }
-    }
-    for i in 0..5 {
-        if snap.flask_in_slot(i).is_some() {
-            return Some(CharItemRef::Flask(i));
-        }
-    }
-    if !snap.passive_jewels.is_empty() {
-        return Some(CharItemRef::PassiveJewel(0));
-    }
-    None
-}
-
-/// Paints authentic miniature Path of Exile socket circles and gold-bronze link bars
-/// over an equipment slot in PoE's serpentine 2-column order (`0->1, 1v2, 2<-3, 3v4, 4->5`)
-/// or single vertical column for 1-wide weapons / narrow slots.
-fn paint_item_sockets_overlay(painter: &egui::Painter, rect: egui::Rect, item: &CharacterItem) {
-    if item.sockets.is_empty() {
-        return;
-    }
+/// Computes authentic Path of Exile socket centers on the item's `u`-cell grid
+/// in PoE's serpentine 2-column order (`0->1, 1v2, 2<-3, 3v4, 4->5`) or vertical
+/// single-column order for 1-wide items (Wands, Daggers, Belts, Unset Rings).
+fn compute_socket_centers(rect: egui::Rect, item: &CharacterItem, u: f32) -> (Vec<egui::Pos2>, f32) {
     let n = item.sockets.len().min(6);
-    let single_col = item.w <= 1 || rect.width() < 64.0 || n == 1;
+    if n == 0 {
+        return (Vec::new(), 0.0);
+    }
+    let single_col = item.w <= 1 || rect.width() < u * 1.45 || n == 1;
     let cols = if single_col { 1 } else { 2 };
     let rows = n.div_ceil(cols);
 
-    let radius = if rect.width() < 56.0 || rect.height() < 70.0 {
-        5.5_f32
+    // Authentic bold PoE socket size (~0.33u radius -> 0.66u diameter, fitting crisply on the `1u` grid)
+    let max_r_w = (rect.width() / (cols as f32 * 2.0) - 3.0).max(7.0);
+    let max_r_h = (rect.height() / (rows as f32 * 2.0) - 3.0).max(7.0);
+    let radius = (u * 0.33).min(max_r_w).min(max_r_h).clamp(7.5, 24.0);
+
+    let step_x = if cols == 2 {
+        (rect.width() * 0.5).min(u * 0.94).max(radius * 2.0 + 6.0)
     } else {
-        6.5_f32
+        0.0
     };
-    let step_x = radius * 2.0 + 7.5;
-    let step_y = radius * 2.0 + 7.5;
+    let step_y = if rows > 1 {
+        ((rect.height() - radius * 2.0 - 8.0) / (rows as f32 - 1.0))
+            .min(u * 0.96)
+            .max(radius * 2.0 + 4.0)
+    } else {
+        0.0
+    };
+
     let grid_w = (cols as f32 - 1.0) * step_x;
     let grid_h = (rows as f32 - 1.0) * step_y;
     let start_x = rect.center().x - grid_w * 0.5;
@@ -258,87 +329,285 @@ fn paint_item_sockets_overlay(painter: &egui::Painter, rect: egui::Rect, item: &
             1 - (idx % 2)
         };
         centers.push(egui::pos2(
-            start_x + col as f32 * step_x,
-            start_y + row as f32 * step_y,
+            (start_x + col as f32 * step_x).round(),
+            (start_y + row as f32 * step_y).round(),
         ));
     }
 
-    // Subtle dark backing halo behind socket cluster so sockets stay legible over bright art
-    let mut min_x = f32::INFINITY;
-    let mut min_y = f32::INFINITY;
-    let mut max_x = f32::NEG_INFINITY;
-    let mut max_y = f32::NEG_INFINITY;
-    for c in &centers {
-        min_x = min_x.min(c.x - radius - 3.0);
-        min_y = min_y.min(c.y - radius - 3.0);
-        max_x = max_x.max(c.x + radius + 3.0);
-        max_y = max_y.max(c.y + radius + 3.0);
+    (centers, radius)
+}
+
+/// Paints an ornate Path of Exile tapered brass/gold diamond-center link clasp
+/// connecting two linked sockets (`socket ──◇── socket`).
+fn paint_poe_link_clasp(painter: &egui::Painter, c0: egui::Pos2, c1: egui::Pos2, radius: f32) {
+    let delta = c1 - c0;
+    let dist = delta.length();
+    if dist < 4.0 {
+        return;
     }
-    painter.rect_filled(
-        egui::Rect::from_min_max(egui::pos2(min_x, min_y), egui::pos2(max_x, max_y)),
-        CornerRadius::same(4),
-        Color32::from_rgba_unmultiplied(6, 8, 12, 145),
+    let dir = delta / dist;
+    let perp = Vec2::new(-dir.y, dir.x);
+
+    // Anchor link tips slightly onto the socket rims just like in-game PoE
+    let inset = (radius * 0.62).min(dist * 0.34);
+    let p0 = c0 + dir * inset;
+    let p1 = c1 - dir * inset;
+    let mid = egui::pos2((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
+
+    let end_half = (radius * 0.16).clamp(2.2, 3.6);
+    let mid_half = (radius * 0.36).clamp(5.0, 8.2);
+    let hole_half = (mid_half * 0.44).clamp(2.0, 3.6);
+    let hole_len = ((p1 - p0).length() * 0.24).clamp(3.0, 7.0);
+
+    // 1. Dark drop shadow underneath the metallic link
+    let sh_off = Vec2::new(0.8, 1.4);
+    let outer_pts = vec![
+        p0 + perp * end_half,
+        mid + perp * mid_half,
+        p1 + perp * end_half,
+        p1 - perp * end_half,
+        mid - perp * mid_half,
+        p0 - perp * end_half,
+    ];
+    let shadow_pts: Vec<egui::Pos2> = outer_pts.iter().map(|&pt| pt + sh_off).collect();
+    painter.add(egui::Shape::convex_polygon(
+        shadow_pts,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 195),
+        Stroke::NONE,
+    ));
+
+    // 2. Dark bronze outline + warm antique gold metallic body
+    painter.add(egui::Shape::convex_polygon(
+        outer_pts,
+        Color32::from_rgb(214, 178, 108),
+        Stroke::new(1.1_f32, Color32::from_rgb(36, 26, 14)),
+    ));
+
+    // 3. Upper specular gold highlight ridge
+    painter.line_segment(
+        [p0 + perp * (end_half * 0.3), mid + perp * (mid_half * 0.60)],
+        Stroke::new(1.2_f32, Color32::from_rgb(252, 232, 176)),
+    );
+    painter.line_segment(
+        [mid + perp * (mid_half * 0.60), p1 + perp * (end_half * 0.3)],
+        Stroke::new(1.2_f32, Color32::from_rgb(252, 232, 176)),
     );
 
-    // Draw link connectors first so socket bezels sit crisply on top
-    for i in 0..n.saturating_sub(1) {
-        if item.sockets[i].group == item.sockets[i + 1].group {
-            painter.line_segment(
-                [centers[i], centers[i + 1]],
-                Stroke::new(3.5_f32, Color32::from_rgb(20, 17, 12)),
-            );
-            painter.line_segment(
-                [centers[i], centers[i + 1]],
-                Stroke::new(2.0_f32, Color32::from_rgb(208, 174, 114)),
-            );
-        }
+    // 4. Etched dark central diamond cutout (PoE's iconic link medallion)
+    let hole_pts = vec![
+        mid - dir * hole_len,
+        mid + perp * hole_half,
+        mid + dir * hole_len,
+        mid - perp * hole_half,
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        hole_pts,
+        Color32::from_rgb(18, 15, 11),
+        Stroke::new(0.8_f32, Color32::from_rgb(122, 94, 48)),
+    ));
+}
+
+/// Paints a single authentic sculpted metallic Path of Exile socket bezel + faceted gem crystal
+/// when occupied (teardrop/diamond cut for Active Skill Gems, circular faceted medallion for Supports).
+fn paint_poe_socket(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    radius: f32,
+    sock: &ItemSocket,
+    gem: Option<&CharacterItem>,
+    hovered: bool,
+) {
+    let (rim_mid, rim_hi, gem_core) = socket_palette(&sock.colour);
+    let inner_r = (radius * 0.60).max(4.0);
+
+    // 1. Soft dark drop shadow behind socket
+    painter.circle_filled(
+        center + Vec2::new(1.0, 1.8),
+        radius + 2.2,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 185),
+    );
+
+    // 2. Hover highlight halo when inspecting a specific socketed gem
+    if hovered && gem.is_some() {
+        painter.circle_stroke(
+            center,
+            radius + 2.5,
+            Stroke::new(1.8_f32, Color32::from_rgb(244, 206, 124)),
+        );
     }
 
-    // Draw sockets with recessed core & coloured ring (filled dot if a gem/jewel occupies it)
-    for (idx, center) in centers.iter().enumerate() {
-        let sock = &item.sockets[idx];
-        let col = socket_color_rgb(&sock.colour);
-        let occupied = item
-            .socketed_items
-            .iter()
-            .any(|s| s.socket_index == Some(idx as u8));
+    // 3. Outer dark steel rim
+    painter.circle_filled(center, radius + 1.0, Color32::from_rgb(18, 16, 14));
 
-        painter.circle_filled(*center, radius + 1.0, Color32::from_rgb(10, 11, 15));
-        if sock.colour.eq_ignore_ascii_case("A") {
-            // Abyssal socket: crisp diamond/octagon feel with slate-gold rim
-            painter.circle_filled(
-                *center,
-                radius - 0.5,
-                if occupied {
-                    Color32::from_rgb(56, 130, 118)
-                } else {
-                    Color32::from_rgb(22, 25, 32)
-                },
-            );
+    // 4. Sculpted metallic socket ring (outer colour band + 3D top-left highlight & lower-right shade arcs)
+    painter.circle_filled(center, radius, rim_mid);
+    let bevel_r = (radius - 1.5).max(inner_r + 1.0);
+    let hi_pts: Vec<egui::Pos2> = (0..=10)
+        .map(|i| {
+            let t = i as f32 / 10.0;
+            let ang = (-160.0_f32 + 130.0 * t).to_radians();
+            center + Vec2::new(ang.cos() * bevel_r, ang.sin() * bevel_r)
+        })
+        .collect();
+    painter.add(egui::Shape::line(
+        hi_pts,
+        Stroke::new(
+            (radius * 0.16).clamp(1.3, 2.8),
+            Color32::from_rgba_unmultiplied(rim_hi.r(), rim_hi.g(), rim_hi.b(), 195),
+        ),
+    ));
+    let sh_pts: Vec<egui::Pos2> = (0..=10)
+        .map(|i| {
+            let t = i as f32 / 10.0;
+            let ang = (20.0_f32 + 130.0 * t).to_radians();
+            center + Vec2::new(ang.cos() * bevel_r, ang.sin() * bevel_r)
+        })
+        .collect();
+    painter.add(egui::Shape::line(
+        sh_pts,
+        Stroke::new(
+            (radius * 0.16).clamp(1.3, 2.8),
+            Color32::from_rgba_unmultiplied(0, 0, 0, 105),
+        ),
+    ));
+    painter.circle_stroke(
+        center,
+        radius,
+        Stroke::new(1.1_f32, Color32::from_rgb(22, 20, 18)),
+    );
+
+    // 5. Four antique-gold cardinal clasp prongs (N/E/S/W) around the bezel
+    let prong_len = (radius * 0.21).clamp(2.0, 4.4);
+    let prong_col = Color32::from_rgb(212, 180, 114);
+    for dir in [
+        Vec2::new(0.0, -1.0),
+        Vec2::new(1.0, 0.0),
+        Vec2::new(0.0, 1.0),
+        Vec2::new(-1.0, 0.0),
+    ] {
+        let a = center + dir * (inner_r + 0.6);
+        let b = center + dir * (inner_r + prong_len + 0.9);
+        painter.line_segment([a, b], Stroke::new(1.6_f32, prong_col));
+    }
+
+    // 6. Recessed dark socket cavity framed by a thin antique-gold inner bezel collar
+    painter.circle_filled(center, inner_r, Color32::from_rgb(8, 9, 12));
+    painter.circle_stroke(
+        center,
+        inner_r + 0.6,
+        Stroke::new(1.2_f32, Color32::from_rgb(190, 158, 98)),
+    );
+    painter.circle_stroke(
+        center,
+        inner_r - 0.3,
+        Stroke::new(0.9_f32, Color32::from_rgb(28, 24, 18)),
+    );
+
+    // 7. Occupied Gem / Abyssal Jewel crystal inside the socket cavity
+    if let Some(g) = gem {
+        // Inside White sockets, colour the gem crystal by its dominant Str/Dex/Int attribute
+        let (gem_core, gem_hi) = if sock.colour.eq_ignore_ascii_case("W") {
+            let req_str = g.tooltip.requirements.join(" ");
+            let parse_attr = |tag: &str| -> u32 {
+                req_str
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .collect::<Vec<_>>()
+                    .windows(2)
+                    .find_map(|w| {
+                        if w[1].eq_ignore_ascii_case(tag) {
+                            w[0].parse::<u32>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0)
+            };
+            let s = parse_attr("Str");
+            let d = parse_attr("Dex");
+            let i = parse_attr("Int");
+            let inferred = if s == 0 && d == 0 && i == 0 {
+                "W"
+            } else if s >= d && s >= i {
+                "R"
+            } else if d >= s && d >= i {
+                "G"
+            } else {
+                "B"
+            };
+            let (_, hi, core) = socket_palette(inferred);
+            (core, hi)
+        } else {
+            (gem_core, rim_hi)
+        };
+        let gem_r = (inner_r * 0.86).max(3.5);
+        // Subtle inner glow
+        painter.circle_filled(
+            center,
+            gem_r + 1.0,
+            Color32::from_rgba_unmultiplied(gem_core.r(), gem_core.g(), gem_core.b(), 70),
+        );
+
+        if g.is_abyss_jewel {
+            // Hexagonal Abyssal eye jewel
+            let pts: Vec<egui::Pos2> = (0..6)
+                .map(|i| {
+                    let ang = std::f32::consts::FRAC_PI_3 * i as f32 - std::f32::consts::FRAC_PI_2;
+                    center + Vec2::new(ang.cos() * gem_r, ang.sin() * gem_r)
+                })
+                .collect();
+            painter.add(egui::Shape::convex_polygon(
+                pts,
+                Color32::from_rgb(56, 172, 146),
+                Stroke::new(1.0_f32, Color32::from_rgb(176, 232, 212)),
+            ));
+        } else if g.is_support {
+            // Classic PoE Support Gem: crisp round faceted medallion gem
+            painter.circle_filled(center, gem_r * 0.90, gem_core);
             painter.circle_stroke(
-                *center,
-                radius,
-                Stroke::new(1.5_f32, Color32::from_rgb(174, 146, 92)),
+                center,
+                gem_r * 0.90,
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 135)),
+            );
+            painter.circle_filled(
+                center,
+                gem_r * 0.50,
+                Color32::from_rgba_unmultiplied(gem_hi.r(), gem_hi.g(), gem_hi.b(), 195),
             );
         } else {
-            painter.circle_filled(
-                *center,
-                radius - 1.2,
-                if occupied {
-                    Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 215)
-                } else {
-                    Color32::from_rgb(18, 20, 26)
-                },
-            );
-            painter.circle_stroke(*center, radius, Stroke::new(1.6_f32, col));
-            if occupied {
-                painter.circle_filled(
-                    egui::pos2(center.x - radius * 0.25, center.y - radius * 0.25),
-                    (radius * 0.26).max(1.2),
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 165),
-                );
-            }
+            // Classic PoE Active Skill Gem: vertical faceted teardrop / marquise crystal
+            let pts = vec![
+                center + Vec2::new(0.0, -gem_r * 1.04),
+                center + Vec2::new(gem_r * 0.72, -gem_r * 0.16),
+                center + Vec2::new(gem_r * 0.58, gem_r * 0.62),
+                center + Vec2::new(0.0, gem_r * 0.96),
+                center + Vec2::new(-gem_r * 0.58, gem_r * 0.62),
+                center + Vec2::new(-gem_r * 0.72, -gem_r * 0.16),
+            ];
+            painter.add(egui::Shape::convex_polygon(
+                pts,
+                gem_core,
+                Stroke::new(0.9_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 120)),
+            ));
+            // Inner bright facet highlight
+            let inner_pts = vec![
+                center + Vec2::new(0.0, -gem_r * 0.62),
+                center + Vec2::new(gem_r * 0.36, 0.0),
+                center + Vec2::new(0.0, gem_r * 0.48),
+                center + Vec2::new(-gem_r * 0.36, 0.0),
+            ];
+            painter.add(egui::Shape::convex_polygon(
+                inner_pts,
+                Color32::from_rgba_unmultiplied(gem_hi.r(), gem_hi.g(), gem_hi.b(), 190),
+                Stroke::NONE,
+            ));
         }
+
+        // Crisp upper-left specular crystal glint
+        painter.circle_filled(
+            center + Vec2::new(-gem_r * 0.26, -gem_r * 0.30),
+            (gem_r * 0.22).clamp(1.2, 2.8),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 225),
+        );
     }
 }
 
@@ -380,19 +649,12 @@ impl PoeWealthApp {
             && self.char_ui.auto_requested_char.as_deref() != Some(active_char.as_str())
         {
             self.char_ui.auto_requested_char = Some(active_char.clone());
-            self.char_ui.pinned_item = None;
-            self.char_ui.hovered_item = None;
             self.handle.send(TrackerCommand::FetchCharacterGear);
         }
 
-        // Keep requesting smooth repaint while loading character gear
         if state.character_gear_loading {
             ui.ctx().request_repaint();
         }
-
-        // Clear frame hover state at the start of every frame; re-populated by slot/flask/jewel/gem tiles
-        let mut frame_hovered: Option<CharItemRef> = None;
-        let mut frame_hovered_gem: Option<CharItemRef> = None;
 
         // 1. Compact Character Header Bar (exact `46px` height)
         let header_inner_h = 30.0_f32;
@@ -407,180 +669,126 @@ impl PoeWealthApp {
                     Vec2::new(inner_w, header_inner_h),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                    let char_meta = state.characters.iter().find(|c| {
-                        c.name
-                            .eq_ignore_ascii_case(&state.config.character_name)
-                    });
-                    let title_name = state
-                        .character_gear
-                        .as_ref()
-                        .map(|g| g.character_name.as_str())
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| {
-                            (!state.config.character_name.trim().is_empty())
-                                .then_some(state.config.character_name.as_str())
-                        })
-                        .unwrap_or("No Character Selected");
-
-                    ui.label(
-                        RichText::new(title_name)
-                            .font(Self::font_poe_bold(16.0))
-                            .color(TEXT_PRIMARY),
-                    );
-
-                    let class_str = state
-                        .character_gear
-                        .as_ref()
-                        .map(|g| g.class.as_str())
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| char_meta.map(|c| c.class.as_str()))
-                        .unwrap_or("");
-                    let level_num = state
-                        .character_gear
-                        .as_ref()
-                        .map(|g| g.level)
-                        .filter(|&l| l > 0)
-                        .or_else(|| char_meta.map(|c| c.level))
-                        .unwrap_or(0);
-                    let league_str = state
-                        .character_gear
-                        .as_ref()
-                        .map(|g| g.league.as_str())
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| char_meta.map(|c| c.league.as_str()))
-                        .unwrap_or(state.config.league.as_str());
-
-                    if level_num > 0 || !class_str.is_empty() {
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(format!("Lv. {level_num} {class_str}"))
-                                .font(Self::font_mono(11.5))
-                                .color(ACCENT_GOLD),
-                        );
-                    }
-                    if !league_str.is_empty() {
-                        ui.label(
-                            RichText::new(format!("·  {league_str}"))
-                                .font(Self::font_mono(11.0))
-                                .color(TEXT_SECONDARY),
-                        );
-                    }
-
-                    if let Some(ref snap) = state.character_gear {
-                        ui.add_space(10.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "{} Gear  ·  {} Flasks  ·  {} Jewels  ·  {} Gems",
-                                snap.gear_count(),
-                                snap.flask_count(),
-                                snap.total_jewels(),
-                                snap.total_socketed_gems()
-                            ))
-                            .font(Self::font_mono(10.5))
-                            .color(TEXT_MUTED),
-                        );
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Sync Character button
-                        let can_sync = state.is_account_bound()
-                            && !state.config.character_name.trim().is_empty()
-                            && !state.character_gear_loading;
-                        let btn_label = if state.character_gear_loading {
-                            "Syncing..."
-                        } else {
-                            "Sync Character"
-                        };
-                        let sync_btn = ui.add_enabled(
-                            can_sync,
-                            egui::Button::new(
-                                RichText::new(btn_label)
-                                    .font(FontId::proportional(11.5))
-                                    .color(if can_sync {
-                                        Color32::from_rgb(16, 18, 24)
-                                    } else {
-                                        TEXT_MUTED
-                                    }),
-                            )
-                            .fill(if can_sync { ACCENT_GOLD } else { BG_CARD_ALT })
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                if can_sync { ACCENT_GOLD } else { BORDER_SUBTLE },
-                            ))
-                            .corner_radius(CornerRadius::same(4))
-                            .min_size(Vec2::new(104.0, 26.0)),
-                        );
-                        if sync_btn.clicked() {
-                            self.char_ui.auto_requested_char =
-                                Some(state.config.character_name.clone());
-                            self.handle.send(TrackerCommand::FetchCharacterGear);
-                        }
-
-                        ui.add_space(6.0);
-
-                        // Weapon Set I / II compact toggle
-                        let has_swap = state
+                        let char_meta = state.characters.iter().find(|c| {
+                            c.name
+                                .eq_ignore_ascii_case(&state.config.character_name)
+                        });
+                        let title_name = state
                             .character_gear
                             .as_ref()
-                            .is_some_and(|g| g.has_weapon_swap());
-                        for (is_two, label) in [(true, "Set II"), (false, "Set I")] {
-                            let active = self.char_ui.weapon_set_two == is_two;
-                            let suffix = if is_two && has_swap { " *" } else { "" };
-                            let b = ui.add(
-                                egui::Button::new(
-                                    RichText::new(format!("{label}{suffix}"))
-                                        .font(Self::font_mono(10.5))
-                                        .color(if active {
-                                            ACCENT_GOLD
-                                        } else {
-                                            TEXT_SECONDARY
-                                        }),
-                                )
-                                .fill(if active { BG_HOVER } else { BG_CARD_ALT })
-                                .stroke(Stroke::new(
-                                    1.0_f32,
-                                    if active { ACCENT_GOLD_DIM } else { BORDER_SUBTLE },
-                                ))
-                                .corner_radius(CornerRadius::same(4))
-                                .min_size(Vec2::new(56.0, 26.0)),
+                            .map(|g| g.character_name.as_str())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                (!state.config.character_name.trim().is_empty())
+                                    .then_some(state.config.character_name.as_str())
+                            })
+                            .unwrap_or("No Character Selected");
+
+                        ui.label(
+                            RichText::new(title_name)
+                                .font(Self::font_poe_bold(16.0))
+                                .color(TEXT_PRIMARY),
+                        );
+
+                        let class_str = state
+                            .character_gear
+                            .as_ref()
+                            .map(|g| g.class.as_str())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| char_meta.map(|c| c.class.as_str()))
+                            .unwrap_or("");
+                        let level_num = state
+                            .character_gear
+                            .as_ref()
+                            .map(|g| g.level)
+                            .filter(|&l| l > 0)
+                            .or_else(|| char_meta.map(|c| c.level))
+                            .unwrap_or(0);
+                        let league_str = state
+                            .character_gear
+                            .as_ref()
+                            .map(|g| g.league.as_str())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| char_meta.map(|c| c.league.as_str()))
+                            .unwrap_or(state.config.league.as_str());
+
+                        if level_num > 0 || !class_str.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(format!("Lv. {level_num} {class_str}"))
+                                    .font(Self::font_mono(11.5))
+                                    .color(ACCENT_GOLD),
                             );
-                            if b.clicked() {
-                                self.char_ui.weapon_set_two = is_two;
-                                // Keep weapon/offhand pin aligned cleanly across swap sets
-                                if let Some(CharItemRef::Slot(ref s)) = self.char_ui.pinned_item {
-                                    let mapped = match (s.as_str(), is_two) {
-                                        ("Weapon", true) => Some("Weapon2"),
-                                        ("Offhand", true) => Some("Offhand2"),
-                                        ("Weapon2", false) => Some("Weapon"),
-                                        ("Offhand2", false) => Some("Offhand"),
-                                        _ => None,
-                                    };
-                                    if let Some(next_slot) = mapped {
-                                        self.char_ui.pinned_item =
-                                            Some(CharItemRef::Slot(next_slot.to_string()));
-                                    }
-                                }
-                            }
+                        }
+                        if !league_str.is_empty() {
+                            ui.label(
+                                RichText::new(format!("·  {league_str}"))
+                                    .font(Self::font_mono(11.0))
+                                    .color(TEXT_SECONDARY),
+                            );
                         }
 
-                        if let Some(ref snap) = state.character_gear {
-                            ui.add_space(6.0);
-                            let ago = (Utc::now() - snap.fetched_at).num_seconds().max(0);
-                            let ago_txt = if ago < 60 {
-                                "Synced just now".to_string()
-                            } else if ago < 3600 {
-                                format!("Synced {}m ago", ago / 60)
-                            } else {
-                                format!("Synced {}h ago", ago / 3600)
-                            };
+                        if let Some(ref warn) = state.character_gear_error {
+                            ui.add_space(10.0);
                             ui.label(
-                                RichText::new(ago_txt)
-                                    .font(Self::font_mono(10.0))
-                                    .color(TEXT_MUTED),
+                                RichText::new(warn)
+                                    .font(FontId::proportional(10.5))
+                                    .color(ACCENT_AMBER),
                             );
                         }
-                    });
-                },
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let can_sync = state.is_account_bound()
+                                && !state.config.character_name.trim().is_empty()
+                                && !state.character_gear_loading;
+                            let btn_label = if state.character_gear_loading {
+                                "Syncing..."
+                            } else {
+                                "Sync Character"
+                            };
+                            let sync_btn = ui.add_enabled(
+                                can_sync,
+                                egui::Button::new(
+                                    RichText::new(btn_label)
+                                        .font(FontId::proportional(11.5))
+                                        .color(if can_sync {
+                                            Color32::from_rgb(16, 18, 24)
+                                        } else {
+                                            TEXT_MUTED
+                                        }),
+                                )
+                                .fill(if can_sync { ACCENT_GOLD } else { BG_CARD_ALT })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if can_sync { ACCENT_GOLD } else { BORDER_SUBTLE },
+                                ))
+                                .corner_radius(CornerRadius::same(4))
+                                .min_size(Vec2::new(104.0, 26.0)),
+                            );
+                            if sync_btn.clicked() {
+                                self.char_ui.auto_requested_char =
+                                    Some(state.config.character_name.clone());
+                                self.handle.send(TrackerCommand::FetchCharacterGear);
+                            }
+
+                            if let Some(ref snap) = state.character_gear {
+                                ui.add_space(8.0);
+                                let ago = (Utc::now() - snap.fetched_at).num_seconds().max(0);
+                                let ago_txt = if ago < 60 {
+                                    "Synced just now".to_string()
+                                } else if ago < 3600 {
+                                    format!("Synced {}m ago", ago / 60)
+                                } else {
+                                    format!("Synced {}h ago", ago / 3600)
+                                };
+                                ui.label(
+                                    RichText::new(ago_txt)
+                                        .font(Self::font_mono(10.0))
+                                        .color(TEXT_MUTED),
+                                );
+                            }
+                        });
+                    },
                 );
             });
 
@@ -588,14 +796,14 @@ impl PoeWealthApp {
 
         let body_h = (ui.max_rect().bottom() - ui.cursor().top() - 2.0).max(260.0);
 
-        // Unbound / empty states
+        // Unbound / loading / unloaded states
         if !state.is_account_bound() || state.config.character_name.trim().is_empty() {
             self.render_character_empty_card(
                 ui,
                 avail_w,
                 body_h,
                 "Sign In & Select a Character",
-                "Connect your Path of Exile account and pick an active character in Settings to inspect equipped gear, flasks, jewels, and skill gems.",
+                "Connect your Path of Exile account and pick an active character in Settings to view your character equipment.",
                 true,
             );
             return;
@@ -609,7 +817,7 @@ impl PoeWealthApp {
                     body_h,
                     "Loading Character Equipment...",
                     &format!(
-                        "Fetching equipped gear, flasks, and passive-tree jewels for {} from pathofexile.com.",
+                        "Fetching equipped gear and flasks for {} from pathofexile.com.",
                         state.config.character_name
                     ),
                     false,
@@ -618,7 +826,7 @@ impl PoeWealthApp {
                 let err_msg = state
                     .character_gear_error
                     .as_deref()
-                    .unwrap_or("Click Sync Character to load equipped items and passive jewels.");
+                    .unwrap_or("Click Sync Character to load equipped gear and flasks.");
                 self.render_character_empty_card(
                     ui,
                     avail_w,
@@ -633,10 +841,13 @@ impl PoeWealthApp {
         let snap = snap_arc.as_ref();
 
         // 2. Main 2-Column Split (authentic Path of Exile orientation):
-        //    Left = Character Item Inspector + Socketed Gems, Right = Paper-Doll Equipment + Flasks + Jewels
-        let col_gap = 14.0_f32;
-        let info_w = (avail_w * 0.365).clamp(396.0, 468.0).min(avail_w * 0.48);
-        let doll_panel_w = (avail_w - info_w - col_gap).max(460.0);
+        //    Left = intentionally clean empty space (reserved for future character stats / valuation)
+        //    Right = Spiritually authentic Path of Exile Inventory card (exact gear & flask geometry + sculpted sockets)
+        let col_gap = 16.0_f32;
+        let inv_card_w = (avail_w * 0.56).clamp(620.0, 760.0).min(avail_w);
+        let left_space_w = (avail_w - inv_card_w - col_gap).max(0.0);
+
+        let mut hovered_tooltip: Option<(CharItemRef, egui::Rect)> = None;
 
         ui.allocate_ui_with_layout(
             Vec2::new(avail_w, body_h),
@@ -644,736 +855,328 @@ impl PoeWealthApp {
             |ui| {
                 ui.spacing_mut().item_spacing.x = col_gap;
 
-                // --- LEFT PANEL: Live Authentic PoE Tooltip Inspector + Socketed Gems ---
+                // --- LEFT SIDE: Clean empty reserved space (future character stats / valuation) ---
+                if left_space_w > 1.0 {
+                    ui.allocate_exact_size(Vec2::new(left_space_w, body_h), egui::Sense::hover());
+                }
+
+                // --- RIGHT SIDE: Authentic Path of Exile Inventory Card ---
                 ui.allocate_ui_with_layout(
-                    Vec2::new(info_w, body_h),
-                    egui::Layout::top_down(egui::Align::LEFT),
-                    |ui| {
-                        ui.vertical(|ui| {
-                            ui.set_min_width(info_w);
-                            ui.set_max_width(info_w);
-                            ui.spacing_mut().item_spacing.y = 10.0;
-
-                            // Determine active item to inspect:
-                            // 1) Hovering a gem row in the bottom card always previews that gem live
-                            // 2) Otherwise pinned item (if user clicked a slot to lock it)
-                            // 3) Otherwise hovered item from the right paper-doll / flasks / jewels
-                            // 4) Otherwise default Body/Weapon slot
-                            let active_ref = self
-                                .char_ui
-                                .hovered_gem
-                                .clone()
-                                .or_else(|| self.char_ui.pinned_item.clone())
-                                .or_else(|| self.char_ui.hovered_item.clone())
-                                .or_else(|| default_selected_item(snap, self.char_ui.weapon_set_two));
-
-                            let gems_card_h = (body_h * 0.34).clamp(190.0, 260.0);
-                            let inspector_card_h = (body_h - gems_card_h - 10.0).max(240.0);
-
-                            // Top Left Card: Authentic PoE Item Tooltip Inspector
-                            ui.allocate_ui(Vec2::new(info_w, inspector_card_h), |ui| {
-                                egui::Frame::new()
-                                    .fill(BG_CARD)
-                                    .corner_radius(CornerRadius::same(6))
-                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                    .inner_margin(Margin::symmetric(12, 10))
-                                    .show(ui, |ui| {
-                                        let inner_w = (info_w - 26.0).max(260.0);
-                                        let inner_h = (inspector_card_h - 22.0).max(180.0);
-                                        ui.set_min_size(Vec2::new(inner_w, inner_h));
-                                        ui.set_max_size(Vec2::new(inner_w, inner_h));
-
-                                        let resolved = active_ref
-                                            .as_ref()
-                                            .and_then(|r| resolve_char_item(snap, r));
-                                        let slot_badge = resolved
-                                            .as_ref()
-                                            .map(|(_, lbl)| lbl.as_str())
-                                            .unwrap_or("No Item");
-
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new("ITEM INSPECTOR")
-                                                    .font(Self::font_mono(10.5))
-                                                    .color(ACCENT_GOLD),
-                                            );
-                                            ui.label(
-                                                RichText::new(format!("·  {slot_badge}"))
-                                                    .font(Self::font_mono(10.0))
-                                                    .color(TEXT_SECONDARY),
-                                            );
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if self.char_ui.pinned_item.is_some() {
-                                                        let unpin = ui.add(
-                                                            egui::Button::new(
-                                                                RichText::new("Pinned ×")
-                                                                    .font(Self::font_mono(9.5))
-                                                                    .color(ACCENT_GOLD),
-                                                            )
-                                                            .fill(BG_HOVER)
-                                                            .stroke(Stroke::new(
-                                                                1.0_f32,
-                                                                ACCENT_GOLD_DIM,
-                                                            ))
-                                                            .corner_radius(CornerRadius::same(3))
-                                                            .min_size(Vec2::new(62.0, 20.0)),
-                                                        );
-                                                        if unpin.clicked() {
-                                                            self.char_ui.pinned_item = None;
-                                                        }
-                                                    }
-                                                },
-                                            );
-                                        });
-                                        ui.add_space(6.0);
-
-                                        let scroll_max_h = (inner_h - 28.0).max(140.0);
-                                        let plate_w = (inner_w - 14.0).max(240.0);
-                                        let override_off = self
-                                            .scroll_feels
-                                            .entry("char_item_inspector")
-                                            .or_default()
-                                            .begin(ui.ctx(), ui.layer_id());
-                                        let mut sa = egui::ScrollArea::vertical()
-                                            .id_salt("char_item_inspector_scroll")
-                                            .max_height(scroll_max_h)
-                                            .auto_shrink([false, false]);
-                                        if let Some(off) = override_off {
-                                            sa = sa.vertical_scroll_offset(off);
-                                        }
-                                        let out = sa.show(ui, |ui| {
-                                            if let Some((item, _)) = resolved {
-                                                self.render_character_item_tooltip_plate(
-                                                    ui, item, plate_w,
-                                                );
-                                            } else {
-                                                ui.add_space(24.0);
-                                                ui.vertical_centered(|ui| {
-                                                    ui.label(
-                                                        RichText::new(
-                                                            "Hover or click any gear slot, flask, jewel, or gem to inspect its tooltip.",
-                                                        )
-                                                        .font(FontId::proportional(11.5))
-                                                        .color(TEXT_MUTED),
-                                                    );
-                                                });
-                                            }
-                                        });
-                                        self.scroll_feels
-                                            .entry("char_item_inspector")
-                                            .or_default()
-                                            .end(ui.ctx(), &out, ui.painter());
-                                    });
-                            });
-
-                            // Bottom Left Card: Socketed Gems & Links (for pinned/focused gear or all equipped gems)
-                            ui.allocate_ui(Vec2::new(info_w, gems_card_h), |ui| {
-                                egui::Frame::new()
-                                    .fill(BG_CARD)
-                                    .corner_radius(CornerRadius::same(6))
-                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                    .inner_margin(Margin::symmetric(12, 10))
-                                    .show(ui, |ui| {
-                                        let inner_w = (info_w - 26.0).max(260.0);
-                                        let inner_h = (gems_card_h - 22.0).max(140.0);
-                                        ui.set_min_size(Vec2::new(inner_w, inner_h));
-                                        ui.set_max_size(Vec2::new(inner_w, inner_h));
-
-                                        // Resolve focused parent slot if pinned/selected slot has socketed items
-                                        let focused_slot_name: Option<String> =
-                                            if self.char_ui.show_all_gems {
-                                                None
-                                            } else {
-                                                match &self.char_ui.pinned_item {
-                                                    Some(CharItemRef::Slot(s))
-                                                    | Some(CharItemRef::Socketed {
-                                                        slot: s,
-                                                        ..
-                                                    }) => snap
-                                                        .item_in_slot(s)
-                                                        .filter(|i| !i.socketed_items.is_empty())
-                                                        .map(|_| s.clone()),
-                                                    _ => None,
-                                                }
-                                            };
-
-                                        ui.horizontal(|ui| {
-                                            let heading = if let Some(ref s) = focused_slot_name {
-                                                format!(
-                                                    "SOCKETED IN {}",
-                                                    slot_display_label(s).to_ascii_uppercase()
-                                                )
-                                            } else {
-                                                format!(
-                                                    "EQUIPPED SKILL GEMS ({})",
-                                                    snap.total_socketed_gems()
-                                                )
-                                            };
-                                            ui.label(
-                                                RichText::new(heading)
-                                                    .font(Self::font_mono(10.5))
-                                                    .color(ACCENT_GOLD),
-                                            );
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if self.char_ui.pinned_item.is_some() {
-                                                        let lbl = if self.char_ui.show_all_gems {
-                                                            "Selected Slot"
-                                                        } else {
-                                                            "All Gems"
-                                                        };
-                                                        let toggle = ui.add(
-                                                            egui::Button::new(
-                                                                RichText::new(lbl)
-                                                                    .font(Self::font_mono(9.5))
-                                                                    .color(TEXT_SECONDARY),
-                                                            )
-                                                            .fill(BG_CARD_ALT)
-                                                            .stroke(Stroke::new(
-                                                                1.0_f32,
-                                                                BORDER_SUBTLE,
-                                                            ))
-                                                            .corner_radius(CornerRadius::same(3))
-                                                            .min_size(Vec2::new(66.0, 20.0)),
-                                                        );
-                                                        if toggle.clicked() {
-                                                            self.char_ui.show_all_gems =
-                                                                !self.char_ui.show_all_gems;
-                                                        }
-                                                    }
-                                                },
-                                            );
-                                        });
-                                        ui.add_space(6.0);
-
-                                        // Build ordered list of gear pieces with socketed items
-                                        let slot_order = [
-                                            "BodyArmour",
-                                            if self.char_ui.weapon_set_two {
-                                                "Weapon2"
-                                            } else {
-                                                "Weapon"
-                                            },
-                                            if self.char_ui.weapon_set_two {
-                                                "Offhand2"
-                                            } else {
-                                                "Offhand"
-                                            },
-                                            "Helm",
-                                            "Gloves",
-                                            "Boots",
-                                            "Belt",
-                                            "Amulet",
-                                            "Ring",
-                                            "Ring2",
-                                        ];
-                                        let parent_items: Vec<&CharacterItem> =
-                                            if let Some(ref s) = focused_slot_name {
-                                                snap.item_in_slot(s).into_iter().collect()
-                                            } else {
-                                                slot_order
-                                                    .iter()
-                                                    .filter_map(|s| snap.item_in_slot(s))
-                                                    .filter(|i| !i.socketed_items.is_empty())
-                                                    .collect()
-                                            };
-
-                                        let gems_scroll_h = (inner_h - 28.0).max(100.0);
-                                        let row_w = (inner_w - 14.0).max(220.0);
-                                        let override_off = self
-                                            .scroll_feels
-                                            .entry("char_gems_list")
-                                            .or_default()
-                                            .begin(ui.ctx(), ui.layer_id());
-                                        let mut sa = egui::ScrollArea::vertical()
-                                            .id_salt("char_gems_list_scroll")
-                                            .max_height(gems_scroll_h)
-                                            .auto_shrink([false, false]);
-                                        if let Some(off) = override_off {
-                                            sa = sa.vertical_scroll_offset(off);
-                                        }
-                                        let out = sa.show(ui, |ui| {
-                                            if parent_items.is_empty() {
-                                                ui.add_space(12.0);
-                                                ui.label(
-                                                    RichText::new(
-                                                        "No socketed gems in active gear set.",
-                                                    )
-                                                    .font(FontId::proportional(11.5))
-                                                    .color(TEXT_MUTED),
-                                                );
-                                                return;
-                                            }
-
-                                            for parent in parent_items {
-                                                if focused_slot_name.is_none() {
-                                                    ui.horizontal(|ui| {
-                                                        ui.label(
-                                                            RichText::new(slot_display_label(
-                                                                &parent.inventory_id,
-                                                            ))
-                                                            .font(Self::font_mono(10.0))
-                                                            .color(TEXT_SECONDARY),
-                                                        );
-                                                        if parent.links >= 2 {
-                                                            ui.label(
-                                                                RichText::new(format!(
-                                                                    "{}L",
-                                                                    parent.links
-                                                                ))
-                                                                .font(Self::font_mono(9.5))
-                                                                .color(ACCENT_GOLD),
-                                                            );
-                                                        }
-                                                    });
-                                                }
-
-                                                for (sidx, gem) in
-                                                    parent.socketed_items.iter().enumerate()
-                                                {
-                                                    let gref = CharItemRef::Socketed {
-                                                        slot: parent.inventory_id.clone(),
-                                                        index: sidx,
-                                                    };
-                                                    let is_active =
-                                                        self.char_ui.pinned_item.as_ref()
-                                                            == Some(&gref);
-                                                    let sock_col = gem
-                                                        .socket_index
-                                                        .and_then(|si| {
-                                                            parent.sockets.get(si as usize)
-                                                        })
-                                                        .map(|s| socket_color_rgb(&s.colour))
-                                                        .unwrap_or(Color32::from_rgb(36, 178, 168));
-
-                                                    let (r, resp) = ui.allocate_exact_size(
-                                                        Vec2::new(row_w, 24.0),
-                                                        egui::Sense::click(),
-                                                    );
-                                                    let hovered = resp.hovered();
-                                                    if hovered || is_active {
-                                                        ui.painter().rect_filled(
-                                                            r,
-                                                            CornerRadius::same(3),
-                                                            if is_active {
-                                                                BG_HOVER
-                                                            } else {
-                                                                BG_CARD_ALT
-                                                            },
-                                                        );
-                                                    }
-                                                    if is_active {
-                                                        ui.painter().rect_stroke(
-                                                            r,
-                                                            CornerRadius::same(3),
-                                                            Stroke::new(1.0_f32, ACCENT_GOLD_DIM),
-                                                            egui::StrokeKind::Inside,
-                                                        );
-                                                    }
-
-                                                    // Socket colour dot
-                                                    let dot_c =
-                                                        egui::pos2(r.left() + 10.0, r.center().y);
-                                                    ui.painter().circle_filled(dot_c, 4.0, sock_col);
-
-                                                    // Gem icon
-                                                    let icon_r = egui::Rect::from_center_size(
-                                                        egui::pos2(r.left() + 26.0, r.center().y),
-                                                        Vec2::new(16.0, 16.0),
-                                                    );
-                                                    if !gem.icon.is_empty() {
-                                                        self.icons.paint_icon_in_rect(
-                                                            ui.painter(),
-                                                            icon_r,
-                                                            &gem.icon,
-                                                        );
-                                                    }
-
-                                                    // Right-aligned gem level / quality / corrupted badge
-                                                    let badge = if gem.is_abyss_jewel {
-                                                        "Abyss".to_string()
-                                                    } else {
-                                                        let lv = gem.gem_level.unwrap_or(0);
-                                                        let q = gem.gem_quality.unwrap_or(0);
-                                                        let c_tag =
-                                                            if gem.corrupted { "c" } else { "" };
-                                                        if lv > 0 && q > 0 {
-                                                            format!("{lv}/{q}{c_tag}")
-                                                        } else if lv > 0 {
-                                                            format!("Lv{lv}{c_tag}")
-                                                        } else {
-                                                            String::new()
-                                                        }
-                                                    };
-                                                    let badge_w =
-                                                        if badge.is_empty() { 0.0 } else { 52.0 };
-                                                    if !badge.is_empty() {
-                                                        ui.painter().text(
-                                                            egui::pos2(
-                                                                r.right() - 6.0,
-                                                                r.center().y,
-                                                            ),
-                                                            egui::Align2::RIGHT_CENTER,
-                                                            &badge,
-                                                            Self::font_mono(10.0),
-                                                            if gem.corrupted {
-                                                                ACCENT_RED
-                                                            } else {
-                                                                TEXT_MUTED
-                                                            },
-                                                        );
-                                                    }
-
-                                                    // Gem name clipped cleanly before badge
-                                                    let name_col = if gem.is_abyss_jewel {
-                                                        poe_rarity_palette(
-                                                            gem.effective_item_class(),
-                                                        )
-                                                        .0
-                                                    } else if gem.is_support {
-                                                        Color32::from_rgb(122, 186, 188)
-                                                    } else {
-                                                        Color32::from_rgb(64, 210, 198)
-                                                    };
-                                                    let name_clip = egui::Rect::from_min_max(
-                                                        egui::pos2(r.left() + 38.0, r.top()),
-                                                        egui::pos2(
-                                                            (r.right() - badge_w - 8.0)
-                                                                .max(r.left() + 50.0),
-                                                            r.bottom(),
-                                                        ),
-                                                    );
-                                                    ui.painter().with_clip_rect(name_clip).text(
-                                                        egui::pos2(name_clip.left(), r.center().y),
-                                                        egui::Align2::LEFT_CENTER,
-                                                        &gem.name,
-                                                        FontId::proportional(11.5),
-                                                        name_col,
-                                                    );
-
-                                                    if hovered {
-                                                        frame_hovered_gem = Some(gref.clone());
-                                                    }
-                                                    if resp.clicked() {
-                                                        if is_active {
-                                                            self.char_ui.pinned_item = None;
-                                                        } else {
-                                                            self.char_ui.pinned_item = Some(gref);
-                                                        }
-                                                    }
-                                                }
-                                                ui.add_space(4.0);
-                                            }
-                                        });
-                                        self.scroll_feels
-                                            .entry("char_gems_list")
-                                            .or_default()
-                                            .end(ui.ctx(), &out, ui.painter());
-                                    });
-                            });
-                        });
-                    },
-                );
-
-                // --- RIGHT PANEL: Paper-Doll Equipment Grid + Flasks + Passive Tree Jewels ---
-                ui.allocate_ui_with_layout(
-                    Vec2::new(doll_panel_w, body_h),
+                    Vec2::new(inv_card_w, body_h),
                     egui::Layout::top_down(egui::Align::LEFT),
                     |ui| {
                         egui::Frame::new()
-                            .fill(BG_CARD)
+                            .fill(Color32::from_rgb(15, 18, 23))
                             .corner_radius(CornerRadius::same(6))
                             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                            .inner_margin(Margin::symmetric(14, 12))
+                            .inner_margin(Margin::symmetric(16, 12))
                             .show(ui, |ui| {
-                                let inner_w = (doll_panel_w - 30.0).max(420.0);
-                                let inner_h = (body_h - 26.0).max(240.0);
+                                let inner_w = (inv_card_w - 34.0).max(520.0);
+                                let inner_h = (body_h - 26.0).max(260.0);
                                 ui.set_min_size(Vec2::new(inner_w, inner_h));
                                 ui.set_max_size(Vec2::new(inner_w, inner_h));
 
-                                // Compute responsive unit cell `u` so all 3 sections fit inside `inner_h` with 0 overflow
-                                let g = if inner_h >= 690.0 { 10.0_f32 } else { 8.0_f32 };
-                                let jewels_shelf_h = 62.0_f32;
-                                let chrome_h =
-                                    20.0 + 10.0 + 22.0 + 10.0 + 22.0 + jewels_shelf_h + 12.0;
-                                let u_from_h =
-                                    ((inner_h - chrome_h - 2.0 * g) / 7.85).clamp(38.0, 56.0);
-                                let u_from_w =
-                                    ((inner_w - 4.0 * g - 12.0) / 8.0).clamp(38.0, 56.0);
-                                let u = u_from_h.min(u_from_w).floor();
-
-                                // Section A Header: Equipped Gear
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new("EQUIPPED GEAR")
-                                            .font(Self::font_mono(10.5))
-                                            .color(ACCENT_GOLD),
-                                    );
-                                    if let Some(ref warn) = state.character_gear_error {
-                                        ui.add_space(6.0);
-                                        ui.label(
-                                            RichText::new(warn)
-                                                .font(FontId::proportional(10.5))
-                                                .color(ACCENT_AMBER),
-                                        );
-                                    }
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new("Hover to inspect · Click to pin")
-                                                    .font(Self::font_mono(10.0))
-                                                    .color(TEXT_MUTED),
-                                            );
-                                        },
-                                    );
-                                });
-                                ui.add_space(6.0);
-
-                                // Paper-Doll Container (exact `8u + 4g` x `6u + 2g`, centered cleanly inside `inner_w`)
-                                let doll_w = 8.0 * u + 4.0 * g;
-                                let doll_h = 6.0 * u + 2.0 * g;
-                                let (doll_area, _) = ui.allocate_exact_size(
-                                    Vec2::new(inner_w, doll_h),
+                                // Subtle centered ornate title bar matching PoE's INVENTORY header
+                                let title_h = 26.0_f32;
+                                let (title_r, _) = ui.allocate_exact_size(
+                                    Vec2::new(inner_w, title_h),
                                     egui::Sense::hover(),
                                 );
-                                let doll_origin = egui::pos2(
-                                    (doll_area.center().x - doll_w * 0.5).round(),
-                                    doll_area.top().round(),
+                                let tp = ui.painter();
+                                let plaque_w = 188.0_f32.min(inner_w * 0.5);
+                                let plaque = egui::Rect::from_center_size(
+                                    title_r.center(),
+                                    Vec2::new(plaque_w, 24.0),
+                                );
+                                // Tapered horizontal gold rule flanking the INVENTORY plaque
+                                tp.line_segment(
+                                    [
+                                        egui::pos2(title_r.left() + 8.0, title_r.center().y),
+                                        egui::pos2(plaque.left() - 10.0, title_r.center().y),
+                                    ],
+                                    Stroke::new(
+                                        1.0_f32,
+                                        Color32::from_rgba_unmultiplied(128, 104, 62, 130),
+                                    ),
+                                );
+                                tp.line_segment(
+                                    [
+                                        egui::pos2(plaque.right() + 10.0, title_r.center().y),
+                                        egui::pos2(title_r.right() - 8.0, title_r.center().y),
+                                    ],
+                                    Stroke::new(
+                                        1.0_f32,
+                                        Color32::from_rgba_unmultiplied(128, 104, 62, 130),
+                                    ),
+                                );
+                                tp.rect_filled(
+                                    plaque,
+                                    CornerRadius::same(3),
+                                    Color32::from_rgb(24, 21, 16),
+                                );
+                                tp.rect_stroke(
+                                    plaque,
+                                    CornerRadius::same(3),
+                                    Stroke::new(1.0_f32, ACCENT_GOLD_DIM),
+                                    egui::StrokeKind::Inside,
+                                );
+                                tp.text(
+                                    plaque.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "INVENTORY",
+                                    Self::font_poe_smallcaps(14.0),
+                                    ACCENT_GOLD,
                                 );
 
-                                // Subtle central silhouette backing behind the paper-doll
-                                let backdrop_rect = egui::Rect::from_min_size(
-                                    doll_origin - Vec2::new(10.0, 6.0),
-                                    Vec2::new(doll_w + 20.0, doll_h + 12.0),
-                                );
-                                ui.painter().rect_filled(
-                                    backdrop_rect,
-                                    CornerRadius::same(6),
-                                    Color32::from_rgba_unmultiplied(12, 15, 20, 140),
+                                ui.add_space(6.0);
+
+                                // Compute responsive unit cell `u` so the entire PoE Inventory
+                                // (10 gear slots + `I | II` tabs + unified 5-Flask tray) fits cleanly with zero overflow!
+                                let canvas_h = (inner_h - title_h - 8.0).max(220.0);
+                                let (canvas_rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(inner_w, canvas_h),
+                                    egui::Sense::hover(),
                                 );
 
-                                let slot_rects = paper_doll_slot_rects(
-                                    doll_origin,
+                                // Width formula: `8u + 2*(0.36u) + 2*(0.40u) = 9.52u`
+                                // Height formula: `top swap tabs (~0.25u) + 6u + 3.25g + 1.78u + 8px ≈ 8.58u + 8px`
+                                let u_w = (canvas_rect.width() - 16.0) / 9.56;
+                                let u_h = (canvas_rect.height() - 18.0) / 8.65;
+                                let u = u_w.min(u_h).clamp(42.0, 74.0).floor();
+
+                                // Measure exact bounds at (0, 0) and center cleanly inside `canvas_rect`
+                                let probe = compute_poe_inventory_layout(
+                                    egui::Pos2::ZERO,
                                     u,
-                                    g,
                                     self.char_ui.weapon_set_two,
                                 );
-                                for (slot_id, rect) in slot_rects {
+                                let origin = egui::pos2(
+                                    (canvas_rect.center().x - probe.total_bounds.center().x)
+                                        .round(),
+                                    (canvas_rect.center().y - probe.total_bounds.center().y)
+                                        .round(),
+                                );
+                                let layout = compute_poe_inventory_layout(
+                                    origin,
+                                    u,
+                                    self.char_ui.weapon_set_two,
+                                );
+
+                                // Subtle dark recessed stone-slate atmosphere behind the paper-doll
+                                let well_rect = layout.total_bounds.expand2(Vec2::new(12.0, 8.0));
+                                ui.painter().rect_filled(
+                                    well_rect.intersect(canvas_rect),
+                                    CornerRadius::same(6),
+                                    Color32::from_rgba_unmultiplied(10, 12, 16, 155),
+                                );
+
+                                // Paint `I | II` weapon-swap tabs mounted flush above BOTH Weapon & Offhand slots
+                                let has_swap = snap.has_weapon_swap();
+                                for (pair_idx, (t1, t2)) in
+                                    [layout.weapon_swap_tabs, layout.offhand_swap_tabs]
+                                        .into_iter()
+                                        .enumerate()
+                                {
+                                    for (is_two, trect, label) in
+                                        [(false, t1, "I"), (true, t2, "II")]
+                                    {
+                                        let active = self.char_ui.weapon_set_two == is_two;
+                                        let resp = ui.interact(
+                                            trect,
+                                            ui.id()
+                                                .with("char_wswap")
+                                                .with(pair_idx)
+                                                .with(is_two),
+                                            egui::Sense::click(),
+                                        );
+                                        let p = ui.painter();
+                                        p.rect_filled(
+                                            trect,
+                                            CornerRadius {
+                                                nw: 3,
+                                                ne: 3,
+                                                sw: 0,
+                                                se: 0,
+                                            },
+                                            if active {
+                                                Color32::from_rgb(30, 26, 18)
+                                            } else if resp.hovered() {
+                                                Color32::from_rgb(22, 25, 32)
+                                            } else {
+                                                Color32::from_rgb(13, 15, 20)
+                                            },
+                                        );
+                                        p.rect_stroke(
+                                            trect,
+                                            CornerRadius {
+                                                nw: 3,
+                                                ne: 3,
+                                                sw: 0,
+                                                se: 0,
+                                            },
+                                            Stroke::new(
+                                                1.0_f32,
+                                                if active {
+                                                    ACCENT_GOLD_DIM
+                                                } else {
+                                                    BORDER_SUBTLE
+                                                },
+                                            ),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        let text_col = if active {
+                                            ACCENT_GOLD
+                                        } else if is_two && has_swap {
+                                            Color32::from_rgb(176, 152, 102)
+                                        } else {
+                                            TEXT_MUTED
+                                        };
+                                        p.text(
+                                            trect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            label,
+                                            Self::font_poe_bold(12.0),
+                                            text_col,
+                                        );
+                                        if resp.clicked() {
+                                            self.char_ui.weapon_set_two = is_two;
+                                        }
+                                    }
+                                }
+
+                                // Determine if active Weapon is a 2H weapon with empty Offhand (ghost silhouette!)
+                                let active_weapon_id = if self.char_ui.weapon_set_two {
+                                    "Weapon2"
+                                } else {
+                                    "Weapon"
+                                };
+                                let active_offhand_id = if self.char_ui.weapon_set_two {
+                                    "Offhand2"
+                                } else {
+                                    "Offhand"
+                                };
+                                let two_hand_ghost: Option<&CharacterItem> = snap
+                                    .item_in_slot(active_weapon_id)
+                                    .filter(|w| {
+                                        snap.item_in_slot(active_offhand_id).is_none()
+                                            && is_two_handed_weapon(w)
+                                    });
+
+                                // Paint all 10 authentic PoE paper-doll gear slots + sculpted sockets + gems
+                                for (slot_id, rect) in layout.slots {
                                     let item = snap.item_in_slot(slot_id);
-                                    let item_ref = CharItemRef::Slot(slot_id.to_string());
-                                    let is_pinned =
-                                        self.char_ui.pinned_item.as_ref() == Some(&item_ref);
-                                    let (hovered, clicked) = self.paint_equipment_slot_tile(
+                                    let ghost_item = if slot_id == active_offhand_id {
+                                        two_hand_ghost
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(hit) = self.paint_poe_gear_slot(
                                         ui,
                                         rect,
                                         slot_id,
-                                        slot_display_label(slot_id),
                                         item,
-                                        is_pinned,
-                                        true,
-                                    );
-                                    if hovered && item.is_some() {
-                                        frame_hovered = Some(item_ref.clone());
-                                    }
-                                    if clicked && item.is_some() {
-                                        if is_pinned {
-                                            self.char_ui.pinned_item = None;
-                                        } else {
-                                            self.char_ui.pinned_item = Some(item_ref);
-                                        }
+                                        ghost_item,
+                                        u,
+                                    ) {
+                                        hovered_tooltip = Some(hit);
                                     }
                                 }
 
-                                ui.add_space(10.0);
-
-                                // Section B: Flasks Row (5 authentic vertical slots)
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new("FLASKS")
-                                            .font(Self::font_mono(10.5))
-                                            .color(ACCENT_GOLD),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{}/5 Equipped",
-                                                    snap.flask_count()
-                                                ))
-                                                .font(Self::font_mono(10.0))
-                                                .color(TEXT_MUTED),
-                                            );
-                                        },
-                                    );
-                                });
-                                ui.add_space(4.0);
-
-                                let flask_w = (u * 1.18).round();
-                                let flask_h = (u * 1.85).round();
-                                let flask_gap = 10.0_f32;
-                                let flasks_total_w = 5.0 * flask_w + 4.0 * flask_gap;
-                                let (flasks_area, _) = ui.allocate_exact_size(
-                                    Vec2::new(inner_w, flask_h),
-                                    egui::Sense::hover(),
+                                // Paint unified 5-Flask tray directly beneath Belt
+                                let tray = layout.flask_tray_rect;
+                                let p = ui.painter();
+                                p.rect_filled(
+                                    tray,
+                                    CornerRadius::same(4),
+                                    Color32::from_rgb(8, 10, 14),
                                 );
-                                let flask_x0 =
-                                    (flasks_area.center().x - flasks_total_w * 0.5).round();
-                                for idx in 0..5_u16 {
-                                    let fx = flask_x0 + idx as f32 * (flask_w + flask_gap);
-                                    let frect = egui::Rect::from_min_size(
-                                        egui::pos2(fx, flasks_area.top()),
-                                        Vec2::new(flask_w, flask_h),
-                                    );
-                                    let flask = snap.flask_in_slot(idx);
-                                    let fref = CharItemRef::Flask(idx);
-                                    let is_pinned =
-                                        self.char_ui.pinned_item.as_ref() == Some(&fref);
-                                    let slot_lbl = format!("{}", idx + 1);
-                                    let (hovered, clicked) = self.paint_equipment_slot_tile(
-                                        ui,
-                                        frect,
-                                        &format!("flask_{idx}"),
-                                        &slot_lbl,
-                                        flask,
-                                        is_pinned,
-                                        false,
-                                    );
-                                    ui.painter().text(
-                                        egui::pos2(frect.left() + 5.0, frect.top() + 3.0),
-                                        egui::Align2::LEFT_TOP,
-                                        format!("{}", idx + 1),
-                                        Self::font_mono(9.5),
-                                        TEXT_MUTED,
-                                    );
-                                    if hovered && flask.is_some() {
-                                        frame_hovered = Some(fref.clone());
+                                p.rect_stroke(
+                                    tray,
+                                    CornerRadius::same(4),
+                                    Stroke::new(1.2_f32, Color32::from_rgb(66, 62, 52)),
+                                    egui::StrokeKind::Inside,
+                                );
+                                p.rect_stroke(
+                                    tray.shrink(2.0),
+                                    CornerRadius::same(3),
+                                    Stroke::new(1.0_f32, Color32::from_rgb(32, 36, 46)),
+                                    egui::StrokeKind::Inside,
+                                );
+
+                                for (idx, frect) in layout.flask_rects.iter().enumerate() {
+                                    if idx > 0 {
+                                        ui.painter().line_segment(
+                                            [
+                                                egui::pos2(frect.left(), tray.top() + 5.0),
+                                                egui::pos2(frect.left(), tray.bottom() - 5.0),
+                                            ],
+                                            Stroke::new(
+                                                1.0_f32,
+                                                Color32::from_rgba_unmultiplied(46, 50, 62, 165),
+                                            ),
+                                        );
                                     }
-                                    if clicked && flask.is_some() {
-                                        if is_pinned {
-                                            self.char_ui.pinned_item = None;
-                                        } else {
-                                            self.char_ui.pinned_item = Some(fref);
-                                        }
-                                    }
-                                }
-
-                                ui.add_space(10.0);
-
-                                // Section C: Passive Tree & Abyssal Jewels Shelf
-                                let mut shelf_jewels: Vec<(
-                                    CharItemRef,
-                                    &CharacterItem,
-                                    Option<&str>,
-                                )> = snap
-                                    .passive_jewels
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(idx, j)| (CharItemRef::PassiveJewel(idx), j, None))
-                                    .collect();
-                                for gear in &snap.equipped {
-                                    for (sidx, sub) in gear.socketed_items.iter().enumerate() {
-                                        if sub.is_abyss_jewel {
-                                            shelf_jewels.push((
-                                                CharItemRef::Socketed {
-                                                    slot: gear.inventory_id.clone(),
-                                                    index: sidx,
-                                                },
-                                                sub,
-                                                Some(slot_display_label(&gear.inventory_id)),
-                                            ));
-                                        }
-                                    }
-                                }
-
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "PASSIVE TREE & SOCKETED JEWELS ({})",
-                                            shelf_jewels.len()
-                                        ))
-                                        .font(Self::font_mono(10.5))
-                                        .color(ACCENT_GOLD),
+                                    let flask = snap.flask_in_slot(idx as u16);
+                                    let resp = ui.interact(
+                                        *frect,
+                                        ui.id().with("char_flask").with(idx),
+                                        egui::Sense::hover(),
                                     );
-                                });
-                                ui.add_space(4.0);
-
-                                let jewel_box = (jewels_shelf_h - 8.0).clamp(44.0, 54.0);
-                                if shelf_jewels.is_empty() {
-                                    egui::Frame::new()
-                                        .fill(BG_INPUT)
-                                        .corner_radius(CornerRadius::same(4))
-                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                        .inner_margin(Margin::symmetric(12, 10))
-                                        .show(ui, |ui| {
-                                            ui.set_min_width((inner_w - 26.0).max(160.0));
-                                            ui.label(
-                                                RichText::new(
-                                                    "No passive-tree or abyssal jewels socketed.",
-                                                )
-                                                .font(FontId::proportional(11.5))
-                                                .color(TEXT_MUTED),
+                                    let hovered = resp.hovered();
+                                    let fp = ui.painter();
+                                    if let Some(fl) = flask {
+                                        let item_class = fl.effective_item_class();
+                                        let (_tc, border_col, header_bg) =
+                                            poe_rarity_palette(item_class);
+                                        let cell_inner = frect.shrink(2.0);
+                                        if hovered {
+                                            fp.rect_filled(
+                                                cell_inner,
+                                                CornerRadius::same(2),
+                                                Color32::from_rgba_unmultiplied(
+                                                    header_bg.r().saturating_add(16),
+                                                    header_bg.g().saturating_add(16),
+                                                    header_bg.b().saturating_add(20),
+                                                    185,
+                                                ),
                                             );
-                                        });
-                                } else {
-                                    egui::ScrollArea::horizontal()
-                                        .id_salt("char_jewels_shelf")
-                                        .max_width(inner_w)
-                                        .max_height(jewels_shelf_h)
-                                        .auto_shrink([false, true])
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 8.0;
-                                                for (jidx, (jref, jewel, parent_tag)) in
-                                                    shelf_jewels.iter().enumerate()
-                                                {
-                                                    let is_pinned =
-                                                        self.char_ui.pinned_item.as_ref()
-                                                            == Some(jref);
-                                                    let (jrect, _) = ui.allocate_exact_size(
-                                                        Vec2::new(jewel_box, jewel_box),
-                                                        egui::Sense::hover(),
-                                                    );
-                                                    let (hovered, clicked) =
-                                                        self.paint_equipment_slot_tile(
-                                                            ui,
-                                                            jrect,
-                                                            &format!("jewel_{jidx}"),
-                                                            "Jewel",
-                                                            Some(jewel),
-                                                            is_pinned,
-                                                            false,
-                                                        );
-                                                    if let Some(tag) = parent_tag {
-                                                        ui.painter().text(
-                                                            egui::pos2(
-                                                                jrect.center().x,
-                                                                jrect.bottom() - 2.0,
-                                                            ),
-                                                            egui::Align2::CENTER_BOTTOM,
-                                                            *tag,
-                                                            Self::font_mono(8.0),
-                                                            ACCENT_GOLD,
-                                                        );
-                                                    }
-                                                    if hovered {
-                                                        frame_hovered = Some(jref.clone());
-                                                    }
-                                                    if clicked {
-                                                        if is_pinned {
-                                                            self.char_ui.pinned_item = None;
-                                                        } else {
-                                                            self.char_ui.pinned_item =
-                                                                Some(jref.clone());
-                                                        }
-                                                    }
-                                                }
-                                            });
-                                        });
+                                            fp.rect_stroke(
+                                                cell_inner,
+                                                CornerRadius::same(2),
+                                                Stroke::new(1.2_f32, border_col),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        }
+                                        let art_r = frect.shrink2(Vec2::new(4.0, 6.0));
+                                        if !fl.icon.is_empty() {
+                                            self.icons.paint_icon_in_rect(fp, art_r, &fl.icon);
+                                        } else {
+                                            let short = if fl.base_type.len() > 10 {
+                                                format!("{}...", &fl.base_type[..8])
+                                            } else {
+                                                fl.base_type.clone()
+                                            };
+                                            fp.with_clip_rect(art_r).text(
+                                                art_r.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                short,
+                                                Self::font_poe_smallcaps(9.5),
+                                                poe_rarity_palette(item_class).0,
+                                            );
+                                        }
+                                        if hovered {
+                                            hovered_tooltip =
+                                                Some((CharItemRef::Flask(idx as u16), *frect));
+                                        }
+                                    } else {
+                                        fp.text(
+                                            frect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            format!("{}", idx + 1),
+                                            Self::font_mono(10.0),
+                                            Color32::from_rgba_unmultiplied(96, 107, 128, 95),
+                                        );
+                                    }
                                 }
                             });
                     },
@@ -1381,14 +1184,277 @@ impl PoeWealthApp {
             },
         );
 
-        // Persist hover state & trigger immediate repaint if hover transitioned
-        if frame_hovered.is_some() && self.char_ui.hovered_item != frame_hovered {
-            self.char_ui.hovered_item = frame_hovered;
-            ui.ctx().request_repaint();
+        #[cfg(test)]
+        if hovered_tooltip.is_none() {
+            if let Some(ref forced) = self.char_ui.test_hover_override {
+                hovered_tooltip = Some(forced.clone());
+            }
         }
-        if self.char_ui.hovered_gem != frame_hovered_gem {
-            self.char_ui.hovered_gem = frame_hovered_gem;
-            ui.ctx().request_repaint();
+
+        // 3. Crisp floating authentic Path of Exile hover tooltip (positioned cleanly to the left
+        //    of the hovered slot/gem into the open left area so it never blocks adjacent slots!)
+        if let Some((item_ref, anchor_rect)) = hovered_tooltip {
+            if let Some((item, _slot_lbl)) = resolve_char_item(snap, &item_ref) {
+                self.render_character_floating_tooltip(ui.ctx(), item, anchor_rect);
+            }
+        }
+    }
+
+    /// Paints a single authentic double-framed PoE equipment slot with item artwork,
+    /// subtle rarity/corrupted atmospheric backing, sculpted sockets, faceted gem crystals,
+    /// and ornate gold diamond link clasps. Returns hovered `(CharItemRef, anchor_rect)`
+    /// prioritizing individual occupied sockets over the parent gear slot.
+    fn paint_poe_gear_slot(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        slot_id: &str,
+        item: Option<&CharacterItem>,
+        ghost_item: Option<&CharacterItem>,
+        u: f32,
+    ) -> Option<(CharItemRef, egui::Rect)> {
+        let resp = ui.interact(
+            rect,
+            ui.id().with("poe_gear_slot").with(slot_id),
+            egui::Sense::hover(),
+        );
+        let slot_hovered = resp.hovered();
+        let ptr_pos = ui.ctx().input(|i| i.pointer.hover_pos());
+
+        // Compute socket positions up front so we can check socket-level hover BEFORE painting
+        let (sock_centers, sock_r) = item
+            .map(|it| compute_socket_centers(rect, it, u))
+            .unwrap_or_default();
+
+        let mut hovered_socket_idx: Option<usize> = None;
+        if let (Some(it), Some(pos)) = (item, ptr_pos) {
+            if rect.contains(pos) {
+                let mut best_dist = sock_r + 1.5;
+                for (idx, c) in sock_centers.iter().enumerate() {
+                    let d = pos.distance(*c);
+                    if d <= best_dist
+                        && it
+                            .socketed_items
+                            .iter()
+                            .any(|s| s.socket_index == Some(idx as u8))
+                    {
+                        best_dist = d;
+                        hovered_socket_idx = Some(idx);
+                    }
+                }
+            }
+        }
+
+        let p = ui.painter();
+
+        // Outer beveled PoE slot frame (recessed obsidian well + double hairline border)
+        p.rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(8, 10, 14));
+
+        if let Some(it) = item {
+            let item_class = it.effective_item_class();
+            let (_title_col, border_col, header_bg) = poe_rarity_palette(item_class);
+
+            // Subtle atmospheric rarity / corruption inner glow
+            let inner_well = rect.shrink(2.0);
+            let glow_col = if it.corrupted {
+                Color32::from_rgba_unmultiplied(110, 22, 24, if slot_hovered { 95 } else { 62 })
+            } else {
+                Color32::from_rgba_unmultiplied(
+                    header_bg.r().saturating_add(14),
+                    header_bg.g().saturating_add(14),
+                    header_bg.b().saturating_add(18),
+                    if slot_hovered { 155 } else { 105 },
+                )
+            };
+            p.rect_filled(inner_well, CornerRadius::same(3), glow_col);
+
+            // Double border: outer bronze/rarity rim + inner crisp dark bevel
+            let outer_col = if slot_hovered && hovered_socket_idx.is_none() {
+                ACCENT_GOLD
+            } else {
+                Color32::from_rgba_unmultiplied(
+                    border_col.r().saturating_add(18),
+                    border_col.g().saturating_add(18),
+                    border_col.b().saturating_add(12),
+                    205,
+                )
+            };
+            p.rect_stroke(
+                rect,
+                CornerRadius::same(4),
+                Stroke::new(if slot_hovered { 1.4_f32 } else { 1.1_f32 }, outer_col),
+                egui::StrokeKind::Inside,
+            );
+            p.rect_stroke(
+                inner_well,
+                CornerRadius::same(3),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(28, 30, 38, 180)),
+                egui::StrokeKind::Inside,
+            );
+
+            // Item artwork centered at authentic PoE `w x h` grid proportions (so 1x3 Wands / 2x3 Shields
+            // render at true in-game scale inside 2x4 Weapon/Offhand slots rather than over-scaling!)
+            let inner_bounds = rect.shrink(4.0);
+            let grid_sz = Vec2::new(
+                (it.w.max(1) as f32 * u).min(inner_bounds.width()),
+                (it.h.max(1) as f32 * u).min(inner_bounds.height()),
+            );
+            let art_rect = egui::Rect::from_center_size(inner_bounds.center(), grid_sz);
+            if !it.icon.is_empty() {
+                self.icons.paint_icon_in_rect(p, art_rect, &it.icon);
+            } else {
+                let short = if it.name.len() > 14 {
+                    format!("{}...", &it.name[..11])
+                } else {
+                    it.name.clone()
+                };
+                p.with_clip_rect(inner_bounds).text(
+                    inner_bounds.center(),
+                    egui::Align2::CENTER_CENTER,
+                    short,
+                    Self::font_poe_smallcaps(10.0),
+                    poe_rarity_palette(item_class).0,
+                );
+            }
+
+            // Paint sculpted PoE sockets first, then ornate gold diamond link clasps ON TOP
+            // (matching real Path of Exile where brass link bars clasp over the socket rims!)
+            if !sock_centers.is_empty() {
+                for (idx, center) in sock_centers.iter().enumerate() {
+                    let sock = &it.sockets[idx];
+                    let gem = it
+                        .socketed_items
+                        .iter()
+                        .find(|s| s.socket_index == Some(idx as u8));
+                    paint_poe_socket(
+                        p,
+                        *center,
+                        sock_r,
+                        sock,
+                        gem,
+                        hovered_socket_idx == Some(idx),
+                    );
+                }
+                for i in 0..sock_centers.len().saturating_sub(1) {
+                    if it.sockets[i].group == it.sockets[i + 1].group {
+                        paint_poe_link_clasp(p, sock_centers[i], sock_centers[i + 1], sock_r);
+                    }
+                }
+            }
+
+            // Return socketed gem hover if cursor is directly over an occupied socket; otherwise gear slot
+            if let Some(sidx) = hovered_socket_idx {
+                if let Some(vec_idx) = it
+                    .socketed_items
+                    .iter()
+                    .position(|s| s.socket_index == Some(sidx as u8))
+                {
+                    let c = sock_centers[sidx];
+                    let srect = egui::Rect::from_center_size(c, Vec2::splat(sock_r * 2.0));
+                    return Some((
+                        CharItemRef::Socketed {
+                            slot: slot_id.to_string(),
+                            index: vec_idx,
+                        },
+                        srect,
+                    ));
+                }
+            }
+            if slot_hovered {
+                return Some((CharItemRef::Slot(slot_id.to_string()), rect));
+            }
+        } else {
+            // Empty slot (or dimmed 2H weapon ghost silhouette in Offhand)
+            p.rect_stroke(
+                rect,
+                CornerRadius::same(4),
+                Stroke::new(1.0_f32, Color32::from_rgb(52, 50, 46)),
+                egui::StrokeKind::Inside,
+            );
+            p.rect_stroke(
+                rect.shrink(2.0),
+                CornerRadius::same(3),
+                Stroke::new(1.0_f32, Color32::from_rgb(24, 27, 35)),
+                egui::StrokeKind::Inside,
+            );
+            if let Some(ghost) = ghost_item {
+                let inner_bounds = rect.shrink(4.0);
+                let grid_sz = Vec2::new(
+                    (ghost.w.max(1) as f32 * u).min(inner_bounds.width()),
+                    (ghost.h.max(1) as f32 * u).min(inner_bounds.height()),
+                );
+                let art_rect = egui::Rect::from_center_size(inner_bounds.center(), grid_sz);
+                if !ghost.icon.is_empty() {
+                    let start_idx = next_shape_idx(ui.ctx(), ui.layer_id());
+                    self.icons.paint_icon_in_rect(p, art_rect, &ghost.icon);
+                    let layer_id = ui.layer_id();
+                    ui.ctx().graphics_mut(|g| {
+                        if let Some(pl) = g.get_mut(layer_id) {
+                            let end_idx = pl.next_idx().0;
+                            for idx in start_idx.0..end_idx {
+                                pl.mutate_shape(egui::layers::ShapeIdx(idx), |cs| {
+                                    multiply_shape_opacity(&mut cs.shape, 0.24);
+                                });
+                            }
+                        }
+                    });
+                }
+            } else {
+                let short = match slot_id {
+                    "Weapon" | "Weapon2" => "Weapon",
+                    "Offhand" | "Offhand2" => "Offhand",
+                    "BodyArmour" => "Body",
+                    "Ring" | "Ring2" => "Ring",
+                    other => other,
+                };
+                p.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    short,
+                    Self::font_mono(9.5),
+                    Color32::from_rgba_unmultiplied(96, 107, 128, 105),
+                );
+            }
+        }
+
+        None
+    }
+
+    fn render_character_floating_tooltip(
+        &mut self,
+        ctx: &egui::Context,
+        item: &CharacterItem,
+        anchor_rect: egui::Rect,
+    ) {
+        let screen = ctx.screen_rect();
+        let plate_w = 356.0_f32.min((screen.width() - 28.0).max(240.0));
+        let est_h = self
+            .char_ui
+            .hover_tooltip_size
+            .y
+            .clamp(120.0, screen.height() - 24.0);
+
+        // Prefer opening cleanly to the LEFT of the hovered item (into the clean open left side!)
+        let mut x = anchor_rect.left() - plate_w - 14.0;
+        if x < screen.left() + 12.0 {
+            x = (anchor_rect.right() + 14.0).min(screen.right() - plate_w - 12.0);
+        }
+        let max_y = (screen.bottom() - est_h - 12.0).max(screen.top() + 12.0);
+        let y = (anchor_rect.center().y - est_h * 0.5).clamp(screen.top() + 12.0, max_y);
+
+        let area_resp = egui::Area::new(egui::Id::new("char_gear_hover_tooltip"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(egui::pos2(x.round(), y.round()))
+            .interactable(false)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                ui.set_min_width(plate_w);
+                ui.set_max_width(plate_w);
+                self.render_character_item_tooltip_plate(ui, item, plate_w);
+            });
+        let measured = area_resp.response.rect.size();
+        if measured.x > 60.0 && measured.y > 40.0 {
+            self.char_ui.hover_tooltip_size = measured;
         }
     }
 
@@ -1453,128 +1519,8 @@ impl PoeWealthApp {
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn paint_equipment_slot_tile(
-        &mut self,
-        ui: &mut egui::Ui,
-        rect: egui::Rect,
-        id_salt: &str,
-        empty_label: &str,
-        item: Option<&CharacterItem>,
-        is_pinned: bool,
-        draw_sockets: bool,
-    ) -> (bool, bool) {
-        let resp = ui.interact(
-            rect,
-            ui.id().with("char_slot").with(id_salt),
-            egui::Sense::click(),
-        );
-        let hovered = resp.hovered();
-        let clicked = resp.clicked();
-        let p = ui.painter();
-
-        if let Some(it) = item {
-            let item_class = it.effective_item_class();
-            let (_title_col, border_col, header_bg) = poe_rarity_palette(item_class);
-            let fill = Color32::from_rgba_unmultiplied(
-                header_bg.r().saturating_add(4),
-                header_bg.g().saturating_add(4),
-                header_bg.b().saturating_add(6),
-                if hovered || is_pinned { 220 } else { 165 },
-            );
-            let stroke_col = if is_pinned {
-                ACCENT_GOLD
-            } else if hovered {
-                Color32::from_rgb(
-                    border_col.r().saturating_add(55),
-                    border_col.g().saturating_add(55),
-                    border_col.b().saturating_add(45),
-                )
-            } else {
-                border_col
-            };
-            let stroke_w = if is_pinned || hovered { 1.6_f32 } else { 1.0_f32 };
-
-            p.rect_filled(rect, CornerRadius::same(4), fill);
-            p.rect_stroke(
-                rect,
-                CornerRadius::same(4),
-                Stroke::new(stroke_w, stroke_col),
-                egui::StrokeKind::Inside,
-            );
-
-            // Subtle corrupted crimson bottom accent bar
-            if it.corrupted {
-                let bar = egui::Rect::from_min_max(
-                    egui::pos2(rect.left() + 3.0, rect.bottom() - 3.0),
-                    egui::pos2(rect.right() - 3.0, rect.bottom() - 1.5),
-                );
-                p.rect_filled(bar, CornerRadius::same(1), Color32::from_rgb(205, 52, 52));
-            }
-
-            // Paint item artwork cleanly inside inset padding (leaving top/bottom corner badges clear)
-            let art_rect = egui::Rect::from_min_max(
-                egui::pos2(rect.left() + 6.0, rect.top() + 13.0),
-                egui::pos2(rect.right() - 6.0, rect.bottom() - 10.0),
-            );
-            let art_rect = if art_rect.height() < 16.0 {
-                rect.shrink(4.0)
-            } else {
-                art_rect
-            };
-            if !it.icon.is_empty() {
-                self.icons.paint_icon_in_rect(p, art_rect, &it.icon);
-            } else {
-                // Clean text fallback when icons haven't downloaded yet (or in headless tests)
-                let short_name = if it.name.len() > 14 {
-                    format!("{}...", &it.name[..11])
-                } else {
-                    it.name.clone()
-                };
-                p.with_clip_rect(art_rect).text(
-                    art_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    short_name,
-                    Self::font_poe_smallcaps(10.0),
-                    poe_rarity_palette(item_class).0,
-                );
-            }
-
-            // Paint authentic PoE sockets & link bars over gear slots
-            if draw_sockets && !it.sockets.is_empty() {
-                paint_item_sockets_overlay(p, rect.shrink(5.0), it);
-            }
-        } else {
-            // Empty recessed slot
-            let fill = if hovered { BG_CARD_ALT } else { BG_INPUT };
-            p.rect_filled(rect, CornerRadius::same(4), fill);
-            p.rect_stroke(
-                rect,
-                CornerRadius::same(4),
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(42, 49, 64, 175)),
-                egui::StrokeKind::Inside,
-            );
-            let short = match empty_label {
-                "Main Hand" | "Swap Main Hand" => "Weapon",
-                "Off Hand" | "Swap Off Hand" => "Offhand",
-                "Body Armour" => "Body",
-                "Left Ring" | "Right Ring" => "Ring",
-                other => other,
-            };
-            p.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                short,
-                Self::font_mono(9.5),
-                Color32::from_rgba_unmultiplied(96, 107, 128, 130),
-            );
-        }
-
-        (hovered, clicked)
-    }
-
     /// Renders an authentic in-game Path of Exile item tooltip plate for any equipped item,
-    /// flask, passive-tree jewel, or socketed gem (zero pricing footer).
+    /// flask, or socketed gem (zero pricing footer).
     fn render_character_item_tooltip_plate(
         &mut self,
         ui: &mut egui::Ui,
@@ -1609,8 +1555,14 @@ impl PoeWealthApp {
             .corner_radius(CornerRadius::same(2))
             .stroke(Stroke::new(
                 1.0_f32,
-                Color32::from_rgba_unmultiplied(border_col.r(), border_col.g(), border_col.b(), 210),
+                Color32::from_rgba_unmultiplied(border_col.r(), border_col.g(), border_col.b(), 215),
             ))
+            .shadow(egui::Shadow {
+                offset: [0, 8],
+                blur: 22,
+                spread: 0,
+                color: Color32::from_rgba_unmultiplied(0, 0, 0, 195),
+            })
             .inner_margin(Margin::same(0))
             .show(ui, |ui| {
                 ui.set_min_width(plate_w);
@@ -1678,17 +1630,6 @@ impl PoeWealthApp {
                         ui.vertical_centered(|ui| {
                             ui.spacing_mut().item_spacing.y = 1.5;
 
-                            if !item.icon.is_empty() {
-                                let icon_h = if item.h >= 3 { 52.0 } else { 38.0 };
-                                let (art_r, _) = ui.allocate_exact_size(
-                                    Vec2::new(64.0, icon_h),
-                                    egui::Sense::hover(),
-                                );
-                                self.icons
-                                    .paint_icon_in_rect(ui.painter(), art_r, &item.icon);
-                                ui.add_space(3.0);
-                            }
-
                             let mut has_section = false;
                             let tt = &item.tooltip;
 
@@ -1721,7 +1662,6 @@ impl PoeWealthApp {
                                 has_section = true;
                             }
 
-                            // Skill Gem secondary description
                             if !tt.sec_descr_text.is_empty() {
                                 if has_section {
                                     paint_sep(ui, &mut self.icons);
@@ -1737,7 +1677,6 @@ impl PoeWealthApp {
                                 has_section = true;
                             }
 
-                            // Enchants
                             if !tt.enchant_mods.is_empty() {
                                 if has_section {
                                     paint_sep(ui, &mut self.icons);
@@ -1755,7 +1694,6 @@ impl PoeWealthApp {
                                 has_section = true;
                             }
 
-                            // Implicits (incl. Flask utility mods & Eldritch implicits)
                             if !tt.implicit_mods.is_empty() {
                                 if has_section {
                                     paint_sep(ui, &mut self.icons);
@@ -1773,7 +1711,6 @@ impl PoeWealthApp {
                                 has_section = true;
                             }
 
-                            // Fractured, Explicit, Crafted, Veiled & Crucible Mods
                             if !tt.fractured_mods.is_empty()
                                 || !tt.explicit_mods.is_empty()
                                 || !tt.crafted_mods.is_empty()
@@ -1836,7 +1773,6 @@ impl PoeWealthApp {
                                 has_section = true;
                             }
 
-                            // Vaal / Hybrid Skill Gem secondary skill block
                             if !tt.hybrid_title.is_empty()
                                 && (!tt.hybrid_properties.is_empty()
                                     || !tt.hybrid_sec_descr.is_empty()
@@ -1883,7 +1819,6 @@ impl PoeWealthApp {
                                 has_section = true;
                             }
 
-                            // Status & Influence flags (Corrupted, Mirrored, Split, Synthesised, Eldritch, Conquerors)
                             let mut flag_lines: Vec<(String, Color32)> = Vec::new();
                             if !item.identified {
                                 flag_lines.push(("Unidentified".to_string(), poe_corrupt_col));
@@ -1938,7 +1873,6 @@ impl PoeWealthApp {
                                 has_section = true;
                             }
 
-                            // Flavour text
                             if !tt.flavour_text.is_empty() {
                                 if has_section {
                                     paint_sep(ui, &mut self.icons);
@@ -1956,7 +1890,6 @@ impl PoeWealthApp {
                                 has_section = true;
                             }
 
-                            // Usage description text
                             if !tt.descr_text.is_empty() {
                                 if has_section {
                                     paint_sep(ui, &mut self.icons);
@@ -1972,7 +1905,6 @@ impl PoeWealthApp {
                                 has_section = true;
                             }
 
-                            // Sockets summary line (pure structural info — zero pricing!)
                             let sock_summary = format_socket_summary(&item.sockets, item.links);
                             if !sock_summary.is_empty() {
                                 if has_section {
@@ -1995,44 +1927,62 @@ mod tests {
     use super::*;
 
     #[test]
-    fn paper_doll_slot_rects_never_overlap_and_fit_exact_bounding_box() {
+    fn poe_inventory_slot_rects_never_overlap_and_preserve_mirror_symmetry() {
         for set_two in [false, true] {
-            for (u, g) in [(38.0_f32, 8.0_f32), (46.0, 8.0), (54.0, 10.0)] {
-                let origin = egui::pos2(100.0, 80.0);
-                let bounds = egui::Rect::from_min_size(
-                    origin,
-                    Vec2::new(8.0 * u + 4.0 * g, 6.0 * u + 2.0 * g),
-                );
-                let rects = paper_doll_slot_rects(origin, u, g, set_two);
-                assert_eq!(rects.len(), 11);
-                for (name, r) in &rects {
+            for u in [46.0_f32, 60.0, 72.0] {
+                let origin = egui::pos2(80.0, 60.0);
+                let layout = compute_poe_inventory_layout(origin, u, set_two);
+                assert_eq!(layout.slots.len(), 10);
+
+                // Every gear slot must stay strictly inside total_bounds and never overlap another slot or the flask tray
+                for (name, r) in &layout.slots {
                     assert!(
-                        r.left() >= bounds.left() - 0.01
-                            && r.top() >= bounds.top() - 0.01
-                            && r.right() <= bounds.right() + 0.01
-                            && r.bottom() <= bounds.bottom() + 0.01,
-                        "Slot {name} spilled outside paper-doll bounds: {r:?} vs {bounds:?}"
+                        r.left() >= layout.total_bounds.left() - 0.01
+                            && r.top() >= layout.total_bounds.top() - 0.01
+                            && r.right() <= layout.total_bounds.right() + 0.01
+                            && r.bottom() <= layout.flask_tray_rect.top() + 0.01,
+                        "Slot {name} out of bounds: {r:?}"
                     );
                 }
-                for i in 0..rects.len() {
-                    for j in (i + 1)..rects.len() {
-                        let inter = rects[i].1.intersect(rects[j].1);
+                for i in 0..layout.slots.len() {
+                    for j in (i + 1)..layout.slots.len() {
+                        let inter = layout.slots[i].1.intersect(layout.slots[j].1);
                         assert!(
                             inter.width() <= 0.01 || inter.height() <= 0.01,
                             "Slots {} and {} overlapped: {:?} vs {:?}",
-                            rects[i].0,
-                            rects[j].0,
-                            rects[i].1,
-                            rects[j].1
+                            layout.slots[i].0,
+                            layout.slots[j].0,
+                            layout.slots[i].1,
+                            layout.slots[j].1
                         );
                     }
                 }
+
+                // Authentic PoE alignment invariants:
+                // 1) Gloves, Belt, and Boots share the exact same bottom edge
+                let gloves = layout.slots.iter().find(|(k, _)| *k == "Gloves").unwrap().1;
+                let belt = layout.slots.iter().find(|(k, _)| *k == "Belt").unwrap().1;
+                let boots = layout.slots.iter().find(|(k, _)| *k == "Boots").unwrap().1;
+                assert!((gloves.bottom() - belt.bottom()).abs() < 0.01);
+                assert!((boots.bottom() - belt.bottom()).abs() < 0.01);
+
+                // 2) Left Ring right edge aligns flush with Gloves right edge; Right Ring & Amulet left edge align flush with Boots left edge
+                let ring_l = layout.slots.iter().find(|(k, _)| *k == "Ring").unwrap().1;
+                let ring_r = layout.slots.iter().find(|(k, _)| *k == "Ring2").unwrap().1;
+                let amulet = layout.slots.iter().find(|(k, _)| *k == "Amulet").unwrap().1;
+                assert!((ring_l.right() - gloves.right()).abs() < 0.01);
+                assert!((ring_r.left() - boots.left()).abs() < 0.01);
+                assert!((amulet.left() - boots.left()).abs() < 0.01);
+
+                // 3) Unified 5-Flask tray aligns horizontally from Left Ring left edge to Right Ring right edge
+                assert!((layout.flask_tray_rect.left() - ring_l.left()).abs() < 0.01);
+                assert!((layout.flask_tray_rect.right() - ring_r.right()).abs() < 0.01);
             }
         }
     }
 
     #[test]
-    fn character_tab_populated_renders_paper_doll_tooltips_and_gems_with_zero_overflow() {
+    fn character_tab_populated_renders_inventory_sockets_and_floating_tooltips_with_zero_overflow() {
         let ctx = egui::Context::default();
         install_crisp_fonts(&ctx);
         apply_obsidian_theme(&ctx);
@@ -2096,7 +2046,6 @@ mod tests {
                 central_max.max.y
             );
 
-            // Collect visible text labels and verify zero overlap + authentic tooltip content
             let mut texts: Vec<(String, egui::Rect)> = Vec::new();
             for cs in &last_shapes {
                 if let egui::Shape::Text(t) = &cs.shape {
@@ -2126,42 +2075,93 @@ mod tests {
 
             let joined: String = texts.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>().join("\n");
             assert!(joined.contains("StormBrandExile"), "Missing character header");
-            assert!(joined.contains("Bramble Shroud"), "Default BodyArmour tooltip not rendered");
-            assert!(joined.contains("Penance Brand of Dissipation"), "Socketed gems list missing");
-            assert!(joined.contains("Sockets: 6 (6-Link)"), "Sockets summary missing in tooltip");
+            assert!(joined.contains("INVENTORY"), "Missing INVENTORY plaque");
             assert!(
-                !joined.contains("Unit ") && !joined.contains("Total ("),
-                "Bare-bones Character tab must not render pricing footers"
+                !joined.contains("ITEM INSPECTOR") && !joined.contains("EQUIPPED SKILL GEMS"),
+                "Docked tooltip & gems cards should be removed for now"
             );
         }
 
-        // Verify pinning Passive Jewel renders Watcher's Eye tooltip & weapon swap selects Weapon2
-        app.char_ui.pinned_item = Some(CharItemRef::PassiveJewel(0));
-        let out = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    Vec2::new(1480.0, 940.0),
-                )),
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    app.render_character(ui, &state);
-                });
-            },
-        );
-        let mut jewel_txt = String::new();
-        for cs in &out.shapes {
-            if let egui::Shape::Text(t) = &cs.shape {
-                jewel_txt.push_str(t.galley.text());
-                jewel_txt.push('\n');
+        // Verify floating hover tooltip renders cleanly for both an equipped item and a socketed gem
+        // with ZERO pricing footer!
+        fn collect_shape_text(shape: &egui::Shape, out: &mut String) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    out.push_str(t.galley.text());
+                    out.push('\n');
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect_shape_text(s, out);
+                    }
+                }
+                _ => {}
             }
         }
-        assert!(jewel_txt.contains("Watcher's Eye"), "Pinned passive jewel tooltip missing");
+
+        let anchor = egui::Rect::from_min_size(egui::pos2(900.0, 260.0), Vec2::new(120.0, 180.0));
+        app.char_ui.test_hover_override = Some((CharItemRef::Slot("BodyArmour".to_string()), anchor));
+        let mut tip_txt = String::new();
+        for _ in 0..2 {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(1480.0, 940.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.render_character(ui, &state);
+                    });
+                },
+            );
+            tip_txt.clear();
+            for cs in &out.shapes {
+                collect_shape_text(&cs.shape, &mut tip_txt);
+            }
+        }
+        assert!(tip_txt.contains("Bramble Shroud"), "BodyArmour floating tooltip missing");
+        assert!(tip_txt.contains("Vaal Regalia"), "BodyArmour base type missing in floating tooltip");
+        assert!(tip_txt.contains("Sockets: 6 (6-Link)"), "Sockets summary missing");
         assert!(
-            jewel_txt.contains("Clarity"),
-            "Watcher's Eye explicit mod missing from tooltip"
+            !tip_txt.contains("Unit ") && !tip_txt.contains("Total ("),
+            "Floating tooltip must have zero pricing lines"
+        );
+
+        // Verify socketed gem floating tooltip
+        app.char_ui.test_hover_override = Some((
+            CharItemRef::Socketed {
+                slot: "BodyArmour".to_string(),
+                index: 0,
+            },
+            anchor,
+        ));
+        let mut gem_txt = String::new();
+        for _ in 0..2 {
+            let gem_out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(1480.0, 940.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.render_character(ui, &state);
+                    });
+                },
+            );
+            gem_txt.clear();
+            for cs in &gem_out.shapes {
+                collect_shape_text(&cs.shape, &mut gem_txt);
+            }
+        }
+        assert!(
+            gem_txt.contains("Penance Brand of Dissipation"),
+            "Socketed gem floating tooltip missing"
         );
     }
 }
