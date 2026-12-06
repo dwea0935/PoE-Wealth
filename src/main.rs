@@ -134,7 +134,7 @@ fn run() -> Result<()> {
         .with_decorations(false)
         .with_resizable(true)
         .with_inner_size([win_geom.width, win_geom.height])
-        .with_min_inner_size([860.0, 560.0])
+        .with_min_inner_size([config::MIN_WINDOW_WIDTH, config::MIN_WINDOW_HEIGHT])
         .with_maximized(win_geom.maximized);
     if let Some(icon) = load_embedded_window_icon() {
         viewport = viewport.with_icon(icon);
