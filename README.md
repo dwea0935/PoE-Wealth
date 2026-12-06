@@ -55,5 +55,13 @@ install -Dm644 assets/local.poe.wealth.desktop ~/.local/share/applications/local
 
 </details>
 
+## Data Sources & Credits
+- **[Path of Exile](https://www.pathofexile.com)** (Grinding Gear Games) — official account stash/character APIs, item icons, and Divination Card artwork (`web.poecdn.com`).
+- **[poe.ninja](https://poe.ninja)** ([rasmuskl](https://github.com/rasmuskl) / Rasmus Kromann-Larsen) — live league economy pricing, currency rates, and historical price data.
+- **[PoEDB](https://poedb.tw)** (`chuanhsing`) — item tooltip data and stash-tab UI icons (`cdn.poedb.tw`).
+- **[Fontin](https://www.exljbris.com/fontin.html)** (Jos Buivenga / exljbris Font Foundry) — free typeface used for Path of Exile-style headers and tooltips.
+
+*PoE Wealth is a free, open-source, non-commercial community tool and is not affiliated with or endorsed by Grinding Gear Games, poe.ninja, or PoEDB; all game assets, trademarks, and API data remain the property of their respective owners and are used fairly with local caching and rate-limit compliance.*
+
 ## License
 MIT License — Copyright (c) 2026 Dwea (dwea0935).
