@@ -4768,43 +4768,10 @@ impl PoeWealthApp {
 
                                                 let is_viscera = row.frame_type == 15
                                                     || row.category == "Viscera";
-                                                let has_variant = !row.variant_label.is_empty();
+                                                let show_pill =
+                                                    !is_viscera && !row.variant_label.is_empty();
 
-                                                if is_viscera && has_variant {
-                                                    let mut job = egui::text::LayoutJob::default();
-                                                    job.append(
-                                                        &row.name,
-                                                        0.0,
-                                                        egui::TextFormat {
-                                                            font_id: FontId::proportional(12.5),
-                                                            color: TEXT_PRIMARY,
-                                                            ..Default::default()
-                                                        },
-                                                    );
-                                                    job.append(
-                                                        "  -  ",
-                                                        0.0,
-                                                        egui::TextFormat {
-                                                            font_id: FontId::proportional(11.0),
-                                                            color: TEXT_MUTED,
-                                                            ..Default::default()
-                                                        },
-                                                    );
-                                                    job.append(
-                                                        &row.variant_label,
-                                                        0.0,
-                                                        egui::TextFormat {
-                                                            font_id: FontId::proportional(11.2),
-                                                            color: Color32::from_rgb(146, 162, 228),
-                                                            ..Default::default()
-                                                        },
-                                                    );
-                                                    let lbl_resp =
-                                                        ui.add(egui::Label::new(job).truncate());
-                                                    item_hit = icon_r.union(
-                                                        lbl_resp.rect.expand2(Vec2::new(2.0, 5.0)),
-                                                    );
-                                                } else if has_variant {
+                                                if show_pill {
                                                     let (pill_fg, pill_bg, pill_stroke) =
                                                         if row.frame_type == 4 {
                                                             let q = row.gem_quality.unwrap_or(0);
@@ -5056,8 +5023,14 @@ impl PoeWealthApp {
             self.stash_hover_pos = pos;
         }
 
+        let card_art_url = divination_card_art_url(&row);
+
         let held = self.stash_hover_since.elapsed();
         if held < HOLD_DELAY {
+            // Warm Divination Card full artwork in the background during the 3s hold so it fades in with zero pop-in!
+            if let Some(ref art_url) = card_art_url {
+                let _ = self.icons.get_or_request(art_url);
+            }
             // Passive single timer wakeup — 0% CPU while waiting for the 3-second hold!
             self.stash_hover_pos = pos;
             ctx.request_repaint_after(HOLD_DELAY.saturating_sub(held));
@@ -5070,13 +5043,31 @@ impl PoeWealthApp {
         }
         let alpha = 1.0 - (1.0 - fade_t).powi(3);
 
+        let has_card_art = card_art_url
+            .as_deref()
+            .is_some_and(|u| self.icons.get_or_request(u).is_some());
+
         // Position beside the hovered item icon/name without ever clipping off screen
         let screen = ctx.screen_rect();
-        let tip_w = 340.0_f32.min((screen.width() - 24.0).max(220.0));
+        let art_gap = 8.0_f32;
+        let art_plate_w = if has_card_art {
+            246.0_f32.min((screen.width() * 0.34).max(170.0))
+        } else {
+            0.0
+        };
+        let tip_w = 340.0_f32.min(
+            (screen.width() - 24.0 - if has_card_art { art_plate_w + art_gap } else { 0.0 })
+                .max(220.0),
+        );
+        let total_w = if has_card_art {
+            tip_w + art_gap + art_plate_w
+        } else {
+            tip_w
+        };
         let est_h = self.stash_hover_size.y.clamp(120.0, screen.height() - 24.0);
         let mut x = self.stash_hover_pos.x + 22.0;
-        if x + tip_w > screen.right() - 10.0 {
-            x = (self.stash_hover_pos.x - tip_w - 18.0).max(screen.left() + 10.0);
+        if x + total_w > screen.right() - 10.0 {
+            x = (self.stash_hover_pos.x - total_w - 18.0).max(screen.left() + 10.0);
         }
         let max_y = (screen.bottom() - est_h - 10.0).max(screen.top() + 10.0);
         let y = (self.stash_hover_pos.y - 24.0).clamp(screen.top() + 10.0, max_y);
@@ -5086,10 +5077,21 @@ impl PoeWealthApp {
             .fixed_pos(egui::pos2(x, y))
             .interactable(false)
             .show(ctx, |ui| {
-                ui.set_min_width(tip_w);
-                ui.set_max_width(tip_w);
+                ui.set_min_width(total_w);
+                ui.set_max_width(total_w);
                 let start_idx = next_shape_idx(ctx, ui.layer_id());
-                self.render_stash_item_tooltip_plate(ui, state, &row, div_rate, tip_w);
+                if has_card_art {
+                    let art_url = card_art_url.as_deref().unwrap_or("");
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = art_gap;
+                        self.render_stash_item_tooltip_plate(
+                            ui, state, &row, div_rate, tip_w, true,
+                        );
+                        self.render_divination_card_art_plate(ui, &row, art_url, art_plate_w);
+                    });
+                } else {
+                    self.render_stash_item_tooltip_plate(ui, state, &row, div_rate, tip_w, false);
+                }
                 if alpha < 0.995 {
                     let layer_id = ui.layer_id();
                     ctx.graphics_mut(|g| {
@@ -5110,6 +5112,71 @@ impl PoeWealthApp {
         }
     }
 
+    /// Renders a framed Path of Exile Divination Card artwork panel directly beside the Stash tooltip.
+    fn render_divination_card_art_plate(
+        &mut self,
+        ui: &mut egui::Ui,
+        row: &PricedItemRow,
+        art_url: &str,
+        plate_w: f32,
+    ) {
+        let (title_col, border_col, _) = poe_rarity_palette(6);
+        let poe_bg = Color32::from_rgb(6, 7, 10);
+        let inner_w = (plate_w - 16.0).max(120.0);
+        // Official GGG Divination Card artwork is 237x170 (~1.394 aspect ratio)
+        let art_h = (inner_w / 1.394).round();
+
+        egui::Frame::new()
+            .fill(poe_bg)
+            .corner_radius(CornerRadius::same(2))
+            .stroke(Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(border_col.r(), border_col.g(), border_col.b(), 210),
+            ))
+            .shadow(egui::Shadow {
+                offset: [0, 8],
+                blur: 22,
+                spread: 0,
+                color: Color32::from_rgba_unmultiplied(0, 0, 0, 190),
+            })
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
+                ui.vertical_centered(|ui| {
+                    let (art_rect, _) = ui.allocate_exact_size(
+                        Vec2::new(inner_w, art_h),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().rect_filled(
+                        art_rect,
+                        CornerRadius::same(2),
+                        Color32::from_rgb(12, 14, 20),
+                    );
+                    self.icons
+                        .paint_icon_in_rect(ui.painter(), art_rect.shrink(1.0), art_url);
+                    ui.painter().rect_stroke(
+                        art_rect,
+                        CornerRadius::same(2),
+                        Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(184, 160, 110, 120),
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&row.name)
+                                .font(Self::font_poe_smallcaps(12.5))
+                                .color(title_col),
+                        )
+                        .wrap(),
+                    );
+                });
+            });
+    }
+
     /// Renders an authentic in-game Path of Exile hover tooltip plate for a Stash item:
     /// official 3-piece GGG rarity header artwork, tapered ornate separators, `Fontin-SmallCaps`
     /// typography, live GGG item properties/requirements/mods/flavour (with clean fallbacks),
@@ -5121,10 +5188,12 @@ impl PoeWealthApp {
         row: &PricedItemRow,
         div_rate: f64,
         plate_w: f32,
+        has_side_card_art: bool,
     ) {
         let item_class = row.effective_item_class();
         let (title_col, border_col, header_bg) = poe_rarity_palette(item_class);
         let poe_mod_blue = Color32::from_rgb(136, 136, 255);
+        let poe_gem_desc_col = Color32::from_rgb(112, 198, 190);
         let poe_enchant_col = Color32::from_rgb(180, 180, 255);
         let poe_fractured_col = Color32::from_rgb(162, 145, 98);
         let poe_crafted_col = Color32::from_rgb(184, 218, 242);
@@ -5133,18 +5202,16 @@ impl PoeWealthApp {
         let poe_corrupt_col = Color32::from_rgb(210, 48, 48);
         let poe_bg = Color32::from_rgb(6, 7, 10);
 
-        // Borrow rich cached poedb details from Goals if this item hasn't been re-synced with
-        // `tooltip_json` yet so even pre-upgrade cached items show full descriptions right away!
-        let goal_fallback = row
-            .tooltip
-            .is_empty()
-            .then(|| {
-                state
-                    .goals
-                    .iter()
-                    .find(|g| g.name.eq_ignore_ascii_case(&row.name))
-            })
-            .flatten();
+        // Borrow rich cached poedb details from Goals when live mods haven't been synced yet
+        let goal_fallback = (row.tooltip.explicit_mods.is_empty()
+            && row.tooltip.implicit_mods.is_empty())
+        .then(|| {
+            state
+                .goals
+                .iter()
+                .find(|g| g.name.eq_ignore_ascii_case(&row.name))
+        })
+        .flatten();
 
         let mut properties: Vec<String> = if !row.tooltip.properties.is_empty() {
             row.tooltip.properties.clone()
@@ -5338,7 +5405,7 @@ impl PoeWealthApp {
                         ui.vertical_centered(|ui| {
                             ui.spacing_mut().item_spacing.y = 1.5;
 
-                            if !row.icon.is_empty() {
+                            if !row.icon.is_empty() && !has_side_card_art {
                                 let (art_r, _) = ui.allocate_exact_size(
                                     Vec2::new(50.0, 34.0),
                                     egui::Sense::hover(),
@@ -5370,6 +5437,21 @@ impl PoeWealthApp {
                                         .wrap(),
                                     );
                                 }
+                                has_section = true;
+                            }
+
+                            if !row.tooltip.sec_descr_text.is_empty() {
+                                if has_section {
+                                    paint_sep(ui, &mut self.icons);
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&row.tooltip.sec_descr_text)
+                                            .font(Self::font_poe_smallcaps(12.0))
+                                            .color(poe_gem_desc_col),
+                                    )
+                                    .wrap(),
+                                );
                                 has_section = true;
                             }
 
@@ -5424,17 +5506,21 @@ impl PoeWealthApp {
                                         .wrap(),
                                     );
                                 }
-                                let exp_col = if item_class == 6 {
-                                    Color32::from_rgb(199, 114, 52)
-                                } else {
-                                    poe_mod_blue
-                                };
                                 for m in explicit_mods {
+                                    let line_col = if item_class == 6 {
+                                        if m.eq_ignore_ascii_case("Corrupted") {
+                                            poe_corrupt_col
+                                        } else {
+                                            Color32::from_rgb(199, 114, 52)
+                                        }
+                                    } else {
+                                        poe_mod_blue
+                                    };
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(m)
                                                 .font(Self::font_poe_smallcaps(12.5))
-                                                .color(exp_col),
+                                                .color(line_col),
                                         )
                                         .wrap(),
                                     );
@@ -8268,6 +8354,34 @@ fn paint_bell_button(painter: &egui::Painter, rect: egui::Rect, active: bool, ho
     painter.circle_filled(egui::pos2(c.x, c.y + 5.1), 1.3, fg);
 }
 
+fn divination_card_art_url(row: &PricedItemRow) -> Option<String> {
+    if row.effective_item_class() != 6 {
+        return None;
+    }
+    if !row.tooltip.card_art.is_empty() {
+        return Some(row.tooltip.card_art.clone());
+    }
+    let pascal: String = row
+        .name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut cs = w.chars();
+            match cs.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), cs.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect();
+    if pascal.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "https://web.poecdn.com/image/divination-card/{pascal}.png"
+        ))
+    }
+}
+
 fn poe_rarity_palette(item_class: u8) -> (Color32, Color32, Color32) {
     match item_class {
         // Normal / Map / Invitation / Flask (crisp PoE white)
@@ -10653,7 +10767,14 @@ mod tests {
                 map_hint: None,
                 variant_label: "19/20c".to_string(),
                 icon: String::new(),
-                tooltip: crate::poe_api::ItemTooltipData::default(),
+                tooltip: crate::poe_api::ItemTooltipData {
+                    properties: vec!["Level: 19".to_string(), "Quality: +20%".to_string()],
+                    sec_descr_text: "Creates a magical brand which can attach to a nearby enemy."
+                        .to_string(),
+                    explicit_mods: vec!["Deals 567 to 851 Physical Damage".to_string()],
+                    descr_text: "Place into an item socket to gain this skill.".to_string(),
+                    ..Default::default()
+                },
             },
             PricedItemRow {
                 name: "Greater Gemling Torso".to_string(),
@@ -10687,7 +10808,44 @@ mod tests {
                     ..Default::default()
                 },
             },
+            PricedItemRow {
+                name: "The Apothecary".to_string(),
+                base_type: "The Apothecary".to_string(),
+                category: "Div Card".to_string(),
+                source_tab: "Cards".to_string(),
+                tab_id: "c1".to_string(),
+                quantity: 2,
+                unit_chaos: 10_000.0,
+                total_chaos: 20_000.0,
+                change_7d_pct: Some(5.0),
+                sparkline: vec![0.0, 2.0, 5.0],
+                frame_type: 6,
+                links: 0,
+                ilvl: 0,
+                corrupted: false,
+                identified: true,
+                gem_level: None,
+                gem_quality: None,
+                map_tier: None,
+                map_hint: None,
+                variant_label: String::new(),
+                icon: String::new(),
+                tooltip: crate::poe_api::ItemTooltipData {
+                    properties: vec!["Stack Size: 2/5".to_string()],
+                    explicit_mods: vec!["Mageblood".to_string()],
+                    flavour_text: vec!["Some things are better left bottled.".to_string()],
+                    card_art: "https://web.poecdn.com/image/divination-card/TheApothecary.png"
+                        .to_string(),
+                    ..Default::default()
+                },
+            },
         ];
+        app.icons.insert_test_texture(
+            &ctx,
+            "https://web.poecdn.com/image/divination-card/TheApothecary.png",
+            237,
+            170,
+        );
 
         let size = Vec2::new(1360.0, 760.0);
         let collect_texts = |shapes: &[egui::epaint::ClippedShape]| -> Vec<String> {
@@ -10718,10 +10876,9 @@ mod tests {
             texts1
         );
         assert!(
-            texts1
-                .iter()
-                .any(|t| t.contains("Greater Gemling Torso") && t.contains("Energy Shield")),
-            "Viscera implicit mod description must render inline beside its name; saw: {:?}",
+            texts1.iter().any(|t| t == "Greater Gemling Torso")
+                && !texts1.iter().any(|t| t.contains("Energy Shield")),
+            "Viscera row must show clean item name only (modifier belongs strictly on mouseover tooltip); saw: {:?}",
             texts1
         );
 
@@ -10730,7 +10887,7 @@ mod tests {
             .shapes
             .iter()
             .find_map(|cs| match &cs.shape {
-                egui::Shape::Text(t) if t.galley.text().contains("Greater Gemling Torso") => {
+                egui::Shape::Text(t) if t.galley.text().trim() == "Greater Gemling Torso" => {
                     Some(cs.shape.visual_bounding_rect().center())
                 }
                 _ => None,
@@ -10773,6 +10930,73 @@ mod tests {
                 && tip_texts.iter().any(|t| t.contains("Wickerman")),
             "Viscera 3s hover tooltip must render full implicit mod & description; saw: {:?}",
             tip_texts
+        );
+
+        // Hover Divination Card row for 3.5s -> tooltip must display reward + side artwork panel
+        let card_pos = out1
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.text().trim() == "The Apothecary" => {
+                    Some(cs.shape.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("Divination card row visible");
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events: vec![egui::Event::PointerMoved(card_pos)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_inventory(ui, &state);
+                });
+            },
+        );
+        app.stash_hover_since = Instant::now() - Duration::from_millis(3500);
+        let mut card_tip_texts = Vec::new();
+        let mut card_tip_has_mesh = false;
+        for _ in 0..2 {
+            let out_card = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    events: vec![egui::Event::PointerMoved(card_pos)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.render_inventory(ui, &state);
+                    });
+                },
+            );
+            card_tip_texts = collect_texts(&out_card.shapes);
+            card_tip_has_mesh = out_card
+                .shapes
+                .iter()
+                .any(|cs| matches!(cs.shape, egui::Shape::Mesh(_)));
+        }
+        assert!(
+            card_tip_texts.iter().any(|t| t.contains("Mageblood"))
+                && card_tip_texts
+                    .iter()
+                    .any(|t| t.contains("Some things are better left bottled")),
+            "Divination Card tooltip must render reward & flavour; saw: {:?}",
+            card_tip_texts
+        );
+        assert!(
+            card_tip_has_mesh,
+            "Divination Card tooltip must paint the side-by-side card artwork texture"
+        );
+        // Side art plate shows card title caption beside the main tooltip header -> >= 2 occurrences of "The Apothecary" in tooltip
+        let apoth_count = card_tip_texts
+            .iter()
+            .filter(|t| t.trim() == "The Apothecary")
+            .count();
+        assert!(
+            apoth_count >= 3,
+            "Expected The Apothecary in table row, tooltip header, and side artwork caption; got {apoth_count}"
         );
 
         // Searching by Viscera mod text must filter cleanly to that Viscera row

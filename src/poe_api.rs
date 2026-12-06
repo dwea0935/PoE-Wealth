@@ -86,6 +86,7 @@ struct RawPoeItem {
     flavour_text: Vec<String>,
     descr_text: String,
     sec_descr_text: String,
+    art_filename: String,
     influences: Vec<String>,
     icon: String,
 }
@@ -97,6 +98,8 @@ pub struct ItemTooltipData {
     pub properties: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requirements: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sec_descr_text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub enchant_mods: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -111,12 +114,15 @@ pub struct ItemTooltipData {
     pub flavour_text: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub descr_text: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub card_art: String,
 }
 
 impl ItemTooltipData {
     pub fn is_empty(&self) -> bool {
         self.properties.is_empty()
             && self.requirements.is_empty()
+            && self.sec_descr_text.is_empty()
             && self.enchant_mods.is_empty()
             && self.implicit_mods.is_empty()
             && self.fractured_mods.is_empty()
@@ -124,7 +130,46 @@ impl ItemTooltipData {
             && self.crafted_mods.is_empty()
             && self.flavour_text.is_empty()
             && self.descr_text.is_empty()
+            && self.card_art.is_empty()
     }
+}
+
+struct ParsedItemMod {
+    text: String,
+    fractured: bool,
+    crafted: bool,
+}
+
+/// Parses both GGG 3.29+ `ItemMod` objects (`{"description": "...", "flags": {"fractured": true, ...}}`)
+/// and legacy plain string modifiers seamlessly.
+fn parse_item_mod_value(v: &serde_json::Value) -> Option<ParsedItemMod> {
+    if let Some(s) = v.as_str() {
+        return Some(ParsedItemMod {
+            text: s.to_string(),
+            fractured: false,
+            crafted: false,
+        });
+    }
+    let obj = v.as_object()?;
+    let text = obj
+        .get("description")
+        .or_else(|| obj.get("text"))
+        .and_then(|x| x.as_str())?
+        .to_string();
+    let flags = obj.get("flags").and_then(|f| f.as_object());
+    let fractured = flags
+        .and_then(|f| f.get("fractured"))
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false);
+    let crafted = flags
+        .and_then(|f| f.get("crafted"))
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false);
+    Some(ParsedItemMod {
+        text,
+        fractured,
+        crafted,
+    })
 }
 
 fn check_ggg_error(root: &serde_json::Value, endpoint: &str) -> Result<()> {
@@ -301,30 +346,73 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
             .and_then(|x| x.as_array())
             .map(|arr| {
                 arr.iter()
-                    .filter_map(|m| m.as_str().map(str::to_string))
+                    .filter_map(parse_item_mod_value)
+                    .map(|m| m.text)
                     .collect()
             })
+            .unwrap_or_default()
+    };
+    let parse_typed_mods = |key: &str| -> Vec<ParsedItemMod> {
+        obj.get(key)
+            .and_then(|x| x.as_array())
+            .map(|arr| arr.iter().filter_map(parse_item_mod_value).collect())
             .unwrap_or_default()
     };
     let properties = parse_props("properties");
     let requirements = parse_props("requirements");
     let enchant_mods = parse_str_arr("enchantMods");
-    let implicit_mods = parse_str_arr("implicitMods");
+    let mut implicit_mods = parse_str_arr("implicitMods");
+    let scourge_mods = parse_str_arr("scourgeMods");
+    if !scourge_mods.is_empty() {
+        implicit_mods.extend(scourge_mods);
+    }
     let utility_mods = parse_str_arr("utilityMods");
     let mutated_mods = parse_str_arr("mutatedMods");
-    let fractured_mods = parse_str_arr("fracturedMods");
-    let explicit_mods = parse_str_arr("explicitMods");
-    let crafted_mods = parse_str_arr("craftedMods");
+    let mut fractured_mods = parse_str_arr("fracturedMods");
+    let mut explicit_mods = Vec::new();
+    let mut crafted_mods = parse_str_arr("craftedMods");
+    for m in parse_typed_mods("explicitMods") {
+        if m.fractured {
+            fractured_mods.push(m.text);
+        } else if m.crafted {
+            crafted_mods.push(m.text);
+        } else {
+            explicit_mods.push(m.text);
+        }
+    }
+    // Vaal / Hybrid Skill Gems carry base skill description & mods under `hybrid`
+    if explicit_mods.is_empty() {
+        if let Some(hyb) = obj.get("hybrid").and_then(|h| h.as_object()) {
+            if let Some(arr) = hyb.get("explicitMods").and_then(|x| x.as_array()) {
+                explicit_mods.extend(arr.iter().filter_map(parse_item_mod_value).map(|m| m.text));
+            }
+        }
+    }
     let flavour_text = parse_str_arr("flavourText");
     let descr_text = obj
         .get("descrText")
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_string();
-    let sec_descr_text = obj
+    let mut sec_descr_text = obj
         .get("secDescrText")
         .and_then(|x| x.as_str())
         .unwrap_or("")
+        .to_string();
+    if sec_descr_text.is_empty() {
+        if let Some(hyb_sec) = obj
+            .get("hybrid")
+            .and_then(|h| h.get("secDescrText"))
+            .and_then(|x| x.as_str())
+        {
+            sec_descr_text = hyb_sec.to_string();
+        }
+    }
+    let art_filename = obj
+        .get("artFilename")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
         .to_string();
     let mut influences: Vec<String> = obj
         .get("influences")
@@ -377,6 +465,7 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
         flavour_text,
         descr_text,
         sec_descr_text,
+        art_filename,
         influences,
         icon,
     })
@@ -802,15 +891,16 @@ fn build_item_tooltip_data(raw: &RawPoeItem) -> ItemTooltipData {
             .collect()
     };
 
-    let mut descr_parts: Vec<String> = Vec::new();
-    let sec = strip_poe_markup(&raw.sec_descr_text);
-    if !sec.is_empty() {
-        descr_parts.push(sec);
-    }
-    let descr = strip_poe_markup(&raw.descr_text);
-    if !descr.is_empty() {
-        descr_parts.push(descr);
-    }
+    let sec_descr_text = strip_poe_markup(&raw.sec_descr_text);
+    let descr_text = strip_poe_markup(&raw.descr_text);
+    let card_art = if !raw.art_filename.is_empty() {
+        format!(
+            "https://web.poecdn.com/image/divination-card/{}.png",
+            raw.art_filename
+        )
+    } else {
+        String::new()
+    };
 
     let mut implicit_mods = clean_vec(&raw.implicit_mods);
     if !raw.utility_mods.is_empty() {
@@ -828,13 +918,15 @@ fn build_item_tooltip_data(raw: &RawPoeItem) -> ItemTooltipData {
     ItemTooltipData {
         properties,
         requirements,
+        sec_descr_text,
         enchant_mods: clean_vec(&raw.enchant_mods),
         implicit_mods,
         fractured_mods: clean_vec(&raw.fractured_mods),
         explicit_mods,
         crafted_mods: clean_vec(&raw.crafted_mods),
         flavour_text: clean_vec(&raw.flavour_text),
-        descr_text: descr_parts.join("\n"),
+        descr_text,
+        card_art,
     }
 }
 
@@ -1270,5 +1362,134 @@ mod tests {
             vec!["18% increased Energy Shield from Equipped Body Armour"]
         );
         assert!(items[1].tooltip.descr_text.contains("Wickerman"));
+    }
+
+    #[test]
+    fn parses_ggg_329_item_mod_objects_for_viscera_gems_flasks_currency_and_div_cards() {
+        let json = r#"{
+            "tabs": [],
+            "items": [
+                {
+                    "id": "lycia1",
+                    "name": "",
+                    "typeLine": "Nightmarish Wings of Lycia",
+                    "baseType": "Nightmarish Wings of Lycia",
+                    "frameType": 15,
+                    "ilvl": 83,
+                    "properties": [{"name": "Torso", "values": [], "displayMode": 0}],
+                    "implicitMods": [
+                        {"description": "12% increased Damage taken from Damage over Time"},
+                        {"description": "+2% to maximum Chaos Resistance", "flags": {"mutated": true}}
+                    ],
+                    "descrText": "Take this to the Wickerman in a town or hideout to attach it."
+                },
+                {
+                    "id": "card1",
+                    "name": "",
+                    "typeLine": "The Apothecary",
+                    "baseType": "The Apothecary",
+                    "artFilename": "TheApothecary",
+                    "stackSize": 2,
+                    "frameType": 6,
+                    "properties": [{"name": "Stack Size", "values": [["2/5", 0]], "displayMode": 0}],
+                    "explicitMods": [
+                        {"description": "<uniqueitem>{Mageblood}"}
+                    ],
+                    "flavourText": ["Some things are better left bottled."]
+                },
+                {
+                    "id": "gem1",
+                    "name": "",
+                    "typeLine": "Penance Brand of Dissipation",
+                    "baseType": "Penance Brand of Dissipation",
+                    "frameType": 4,
+                    "properties": [
+                        {"name": "Level", "values": [["19", 0]], "displayMode": 0},
+                        {"name": "Quality", "values": [["+20%", 1]], "displayMode": 0}
+                    ],
+                    "secDescrText": "Creates a magical brand which can attach to a nearby enemy.",
+                    "explicitMods": [
+                        {"description": "Deals 567 to 851 Physical Damage"},
+                        {"description": "50% of Physical Damage Converted to Lightning Damage"}
+                    ],
+                    "descrText": "Place into an item socket to gain this skill."
+                },
+                {
+                    "id": "curr1",
+                    "name": "",
+                    "typeLine": "Orb of Unmaking",
+                    "baseType": "Orb of Unmaking",
+                    "frameType": 5,
+                    "explicitMods": [
+                        {"description": "Grants 1 Atlas Passive Refund Point"}
+                    ],
+                    "descrText": "Right click on this item to use it."
+                },
+                {
+                    "id": "rare1",
+                    "name": "Brimstone Band",
+                    "typeLine": "Amethyst Ring",
+                    "baseType": "Amethyst Ring",
+                    "frameType": 2,
+                    "implicitMods": [{"description": "+23% to Chaos Resistance"}],
+                    "explicitMods": [
+                        {"description": "+78 to maximum Life", "flags": {"fractured": true}},
+                        {"description": "+45% to Cold Resistance"},
+                        {"description": "-7 to Total Mana Cost of Non-Channelling Skills", "flags": {"crafted": true}}
+                    ]
+                }
+            ]
+        }"#;
+
+        let (_, items) = parse_stash_response(json, 0, Some("Test")).expect("3.29 ItemMod parse");
+        assert_eq!(items.len(), 5);
+
+        // Viscera (`Nightmarish Wings of Lycia`) ItemMod implicits parsed cleanly
+        assert_eq!(
+            items[0].tooltip.implicit_mods,
+            vec![
+                "12% increased Damage taken from Damage over Time",
+                "+2% to maximum Chaos Resistance",
+            ]
+        );
+
+        // Divination Card reward + full `web.poecdn.com` card artwork URL
+        assert_eq!(items[1].tooltip.explicit_mods, vec!["Mageblood"]);
+        assert_eq!(
+            items[1].tooltip.card_art,
+            "https://web.poecdn.com/image/divination-card/TheApothecary.png"
+        );
+
+        // Skill Gem `secDescrText` separated cleanly from `descrText` + explicit stat mods parsed
+        assert_eq!(
+            items[2].tooltip.sec_descr_text,
+            "Creates a magical brand which can attach to a nearby enemy."
+        );
+        assert_eq!(
+            items[2].tooltip.explicit_mods,
+            vec![
+                "Deals 567 to 851 Physical Damage",
+                "50% of Physical Damage Converted to Lightning Damage",
+            ]
+        );
+        assert_eq!(
+            items[2].tooltip.descr_text,
+            "Place into an item socket to gain this skill."
+        );
+
+        // Currency explicit effect parsed cleanly
+        assert_eq!(
+            items[3].tooltip.explicit_mods,
+            vec!["Grants 1 Atlas Passive Refund Point"]
+        );
+
+        // Fractured & crafted ItemMod flags routed cleanly to distinct mod sections
+        assert_eq!(items[4].tooltip.implicit_mods, vec!["+23% to Chaos Resistance"]);
+        assert_eq!(items[4].tooltip.fractured_mods, vec!["+78 to maximum Life"]);
+        assert_eq!(items[4].tooltip.explicit_mods, vec!["+45% to Cold Resistance"]);
+        assert_eq!(
+            items[4].tooltip.crafted_mods,
+            vec!["-7 to Total Mana Cost of Non-Channelling Skills"]
+        );
     }
 }

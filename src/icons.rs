@@ -112,6 +112,13 @@ impl IconCache {
         None
     }
 
+    #[cfg(test)]
+    pub fn insert_test_texture(&mut self, ctx: &egui::Context, url: &str, w: usize, h: usize) {
+        let img = ColorImage::new([w, h], Color32::from_rgb(90, 120, 160));
+        let handle = ctx.load_texture(format!("test:{url}"), img, TextureOptions::LINEAR);
+        self.textures.insert(url.to_string(), Some(handle));
+    }
+
     /// Paints a fixed `box_size x box_size` item/currency icon preserving original aspect ratio
     /// and true PNG/WebP alpha transparency (no opaque background fill behind loaded icons).
     pub fn paint_icon(&mut self, ui: &mut egui::Ui, url: &str, box_size: f32) {
