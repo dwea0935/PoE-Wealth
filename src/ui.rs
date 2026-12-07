@@ -279,6 +279,12 @@ pub struct PoeWealthApp {
 
     // Tight damped smooth scroll + rubber-band edge overscroll per scrollable region
     scroll_feels: HashMap<&'static str, ScrollFeel>,
+
+    // Virtualized Snapshots scroll viewport settle gate + deduplicated archive decompression requests
+    snap_scroll_range: std::ops::Range<usize>,
+    snap_scroll_changed_at: f64,
+    snap_prefetched_range: Option<std::ops::Range<usize>>,
+    snap_last_requested_id: Option<i64>,
 }
 
 fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -1061,6 +1067,10 @@ impl PoeWealthApp {
             stash_cat_items_ptr: 0,
             stash_cat_names: Vec::new(),
             scroll_feels: HashMap::new(),
+            snap_scroll_range: 0..0,
+            snap_scroll_changed_at: 0.0,
+            snap_prefetched_range: None,
+            snap_last_requested_id: None,
         }
     }
 
@@ -1196,6 +1206,9 @@ impl eframe::App for PoeWealthApp {
             self.filter_tab_id = None;
             self.filter_category = "All".to_string();
             self.selected_snapshot_id = None;
+            self.snap_scroll_range = 0..0;
+            self.snap_prefetched_range = None;
+            self.snap_last_requested_id = None;
             self.selected_goal_id = None;
             self.char_ui = character_ui::CharacterTabUiState::default();
             self.char_picker_open = false;
@@ -4220,9 +4233,10 @@ impl PoeWealthApp {
                 } else {
                     format!("{sign}{:.2} div", s.delta_chaos / last_div_rate.max(20.0))
                 };
+                let flow_n = s.effective_flow_count();
                 if s.duration_secs == 0 {
                     (Some(age_hdr), "Baseline snapshot".to_string(), None)
-                } else if s.deltas.is_empty() && s.delta_chaos < -0.05 {
+                } else if flow_n == 0 && s.delta_chaos < -0.05 {
                     (
                         Some(age_hdr),
                         format!("{alt_val} · Loss purely from price changes"),
@@ -4230,7 +4244,7 @@ impl PoeWealthApp {
                             "No items were lost — this value decrease is entirely from market price shifts on held items.",
                         ),
                     )
-                } else if s.deltas.is_empty() && s.delta_chaos > 0.05 {
+                } else if flow_n == 0 && s.delta_chaos > 0.05 {
                     (
                         Some(age_hdr),
                         format!("{alt_val} · Gain purely from price changes"),
@@ -4238,10 +4252,9 @@ impl PoeWealthApp {
                             "No item stacks changed — this value increase is entirely from market price shifts on held items.",
                         ),
                     )
-                } else if !s.deltas.is_empty() {
-                    let n = s.deltas.len();
-                    let word = if n == 1 { "item change" } else { "item changes" };
-                    (Some(age_hdr), format!("{alt_val} · {n} {word}"), None)
+                } else if flow_n > 0 {
+                    let word = if flow_n == 1 { "item change" } else { "item changes" };
+                    (Some(age_hdr), format!("{alt_val} · {flow_n} {word}"), None)
                 } else {
                     (Some(age_hdr), format!("{alt_val} · No changes"), None)
                 }
@@ -4808,20 +4821,28 @@ impl PoeWealthApp {
                             true,
                             ACCENT_GOLD,
                             ACCENT_GOLD_DIM,
-                            Some("Run tiered retention (48h full / 14d hourly / 180d daily) and SQLite VACUUM"),
+                            Some("Promote aged snapshots to compressed archives (7d / 30d / 180d+) and VACUUM all SQLite tiers"),
                         ) {
                             self.handle.send(TrackerCommand::CompactDatabase);
                         }
 
                         ui.add_space(4.0);
+                        let hot_mb = state.db_stats.hot_size_bytes as f64 / (1024.0 * 1024.0);
+                        let arch_mb = state.db_stats.archive_size_bytes as f64 / (1024.0 * 1024.0);
+                        let hot_snaps = state
+                            .db_stats
+                            .total_snapshots
+                            .saturating_sub(state.db_stats.archived_snapshots);
                         ui.label(
                             RichText::new(format!("SQLite DB: {db_mb:.2} MB"))
                                 .font(Self::font_mono(11.0))
                                 .color(TEXT_SECONDARY),
                         )
                         .on_hover_text(format!(
-                            "Local SQLite database ({} snapshots, {} delta rows)",
-                            state.db_stats.total_snapshots, state.db_stats.total_delta_rows
+                            "Hot DB (<7d): {hot_mb:.2} MB ({hot_snaps} snapshots, {} hot delta rows)\nCompressed Archives (7d / 30d / 180d+): {arch_mb:.2} MB ({} archived snapshots, {} in RAM cache)",
+                            state.db_stats.total_delta_rows,
+                            state.db_stats.archived_snapshots,
+                            state.archived_detail_cache.len(),
                         ));
                     });
                 },
@@ -4913,9 +4934,12 @@ impl PoeWealthApp {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            RichText::new("48h full / 14d hourly / 180d daily")
+                            RichText::new("<7d hot · 7d / 30d / 180d archives")
                                 .font(FontId::proportional(10.0))
                                 .color(TEXT_MUTED),
+                        )
+                        .on_hover_text(
+                            "Lossless 4-tier storage: <7d hot in poe-wealth.db, 7–30d in poe-wealth-7d.db (L3), 30–180d in poe-wealth-30d.db (L6), and 180d+ in poe-wealth-180d.db (L9). Full item & price details are never pruned.",
                         );
                     });
                 });
@@ -4934,10 +4958,74 @@ impl PoeWealthApp {
                     sa = sa.vertical_scroll_offset(off);
                 }
                 let mut delete_snap_id: Option<i64> = None;
-                let out = sa.show(ui, |ui| {
+                // Deterministic 36px row height (26px inner row + 2x5px Frame margin) + 5px spacing:
+                // virtualized `show_rows` renders only the ~12–18 visible rows out of 50,000+ snapshots!
+                const SNAP_ROW_INNER_H: f32 = 26.0;
+                const SNAP_ROW_OUTER_H: f32 = 36.0;
+                ui.spacing_mut().item_spacing.y = 5.0;
+                let out = sa.show_rows(ui, SNAP_ROW_OUTER_H, total_snaps, |ui, row_range| {
                     ui.spacing_mut().item_spacing.y = 5.0;
+                    let (now_secs, pointer_down) =
+                        ui.ctx().input(|i| (i.time, i.pointer.primary_down()));
+                    if row_range != self.snap_scroll_range {
+                        self.snap_scroll_range = row_range.clone();
+                        self.snap_scroll_changed_at = now_secs;
+                        self.snap_prefetched_range = None;
+                    }
+
+                    // Proactive 6-row lookahead + 120ms viewport-settle gate:
+                    // While actively dragging/scrolling, ZERO archive decompression jobs are spawned.
+                    // Once the viewport settles (including within 6 rows of the 7-day archive boundary),
+                    // up to 8 nearby archived snapshots are decompressed in the background into the 32-slot LRU.
+                    if self.snap_prefetched_range.as_ref() != Some(&row_range) {
+                        let look_start = row_range.start.saturating_sub(2);
+                        let look_end = (row_range.end + 6).min(total_snaps);
+                        let mut has_uncached_nearby = false;
+                        for r_idx in look_start..look_end {
+                            let s = &state.snapshots[total_snaps - 1 - r_idx];
+                            if s.archive_tier > 0 && !state.archived_detail_cache.contains(s.id) {
+                                has_uncached_nearby = true;
+                                break;
+                            }
+                        }
+                        if !has_uncached_nearby {
+                            self.snap_prefetched_range = Some(row_range.clone());
+                        } else if !pointer_down && (now_secs - self.snap_scroll_changed_at) >= 0.12 {
+                            let mut batch: Vec<(i64, u8)> = Vec::with_capacity(8);
+                            if let Some(sel) = selected_id
+                                .and_then(|id| state.snapshots.iter().find(|s| s.id == id))
+                            {
+                                if sel.archive_tier > 0
+                                    && !state.archived_detail_cache.contains(sel.id)
+                                {
+                                    batch.push((sel.id, sel.archive_tier));
+                                    self.snap_last_requested_id = Some(sel.id);
+                                }
+                            }
+                            for r_idx in look_start..look_end {
+                                if batch.len() >= 8 {
+                                    break;
+                                }
+                                let s = &state.snapshots[total_snaps - 1 - r_idx];
+                                if s.archive_tier > 0
+                                    && !state.archived_detail_cache.contains(s.id)
+                                    && !batch.iter().any(|(id, _)| *id == s.id)
+                                {
+                                    batch.push((s.id, s.archive_tier));
+                                }
+                            }
+                            if !batch.is_empty() {
+                                self.handle.request_archived_snapshots(batch);
+                            }
+                            self.snap_prefetched_range = Some(row_range.clone());
+                        } else {
+                            ui.ctx().request_repaint_after(Duration::from_millis(125));
+                        }
+                    }
+
                     let sel_blend = self.snap_dissolve.selection_blend(ui.ctx());
-                    for snap in state.snapshots.iter().rev() {
+                    for row_idx in row_range {
+                        let snap = &state.snapshots[total_snaps - 1 - row_idx];
                         let selected = selected_id == Some(snap.id);
                         let local_t = snap.timestamp.with_timezone(&Local);
                         // Uniform ISO 8601 date-time (`YYYY-MM-DD HH:MM`) across every snapshot
@@ -4957,10 +5045,12 @@ impl PoeWealthApp {
                             .stroke(Stroke::NONE)
                             .inner_margin(Margin::symmetric(8, 5))
                             .show(ui, |ui| {
+                                ui.set_min_height(SNAP_ROW_INNER_H);
+                                ui.set_max_height(SNAP_ROW_INNER_H);
                                 let inner_row_w = ui.available_width();
                                 let del_w = 22.0_f32;
                                 let click_w = (inner_row_w - del_w - 6.0).max(80.0);
-                                let row_h = 26.0_f32;
+                                let row_h = SNAP_ROW_INNER_H;
                                 let mut row_hovered = false;
                                 let mut row_clicked = false;
 
@@ -5151,10 +5241,21 @@ impl PoeWealthApp {
                             self.selected_snapshot_id = Some(snap.id);
                             selected_id = Some(snap.id);
                             self.snap_dissolve.sync_key(snap.id);
+                            if snap.archive_tier > 0
+                                && !state.archived_detail_cache.contains(snap.id)
+                            {
+                                self.snap_last_requested_id = Some(snap.id);
+                                self.handle.request_archived_snapshots(vec![(
+                                    snap.id,
+                                    snap.archive_tier,
+                                )]);
+                            }
                             if self.snapshot_diff_tab != SnapshotDiffTab::GearUpgrades {
-                                if snap.deltas.is_empty() && !snap.price_deltas.is_empty() {
+                                let fc = snap.effective_flow_count();
+                                let pc = snap.effective_price_count();
+                                if fc == 0 && pc > 0 {
                                     self.snapshot_diff_tab = SnapshotDiffTab::PriceChanges;
-                                } else if !snap.deltas.is_empty() && snap.price_deltas.is_empty() {
+                                } else if fc > 0 && pc == 0 {
                                     self.snapshot_diff_tab = SnapshotDiffTab::ItemFlow;
                                 }
                             }
@@ -5237,6 +5338,49 @@ impl PoeWealthApp {
                             },
                         );
                     });
+                    let cached_archive = if snap.archive_tier > 0 {
+                        state.archived_detail_cache.get(snap.id)
+                    } else {
+                        None
+                    };
+                    let archive_loading = snap.archive_tier > 0
+                        && snap.deltas.is_empty()
+                        && snap.price_deltas.is_empty()
+                        && cached_archive.is_none();
+                    if archive_loading && self.snap_last_requested_id != Some(snap.id) {
+                        self.snap_last_requested_id = Some(snap.id);
+                        self.handle
+                            .request_archived_snapshots(vec![(snap.id, snap.archive_tier)]);
+                    } else if !archive_loading && self.snap_last_requested_id == Some(snap.id) {
+                        self.snap_last_requested_id = None;
+                    }
+                    let deltas: &[crate::tracker::SnapshotItemDelta] =
+                        if !snap.deltas.is_empty() || snap.archive_tier == 0 {
+                            &snap.deltas
+                        } else if let Some(arch) = cached_archive {
+                            &arch.deltas
+                        } else {
+                            &[]
+                        };
+                    let price_deltas: &[crate::tracker::SnapshotPriceDelta] =
+                        if !snap.price_deltas.is_empty() || snap.archive_tier == 0 {
+                            &snap.price_deltas
+                        } else if let Some(arch) = cached_archive {
+                            &arch.price_deltas
+                        } else {
+                            &[]
+                        };
+                    let eff_flow_count = if archive_loading {
+                        snap.effective_flow_count()
+                    } else {
+                        deltas.len()
+                    };
+                    let eff_price_count = if archive_loading {
+                        snap.effective_price_count()
+                    } else {
+                        price_deltas.len()
+                    };
+
                     let s0 = next_shape_idx(ui.ctx(), ui.layer_id());
                     ui.add_space(4.0);
                     let local_t = snap.timestamp.with_timezone(&Local);
@@ -5269,7 +5413,7 @@ impl PoeWealthApp {
                                 "{}  |  Net Worth: {}  |  {} item changes ({}){build_meta}",
                                 local_t.format("%Y-%m-%d %H:%M"),
                                 format_chaos_or_div(snap.total_chaos, snap.divine_chaos),
-                                snap.deltas.len(),
+                                eff_flow_count,
                                 span_lbl
                             ))
                             .font(Self::font_mono(11.0))
@@ -5277,12 +5421,11 @@ impl PoeWealthApp {
                         )
                         .truncate(),
                     );
-                    let item_flow_chaos: f64 = snap.deltas.iter().map(|d| d.total_chaos).sum();
+                    let item_flow_chaos: f64 = deltas.iter().map(|d| d.total_chaos).sum();
                     let market_shift_chaos = snap.delta_chaos - item_flow_chaos;
-                    let price_list_chaos: f64 =
-                        snap.price_deltas.iter().map(|d| d.total_chaos).sum();
-                    let is_legacy_unrecorded_price_only = snap.price_deltas.is_empty()
-                        && snap.deltas.is_empty()
+                    let price_list_chaos: f64 = price_deltas.iter().map(|d| d.total_chaos).sum();
+                    let is_legacy_unrecorded_price_only = eff_price_count == 0
+                        && eff_flow_count == 0
                         && snap.duration_secs > 0;
                     let shown_price_shift = if is_legacy_unrecorded_price_only {
                         market_shift_chaos
@@ -5331,14 +5474,14 @@ impl PoeWealthApp {
                         if render_sub_tab(
                             ui,
                             self.snapshot_diff_tab == SnapshotDiffTab::ItemFlow,
-                            format!("Item Flow ({})", snap.deltas.len()),
+                            format!("Item Flow ({eff_flow_count})"),
                         ) {
                             self.snapshot_diff_tab = SnapshotDiffTab::ItemFlow;
                         }
                         if render_sub_tab(
                             ui,
                             self.snapshot_diff_tab == SnapshotDiffTab::PriceChanges,
-                            format!("Price Changes ({})", snap.price_deltas.len()),
+                            format!("Price Changes ({eff_price_count})"),
                         ) {
                             self.snapshot_diff_tab = SnapshotDiffTab::PriceChanges;
                         }
@@ -5353,31 +5496,40 @@ impl PoeWealthApp {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             match self.snapshot_diff_tab {
                                 SnapshotDiffTab::ItemFlow | SnapshotDiffTab::PriceChanges => {
-                                    let (active_val, active_lbl) = match self.snapshot_diff_tab {
-                                        SnapshotDiffTab::ItemFlow => (item_flow_chaos, "Flow"),
-                                        SnapshotDiffTab::PriceChanges => {
-                                            (shown_price_shift, "Shift")
-                                        }
-                                        SnapshotDiffTab::GearUpgrades => unreachable!(),
-                                    };
-                                    let col = if active_val > 0.05 {
-                                        ACCENT_GREEN
-                                    } else if active_val < -0.05 {
-                                        ACCENT_RED
+                                    if archive_loading {
+                                        ui.label(
+                                            RichText::new("Archive...")
+                                                .font(Self::font_mono(10.5))
+                                                .color(TEXT_MUTED),
+                                        );
                                     } else {
-                                        TEXT_MUTED
-                                    };
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{active_lbl}: {}",
-                                            format_signed_chaos_or_div(
-                                                active_val,
-                                                snap.divine_chaos
-                                            )
-                                        ))
-                                        .font(Self::font_mono(10.5))
-                                        .color(col),
-                                    );
+                                        let (active_val, active_lbl) = match self.snapshot_diff_tab
+                                        {
+                                            SnapshotDiffTab::ItemFlow => (item_flow_chaos, "Flow"),
+                                            SnapshotDiffTab::PriceChanges => {
+                                                (shown_price_shift, "Shift")
+                                            }
+                                            SnapshotDiffTab::GearUpgrades => unreachable!(),
+                                        };
+                                        let col = if active_val > 0.05 {
+                                            ACCENT_GREEN
+                                        } else if active_val < -0.05 {
+                                            ACCENT_RED
+                                        } else {
+                                            TEXT_MUTED
+                                        };
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{active_lbl}: {}",
+                                                format_signed_chaos_or_div(
+                                                    active_val,
+                                                    snap.divine_chaos
+                                                )
+                                            ))
+                                            .font(Self::font_mono(10.5))
+                                            .color(col),
+                                        );
+                                    }
                                 }
                                 SnapshotDiffTab::GearUpgrades => {
                                     if snap.build_delta_chaos.abs() >= 1.0 {
@@ -5419,7 +5571,16 @@ impl PoeWealthApp {
                     let diff_h = (list_h - 122.0).max(130.0);
                     match self.snapshot_diff_tab {
                         SnapshotDiffTab::ItemFlow => {
-                            if snap.deltas.is_empty() {
+                            if archive_loading {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new("Decompressing archived snapshot details...")
+                                            .font(FontId::proportional(11.5))
+                                            .color(TEXT_MUTED),
+                                    )
+                                    .wrap(),
+                                );
+                            } else if deltas.is_empty() {
                                 let empty_msg = if snap.duration_secs == 0 {
                                     format!(
                                         "Baseline snapshot captured ({} across {} valued stacks). Your next snapshot will diff every gained and spent item against this economy state.",
@@ -5435,7 +5596,7 @@ impl PoeWealthApp {
                                         )
                                     )
                                 } else {
-                                    "No item stack changes recorded for this snapshot (or detailed deltas pruned after 7 days)."
+                                    "No item stack changes above your minimum item threshold recorded for this snapshot."
                                         .to_string()
                                 };
                                 ui.add(
@@ -5460,7 +5621,7 @@ impl PoeWealthApp {
                                     sa = sa.vertical_scroll_offset(off);
                                 }
                                 let diff_out = sa.show(ui, |ui| {
-                                    for item in &snap.deltas {
+                                    for item in deltas {
                                         ui.horizontal(|ui| {
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -5531,7 +5692,16 @@ impl PoeWealthApp {
                             }
                         }
                         SnapshotDiffTab::PriceChanges => {
-                            if snap.price_deltas.is_empty() {
+                            if archive_loading {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new("Decompressing archived snapshot details...")
+                                            .font(FontId::proportional(11.5))
+                                            .color(TEXT_MUTED),
+                                    )
+                                    .wrap(),
+                                );
+                            } else if price_deltas.is_empty() {
                                 let empty_msg = if snap.duration_secs == 0 {
                                     "Baseline snapshot — subsequent snapshots record per-item market price changes on all held stacks.".to_string()
                                 } else if is_legacy_unrecorded_price_only
@@ -5544,7 +5714,7 @@ impl PoeWealthApp {
                                             snap.divine_chaos
                                         )
                                     )
-                                } else if !snap.deltas.is_empty()
+                                } else if eff_flow_count > 0
                                     && market_shift_chaos.abs() >= 1.0
                                 {
                                     format!(
@@ -5579,7 +5749,7 @@ impl PoeWealthApp {
                                     sa = sa.vertical_scroll_offset(off);
                                 }
                                 let p_out = sa.show(ui, |ui| {
-                                    for item in &snap.price_deltas {
+                                    for item in price_deltas {
                                         ui.horizontal(|ui| {
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -11834,7 +12004,7 @@ impl PoeWealthApp {
                     if ui
                         .small_button("Compact DB")
                         .on_hover_text(
-                            "Prune old snapshot deltas (>7d), downsample >48h hourly & >14d daily, and run VACUUM",
+                            "Promote aged snapshots (>7d / >30d / >180d) into compressed archive DBs and run SQLite VACUUM",
                         )
                         .clicked()
                     {
@@ -11842,14 +12012,24 @@ impl PoeWealthApp {
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         let mb = state.db_stats.db_size_bytes as f64 / (1024.0 * 1024.0);
+                        let hot_mb = state.db_stats.hot_size_bytes as f64 / (1024.0 * 1024.0);
+                        let arch_mb = state.db_stats.archive_size_bytes as f64 / (1024.0 * 1024.0);
+                        let db_line = if state.db_stats.archive_size_bytes > 0 {
+                            format!(
+                                "SQLite DB: {mb:.2} MB ({hot_mb:.2} hot + {arch_mb:.2} archived)  |  {} snapshots (<7d hot · 7d/30d/180d+ lossless)",
+                                state.db_stats.total_snapshots
+                            )
+                        } else {
+                            format!(
+                                "SQLite DB: {mb:.2} MB  |  {} snapshots  (<7d hot · 7d / 30d / 180d+ lossless archives)",
+                                state.db_stats.total_snapshots
+                            )
+                        };
                         ui.add(
                             egui::Label::new(
-                                RichText::new(format!(
-                                    "SQLite DB: {:.2} MB  |  {} snapshots  (48h full / 14d hourly / 180d daily)",
-                                    mb, state.db_stats.total_snapshots
-                                ))
-                                .font(Self::font_mono(10.0))
-                                .color(TEXT_MUTED),
+                                RichText::new(db_line)
+                                    .font(Self::font_mono(10.0))
+                                    .color(TEXT_MUTED),
                             )
                             .truncate(),
                         );
@@ -14427,6 +14607,10 @@ mod tests {
             stash_cat_items_ptr: 0,
             stash_cat_names: Vec::new(),
             scroll_feels: HashMap::new(),
+            snap_scroll_range: 0..0,
+            snap_scroll_changed_at: 0.0,
+            snap_prefetched_range: None,
+            snap_last_requested_id: None,
         }
     }
 
@@ -17816,5 +18000,298 @@ mod tests {
         }
         let _ = run_frame(&mut app, &ctx, 4.30, Vec::new());
         assert_eq!(app.active_tab, NavTab::Settings);
+    }
+
+    #[test]
+    fn virtualized_snapshots_3000_rows_suppresses_drag_spam_and_renders_lru_archive() {
+        let ctx = egui::Context::default();
+        install_crisp_fonts(&ctx);
+        apply_obsidian_theme(&ctx);
+
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = make_test_app();
+        app.handle.cmd_tx = cmd_tx;
+        app.active_tab = NavTab::Snapshots;
+
+        let mut state = app.handle.state.lock().clone();
+        let t_now = Utc::now();
+        let mut snaps = Vec::with_capacity(3_000);
+        for i in 1..=3_000_i64 {
+            let age_hours = (3_000 - i) * 3;
+            let tier = if age_hours >= 24 * 180 {
+                3
+            } else if age_hours >= 24 * 30 {
+                2
+            } else if age_hours >= 24 * 7 {
+                1
+            } else {
+                0
+            };
+            snaps.push(crate::tracker::EconomySnapshot {
+                id: i,
+                timestamp: t_now - chrono::Duration::hours(age_hours),
+                duration_secs: if i == 1 { 0 } else { 10_800 },
+                total_chaos: 10_000.0 + (i as f64) * 5.0,
+                delta_chaos: if i == 1 { 0.0 } else { 380.0 },
+                divine_chaos: 190.0,
+                stash_chaos: 10_000.0 + (i as f64) * 5.0,
+                backpack_chaos: 0.0,
+                item_count: 80,
+                trigger_kind: "auto".to_string(),
+                archive_tier: tier,
+                flow_count: 3,
+                price_count: 2,
+                deltas: Vec::new(),
+                price_deltas: Vec::new(),
+                build_chaos: 0.0,
+                build_delta_chaos: 0.0,
+                gear_chaos: 0.0,
+                gems_chaos: 0.0,
+                gear_events: Vec::new(),
+            });
+        }
+        state.snapshots = std::sync::Arc::new(snaps);
+        let size = Vec2::new(1280.0, 800.0);
+
+        fn count_x_buttons(shapes: &[egui::epaint::ClippedShape]) -> usize {
+            fn walk(shape: &egui::Shape, cnt: &mut usize) {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text().trim() == "x" => *cnt += 1,
+                    egui::Shape::Vec(v) => {
+                        for s in v {
+                            walk(s, cnt);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut cnt = 0;
+            for cs in shapes {
+                walk(&cs.shape, &mut cnt);
+            }
+            cnt
+        }
+
+        // 1. Top of list (hot <7d snapshots): virtualized `show_rows` renders ONLY the visible viewport (~15-24 rows), NOT 3,000!
+        let out_top = ctx.run(
+            egui::RawInput {
+                time: Some(1.0),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_snapshots(ui, &state);
+                });
+            },
+        );
+        let rendered_rows = count_x_buttons(&out_top.shapes);
+        assert!(
+            (10..=30).contains(&rendered_rows),
+            "Virtualized show_rows must paint only visible viewport rows out of 3,000; painted {rendered_rows}"
+        );
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "Hot <7d top viewport must trigger ZERO archive decompression queries"
+        );
+
+        // 2. Simulate continuous rapid scrollbar dragging across the entire 3,000-row year-old history:
+        // While primary pointer is held down / viewport is moving, ZERO decompression requests may fire!
+        let drag_pos = egui::pos2(600.0, 400.0);
+        for (step, off_y) in [4_000.0_f32, 18_000.0, 48_000.0, 86_000.0, 118_000.0]
+            .into_iter()
+            .enumerate()
+        {
+            if let Some(sf) = app.scroll_feels.get_mut("snapshots_list") {
+                sf.offset_y = off_y;
+                sf.target_y = off_y;
+                sf.initialized = true;
+            }
+            let mut events = vec![egui::Event::PointerMoved(drag_pos)];
+            if step == 0 {
+                events.push(egui::Event::PointerButton {
+                    pos: drag_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            // Also inject wheel scrolling while pointer is down / moving rapidly (< 120ms steps)
+            events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, -off_y),
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(1.02 + step as f64 * 0.03),
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.render_snapshots(ui, &state);
+                    });
+                },
+            );
+            assert!(
+                cmd_rx.try_recv().is_err(),
+                "Active scrollbar drag at step {step} (offset={off_y}) must NOT spam decompression requests!"
+            );
+        }
+
+        // 3. Release pointer and let viewport settle for >= 120ms -> dispatches ONE bounded prefetch batch (<= 8 rows)
+        let _ = ctx.run(
+            egui::RawInput {
+                time: Some(1.20),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events: vec![egui::Event::PointerButton {
+                    pos: drag_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_snapshots(ui, &state);
+                });
+            },
+        );
+        let settle_t = app.snap_scroll_changed_at + 0.16;
+        let _ = ctx.run(
+            egui::RawInput {
+                time: Some(settle_t),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_snapshots(ui, &state);
+                });
+            },
+        );
+        let cmd = cmd_rx
+            .try_recv()
+            .expect("Settled archived viewport must dispatch one bounded prefetch batch");
+        match cmd {
+            TrackerCommand::RequestArchivedSnapshotDetails { requests, .. } => {
+                assert!(
+                    !requests.is_empty() && requests.len() <= 8,
+                    "Settled prefetch batch must be capped to <= 8 rows; got {}",
+                    requests.len()
+                );
+            }
+            other => panic!("Expected RequestArchivedSnapshotDetails, got {:?}", other),
+        }
+        // Stationary settled frame must NOT re-send duplicate queries (0% idle DB polling)
+        let _ = ctx.run(
+            egui::RawInput {
+                time: Some(settle_t + 0.20),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_snapshots(ui, &state);
+                });
+            },
+        );
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "Stationary settled viewport must send zero duplicate prefetch commands"
+        );
+
+        // 4. Selecting a decompressed Tier-3 (180d+) snapshot from SnapshotArchiveLru renders full Item Flow cleanly
+        std::sync::Arc::make_mut(&mut state.archived_detail_cache).insert(
+            5,
+            std::sync::Arc::new(crate::tracker::ArchivedSnapshotPayload {
+                deltas: vec![
+                    crate::tracker::SnapshotItemDelta {
+                        name: "Mirror Shard".to_string(),
+                        category: "Currency".to_string(),
+                        quantity: 2,
+                        unit_chaos: 1900.0,
+                        total_chaos: 3800.0,
+                        icon: String::new(),
+                    },
+                    crate::tracker::SnapshotItemDelta {
+                        name: "Divine Orb".to_string(),
+                        category: "Currency".to_string(),
+                        quantity: 4,
+                        unit_chaos: 190.0,
+                        total_chaos: 760.0,
+                        icon: String::new(),
+                    },
+                    crate::tracker::SnapshotItemDelta {
+                        name: "Containment Scarab".to_string(),
+                        category: "Scarab".to_string(),
+                        quantity: -3,
+                        unit_chaos: 95.0,
+                        total_chaos: -285.0,
+                        icon: String::new(),
+                    },
+                ],
+                price_deltas: vec![
+                    crate::tracker::SnapshotPriceDelta {
+                        name: "Mageblood".to_string(),
+                        category: "Unique Accessory".to_string(),
+                        quantity: 1,
+                        prev_unit_chaos: 38_000.0,
+                        curr_unit_chaos: 39_500.0,
+                        total_chaos: 1_500.0,
+                        icon: String::new(),
+                    },
+                    crate::tracker::SnapshotPriceDelta {
+                        name: "Headhunter".to_string(),
+                        category: "Unique Accessory".to_string(),
+                        quantity: 1,
+                        prev_unit_chaos: 12_000.0,
+                        curr_unit_chaos: 11_600.0,
+                        total_chaos: -400.0,
+                        icon: String::new(),
+                    },
+                ],
+            }),
+        );
+        app.selected_snapshot_id = Some(5);
+        app.snap_dissolve = PanelDissolve::default();
+        app.snapshot_diff_tab = SnapshotDiffTab::ItemFlow;
+        let out_sel = ctx.run(
+            egui::RawInput {
+                time: Some(settle_t + 0.35),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_snapshots(ui, &state);
+                });
+            },
+        );
+        let mut texts = Vec::new();
+        fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &out_sel.shapes {
+            collect(&cs.shape, &mut texts);
+        }
+        assert!(
+            texts.iter().any(|t| t == "Mirror Shard"),
+            "Decompressed Tier-3 archived item delta must render in right breakdown pane; saw {:?}",
+            texts
+        );
+        assert!(texts.iter().any(|t| t == "Item Flow (3)"));
+        assert!(texts.iter().any(|t| t == "Price Changes (2)"));
     }
 }

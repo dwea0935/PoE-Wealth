@@ -11,11 +11,14 @@ use crate::poe_api::{
     TabColour,
 };
 use crate::tracker::{
-    BaselineStack, DbMaintenanceStats, EconomySnapshot, NetWorthPoint, SnapshotItemDelta,
-    SnapshotPriceDelta,
+    ArchivedSnapshotPayload, BaselineStack, DbMaintenanceStats, EconomySnapshot, NetWorthPoint,
+    SnapshotItemDelta, SnapshotPriceDelta,
 };
+use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
+use std::path::PathBuf;
 
 /// Persisted user query selections for a single gear item (saved across restarts in SQLite).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,12 +135,378 @@ impl BuildApproxBreakdown {
     }
 }
 
-/// Persistent SQLite storage (`~/.config/poe-wealth/poe-wealth.db`, WAL mode)
-/// holding synced stash items, backpack items, stash tab metadata, characters,
-/// net-worth history, and per-run profit ledgers across restarts.
+const POE_CDN_ICON_PREFIX: &str = "https://web.poecdn.com/gen/image/";
+const ARCHIVE_MAGIC_V1: &[u8; 4] = b"PWA1";
+
+/// Computes the companion SQLite archive database path for a given age tier:
+/// - Tier 1 (`7..30d`): `poe-wealth-7d.db`
+/// - Tier 2 (`30..180d`): `poe-wealth-30d.db`
+/// - Tier 3 (`>=180d`): `poe-wealth-180d.db`
+pub fn archive_db_path_for_tier(base_db_path: &Path, tier: u8) -> PathBuf {
+    let suffix = match tier {
+        1 => "7d",
+        2 => "30d",
+        _ => "180d",
+    };
+    let parent = base_db_path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = base_db_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("poe-wealth");
+    let ext = base_db_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("db");
+    parent.join(format!("{stem}-{suffix}.{ext}"))
+}
+
+fn target_archive_tier_for_age(now: DateTime<Utc>, ts: DateTime<Utc>) -> u8 {
+    let age_secs = now.signed_duration_since(ts).num_seconds();
+    if age_secs >= 180 * 86_400 {
+        3
+    } else if age_secs >= 30 * 86_400 {
+        2
+    } else if age_secs >= 7 * 86_400 {
+        1
+    } else {
+        0
+    }
+}
+
+fn compression_for_tier(tier: u8) -> Compression {
+    match tier {
+        1 => Compression::new(3), // 7-30d: fast warm compression
+        2 => Compression::new(6), // 30-180d: balanced cold compression
+        _ => Compression::best(), // >=180d: maximum level-9 compression
+    }
+}
+
+/// Encodes `deltas` + `price_deltas` into a compact `PWA1` string-interned binary frame
+/// (deduplicating repeated item names, categories, and GGG CDN icon URL prefixes) and compresses
+/// it with pure-Rust DEFLATE at the tier's level. Returns `(compressed_blob, raw_frame_bytes)`.
+pub fn encode_archived_payload(
+    deltas: &[SnapshotItemDelta],
+    price_deltas: &[SnapshotPriceDelta],
+    tier: u8,
+) -> Result<(Vec<u8>, usize)> {
+    let mut string_to_idx: HashMap<String, u32> = HashMap::new();
+    let mut strings: Vec<String> = Vec::new();
+    let mut intern = |s: &str, is_icon: bool| -> u32 {
+        let normalized = if is_icon {
+            if let Some(rest) = s.strip_prefix(POE_CDN_ICON_PREFIX) {
+                format!("\x01{rest}")
+            } else {
+                s.to_string()
+            }
+        } else {
+            s.to_string()
+        };
+        if let Some(&idx) = string_to_idx.get(&normalized) {
+            idx
+        } else {
+            let idx = strings.len() as u32;
+            strings.push(normalized.clone());
+            string_to_idx.insert(normalized, idx);
+            idx
+        }
+    };
+
+    let mut flow_rows: Vec<(u32, u32, u32, i32, f64, f64)> = Vec::with_capacity(deltas.len());
+    for d in deltas {
+        let ni = intern(&d.name, false);
+        let ci = intern(&d.category, false);
+        let ii = intern(&d.icon, true);
+        flow_rows.push((ni, ci, ii, d.quantity, d.unit_chaos, d.total_chaos));
+    }
+
+    let mut price_rows: Vec<(u32, u32, u32, u32, f64, f64, f64)> =
+        Vec::with_capacity(price_deltas.len());
+    for pd in price_deltas {
+        let ni = intern(&pd.name, false);
+        let ci = intern(&pd.category, false);
+        let ii = intern(&pd.icon, true);
+        price_rows.push((
+            ni,
+            ci,
+            ii,
+            pd.quantity,
+            pd.prev_unit_chaos,
+            pd.curr_unit_chaos,
+            pd.total_chaos,
+        ));
+    }
+
+    let mut raw = Vec::with_capacity(
+        32 + strings.len() * 24 + flow_rows.len() * 32 + price_rows.len() * 40,
+    );
+    raw.extend_from_slice(ARCHIVE_MAGIC_V1);
+    raw.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+    for s in &strings {
+        raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        raw.extend_from_slice(s.as_bytes());
+    }
+    raw.extend_from_slice(&(flow_rows.len() as u32).to_le_bytes());
+    for &(ni, ci, ii, qty, unit_c, total_c) in &flow_rows {
+        raw.extend_from_slice(&ni.to_le_bytes());
+        raw.extend_from_slice(&ci.to_le_bytes());
+        raw.extend_from_slice(&ii.to_le_bytes());
+        raw.extend_from_slice(&qty.to_le_bytes());
+        raw.extend_from_slice(&unit_c.to_le_bytes());
+        raw.extend_from_slice(&total_c.to_le_bytes());
+    }
+    raw.extend_from_slice(&(price_rows.len() as u32).to_le_bytes());
+    for &(ni, ci, ii, qty, prev_c, curr_c, total_c) in &price_rows {
+        raw.extend_from_slice(&ni.to_le_bytes());
+        raw.extend_from_slice(&ci.to_le_bytes());
+        raw.extend_from_slice(&ii.to_le_bytes());
+        raw.extend_from_slice(&qty.to_le_bytes());
+        raw.extend_from_slice(&prev_c.to_le_bytes());
+        raw.extend_from_slice(&curr_c.to_le_bytes());
+        raw.extend_from_slice(&total_c.to_le_bytes());
+    }
+
+    let raw_len = raw.len();
+    let mut encoder = ZlibEncoder::new(Vec::new(), compression_for_tier(tier));
+    encoder
+        .write_all(&raw)
+        .context("Failed compressing archived snapshot payload")?;
+    let compressed = encoder
+        .finish()
+        .context("Failed finalizing compressed snapshot payload")?;
+    Ok((compressed, raw_len))
+}
+
+/// Decodes a `PWA1` compressed snapshot payload with strict bounds checking and an 8 MiB
+/// decompression cap so corrupted bytes can never panic or over-allocate.
+pub fn decode_archived_payload(compressed: &[u8]) -> Result<ArchivedSnapshotPayload> {
+    let mut raw = Vec::new();
+    ZlibDecoder::new(compressed)
+        .take(8 * 1024 * 1024)
+        .read_to_end(&mut raw)
+        .context("Failed decompressing archived snapshot payload")?;
+
+    if raw.len() < 16 || &raw[..4] != ARCHIVE_MAGIC_V1 {
+        anyhow::bail!("Unrecognized archived snapshot payload header");
+    }
+    let mut pos = 4usize;
+    let read_u32 = |buf: &[u8], p: &mut usize| -> Result<u32> {
+        let end = p
+            .checked_add(4)
+            .filter(|&e| e <= buf.len())
+            .ok_or_else(|| anyhow::anyhow!("Truncated u32 in archived snapshot"))?;
+        let val = u32::from_le_bytes(buf[*p..end].try_into()?);
+        *p = end;
+        Ok(val)
+    };
+    let read_i32 = |buf: &[u8], p: &mut usize| -> Result<i32> {
+        let end = p
+            .checked_add(4)
+            .filter(|&e| e <= buf.len())
+            .ok_or_else(|| anyhow::anyhow!("Truncated i32 in archived snapshot"))?;
+        let val = i32::from_le_bytes(buf[*p..end].try_into()?);
+        *p = end;
+        Ok(val)
+    };
+    let read_f64 = |buf: &[u8], p: &mut usize| -> Result<f64> {
+        let end = p
+            .checked_add(8)
+            .filter(|&e| e <= buf.len())
+            .ok_or_else(|| anyhow::anyhow!("Truncated f64 in archived snapshot"))?;
+        let val = f64::from_le_bytes(buf[*p..end].try_into()?);
+        *p = end;
+        Ok(val)
+    };
+
+    let str_count = read_u32(&raw, &mut pos)? as usize;
+    if str_count > 16_384 {
+        anyhow::bail!("Excessive string table in archived snapshot ({str_count})");
+    }
+    let mut strings: Vec<String> = Vec::with_capacity(str_count);
+    for _ in 0..str_count {
+        let slen = read_u32(&raw, &mut pos)? as usize;
+        let end = pos
+            .checked_add(slen)
+            .filter(|&e| e <= raw.len())
+            .ok_or_else(|| anyhow::anyhow!("Truncated string entry in archived snapshot"))?;
+        let s = std::str::from_utf8(&raw[pos..end])
+            .context("Invalid UTF-8 in archived snapshot string table")?
+            .to_string();
+        pos = end;
+        strings.push(s);
+    }
+
+    let resolve_str = |idx: u32, is_icon: bool| -> Result<String> {
+        let s = strings
+            .get(idx as usize)
+            .ok_or_else(|| anyhow::anyhow!("String table index {idx} out of bounds"))?;
+        if is_icon {
+            if let Some(rest) = s.strip_prefix('\x01') {
+                return Ok(format!("{POE_CDN_ICON_PREFIX}{rest}"));
+            }
+        }
+        Ok(s.clone())
+    };
+
+    let flow_count = read_u32(&raw, &mut pos)? as usize;
+    if flow_count > 4_096 {
+        anyhow::bail!("Excessive flow rows in archived snapshot ({flow_count})");
+    }
+    let mut deltas = Vec::with_capacity(flow_count);
+    for _ in 0..flow_count {
+        let ni = read_u32(&raw, &mut pos)?;
+        let ci = read_u32(&raw, &mut pos)?;
+        let ii = read_u32(&raw, &mut pos)?;
+        let quantity = read_i32(&raw, &mut pos)?;
+        let unit_chaos = read_f64(&raw, &mut pos)?;
+        let total_chaos = read_f64(&raw, &mut pos)?;
+        deltas.push(SnapshotItemDelta {
+            name: resolve_str(ni, false)?,
+            category: resolve_str(ci, false)?,
+            quantity,
+            unit_chaos,
+            total_chaos,
+            icon: resolve_str(ii, true)?,
+        });
+    }
+
+    let price_count = read_u32(&raw, &mut pos)? as usize;
+    if price_count > 4_096 {
+        anyhow::bail!("Excessive price rows in archived snapshot ({price_count})");
+    }
+    let mut price_deltas = Vec::with_capacity(price_count);
+    for _ in 0..price_count {
+        let ni = read_u32(&raw, &mut pos)?;
+        let ci = read_u32(&raw, &mut pos)?;
+        let ii = read_u32(&raw, &mut pos)?;
+        let quantity = read_u32(&raw, &mut pos)?;
+        let prev_unit_chaos = read_f64(&raw, &mut pos)?;
+        let curr_unit_chaos = read_f64(&raw, &mut pos)?;
+        let total_chaos = read_f64(&raw, &mut pos)?;
+        price_deltas.push(SnapshotPriceDelta {
+            name: resolve_str(ni, false)?,
+            category: resolve_str(ci, false)?,
+            quantity,
+            prev_unit_chaos,
+            curr_unit_chaos,
+            total_chaos,
+            icon: resolve_str(ii, true)?,
+        });
+    }
+
+    Ok(ArchivedSnapshotPayload {
+        deltas,
+        price_deltas,
+    })
+}
+
+struct ArchiveConns {
+    base_db_path: Option<PathBuf>,
+    tiers: [Option<Connection>; 3],
+}
+
+impl ArchiveConns {
+    fn new(base_db_path: Option<PathBuf>) -> Self {
+        Self {
+            base_db_path,
+            tiers: [None, None, None],
+        }
+    }
+
+    fn init_archive_schema(conn: &Connection) -> Result<()> {
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA busy_timeout = 5000;
+            PRAGMA auto_vacuum = INCREMENTAL;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -2000;
+
+            CREATE TABLE IF NOT EXISTS archived_snapshot_payloads (
+                snapshot_id     INTEGER PRIMARY KEY,
+                league          TEXT NOT NULL,
+                timestamp       TEXT NOT NULL,
+                flow_count      INTEGER NOT NULL,
+                price_count     INTEGER NOT NULL,
+                raw_bytes       INTEGER NOT NULL,
+                compressed_blob BLOB NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_arch_snap_league
+                ON archived_snapshot_payloads (league);
+            ",
+        )
+        .context("Failed initializing archive SQLite schema")?;
+        Ok(())
+    }
+
+    fn open_for_write(&mut self, tier: u8) -> Result<&mut Connection> {
+        let slot = (tier.clamp(1, 3) - 1) as usize;
+        if self.tiers[slot].is_none() {
+            let conn = match &self.base_db_path {
+                Some(base) => {
+                    let p = archive_db_path_for_tier(base, tier);
+                    Connection::open(&p).with_context(|| {
+                        format!("Failed opening archive SQLite database {}", p.display())
+                    })?
+                }
+                None => Connection::open_in_memory()?,
+            };
+            Self::init_archive_schema(&conn)?;
+            self.tiers[slot] = Some(conn);
+        }
+        Ok(self.tiers[slot].as_mut().unwrap())
+    }
+
+    fn open_for_read(&mut self, tier: u8) -> Result<Option<&mut Connection>> {
+        let slot = (tier.clamp(1, 3) - 1) as usize;
+        if self.tiers[slot].is_none() {
+            match &self.base_db_path {
+                Some(base) => {
+                    let p = archive_db_path_for_tier(base, tier);
+                    if !p.exists() {
+                        return Ok(None);
+                    }
+                    let conn = Connection::open(&p).with_context(|| {
+                        format!("Failed opening archive SQLite database {}", p.display())
+                    })?;
+                    Self::init_archive_schema(&conn)?;
+                    self.tiers[slot] = Some(conn);
+                }
+                None => return Ok(None),
+            }
+        }
+        Ok(self.tiers[slot].as_mut())
+    }
+
+    fn clear_and_remove_all(&mut self) {
+        for slot in 0..3 {
+            if let Some(conn) = self.tiers[slot].take() {
+                if self.base_db_path.is_none() {
+                    let _ = conn.execute("DELETE FROM archived_snapshot_payloads", []);
+                    self.tiers[slot] = Some(conn);
+                } else {
+                    drop(conn);
+                }
+            }
+        }
+        if let Some(ref base) = self.base_db_path {
+            for tier in 1..=3 {
+                let p = archive_db_path_for_tier(base, tier);
+                let _ = std::fs::remove_file(&p);
+                let _ = std::fs::remove_file(format!("{}-wal", p.display()));
+                let _ = std::fs::remove_file(format!("{}-shm", p.display()));
+            }
+        }
+    }
+}
+
+/// Persistent SQLite storage (`~/.config/poe-wealth/poe-wealth.db`, WAL mode) paired with
+/// lazy-opened age-tiered compressed archive databases (`poe-wealth-7d.db`, `poe-wealth-30d.db`,
+/// and `poe-wealth-180d.db`) so 100% of historical snapshot details remain preserved forever.
 #[derive(Clone)]
 pub struct WealthDb {
     conn: Arc<Mutex<Connection>>,
+    archives: Arc<Mutex<ArchiveConns>>,
 }
 
 impl WealthDb {
@@ -148,7 +517,7 @@ impl WealthDb {
         }
         let conn = Connection::open(path)
             .with_context(|| format!("Failed opening SQLite database {}", path.display()))?;
-        Self::init_conn(conn)
+        Self::init_conn_with_path(conn, Some(path.to_path_buf()))
     }
 
     #[cfg(test)]
@@ -157,7 +526,12 @@ impl WealthDb {
         Self::init_conn(conn)
     }
 
-    fn init_conn(mut conn: Connection) -> Result<Self> {
+    #[cfg(test)]
+    fn init_conn(conn: Connection) -> Result<Self> {
+        Self::init_conn_with_path(conn, None)
+    }
+
+    fn init_conn_with_path(mut conn: Connection, base_db_path: Option<PathBuf>) -> Result<Self> {
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -296,7 +670,10 @@ impl WealthDb {
                 build_chaos       REAL NOT NULL DEFAULT 0.0,
                 build_delta_chaos REAL NOT NULL DEFAULT 0.0,
                 gear_chaos        REAL NOT NULL DEFAULT 0.0,
-                gems_chaos        REAL NOT NULL DEFAULT 0.0
+                gems_chaos        REAL NOT NULL DEFAULT 0.0,
+                archive_tier      INTEGER NOT NULL DEFAULT 0,
+                flow_count        INTEGER NOT NULL DEFAULT 0,
+                price_count       INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_econ_snap_league_ts ON economy_snapshots (league, timestamp);
 
@@ -441,6 +818,9 @@ impl WealthDb {
             "ALTER TABLE economy_snapshots ADD COLUMN build_delta_chaos REAL NOT NULL DEFAULT 0.0",
             "ALTER TABLE economy_snapshots ADD COLUMN gear_chaos REAL NOT NULL DEFAULT 0.0",
             "ALTER TABLE economy_snapshots ADD COLUMN gems_chaos REAL NOT NULL DEFAULT 0.0",
+            "ALTER TABLE economy_snapshots ADD COLUMN archive_tier INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE economy_snapshots ADD COLUMN flow_count INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE economy_snapshots ADD COLUMN price_count INTEGER NOT NULL DEFAULT 0",
         ] {
             let _ = conn.execute(ddl, []);
         }
@@ -538,6 +918,7 @@ impl WealthDb {
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            archives: Arc::new(Mutex::new(ArchiveConns::new(base_db_path))),
         })
     }
 
@@ -898,12 +1279,15 @@ impl WealthDb {
     ) -> Result<i64> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
+        let flow_cnt = snap.deltas.len().min(120) as i64;
+        let price_cnt = snap.price_deltas.len().min(120) as i64;
         tx.execute(
             "INSERT INTO economy_snapshots
              (league, timestamp, duration_secs, total_chaos, delta_chaos, divine_chaos,
               stash_chaos, backpack_chaos, item_count, trigger_kind,
-              build_chaos, build_delta_chaos, gear_chaos, gems_chaos)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+              build_chaos, build_delta_chaos, gear_chaos, gems_chaos,
+              archive_tier, flow_count, price_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, ?15, ?16)",
             params![
                 league,
                 snap.timestamp.to_rfc3339(),
@@ -919,6 +1303,8 @@ impl WealthDb {
                 snap.build_delta_chaos,
                 snap.gear_chaos,
                 snap.gems_chaos,
+                flow_cnt,
+                price_cnt,
             ],
         )?;
         let snap_id = tx.last_insert_rowid();
@@ -966,27 +1352,40 @@ impl WealthDb {
         Ok(snap_id)
     }
 
-    /// Deletes a snapshot (cascading its deltas; gear upgrade events remain preserved with
+    /// Deletes a snapshot (cascading its hot or archived deltas; gear upgrade events remain preserved with
     /// `snapshot_id = NULL` and `queued = 0` in `All History`) and re-links consecutive `delta_chaos`,
     /// `build_delta_chaos`, and `duration_secs` across surviving snapshots in that league.
     pub fn delete_economy_snapshot(&self, snapshot_id: i64) -> Result<()> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        let league: Option<String> = tx
-            .query_row(
-                "SELECT league FROM economy_snapshots WHERE id = ?1",
+        let mut archived_tier = 0u8;
+        {
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction()?;
+            let meta: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT league, archive_tier FROM economy_snapshots WHERE id = ?1",
+                    params![snapshot_id],
+                    |r| Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0))),
+                )
+                .ok();
+            tx.execute(
+                "DELETE FROM economy_snapshots WHERE id = ?1",
                 params![snapshot_id],
-                |r| r.get(0),
-            )
-            .ok();
-        tx.execute(
-            "DELETE FROM economy_snapshots WHERE id = ?1",
-            params![snapshot_id],
-        )?;
-        if let Some(lg) = league {
-            relink_league_snapshots(&tx, &lg)?;
+            )?;
+            if let Some((lg, tier)) = meta {
+                archived_tier = tier.clamp(0, 3) as u8;
+                relink_league_snapshots(&tx, &lg)?;
+            }
+            tx.commit()?;
         }
-        tx.commit()?;
+        if archived_tier > 0 {
+            let mut arch = self.archives.lock();
+            if let Ok(Some(aconn)) = arch.open_for_read(archived_tier) {
+                let _ = aconn.execute(
+                    "DELETE FROM archived_snapshot_payloads WHERE snapshot_id = ?1",
+                    params![snapshot_id],
+                );
+            }
+        }
         Ok(())
     }
 
@@ -1002,11 +1401,13 @@ impl WealthDb {
         let mut stmt = conn.prepare_cached(
             "SELECT id, timestamp, duration_secs, total_chaos, delta_chaos, divine_chaos,
                     stash_chaos, backpack_chaos, item_count, trigger_kind,
-                    build_chaos, build_delta_chaos, gear_chaos, gems_chaos
+                    build_chaos, build_delta_chaos, gear_chaos, gems_chaos,
+                    archive_tier, flow_count, price_count
              FROM (
                 SELECT id, timestamp, duration_secs, total_chaos, delta_chaos, divine_chaos,
                        stash_chaos, backpack_chaos, item_count, trigger_kind,
-                       build_chaos, build_delta_chaos, gear_chaos, gems_chaos
+                       build_chaos, build_delta_chaos, gear_chaos, gems_chaos,
+                       archive_tier, flow_count, price_count
                 FROM economy_snapshots
                 WHERE league = ?1
                 ORDER BY timestamp DESC, id DESC
@@ -1023,6 +1424,9 @@ impl WealthDb {
             let timestamp = DateTime::parse_from_rfc3339(&ts_s)
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
+            let archive_tier = r.get::<_, Option<i64>>(14)?.unwrap_or(0).clamp(0, 3) as u8;
+            let flow_count = r.get::<_, Option<i64>>(15)?.unwrap_or(0).max(0) as usize;
+            let price_count = r.get::<_, Option<i64>>(16)?.unwrap_or(0).max(0) as usize;
             out.push(EconomySnapshot {
                 id,
                 timestamp,
@@ -1040,6 +1444,9 @@ impl WealthDb {
                 build_delta_chaos: r.get::<_, Option<f64>>(11)?.unwrap_or(0.0),
                 gear_chaos: r.get::<_, Option<f64>>(12)?.unwrap_or(0.0),
                 gems_chaos: r.get::<_, Option<f64>>(13)?.unwrap_or(0.0),
+                archive_tier,
+                flow_count,
+                price_count,
                 deltas: Vec::new(),
                 price_deltas: Vec::new(),
                 gear_events: Vec::new(),
@@ -1052,8 +1459,9 @@ impl WealthDb {
             return Ok(out);
         }
 
-        // Batch-load all `snapshot_deltas` and `character_gear_events` across the loaded window
-        // in 2 single queries instead of 2*N per-row queries!
+        // Batch-load ONLY hot (`archive_tier = 0`, `< 7 days`) `snapshot_deltas` into memory up front!
+        // Archived snapshots (`>= 7 days`) keep their 120-byte summary headers in RAM and decompress
+        // on demand into a bounded 32-slot LRU cache when viewed.
         let mut idx_by_id = std::collections::HashMap::with_capacity(out.len());
         for (i, snap) in out.iter().enumerate() {
             idx_by_id.insert(snap.id, i);
@@ -1064,7 +1472,7 @@ impl WealthDb {
                FROM snapshot_deltas
               WHERE snapshot_id IN (
                     SELECT id FROM economy_snapshots
-                     WHERE league = ?1
+                     WHERE league = ?1 AND archive_tier = 0
                      ORDER BY timestamp DESC, id DESC
                      LIMIT ?2
               )
@@ -1110,6 +1518,13 @@ impl WealthDb {
         drop(drows);
         drop(delta_stmt);
 
+        for snap in &mut out {
+            if snap.archive_tier == 0 {
+                snap.flow_count = snap.deltas.len();
+                snap.price_count = snap.price_deltas.len();
+            }
+        }
+
         let mut gear_ev_stmt = conn.prepare_cached(
             "SELECT id, league, character_name, timestamp, event_kind, item_kind, slot_id,
                     new_item_id, new_name, new_base_type, new_frame_type, new_icon,
@@ -1136,13 +1551,55 @@ impl WealthDb {
         Ok(out)
     }
 
-    /// Tiered anti-bloat retention & SQLite compaction so the DB permanently stays < ~2 MB:
-    /// - Last 48h: keep every snapshot with full item deltas.
-    /// - 2d..14d: keep 1 snapshot per hour (latest in each hour bucket).
-    /// - 14d..180d: keep 1 snapshot per day (latest in each day bucket).
-    /// - >7d: prune per-item `snapshot_deltas` (keeping chart summary points intact).
-    /// - >180d or >1000 rows per league: prune oldest snapshots.
-    /// - Reclaims freed pages via `incremental_vacuum` (or full `VACUUM` + WAL truncate when requested).
+    /// Loads and decompresses specific archived snapshot detail payloads (`tier` in `1..=3`) from
+    /// `poe-wealth-7d.db`, `poe-wealth-30d.db`, or `poe-wealth-180d.db` without touching or locking
+    /// the hot `poe-wealth.db` connection. Decompression runs outside all SQLite locks.
+    pub fn load_archived_snapshot_payloads(
+        &self,
+        requests: &[(i64, u8)],
+    ) -> Result<Vec<(i64, ArchivedSnapshotPayload)>> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut raw_blobs: Vec<(i64, Vec<u8>)> = Vec::with_capacity(requests.len());
+        {
+            let mut arch = self.archives.lock();
+            for &(snap_id, hint_tier) in requests {
+                let candidate_tiers: &[u8] = match hint_tier {
+                    1 => &[1, 2, 3],
+                    2 => &[2, 3, 1],
+                    3 => &[3, 2, 1],
+                    _ => &[1, 2, 3],
+                };
+                for &tier in candidate_tiers {
+                    if let Ok(Some(aconn)) = arch.open_for_read(tier) {
+                        if let Ok(blob) = aconn.query_row(
+                            "SELECT compressed_blob FROM archived_snapshot_payloads WHERE snapshot_id = ?1",
+                            params![snap_id],
+                            |r| r.get::<_, Vec<u8>>(0),
+                        ) {
+                            raw_blobs.push((snap_id, blob));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut decoded = Vec::with_capacity(raw_blobs.len());
+        for (snap_id, blob) in raw_blobs {
+            if let Ok(payload) = decode_archived_payload(&blob) {
+                decoded.push((snap_id, payload));
+            }
+        }
+        Ok(decoded)
+    }
+
+    /// Lossless age-tiered SQLite archival & compaction (zero historical data deletion):
+    /// - `< 7 days` (Tier 0 Hot): uncompressed live `snapshot_deltas` in `poe-wealth.db`.
+    /// - `7 .. 30 days` (Tier 1 Warm): string-interned DEFLATE level-3 blob in `poe-wealth-7d.db`.
+    /// - `30 .. 180 days` (Tier 2 Cold): string-interned DEFLATE level-6 blob in `poe-wealth-30d.db`.
+    /// - `>= 180 days` (Tier 3 Deep): string-interned DEFLATE level-9 blob in `poe-wealth-180d.db`.
     pub fn maintain_snapshots(
         &self,
         league: &str,
@@ -1150,162 +1607,284 @@ impl WealthDb {
         db_path: Option<&Path>,
         full_vacuum: bool,
     ) -> Result<DbMaintenanceStats> {
-        let mut pruned_snapshots = 0usize;
-        let mut pruned_deltas = 0usize;
+        struct PromotionJob {
+            snap_id: i64,
+            ts_rfc3339: String,
+            old_tier: u8,
+            new_tier: u8,
+            deltas: Vec<SnapshotItemDelta>,
+            price_deltas: Vec<SnapshotPriceDelta>,
+        }
 
+        // Step 1: Identify snapshots ready to graduate to a colder tier (locking `conn` only)
+        let mut jobs: Vec<PromotionJob> = Vec::new();
+        {
+            let conn = self.conn.lock();
+            let mut st = conn.prepare(
+                "SELECT id, timestamp, archive_tier FROM economy_snapshots
+                  WHERE league = ?1 ORDER BY timestamp ASC, id ASC",
+            )?;
+            let mut rows = st.query(params![league])?;
+            let mut hot_ids_to_load: HashMap<i64, usize> = HashMap::new();
+            while let Some(r) = rows.next()? {
+                let id: i64 = r.get(0)?;
+                let ts_s: String = r.get(1)?;
+                let old_tier = r.get::<_, Option<i64>>(2)?.unwrap_or(0).clamp(0, 3) as u8;
+                let ts = DateTime::parse_from_rfc3339(&ts_s)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or(now);
+                let new_tier = target_archive_tier_for_age(now, ts);
+                if new_tier > old_tier {
+                    let idx = jobs.len();
+                    if old_tier == 0 {
+                        hot_ids_to_load.insert(id, idx);
+                    }
+                    jobs.push(PromotionJob {
+                        snap_id: id,
+                        ts_rfc3339: ts_s,
+                        old_tier,
+                        new_tier,
+                        deltas: Vec::new(),
+                        price_deltas: Vec::new(),
+                    });
+                }
+            }
+            drop(rows);
+            drop(st);
+
+            if !hot_ids_to_load.is_empty() {
+                let mut dst = conn.prepare(
+                    "SELECT snapshot_id, name, category, quantity, unit_chaos, total_chaos, icon, delta_kind, prev_unit_chaos
+                       FROM snapshot_deltas
+                      WHERE snapshot_id IN (SELECT id FROM economy_snapshots WHERE league = ?1 AND archive_tier = 0)
+                      ORDER BY (total_chaos >= 0) DESC, ABS(total_chaos) DESC",
+                )?;
+                let mut drows = dst.query(params![league])?;
+                while let Some(dr) = drows.next()? {
+                    let sid: i64 = dr.get(0)?;
+                    let Some(&jidx) = hot_ids_to_load.get(&sid) else {
+                        continue;
+                    };
+                    let name: String = dr.get(1)?;
+                    let category: String = dr.get(2)?;
+                    let qty: i64 = dr.get(3)?;
+                    let unit_chaos: f64 = dr.get(4)?;
+                    let total_chaos: f64 = dr.get(5)?;
+                    let icon: String = dr.get::<_, Option<String>>(6)?.unwrap_or_default();
+                    let kind: String = dr
+                        .get::<_, Option<String>>(7)?
+                        .unwrap_or_else(|| "flow".to_string());
+                    let prev_unit_chaos: f64 = dr.get::<_, Option<f64>>(8)?.unwrap_or(0.0);
+                    if kind == "price" {
+                        jobs[jidx].price_deltas.push(SnapshotPriceDelta {
+                            name,
+                            category,
+                            quantity: qty.max(0).min(u32::MAX as i64) as u32,
+                            prev_unit_chaos,
+                            curr_unit_chaos: unit_chaos,
+                            total_chaos,
+                            icon,
+                        });
+                    } else {
+                        jobs[jidx].deltas.push(SnapshotItemDelta {
+                            name,
+                            category,
+                            quantity: qty.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                            unit_chaos,
+                            total_chaos,
+                            icon,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Step 2: Load existing payloads for archive-to-archive promotions (`1 -> 2/3` or `2 -> 3`)
+        let archive_promotions: Vec<(i64, u8)> = jobs
+            .iter()
+            .filter(|j| j.old_tier > 0)
+            .map(|j| (j.snap_id, j.old_tier))
+            .collect();
+        if !archive_promotions.is_empty() {
+            let loaded_map: HashMap<i64, ArchivedSnapshotPayload> = self
+                .load_archived_snapshot_payloads(&archive_promotions)?
+                .into_iter()
+                .collect();
+            for j in &mut jobs {
+                if j.old_tier > 0 {
+                    if let Some(p) = loaded_map.get(&j.snap_id) {
+                        j.deltas = p.deltas.clone();
+                        j.price_deltas = p.price_deltas.clone();
+                    }
+                }
+            }
+        }
+
+        // Step 3: Encode & compress payloads outside ALL SQLite locks
+        struct EncodedJob {
+            snap_id: i64,
+            ts_rfc3339: String,
+            old_tier: u8,
+            new_tier: u8,
+            flow_count: usize,
+            price_count: usize,
+            raw_bytes: usize,
+            blob: Vec<u8>,
+        }
+        let mut encoded: Vec<EncodedJob> = Vec::with_capacity(jobs.len());
+        for j in jobs {
+            let (blob, raw_bytes) = encode_archived_payload(&j.deltas, &j.price_deltas, j.new_tier)?;
+            encoded.push(EncodedJob {
+                snap_id: j.snap_id,
+                ts_rfc3339: j.ts_rfc3339,
+                old_tier: j.old_tier,
+                new_tier: j.new_tier,
+                flow_count: j.deltas.len(),
+                price_count: j.price_deltas.len(),
+                raw_bytes,
+                blob,
+            });
+        }
+
+        let promoted_snapshots = encoded.len();
+
+        // Step 4: Write compressed blobs to target tier DBs and commit BEFORE mutating `poe-wealth.db`
+        if !encoded.is_empty() {
+            let mut arch = self.archives.lock();
+            for target_tier in 1..=3u8 {
+                if !encoded.iter().any(|e| e.new_tier == target_tier) {
+                    continue;
+                }
+                let aconn = arch.open_for_write(target_tier)?;
+                let tx = aconn.transaction()?;
+                {
+                    let mut ins = tx.prepare(
+                        "INSERT OR REPLACE INTO archived_snapshot_payloads
+                         (snapshot_id, league, timestamp, flow_count, price_count, raw_bytes, compressed_blob)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    )?;
+                    for e in encoded.iter().filter(|e| e.new_tier == target_tier) {
+                        ins.execute(params![
+                            e.snap_id,
+                            league,
+                            e.ts_rfc3339,
+                            e.flow_count as i64,
+                            e.price_count as i64,
+                            e.raw_bytes as i64,
+                            e.blob,
+                        ])?;
+                    }
+                }
+                tx.commit()?;
+            }
+        }
+
+        // Step 5: Atomically update `economy_snapshots.archive_tier` & remove migrated hot `snapshot_deltas`
         {
             let mut conn = self.conn.lock();
             let tx = conn.transaction()?;
-
-            // 1. Prune detailed item deltas older than 7 days
-            let delta_cutoff = (now - chrono::Duration::days(7)).to_rfc3339();
-            pruned_deltas += tx.execute(
-                "DELETE FROM snapshot_deltas
-                 WHERE snapshot_id IN (
-                    SELECT id FROM economy_snapshots
-                    WHERE league = ?1 AND timestamp < ?2
-                 )",
-                params![league, delta_cutoff],
-            )?;
-
-            // 2. Load snapshot (id, timestamp) rows to compute tiered retention deletions cleanly
-            let all_rows: Vec<(i64, DateTime<Utc>)> = {
-                let mut st = tx.prepare(
-                    "SELECT id, timestamp FROM economy_snapshots
-                     WHERE league = ?1 ORDER BY timestamp ASC, id ASC",
+            if !encoded.is_empty() {
+                let mut upd = tx.prepare(
+                    "UPDATE economy_snapshots
+                        SET archive_tier = ?2, flow_count = ?3, price_count = ?4
+                      WHERE id = ?1",
                 )?;
-                let mut collected = Vec::new();
-                let mut rows = st.query(params![league])?;
-                while let Some(r) = rows.next()? {
-                    let id: i64 = r.get(0)?;
-                    let ts_s: String = r.get(1)?;
-                    let ts = DateTime::parse_from_rfc3339(&ts_s)
-                        .map(|d| d.with_timezone(&Utc))
-                        .unwrap_or(now);
-                    collected.push((id, ts));
-                }
-                collected
-            };
-
-            let cut_48h = now - chrono::Duration::hours(48);
-            let cut_14d = now - chrono::Duration::days(14);
-            let cut_180d = now - chrono::Duration::days(180);
-
-            let mut to_delete: Vec<i64> = Vec::new();
-            let mut pruned_day_buckets: Vec<(i64, i64)> = Vec::new();
-            let mut pruned_hour_buckets: Vec<(i64, i64)> = Vec::new();
-            let mut hour_latest: std::collections::HashMap<i64, i64> =
-                std::collections::HashMap::new();
-            let mut day_latest: std::collections::HashMap<i64, i64> =
-                std::collections::HashMap::new();
-
-            for &(id, ts) in &all_rows {
-                if ts < cut_180d {
-                    to_delete.push(id);
-                } else if ts < cut_14d {
-                    let day_bucket = ts.timestamp().div_euclid(86_400);
-                    if let Some(prev_id) = day_latest.insert(day_bucket, id) {
-                        pruned_day_buckets.push((prev_id, day_bucket));
-                        to_delete.push(prev_id);
-                    }
-                } else if ts < cut_48h {
-                    let hour_bucket = ts.timestamp().div_euclid(3_600);
-                    if let Some(prev_id) = hour_latest.insert(hour_bucket, id) {
-                        pruned_hour_buckets.push((prev_id, hour_bucket));
-                        to_delete.push(prev_id);
+                let mut del_hot =
+                    tx.prepare("DELETE FROM snapshot_deltas WHERE snapshot_id = ?1")?;
+                for e in &encoded {
+                    upd.execute(params![
+                        e.snap_id,
+                        e.new_tier as i64,
+                        e.flow_count as i64,
+                        e.price_count as i64,
+                    ])?;
+                    if e.old_tier == 0 {
+                        del_hot.execute(params![e.snap_id])?;
                     }
                 }
             }
-
-            // Reassign gear/gem upgrade events from downsampled snapshots onto their bucket's
-            // surviving snapshot before deleting `to_delete` so hourly/daily rows retain upgrades.
-            if !pruned_day_buckets.is_empty() || !pruned_hour_buckets.is_empty() {
-                let mut reassign = tx.prepare(
-                    "UPDATE character_gear_events SET snapshot_id = ?2 WHERE snapshot_id = ?1",
-                )?;
-                for (old_id, bucket) in pruned_day_buckets {
-                    if let Some(&survivor) = day_latest.get(&bucket) {
-                        reassign.execute(params![old_id, survivor])?;
-                    }
-                }
-                for (old_id, bucket) in pruned_hour_buckets {
-                    if let Some(&survivor) = hour_latest.get(&bucket) {
-                        reassign.execute(params![old_id, survivor])?;
-                    }
-                }
-            }
-
-            if !to_delete.is_empty() {
-                let mut del_st =
-                    tx.prepare("DELETE FROM economy_snapshots WHERE id = ?1")?;
-                for id in &to_delete {
-                    pruned_snapshots += del_st.execute(params![id])?;
-                }
-            }
-
-            // 3. Enforce hard 1,000-row cap per league ordered by chronological timestamp
-            pruned_snapshots += tx.execute(
-                "DELETE FROM economy_snapshots
-                 WHERE league = ?1
-                   AND id NOT IN (
-                       SELECT id FROM economy_snapshots
-                       WHERE league = ?1
-                       ORDER BY timestamp DESC, id DESC
-                       LIMIT 1000
-                   )",
-                params![league],
-            )?;
-
-            if pruned_snapshots > 0 {
-                relink_league_snapshots(&tx, league)?;
-            }
-
-            // Also trim legacy `net_worth_snapshots` & `runs` if user explicitly compacts DB
             if full_vacuum {
                 let _ = tx.execute("DELETE FROM net_worth_snapshots", []);
                 let _ = tx.execute("DELETE FROM runs", []);
             }
-
             tx.commit()?;
 
             if full_vacuum {
                 let _ = conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
-            } else {
+            } else if !encoded.is_empty() {
                 let _ = conn.execute_batch("PRAGMA incremental_vacuum(64);");
             }
         }
 
+        // Step 6: Remove rows promoted out of older archive tiers (`7d -> 30d`, `30d -> 180d`) & compact archives
+        {
+            let mut arch = self.archives.lock();
+            for prev_tier in 1..=2u8 {
+                let moved_ids: Vec<i64> = encoded
+                    .iter()
+                    .filter(|e| e.old_tier == prev_tier && e.new_tier > prev_tier)
+                    .map(|e| e.snap_id)
+                    .collect();
+                if !moved_ids.is_empty() {
+                    if let Ok(Some(aconn)) = arch.open_for_read(prev_tier) {
+                        if let Ok(tx) = aconn.transaction() {
+                            if let Ok(mut del) = tx.prepare(
+                                "DELETE FROM archived_snapshot_payloads WHERE snapshot_id = ?1",
+                            ) {
+                                for sid in moved_ids {
+                                    let _ = del.execute(params![sid]);
+                                }
+                            }
+                            let _ = tx.commit();
+                        }
+                    }
+                }
+            }
+            for tier in 1..=3u8 {
+                if let Ok(Some(aconn)) = arch.open_for_read(tier) {
+                    if full_vacuum {
+                        let _ = aconn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
+                    } else if !encoded.is_empty() {
+                        let _ = aconn.execute_batch("PRAGMA incremental_vacuum(32);");
+                    }
+                }
+            }
+        }
+
         let mut stats = self.db_stats(league, db_path);
-        stats.pruned_snapshots = pruned_snapshots;
-        stats.pruned_deltas = pruned_deltas;
+        stats.promoted_snapshots = promoted_snapshots;
         Ok(stats)
     }
 
     /// Wipes every persisted account table (`characters`, `stash_tabs`, `stash_items`,
     /// `economy_snapshots`, `snapshot_deltas`, `snapshot_baseline_items`, `tracked_goals`, etc.)
+    /// AND removes all companion archive databases (`poe-wealth-7d.db`, `30d`, `180d`)
     /// when disconnecting an authenticated account to reset the app cleanly back to default state.
     pub fn clear_all_data(&self) -> Result<()> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        for table in [
-            "snapshot_deltas",
-            "economy_snapshots",
-            "snapshot_baseline_items",
-            "run_loot",
-            "runs",
-            "net_worth_snapshots",
-            "backpack_items",
-            "stash_items",
-            "stash_tabs",
-            "characters",
-            "tracked_goals",
-            "character_gear_events",
-            "character_gear_items",
-        ] {
-            tx.execute(&format!("DELETE FROM {table}"), [])?;
+        {
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction()?;
+            for table in [
+                "snapshot_deltas",
+                "economy_snapshots",
+                "snapshot_baseline_items",
+                "run_loot",
+                "runs",
+                "net_worth_snapshots",
+                "backpack_items",
+                "stash_items",
+                "stash_tabs",
+                "characters",
+                "tracked_goals",
+                "character_gear_events",
+                "character_gear_items",
+            ] {
+                tx.execute(&format!("DELETE FROM {table}"), [])?;
+            }
+            tx.commit()?;
+            let _ = conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
         }
-        tx.commit()?;
-        let _ = conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
+        self.archives.lock().clear_and_remove_all();
         Ok(())
     }
 
@@ -1319,6 +1898,14 @@ impl WealthDb {
             )
             .unwrap_or(0)
             .max(0) as usize;
+        let archived_snapshots: usize = conn
+            .query_row(
+                "SELECT COUNT(*) FROM economy_snapshots WHERE league = ?1 AND archive_tier > 0",
+                params![league],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            .max(0) as usize;
         let total_delta_rows: usize = conn
             .query_row("SELECT COUNT(*) FROM snapshot_deltas", [], |r| {
                 r.get::<_, i64>(0)
@@ -1327,21 +1914,32 @@ impl WealthDb {
             .max(0) as usize;
         drop(conn);
 
-        let db_size_bytes = db_path
-            .map(|p| {
-                let main_sz = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-                let wal_p = Path::new(&format!("{}-wal", p.display())).to_path_buf();
-                let wal_sz = std::fs::metadata(wal_p).map(|m| m.len()).unwrap_or(0);
-                main_sz + wal_sz
-            })
-            .unwrap_or(0);
+        let file_plus_wal = |p: &Path| -> u64 {
+            let main_sz = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            let wal_p = PathBuf::from(format!("{}-wal", p.display()));
+            let wal_sz = std::fs::metadata(wal_p).map(|m| m.len()).unwrap_or(0);
+            main_sz + wal_sz
+        };
+
+        let (hot_size_bytes, archive_size_bytes) = match db_path {
+            Some(p) => {
+                let hot = file_plus_wal(p);
+                let arch: u64 = (1..=3u8)
+                    .map(|tier| file_plus_wal(&archive_db_path_for_tier(p, tier)))
+                    .sum();
+                (hot, arch)
+            }
+            None => (0, 0),
+        };
 
         DbMaintenanceStats {
-            db_size_bytes,
+            db_size_bytes: hot_size_bytes + archive_size_bytes,
+            hot_size_bytes,
+            archive_size_bytes,
             total_snapshots,
+            archived_snapshots,
             total_delta_rows,
-            pruned_snapshots: 0,
-            pruned_deltas: 0,
+            promoted_snapshots: 0,
         }
     }
 
@@ -2413,6 +3011,9 @@ mod tests {
             build_delta_chaos: 0.0,
             gear_chaos: 0.0,
             gems_chaos: 0.0,
+            archive_tier: 0,
+            flow_count: 2,
+            price_count: 1,
             deltas: vec![
                 SnapshotItemDelta {
                     name: "Uzaza's Valley".into(),
@@ -2492,6 +3093,9 @@ mod tests {
                     build_delta_chaos: 0.0,
                     gear_chaos: 0.0,
                     gems_chaos: 0.0,
+                    archive_tier: 0,
+                    flow_count: 0,
+                    price_count: 0,
                     deltas: Vec::new(),
                     price_deltas: Vec::new(),
                     gear_events: Vec::new(),
@@ -2516,6 +3120,9 @@ mod tests {
                     build_delta_chaos: 0.0,
                     gear_chaos: 0.0,
                     gems_chaos: 0.0,
+                    archive_tier: 0,
+                    flow_count: 0,
+                    price_count: 0,
                     deltas: Vec::new(),
                     price_deltas: Vec::new(),
                     gear_events: Vec::new(),
@@ -2540,6 +3147,9 @@ mod tests {
                     build_delta_chaos: 0.0,
                     gear_chaos: 0.0,
                     gems_chaos: 0.0,
+                    archive_tier: 0,
+                    flow_count: 0,
+                    price_count: 0,
                     deltas: Vec::new(),
                     price_deltas: Vec::new(),
                     gear_events: Vec::new(),
@@ -2556,7 +3166,8 @@ mod tests {
         assert_eq!(relinked[1].duration_secs, 1200);
         assert!((relinked[1].delta_chaos - 800.0).abs() < 0.01);
 
-        // Verify tiered anti-bloat retention (48h full, 2-14d hourly, 14-180d daily, >7d deltas pruned, >180d dropped)
+        // Verify lossless 4-tier age-based archival (Hot <7d -> Warm 7-30d -> Cold 30-180d -> Deep >=180d)
+        // preserves 100% of historical snapshots & item/price deltas with progressive DEFLATE compression!
         let make_snap = |ts: DateTime<Utc>, val: f64| EconomySnapshot {
             id: 0,
             timestamp: ts,
@@ -2572,53 +3183,90 @@ mod tests {
             build_delta_chaos: 0.0,
             gear_chaos: 0.0,
             gems_chaos: 0.0,
+            archive_tier: 0,
+            flow_count: 1,
+            price_count: 1,
             deltas: vec![SnapshotItemDelta {
                 name: "Chaos Orb".into(),
                 category: "Currency".into(),
                 quantity: 10,
                 unit_chaos: 1.0,
                 total_chaos: 10.0,
-                icon: String::new(),
+                icon: "https://web.poecdn.com/gen/image/2DItems/Currency/CurrencyRerollRare.png".into(),
             }],
-            price_deltas: Vec::new(),
+            price_deltas: vec![SnapshotPriceDelta {
+                name: "Divine Orb".into(),
+                category: "Currency".into(),
+                quantity: 5,
+                prev_unit_chaos: 188.0,
+                curr_unit_chaos: 190.0,
+                total_chaos: 10.0,
+                icon: "https://web.poecdn.com/gen/image/2DItems/Currency/CurrencyModValues.png".into(),
+            }],
             gear_events: Vec::new(),
         };
-        // 3 recent (<48h) -> keep all 3 + deltas
+        // 3 recent (<7d) -> Tier 0 Hot (deltas kept live in poe-wealth.db)
         for m in [30, 20, 10] {
             db.insert_economy_snapshot("RetentionTest", &make_snap(now - chrono::Duration::minutes(m), 100.0))
                 .unwrap();
         }
-        // 3 snapshots in the same hour 4 days ago -> downsample to 1 (still has delta since <7d)
+        // 3 snapshots 4 days ago -> Tier 0 Hot (<7d, zero downsampling — all 3 kept!)
         let h_base = now - chrono::Duration::days(4);
-        let h_aligned = DateTime::from_timestamp((h_base.timestamp() / 3600) * 3600, 0).unwrap();
         for m in [5, 25, 45] {
-            db.insert_economy_snapshot("RetentionTest", &make_snap(h_aligned + chrono::Duration::minutes(m), 200.0))
+            db.insert_economy_snapshot("RetentionTest", &make_snap(h_base + chrono::Duration::minutes(m), 200.0))
                 .unwrap();
         }
-        // 2 snapshots in the same day 20 days ago -> downsample to 1 AND deltas pruned (>7d)
-        let d_base = now - chrono::Duration::days(20);
-        let d_aligned = DateTime::from_timestamp((d_base.timestamp() / 86400) * 86400, 0).unwrap();
+        // 2 snapshots 20 days ago -> Tier 1 Warm (`7-30d`)
+        let d20 = now - chrono::Duration::days(20);
         for h in [3, 15] {
-            db.insert_economy_snapshot("RetentionTest", &make_snap(d_aligned + chrono::Duration::hours(h), 300.0))
+            db.insert_economy_snapshot("RetentionTest", &make_snap(d20 + chrono::Duration::hours(h), 300.0))
                 .unwrap();
         }
-        // 1 expired snapshot (>180 days ago) -> deleted completely
+        // 1 snapshot 60 days ago -> Tier 2 Cold (`30-180d`)
+        db.insert_economy_snapshot("RetentionTest", &make_snap(now - chrono::Duration::days(60), 400.0))
+            .unwrap();
+        // 1 snapshot 200 days ago -> Tier 3 Deep (`>=180d`)
         db.insert_economy_snapshot("RetentionTest", &make_snap(now - chrono::Duration::days(200), 50.0))
             .unwrap();
 
         let stats = db
             .maintain_snapshots("RetentionTest", now, None, false)
             .unwrap();
-        assert_eq!(stats.total_snapshots, 5); // 3 recent + 1 hourly + 1 daily
-        assert_eq!(stats.pruned_snapshots, 4); // 2 duplicate hourly + 1 duplicate daily + 1 expired
+        assert_eq!(stats.total_snapshots, 10, "Zero historical snapshots may ever be deleted");
+        assert_eq!(stats.archived_snapshots, 4, "20d (2) + 60d (1) + 200d (1) must archive cleanly");
+        assert_eq!(stats.promoted_snapshots, 4);
+
         let kept = db.load_economy_snapshots("RetentionTest", 50).unwrap();
-        assert_eq!(kept.len(), 5);
-        assert!(kept[0].deltas.is_empty(), "20-day-old snapshot deltas must be pruned");
-        assert!(!kept[4].deltas.is_empty(), "Recent snapshot deltas must be preserved");
-        assert_eq!(kept[0].duration_secs, 0);
-        assert!((kept[0].delta_chaos - 0.0).abs() < 0.01);
-        assert!((kept[1].delta_chaos - (-100.0)).abs() < 0.01);
-        assert!((kept[2].delta_chaos - (-100.0)).abs() < 0.01);
+        assert_eq!(kept.len(), 10);
+        assert_eq!(kept[0].archive_tier, 3);
+        assert!(kept[0].deltas.is_empty(), "Archived snapshots must not bloat startup RAM with raw deltas");
+        assert_eq!(kept[0].flow_count, 1);
+        assert_eq!(kept[0].price_count, 1);
+        assert_eq!(kept[1].archive_tier, 2);
+        assert_eq!(kept[2].archive_tier, 1);
+        assert_eq!(kept[3].archive_tier, 1);
+        assert_eq!(kept[9].archive_tier, 0);
+        assert_eq!(kept[9].deltas.len(), 1);
+
+        let restored = db
+            .load_archived_snapshot_payloads(&[
+                (kept[0].id, kept[0].archive_tier),
+                (kept[1].id, kept[1].archive_tier),
+                (kept[2].id, kept[2].archive_tier),
+            ])
+            .unwrap();
+        assert_eq!(restored.len(), 3);
+        for (_, payload) in &restored {
+            assert_eq!(payload.deltas.len(), 1);
+            assert_eq!(payload.deltas[0].name, "Chaos Orb");
+            assert_eq!(
+                payload.deltas[0].icon,
+                "https://web.poecdn.com/gen/image/2DItems/Currency/CurrencyRerollRare.png"
+            );
+            assert_eq!(payload.price_deltas.len(), 1);
+            assert_eq!(payload.price_deltas[0].name, "Divine Orb");
+            assert!((payload.price_deltas[0].prev_unit_chaos - 188.0).abs() < 0.01);
+        }
 
         // Tracked goals round-trip
         let g1 = db
@@ -2874,6 +3522,9 @@ mod tests {
                     build_delta_chaos: 3800.0,
                     gear_chaos: bd.gear_chaos,
                     gems_chaos: bd.gems_chaos,
+                    archive_tier: 0,
+                    flow_count: 0,
+                    price_count: 0,
                     deltas: Vec::new(),
                     price_deltas: Vec::new(),
                     gear_events: Vec::new(),
@@ -2922,6 +3573,9 @@ mod tests {
                     build_delta_chaos: 0.0,
                     gear_chaos: bd.gear_chaos,
                     gems_chaos: bd.gems_chaos,
+                    archive_tier: 0,
+                    flow_count: 0,
+                    price_count: 0,
                     deltas: Vec::new(),
                     price_deltas: Vec::new(),
                     gear_events: Vec::new(),
@@ -3023,5 +3677,138 @@ mod tests {
             )
             .unwrap();
         assert_eq!(idx_exists, 1);
+    }
+
+    #[test]
+    fn multi_tier_on_disk_archive_files_promote_compress_and_bound_lru_cleanly() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "poe-wealth-archive-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let main_path = tmp_dir.join("poe-wealth.db");
+        let p_7d = archive_db_path_for_tier(&main_path, 1);
+        let p_30d = archive_db_path_for_tier(&main_path, 2);
+        let p_180d = archive_db_path_for_tier(&main_path, 3);
+
+        let t0 = Utc::now();
+        let db = WealthDb::open(&main_path).unwrap();
+
+        // Build a realistic 60-item delta + 60-price-delta snapshot payload
+        let mut rich_deltas = Vec::new();
+        let mut rich_prices = Vec::new();
+        for i in 0..60 {
+            rich_deltas.push(SnapshotItemDelta {
+                name: format!("Containment Scarab of #{i}"),
+                category: "Scarab".into(),
+                quantity: i + 1,
+                unit_chaos: 42.5,
+                total_chaos: ((i + 1) as f64) * 42.5,
+                icon: format!("https://web.poecdn.com/gen/image/2DItems/Currency/Scarabs/Scarab{i}.png"),
+            });
+            rich_prices.push(SnapshotPriceDelta {
+                name: format!("Awakened Gem #{i}"),
+                category: "Skill Gem".into(),
+                quantity: 1,
+                prev_unit_chaos: 1200.0,
+                curr_unit_chaos: 1350.0,
+                total_chaos: 150.0,
+                icon: format!("https://web.poecdn.com/gen/image/2DItems/Gems/Support/Gem{i}.png"),
+            });
+        }
+        let (b1, raw_len) = encode_archived_payload(&rich_deltas, &rich_prices, 1).unwrap();
+        let (b2, _) = encode_archived_payload(&rich_deltas, &rich_prices, 2).unwrap();
+        let (b3, _) = encode_archived_payload(&rich_deltas, &rich_prices, 3).unwrap();
+        assert!(b1.len() < raw_len / 2, "Tier 1 DEFLATE must shrink binary frame significantly ({} vs {})", b1.len(), raw_len);
+        assert!(b3.len() <= b2.len() && b2.len() <= b1.len(), "Higher archive tiers must achieve progressively tighter or equal compression ({} >= {} >= {})", b1.len(), b2.len(), b3.len());
+
+        let sid = db
+            .insert_economy_snapshot(
+                "Mirage",
+                &EconomySnapshot {
+                    id: 0,
+                    timestamp: t0,
+                    duration_secs: 600,
+                    total_chaos: 25000.0,
+                    delta_chaos: 1800.0,
+                    divine_chaos: 190.0,
+                    stash_chaos: 25000.0,
+                    backpack_chaos: 0.0,
+                    item_count: 120,
+                    trigger_kind: "auto".into(),
+                    archive_tier: 0,
+                    flow_count: 60,
+                    price_count: 60,
+                    deltas: rich_deltas,
+                    price_deltas: rich_prices,
+                    build_chaos: 0.0,
+                    build_delta_chaos: 0.0,
+                    gear_chaos: 0.0,
+                    gems_chaos: 0.0,
+                    gear_events: Vec::new(),
+                },
+            )
+            .unwrap();
+
+        // While <7d old, ZERO archive files exist on disk!
+        db.maintain_snapshots("Mirage", t0 + chrono::Duration::days(2), Some(&main_path), false)
+            .unwrap();
+        assert!(!p_7d.exists() && !p_30d.exists() && !p_180d.exists());
+
+        // At +10 days -> promotes `0 -> 1` into `poe-wealth-7d.db`
+        db.maintain_snapshots("Mirage", t0 + chrono::Duration::days(10), Some(&main_path), false)
+            .unwrap();
+        assert!(p_7d.exists() && !p_30d.exists() && !p_180d.exists());
+
+        // At +45 days -> promotes `1 -> 2` into `poe-wealth-30d.db`
+        db.maintain_snapshots("Mirage", t0 + chrono::Duration::days(45), Some(&main_path), false)
+            .unwrap();
+        assert!(p_30d.exists() && !p_180d.exists());
+
+        // At +210 days -> promotes `2 -> 3` into `poe-wealth-180d.db`
+        let st_final = db
+            .maintain_snapshots("Mirage", t0 + chrono::Duration::days(210), Some(&main_path), true)
+            .unwrap();
+        assert!(p_180d.exists());
+        assert!(st_final.hot_size_bytes > 0 && st_final.archive_size_bytes > 0);
+        assert_eq!(st_final.archived_snapshots, 1);
+
+        // Reopen fresh from disk to prove persistence across process restarts
+        drop(db);
+        let db2 = WealthDb::open(&main_path).unwrap();
+        let headers = db2.load_economy_snapshots("Mirage", 100).unwrap();
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].archive_tier, 3);
+        assert_eq!(headers[0].effective_flow_count(), 60);
+        assert_eq!(headers[0].effective_price_count(), 60);
+
+        let payloads = db2.load_archived_snapshot_payloads(&[(sid, 3)]).unwrap();
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0].1.deltas.len(), 60);
+        assert_eq!(payloads[0].1.price_deltas.len(), 60);
+        assert_eq!(
+            payloads[0].1.deltas[0].icon,
+            "https://web.poecdn.com/gen/image/2DItems/Currency/Scarabs/Scarab59.png"
+        );
+        assert_eq!(
+            payloads[0].1.deltas[59].icon,
+            "https://web.poecdn.com/gen/image/2DItems/Currency/Scarabs/Scarab0.png"
+        );
+
+        // Disconnect / clear_all_data removes companion archive files cleanly
+        db2.clear_all_data().unwrap();
+        assert!(!p_7d.exists() && !p_30d.exists() && !p_180d.exists());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // Verify 32-slot LRU hard memory bound across 3,000 simulated historical snapshot visits
+        let mut lru = crate::tracker::SnapshotArchiveLru::default();
+        for id in 1..=3_000_i64 {
+            lru.insert(id, Arc::new(ArchivedSnapshotPayload::default()));
+            assert!(lru.len() <= crate::tracker::MAX_ARCHIVED_SNAPSHOT_CACHE);
+        }
+        assert_eq!(lru.len(), 32);
+        assert!(!lru.contains(1) && !lru.contains(2_968));
+        assert!(lru.contains(2_969) && lru.contains(3_000));
     }
 }

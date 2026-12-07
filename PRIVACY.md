@@ -18,7 +18,7 @@ All application state and cached economy data remain strictly on your local comp
 
 Files stored in this directory:
 
-- **`poe-wealth.db`** — Local SQLite 3 database storing your synced stash snapshots, item valuations, equipped character gear/gem price estimates and upgrade history, economy deltas, goals, and cached market prices.
+- **`poe-wealth.db` & `poe-wealth-{7d,30d,180d}.db`** — Local SQLite 3 database and companion age-tiered compressed snapshot archives storing your synced stash snapshots, item valuations, equipped character gear/gem price estimates and upgrade history, economy deltas, goals, and cached market prices.
 - **`config.json` & `config.ini`** — Selected league, character, tracked stash tabs, user preferences, tab order, and window geometry.
 - **`session.key`** — Your Path of Exile session token (`POESESSID`), isolated from `config.json`, written atomically via an owner-only (`0600`) temporary file on Linux and inside your private Windows user profile directory on Windows. It is never written to logs and is only sent over HTTPS to official `www.pathofexile.com` endpoints.
 - **`icons/`** — Locally cached item, currency, and UI icon assets to minimize repeat downloads.
@@ -48,7 +48,7 @@ External documentation or repository links (such as GitHub, Credits links, or th
 
 You have complete control over your local data at all times:
 
-- **In-App Reset:** Click **Disconnect Account** in the **Settings** tab (with confirmation) to immediately delete `session.key`, wipe and vacuum all tables in `poe-wealth.db`, remove local history files, and reset configuration back to defaults.
+- **In-App Reset:** Click **Disconnect Account** in the **Settings** tab (with confirmation) to immediately delete `session.key`, wipe and vacuum all tables in `poe-wealth.db`, remove companion compressed archive databases (`poe-wealth-7d.db`, `poe-wealth-30d.db`, `poe-wealth-180d.db`) and local history files, and reset configuration back to defaults.
 - **Full Manual Removal:** Delete the local data directory (`~/.config/poe-wealth/` on Linux or `%APPDATA%\poe-wealth\` on Windows) to remove all stored data, cached icons, and settings.
 
 ## 5. Changes, Related Policies & Contact
