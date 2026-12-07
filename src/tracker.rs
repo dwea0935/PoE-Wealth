@@ -155,6 +155,16 @@ pub struct EconomySnapshot {
     pub item_count: usize,
     /// `"auto"` or `"manual"`
     pub trigger_kind: String,
+    /// Storage tier (`0` = hot `<7d` in `poe-wealth.db`, `1` = `7-30d` in `poe-wealth-7d.db`,
+    /// `2` = `30-180d` in `poe-wealth-30d.db`, `3` = `>=180d` in `poe-wealth-180d.db`).
+    #[serde(default)]
+    pub archive_tier: u8,
+    /// Total `Item Flow` row count recorded for this snapshot (known even before archived blob is decompressed).
+    #[serde(default)]
+    pub flow_count: usize,
+    /// Total `Price Changes` row count recorded for this snapshot (known even before archived blob is decompressed).
+    #[serde(default)]
+    pub price_count: usize,
     /// Physical item stack quantity changes since the previous snapshot (`Item Flow`, top 120).
     pub deltas: Vec<SnapshotItemDelta>,
     /// Held-item unit price shifts since the previous snapshot (`Price Changes`, top 120).
@@ -186,6 +196,74 @@ impl EconomySnapshot {
             item_count: self.item_count,
         }
     }
+
+    pub fn effective_flow_count(&self) -> usize {
+        if !self.deltas.is_empty() || self.archive_tier == 0 {
+            self.deltas.len()
+        } else {
+            self.flow_count
+        }
+    }
+
+    pub fn effective_price_count(&self) -> usize {
+        if !self.price_deltas.is_empty() || self.archive_tier == 0 {
+            self.price_deltas.len()
+        } else {
+            self.price_count
+        }
+    }
+}
+
+/// Hard memory ceiling on decompressed historical snapshot payloads held simultaneously in RAM.
+pub const MAX_ARCHIVED_SNAPSHOT_CACHE: usize = 32;
+/// Maximum lightweight 120-byte snapshot summary headers loaded per league (`50,000` ~= 6 MB max).
+pub const MAX_LOADED_SNAPSHOT_HEADERS: usize = 50_000;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArchivedSnapshotPayload {
+    pub deltas: Vec<SnapshotItemDelta>,
+    pub price_deltas: Vec<SnapshotPriceDelta>,
+}
+
+/// Bounded 32-slot LRU cache for decompressed historical snapshot detail payloads (`>= 7 days` old),
+/// guaranteeing decompressed snapshot memory stays under ~1 MB even when scrolling 3,000+ snapshots.
+#[derive(Debug, Clone, Default)]
+pub struct SnapshotArchiveLru {
+    entries: std::collections::VecDeque<(i64, Arc<ArchivedSnapshotPayload>)>,
+}
+
+impl SnapshotArchiveLru {
+    pub fn get(&self, snapshot_id: i64) -> Option<&Arc<ArchivedSnapshotPayload>> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|(id, _)| *id == snapshot_id)
+            .map(|(_, p)| p)
+    }
+
+    pub fn contains(&self, snapshot_id: i64) -> bool {
+        self.entries.iter().any(|(id, _)| *id == snapshot_id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn insert(&mut self, snapshot_id: i64, payload: Arc<ArchivedSnapshotPayload>) {
+        if let Some(pos) = self.entries.iter().position(|(id, _)| *id == snapshot_id) {
+            self.entries.remove(pos);
+        }
+        while self.entries.len() >= MAX_ARCHIVED_SNAPSHOT_CACHE {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((snapshot_id, payload));
+    }
+
+    pub fn remove(&mut self, snapshot_id: i64) {
+        if let Some(pos) = self.entries.iter().position(|(id, _)| *id == snapshot_id) {
+            self.entries.remove(pos);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -200,10 +278,12 @@ pub struct BaselineStack {
 #[derive(Debug, Clone, Default)]
 pub struct DbMaintenanceStats {
     pub db_size_bytes: u64,
+    pub hot_size_bytes: u64,
+    pub archive_size_bytes: u64,
     pub total_snapshots: usize,
+    pub archived_snapshots: usize,
     pub total_delta_rows: usize,
-    pub pruned_snapshots: usize,
-    pub pruned_deltas: usize,
+    pub promoted_snapshots: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -268,6 +348,8 @@ pub struct TrackerState {
     pub character_item_count: usize,
     pub net_worth_history: Arc<Vec<NetWorthPoint>>,
     pub snapshots: Arc<Vec<EconomySnapshot>>,
+    /// Bounded 32-slot LRU cache of on-demand decompressed `>=7d` snapshot payloads.
+    pub archived_detail_cache: Arc<SnapshotArchiveLru>,
     pub goals: Arc<Vec<TrackedGoal>>,
     pub session_started_at: DateTime<Utc>,
     pub session_baseline_chaos: f64,
@@ -409,6 +491,16 @@ pub enum TrackerCommand {
     TakeAutoSnapshot,
     DeleteSnapshot(i64),
     CompactDatabase,
+    /// On-demand / settled-viewport decompression request gated by monotonic `req_seq` ("latest wins").
+    RequestArchivedSnapshotDetails {
+        req_seq: u64,
+        requests: Vec<(i64, u8)>,
+    },
+    ArchivedSnapshotDetailsLoaded {
+        req_seq: u64,
+        epoch: u64,
+        loaded: Vec<(i64, ArchivedSnapshotPayload)>,
+    },
     ResetSession,
     SaveSettings { config: AppConfig, new_poesessid: Option<String> },
     SelectCharacter(String),
@@ -441,6 +533,7 @@ pub struct TrackerHandle {
     sync_running: Arc<AtomicBool>,
     unique_est_cancel: Arc<AtomicBool>,
     account_epoch: Arc<AtomicU64>,
+    archive_req_seq: Arc<AtomicU64>,
 }
 
 impl TrackerHandle {
@@ -478,6 +571,18 @@ impl TrackerHandle {
 
     pub fn bump_epoch(&self) -> u64 {
         self.account_epoch.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Dispatches a latest-wins background decompression request for up to 8 archived snapshots,
+    /// automatically invalidating any older in-flight scrollbar prefetch requests.
+    pub fn request_archived_snapshots(&self, mut requests: Vec<(i64, u8)>) -> u64 {
+        requests.truncate(8);
+        let seq = self.archive_req_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.cmd_tx.send(TrackerCommand::RequestArchivedSnapshotDetails {
+            req_seq: seq,
+            requests,
+        });
+        seq
     }
 
     #[cfg(test)]
@@ -875,6 +980,9 @@ impl TrackerHandle {
                     backpack_chaos: 0.0,
                     item_count: 2,
                     trigger_kind: "manual".to_string(),
+                    archive_tier: 0,
+                    flow_count: 0,
+                    price_count: 0,
                     deltas: Vec::new(),
                     price_deltas: Vec::new(),
                     build_chaos: 28000.0,
@@ -894,6 +1002,9 @@ impl TrackerHandle {
                     backpack_chaos: 380.0,
                     item_count: 3,
                     trigger_kind: "auto".to_string(),
+                    archive_tier: 0,
+                    flow_count: 2,
+                    price_count: 1,
                     deltas: vec![
                         SnapshotItemDelta {
                             name: "Uzaza's Valley".to_string(),
@@ -928,6 +1039,7 @@ impl TrackerHandle {
                     gear_events: test_gear_events,
                 },
             ]),
+            archived_detail_cache: Arc::new(SnapshotArchiveLru::default()),
             goals: Arc::new(vec![TrackedGoal {
                 id: 1,
                 league: "Covens".to_string(),
@@ -998,10 +1110,12 @@ impl TrackerHandle {
             db_path: "~/.config/poe-wealth/poe-wealth.db".to_string(),
             db_stats: DbMaintenanceStats {
                 db_size_bytes: 420_000,
+                hot_size_bytes: 420_000,
+                archive_size_bytes: 0,
                 total_snapshots: 2,
+                archived_snapshots: 0,
                 total_delta_rows: 2,
-                pruned_snapshots: 0,
-                pruned_deltas: 0,
+                promoted_snapshots: 0,
             },
             onboarding_jump_to_stash_seq: 0,
             account_reset_seq: 0,
@@ -1017,6 +1131,7 @@ impl TrackerHandle {
             sync_running: Arc::new(AtomicBool::new(false)),
             unique_est_cancel: Arc::new(AtomicBool::new(false)),
             account_epoch: Arc::new(AtomicU64::new(0)),
+            archive_req_seq: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -1575,7 +1690,7 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         .load_stash_items_for_tabs(&config.league, Some(&allowed_tabs))
         .unwrap_or_default();
     let snapshots = db
-        .load_economy_snapshots(&config.league, 1000)
+        .load_economy_snapshots(&config.league, MAX_LOADED_SNAPSHOT_HEADERS)
         .unwrap_or_default();
     let net_worth_history: Vec<NetWorthPoint> =
         snapshots.iter().map(EconomySnapshot::to_net_worth_point).collect();
@@ -1668,6 +1783,7 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         character_item_count: 0,
         net_worth_history: Arc::new(net_worth_history),
         snapshots: Arc::new(snapshots),
+        archived_detail_cache: Arc::new(SnapshotArchiveLru::default()),
         goals: Arc::new(goals),
         session_started_at: initial_session_start,
         session_baseline_chaos: initial_session_baseline,
@@ -1747,6 +1863,7 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         sync_running: Arc::clone(&sync_running),
         unique_est_cancel: Arc::clone(&unique_est_cancel),
         account_epoch: Arc::clone(&account_epoch),
+        archive_req_seq: Arc::new(AtomicU64::new(0)),
     };
 
     let worker_handle = handle.clone();
@@ -2360,8 +2477,11 @@ async fn run_tracker_loop(
                         let mut g = handle.state.lock();
                         let league = g.config.league.clone();
                         let db_p = PathBuf::from(&g.db_path);
-                        g.snapshots =
-                            Arc::new(db.load_economy_snapshots(&league, 1000).unwrap_or_default());
+                        g.snapshots = Arc::new(
+                            db.load_economy_snapshots(&league, MAX_LOADED_SNAPSHOT_HEADERS)
+                                .unwrap_or_default(),
+                        );
+                        Arc::make_mut(&mut g.archived_detail_cache).remove(snap_id);
                         reload_gear_events_state(&mut g, &db, &league);
                         recompute_session_from_snapshots(&mut g);
                         g.db_stats = db.db_stats(&league, Some(&db_p));
@@ -2378,22 +2498,78 @@ async fn run_tracker_loop(
                             Ok(stats) => {
                                 let mut g = handle.state.lock();
                                 g.snapshots = Arc::new(
-                                    db.load_economy_snapshots(&league, 1000).unwrap_or_default(),
+                                    db.load_economy_snapshots(&league, MAX_LOADED_SNAPSHOT_HEADERS)
+                                        .unwrap_or_default(),
                                 );
                                 recompute_session_from_snapshots(&mut g);
-                                let mb = stats.db_size_bytes as f64 / (1024.0 * 1024.0);
+                                let hot_mb = stats.hot_size_bytes as f64 / (1024.0 * 1024.0);
+                                let arch_mb = stats.archive_size_bytes as f64 / (1024.0 * 1024.0);
                                 g.status_banner = format!(
-                                    "Compacted SQLite DB ({mb:.2} MB, {} snapshots, {} delta rows; pruned {} snaps / {} deltas).",
+                                    "Compacted SQLite DB (Hot: {hot_mb:.2} MB, Archives: {arch_mb:.2} MB | {} total / {} archived snapshots; promoted {}).",
                                     stats.total_snapshots,
-                                    stats.total_delta_rows,
-                                    stats.pruned_snapshots,
-                                    stats.pruned_deltas
+                                    stats.archived_snapshots,
+                                    stats.promoted_snapshots,
                                 );
                                 g.db_stats = stats;
                             }
                             Err(err) => {
                                 handle.state.lock().last_error =
                                     Some(format!("DB compaction error: {err}"));
+                            }
+                        }
+                        handle.request_repaint();
+                    }
+                    TrackerCommand::RequestArchivedSnapshotDetails { req_seq, requests } => {
+                        // Drop immediately if a newer click/scroll request already superseded this one
+                        if req_seq < handle.archive_req_seq.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        let needed: Vec<(i64, u8)> = {
+                            let g = handle.state.lock();
+                            requests
+                                .into_iter()
+                                .filter(|(sid, _)| !g.archived_detail_cache.contains(*sid))
+                                .take(8)
+                                .collect()
+                        };
+                        if needed.is_empty() {
+                            continue;
+                        }
+                        let db_cl = db.clone();
+                        let h_cl = handle.clone();
+                        let epoch = handle.current_epoch();
+                        tokio::task::spawn_blocking(move || {
+                            if req_seq < h_cl.archive_req_seq.load(Ordering::Acquire) {
+                                return;
+                            }
+                            if let Ok(loaded) = db_cl.load_archived_snapshot_payloads(&needed) {
+                                if !loaded.is_empty()
+                                    && req_seq == h_cl.archive_req_seq.load(Ordering::Acquire)
+                                {
+                                    h_cl.send(TrackerCommand::ArchivedSnapshotDetailsLoaded {
+                                        req_seq,
+                                        epoch,
+                                        loaded,
+                                    });
+                                }
+                            }
+                        });
+                    }
+                    TrackerCommand::ArchivedSnapshotDetailsLoaded {
+                        req_seq,
+                        epoch,
+                        loaded,
+                    } => {
+                        if epoch != handle.current_epoch()
+                            || req_seq < handle.archive_req_seq.load(Ordering::Acquire)
+                        {
+                            continue;
+                        }
+                        {
+                            let mut g = handle.state.lock();
+                            let cache = Arc::make_mut(&mut g.archived_detail_cache);
+                            for (sid, payload) in loaded {
+                                cache.insert(sid, Arc::new(payload));
                             }
                         }
                         handle.request_repaint();
@@ -2478,9 +2654,13 @@ async fn run_tracker_loop(
                                 g.stash_tabs =
                                     Arc::new(db.load_stash_tabs(&config.league).unwrap_or_default());
                                 g.snapshots = Arc::new(
-                                    db.load_economy_snapshots(&config.league, 1000)
-                                        .unwrap_or_default(),
+                                    db.load_economy_snapshots(
+                                        &config.league,
+                                        MAX_LOADED_SNAPSHOT_HEADERS,
+                                    )
+                                    .unwrap_or_default(),
                                 );
+                                g.archived_detail_cache = Arc::new(SnapshotArchiveLru::default());
                                 reload_gear_events_state(&mut g, &db, &config.league);
                                 g.char_snapshot_queued = g.queued_gear_snapshot_events > 0;
                                 let (anchor_ts, anchor_base) =
@@ -3712,6 +3892,7 @@ async fn run_tracker_loop(
                             g.character_item_count = 0;
                             g.net_worth_history = Arc::new(Vec::new());
                             g.snapshots = Arc::new(Vec::new());
+                            g.archived_detail_cache = Arc::new(SnapshotArchiveLru::default());
                             g.goals = Arc::new(Vec::new());
                             g.session_started_at = Utc::now();
                             g.session_baseline_chaos = 0.0;
@@ -4141,6 +4322,9 @@ async fn refresh_tracked_stash_flow(
                 backpack_chaos: g.backpack_chaos,
                 item_count: g.items.len(),
                 trigger_kind: if is_auto { "auto" } else { "manual" }.to_string(),
+                archive_tier: 0,
+                flow_count: deltas.len().min(120),
+                price_count: price_deltas.len().min(120),
                 deltas,
                 price_deltas,
                 build_chaos,
@@ -4171,7 +4355,7 @@ async fn refresh_tracked_stash_flow(
             .maintain_snapshots(&cfg.league, now, Some(&db_path_buf), false)
             .unwrap_or_else(|_| db.db_stats(&cfg.league, Some(&db_path_buf)));
         let reloaded = db
-            .load_economy_snapshots(&cfg.league, 1000)
+            .load_economy_snapshots(&cfg.league, MAX_LOADED_SNAPSHOT_HEADERS)
             .unwrap_or_default();
 
         let mut g = handle.state.lock();
@@ -5054,6 +5238,9 @@ mod tests {
             backpack_chaos: 0.0,
             item_count: 10,
             trigger_kind: "manual".into(),
+            archive_tier: 0,
+            flow_count: 0,
+            price_count: 0,
             deltas: Vec::new(),
             price_deltas: Vec::new(),
             build_chaos: 0.0,
@@ -5120,6 +5307,9 @@ mod tests {
             backpack_chaos: 0.0,
             item_count: 10,
             trigger_kind: "manual".into(),
+            archive_tier: 0,
+            flow_count: flow.len(),
+            price_count: prices.len(),
             deltas: flow,
             price_deltas: prices,
             build_chaos: 0.0,

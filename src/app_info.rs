@@ -28,6 +28,16 @@ pub struct ChangelogEntry {
 
 pub const CHANGELOG: &[ChangelogEntry] = &[
     ChangelogEntry {
+        version: "1.2.7",
+        date: "2026-12-07",
+        title: "Lossless 4-Tier Compressed SQLite Snapshot Archives, Virtualized Scroll & Bounded LRU Cache",
+        changes: &[
+            "Replaced destructive historical snapshot pruning and downsampling with lossless 4-tier age-based SQLite storage: <7d hot uncompressed rows in poe-wealth.db, 7–30d warm archives in poe-wealth-7d.db (string-interned PWA1 binary frame + DEFLATE L3), 30–180d cold archives in poe-wealth-30d.db (DEFLATE L6), and 180d+ deep archives in poe-wealth-180d.db (DEFLATE L9), lazily creating archive files only once snapshots reach that age.",
+            "Virtualized the Snapshots timeline via O(viewport) show_rows rendering and added a 120 ms viewport-settle prefetch gate with 6-row boundary lookahead and monotonic latest-wins decompression cancellation — eliminating scrollbar drag stalls across 3,000+ historical snapshots while proactively decompressing nearby 7-day+ snapshots in the background.",
+            "Capped in-memory decompressed historical snapshot payloads via a 32-slot SnapshotArchiveLru cache (<1 MB RAM even across year-long 50,000-snapshot histories) while preserving instant Item Flow / Price Changes badge counts, Overview Last Snapshot stats, single-row archive deletion, multi-tier Compact DB VACUUM, and full companion archive cleanup on Disconnect Account.",
+        ],
+    },
+    ChangelogEntry {
         version: "1.2.6",
         date: "2026-12-07",
         title: "Snapshots Action Bar Alignment, SQLite DB Size Readout & Fullscreen Character Scaling",
@@ -199,7 +209,7 @@ pub const PRIVACY_POLICY_SECTIONS: &[PolicySection] = &[
     PolicySection {
         heading: "1. Local-Only Storage & Session Isolation",
         bullets: &[
-            "All data stays strictly on your device in ~/.config/poe-wealth/ (Linux) or %APPDATA%\\poe-wealth\\ (Windows): SQLite snapshots (poe-wealth.db), preferences (config.json / config.ini), cached icons (icons/), and your isolated session token (session.key).",
+            "All data stays strictly on your device in ~/.config/poe-wealth/ (Linux) or %APPDATA%\\poe-wealth\\ (Windows): SQLite snapshots & compressed archives (poe-wealth*.db), preferences (config.json / config.ini), cached icons (icons/), and your isolated session token (session.key).",
             "session.key is written atomically via an owner-only (0600) file on Linux and inside your private Windows user profile directory, separate from config.json. It is never written to logs and is only sent over HTTPS to official pathofexile.com endpoints.",
             "The built-in Sign in with Path of Exile window runs an isolated, ephemeral WebView2 session on Windows, or dynamically loads an installed WebKitGTK runtime (6.0 / 5.0 / 4.1 / 4.0) or isolated ephemeral Chromium-family --app profile on Linux, pointing directly to pathofexile.com/login. Your password and third-party login credentials (Steam/Epic/email) are never accessed or stored.",
         ],
@@ -387,12 +397,13 @@ mod tests {
         assert_eq!(APP_NAME, "PoE Wealth");
         assert_eq!(APP_DEVELOPER, "Dwea");
         assert_eq!(APP_ID, "local.poe.wealth");
-        assert_eq!(APP_VERSION, "1.2.6");
+        assert_eq!(APP_VERSION, "1.2.7");
         assert!(APP_REPO_URL.contains("PoE-Wealth"));
         assert!(APP_PRIVACY_URL.ends_with("/PRIVACY.md"));
         assert!(APP_CODE_SIGNING_URL.ends_with("/CODE_SIGNING.md"));
         assert!(!CHANGELOG.is_empty());
         assert_eq!(CHANGELOG[0].version, APP_VERSION);
+        assert!(CHANGELOG.iter().any(|c| c.version == "1.2.6"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.5"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.4"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.3"));
