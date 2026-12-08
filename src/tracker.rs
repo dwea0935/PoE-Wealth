@@ -241,6 +241,35 @@ pub struct SnapshotWatchdogNotice {
     pub short_card_note: String,
 }
 
+pub(crate) fn format_grouped_int(val: f64) -> String {
+    let rounded = val.round() as i64;
+    let neg = rounded < 0;
+    let digits = rounded.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + usize::from(neg));
+    if neg {
+        out.push('-');
+    }
+    let len = digits.len();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (len - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub(crate) fn format_signed_grouped_int(val: f64) -> String {
+    let rounded = val.round() as i64;
+    if rounded > 0 {
+        format!("+{}", format_grouped_int(rounded as f64))
+    } else if rounded < 0 {
+        format_grouped_int(rounded as f64)
+    } else {
+        "0".to_string()
+    }
+}
+
 pub fn analyze_snapshot_divergence(
     prev: &EconomySnapshot,
     curr: &EconomySnapshot,
@@ -264,6 +293,7 @@ pub fn analyze_snapshot_divergence(
     let real_div_delta = curr_div - prev_div;
     let fx_dilution_div = real_div_delta - nominal_div_delta;
     let div_rate_pct = ((d1 - d0) / d0) * 100.0;
+    let signed_c = format_signed_grouped_int(chaos_delta);
 
     let p_deltas = price_deltas_override.unwrap_or(&curr.price_deltas);
     let held_div_qty: u32 = p_deltas
@@ -275,16 +305,18 @@ pub fn analyze_snapshot_divergence(
     // 1. Positive Chaos delta (+X div badge) while actual Divine total dropped (Divine rose in Chaos)
     if chaos_delta >= d1 * 0.25 && real_div_delta <= -0.5 && d1 > d0 {
         let line1 = if held_div_qty > 0 {
-            format!("Chaos value grew by {chaos_delta:+.0}c (including {held_div_qty} held Divines).")
+            format!("Chaos value grew by {signed_c}c (including {held_div_qty} held Divines).")
         } else {
-            format!("Chaos value grew by {chaos_delta:+.0}c ({nominal_div_delta:+.1} div at current rate).")
+            format!(
+                "Chaos value grew by {signed_c}c ({nominal_div_delta:+.1} div at current rate)."
+            )
         };
         let line2 = format!(
             "Divines rose {div_rate_pct:+.1}%, so Chaos items buy {:.1} fewer Divines.",
             real_div_delta.abs()
         );
         let short_card_note = format!(
-            "{chaos_delta:+.0}c, but {real_div_delta:+.1} div total (1d: {d0:.0}c->{d1:.0}c)"
+            "{signed_c}c, but {real_div_delta:+.1} div total (1d: {d0:.0}c->{d1:.0}c)"
         );
         return Some(SnapshotWatchdogNotice {
             is_sign_inversion: true,
@@ -306,13 +338,13 @@ pub fn analyze_snapshot_divergence(
 
     // 2. Negative Chaos delta (-X div badge) while actual Divine total grew (Divine fell in Chaos)
     if chaos_delta <= -d1 * 0.25 && real_div_delta >= 0.5 && d1 < d0 {
-        let line1 = format!("Chaos value dipped by {chaos_delta:.0}c.");
+        let line1 = format!("Chaos value dipped by {signed_c}c.");
         let line2 = format!(
             "Divines dropped {:.1}%, so Chaos items buy +{real_div_delta:.1} more Divines.",
             div_rate_pct.abs()
         );
         let short_card_note = format!(
-            "{chaos_delta:.0}c, but +{real_div_delta:.1} div total (1d: {d0:.0}c->{d1:.0}c)"
+            "{signed_c}c, but +{real_div_delta:.1} div total (1d: {d0:.0}c->{d1:.0}c)"
         );
         return Some(SnapshotWatchdogNotice {
             is_sign_inversion: true,
@@ -335,13 +367,13 @@ pub fn analyze_snapshot_divergence(
     // 3. Large same-sign exchange-rate distortion (>= 4% Divine shift AND >= 4 Divines dilution/boost)
     if div_rate_pct.abs() >= 4.0 && fx_dilution_div.abs() >= 4.0 {
         let line1 = format!(
-            "Chaos value changed by {chaos_delta:+.0}c ({nominal_div_delta:+.1} div at current rate)."
+            "Chaos value changed by {signed_c}c ({nominal_div_delta:+.1} div at current rate)."
         );
         let line2 = format!(
             "A {div_rate_pct:+.1}% Divine rate shift moved buying power by {fx_dilution_div:+.1} div."
         );
         let short_card_note = format!(
-            "{chaos_delta:+.0}c · Buying power {real_div_delta:+.1} div (1d: {d0:.0}c->{d1:.0}c)"
+            "{signed_c}c · Buying power {real_div_delta:+.1} div (1d: {d0:.0}c->{d1:.0}c)"
         );
         return Some(SnapshotWatchdogNotice {
             is_sign_inversion: false,
@@ -7438,6 +7470,7 @@ mod tests {
             (wd.nominal_div_delta + wd.fx_dilution_div - wd.real_div_delta).abs() < 1e-6,
             "Exact currency-decomposition identity must hold"
         );
+        assert!(wd.summary_lines[0].contains("+5,772c"));
         assert!(wd.summary_lines[0].contains("153 held Divines"));
         assert!(wd.summary_lines[1].contains("29.0 fewer Divines"));
 
