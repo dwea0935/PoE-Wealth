@@ -123,6 +123,21 @@ enum SnapshotDiffTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChangelogTab {
+    Changelog,
+    TechnicalReview,
+}
+
+impl ChangelogTab {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Changelog => "Changelog",
+            Self::TechnicalReview => "Technical Review",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PolicyTab {
     Privacy,
     CodeSigning,
@@ -220,8 +235,12 @@ pub struct PoeWealthApp {
     last_onboarding_jump_seq: u64,
     last_account_reset_seq: u64,
 
-    // Interactive Changelog, Credits & Privacy/Code-Signing modals
+    // Interactive Changelog (Changelog | Technical Review), Credits & Privacy/Code-Signing modals
     changelog_open: bool,
+    changelog_tab: ChangelogTab,
+    changelog_tab_anim_start: Instant,
+    changelog_tab_lip_from: Option<(f32, f32)>,
+    changelog_tab_last_bounds: Option<(f32, f32)>,
     credits_open: bool,
     privacy_open: bool,
     policy_tab: PolicyTab,
@@ -1029,6 +1048,10 @@ impl PoeWealthApp {
             last_onboarding_jump_seq: init_onboard_seq,
             last_account_reset_seq: init_reset_seq,
             changelog_open: false,
+            changelog_tab: ChangelogTab::Changelog,
+            changelog_tab_anim_start: Instant::now() - Duration::from_secs(1),
+            changelog_tab_lip_from: None,
+            changelog_tab_last_bounds: None,
             credits_open: false,
             privacy_open: false,
             policy_tab: PolicyTab::Privacy,
@@ -10758,131 +10781,276 @@ impl PoeWealthApp {
                 }
             });
 
-        let modal_w = (screen.width() - 64.0).clamp(520.0, 720.0);
-        let modal_max_h = (screen.height() - 48.0).clamp(320.0, 760.0);
+        let modal_w = (screen.width() - 64.0).clamp(560.0, 760.0);
+        let modal_max_h = (screen.height() - 48.0).clamp(320.0, 780.0);
 
         egui::Area::new(egui::Id::new("changelog_modal_window"))
             .order(egui::Order::Foreground)
             .fade_in(false)
-            .default_size(Vec2::new(modal_w + 36.0, modal_max_h))
+            .default_size(Vec2::new(modal_w, modal_max_h))
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 egui::Frame::new()
                     .fill(BG_CANVAS)
                     .corner_radius(CornerRadius::same(5))
                     .stroke(Stroke::new(1.0_f32, ACCENT_GOLD_DIM))
-                    .inner_margin(Margin::same(18))
+                    .inner_margin(Margin::ZERO)
                     .show(ui, |ui| {
                         ui.set_min_width(modal_w);
                         ui.set_max_width(modal_w);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("CHANGELOG")
-                                    .font(Self::font_semibold(13.0))
-                                    .color(ACCENT_GOLD),
-                            );
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} v{}",
-                                    crate::app_info::APP_NAME,
-                                    crate::app_info::APP_VERSION
-                                ))
-                                .font(Self::font_mono(11.0))
-                                .color(TEXT_MUTED),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("Close")
-                                                    .font(Self::font_semibold(11.0))
-                                                    .color(TEXT_PRIMARY),
-                                            )
-                                            .fill(BG_CARD)
-                                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                            .min_size(Vec2::new(58.0, 24.0)),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.changelog_open = false;
-                                    }
-                                },
-                            );
-                        });
-                        ui.add_space(10.0);
-                        ui.separator();
-                        ui.add_space(10.0);
+                        ui.spacing_mut().item_spacing.y = 0.0;
 
-                        self.render_modal_scroll_area(
-                            ui,
-                            "changelog_modal_scroll",
-                            modal_max_h - 86.0,
-                            |ui| {
-                                let card_inner_w = (modal_w - 24.0).max(240.0);
-                                for (idx, rel) in crate::app_info::CHANGELOG.iter().enumerate() {
-                                    if idx > 0 {
-                                        ui.add_space(10.0);
+                        // Top Folder-Tab Header Strip: `Changelog` | `Technical Review` + version + Close
+                        let mut clicked_tab: Option<ChangelogTab> = None;
+                        let strip_inner_w = modal_w - 32.0;
+                        egui::Frame::new()
+                            .fill(BG_RAIL)
+                            .corner_radius(CornerRadius {
+                                nw: 5,
+                                ne: 5,
+                                sw: 0,
+                                se: 0,
+                            })
+                            .inner_margin(Margin {
+                                left: 16,
+                                right: 16,
+                                top: 8,
+                                bottom: 0,
+                            })
+                            .show(ui, |ui| {
+                                ui.set_min_width(strip_inner_w);
+                                ui.set_max_width(strip_inner_w);
+                                let strip_inner = ui.max_rect();
+                                let tab_h = 34.0;
+                                let gap = 4.0;
+                                let mut tab_slots: Vec<(ChangelogTab, egui::Rect, egui::Response)> =
+                                    Vec::with_capacity(2);
+
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    for tab in [
+                                        ChangelogTab::Changelog,
+                                        ChangelogTab::TechnicalReview,
+                                    ] {
+                                        let active = self.changelog_tab == tab;
+                                        let font = if active {
+                                            Self::font_semibold(12.5)
+                                        } else {
+                                            FontId::proportional(12.5)
+                                        };
+                                        let galley = ui.painter().layout_no_wrap(
+                                            tab.label().to_string(),
+                                            font,
+                                            TEXT_PRIMARY,
+                                        );
+                                        let tab_w = (galley.size().x + 28.0).max(112.0);
+                                        let (slot, resp) = ui.allocate_exact_size(
+                                            Vec2::new(tab_w, tab_h),
+                                            egui::Sense::click(),
+                                        );
+                                        if resp.hovered() && !active {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if resp.clicked() {
+                                            clicked_tab = Some(tab);
+                                        }
+                                        tab_slots.push((tab, slot, resp));
                                     }
-                                    egui::Frame::new()
-                                        .fill(BG_CARD)
-                                        .corner_radius(CornerRadius::same(4))
-                                        .stroke(Stroke::new(
-                                            1.0_f32,
-                                            if idx == 0 {
-                                                ACCENT_GOLD_DIM
-                                            } else {
-                                                BORDER_SUBTLE
-                                            },
-                                        ))
-                                        .inner_margin(Margin::same(11))
-                                        .show(ui, |ui| {
-                                            ui.set_min_width(card_inner_w);
-                                            ui.set_max_width(card_inner_w);
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new(format!("v{}", rel.version))
-                                                        .font(Self::font_mono_bold(12.0))
-                                                        .color(ACCENT_GOLD),
-                                                );
-                                                ui.label(
-                                                    RichText::new(rel.title)
-                                                        .font(Self::font_semibold(12.0))
-                                                        .color(TEXT_PRIMARY),
-                                                );
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(egui::Align::Center),
-                                                    |ui| {
-                                                        ui.label(
-                                                            RichText::new(rel.date)
-                                                                .font(Self::font_mono(10.5))
-                                                                .color(TEXT_MUTED),
-                                                        );
-                                                    },
-                                                );
-                                            });
-                                            ui.add_space(6.0);
-                                            for item in rel.changes {
-                                                ui.horizontal_top(|ui| {
-                                                    ui.label(
-                                                        RichText::new("•")
-                                                            .font(Self::font_semibold(11.5))
-                                                            .color(ACCENT_GOLD),
-                                                    );
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(*item)
-                                                                .font(FontId::proportional(11.5))
-                                                                .color(TEXT_SECONDARY),
-                                                        )
-                                                        .wrap(),
-                                                    );
-                                                });
-                                                ui.add_space(2.0);
+
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.set_height(tab_h - 4.0);
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("Close")
+                                                            .font(Self::font_semibold(11.0))
+                                                            .color(TEXT_PRIMARY),
+                                                    )
+                                                    .fill(BG_CARD)
+                                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                                    .min_size(Vec2::new(58.0, 24.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.changelog_open = false;
                                             }
-                                        });
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} v{}",
+                                                    crate::app_info::APP_NAME,
+                                                    crate::app_info::APP_VERSION
+                                                ))
+                                                .font(Self::font_mono(11.0))
+                                                .color(TEXT_MUTED),
+                                            );
+                                        },
+                                    );
+                                });
+
+                                let shelf_y = tab_slots
+                                    .first()
+                                    .map(|(_, r, _)| r.bottom())
+                                    .unwrap_or(strip_inner.bottom());
+                                let slot_top = tab_slots
+                                    .first()
+                                    .map(|(_, r, _)| r.top())
+                                    .unwrap_or(strip_inner.top());
+                                let mut active_bounds: Option<(f32, f32, f32)> = None;
+
+                                for (tab, slot, resp) in &tab_slots {
+                                    let active = self.changelog_tab == *tab;
+                                    let bounds = paint_folder_tab_cap(
+                                        ui,
+                                        tab.label(),
+                                        slot.left(),
+                                        slot.width(),
+                                        slot_top,
+                                        shelf_y,
+                                        active,
+                                        resp.hovered(),
+                                        false,
+                                    );
+                                    if active {
+                                        active_bounds = Some(bounds);
+                                    }
                                 }
+
+                                let left_edge = strip_inner.left() - 16.0;
+                                let right_edge = left_edge + modal_w;
+                                if let Some((al, ar, at)) = active_bounds {
+                                    if paint_folder_shelf_hairline_and_lip(
+                                        ui.painter(),
+                                        left_edge,
+                                        right_edge,
+                                        shelf_y,
+                                        (al, ar, at),
+                                        self.changelog_tab_lip_from,
+                                        self.changelog_tab_anim_start,
+                                        false,
+                                    ) {
+                                        ctx.request_repaint();
+                                    }
+                                    self.changelog_tab_last_bounds = Some((al, ar));
+                                }
+                            });
+
+                        if let Some(next) = clicked_tab {
+                            if self.changelog_tab != next {
+                                self.changelog_tab_lip_from = self.changelog_tab_last_bounds;
+                                self.changelog_tab = next;
+                                self.changelog_tab_anim_start = Instant::now();
+                            }
+                        }
+
+                        // Tab Content Body (symmetric 18px margins + gutter auto-fade scrollbar)
+                        let body_w = modal_w - 36.0;
+                        let is_tech = self.changelog_tab == ChangelogTab::TechnicalReview;
+                        let scroll_id = if is_tech {
+                            "changelog_tech_modal_scroll"
+                        } else {
+                            "changelog_modal_scroll"
+                        };
+
+                        egui::Frame::new()
+                            .fill(BG_CANVAS)
+                            .corner_radius(CornerRadius {
+                                nw: 0,
+                                ne: 0,
+                                sw: 5,
+                                se: 5,
+                            })
+                            .inner_margin(Margin::same(18))
+                            .show(ui, |ui| {
+                                ui.set_min_width(body_w);
+                                ui.set_max_width(body_w);
+
+                                self.render_modal_scroll_area(
+                                    ui,
+                                    scroll_id,
+                                    modal_max_h - 80.0,
+                                    |ui| {
+                                        let card_inner_w = (body_w - 24.0).max(240.0);
+                                        for (idx, rel) in
+                                            crate::app_info::CHANGELOG.iter().enumerate()
+                                        {
+                                            if idx > 0 {
+                                                ui.add_space(10.0);
+                                            }
+                                            egui::Frame::new()
+                                                .fill(BG_CARD)
+                                                .corner_radius(CornerRadius::same(4))
+                                                .stroke(Stroke::new(
+                                                    1.0_f32,
+                                                    if idx == 0 {
+                                                        ACCENT_GOLD_DIM
+                                                    } else {
+                                                        BORDER_SUBTLE
+                                                    },
+                                                ))
+                                                .inner_margin(Margin::same(11))
+                                                .show(ui, |ui| {
+                                                    ui.set_min_width(card_inner_w);
+                                                    ui.set_max_width(card_inner_w);
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "v{}",
+                                                                rel.version
+                                                            ))
+                                                            .font(Self::font_mono_bold(12.0))
+                                                            .color(ACCENT_GOLD),
+                                                        );
+                                                        ui.label(
+                                                            RichText::new(rel.title)
+                                                                .font(Self::font_semibold(12.0))
+                                                                .color(TEXT_PRIMARY),
+                                                        );
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                ui.label(
+                                                                    RichText::new(rel.date)
+                                                                        .font(Self::font_mono(10.5))
+                                                                        .color(TEXT_MUTED),
+                                                                );
+                                                            },
+                                                        );
+                                                    });
+                                                    ui.add_space(6.0);
+                                                    let bullets = if is_tech {
+                                                        rel.technical_review
+                                                    } else {
+                                                        rel.changes
+                                                    };
+                                                    for item in bullets {
+                                                        ui.horizontal_top(|ui| {
+                                                            ui.label(
+                                                                RichText::new("•")
+                                                                    .font(Self::font_semibold(11.5))
+                                                                    .color(ACCENT_GOLD),
+                                                            );
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(*item)
+                                                                        .font(FontId::proportional(
+                                                                            11.5,
+                                                                        ))
+                                                                        .color(TEXT_SECONDARY),
+                                                                )
+                                                                .wrap(),
+                                                            );
+                                                        });
+                                                        ui.add_space(3.0);
+                                                    }
+                                                });
+                                        }
+                                    },
+                                );
                             });
                     });
             });
@@ -15116,6 +15284,10 @@ mod tests {
             last_onboarding_jump_seq: 0,
             last_account_reset_seq: 0,
             changelog_open: false,
+            changelog_tab: ChangelogTab::Changelog,
+            changelog_tab_anim_start: Instant::now() - Duration::from_secs(1),
+            changelog_tab_lip_from: None,
+            changelog_tab_last_bounds: None,
             credits_open: false,
             privacy_open: false,
             policy_tab: PolicyTab::Privacy,
@@ -18144,12 +18316,13 @@ mod tests {
             "Clicking glowing first-run Sync Stash must jump straight to Overview"
         );
 
-        // 4. Open Changelog, Credits & Tabbed Privacy/Code-Signing modals cleanly (2 frames to complete Area sizing pass)
+        // 4. Open Changelog (Changelog | Technical Review), Credits & Tabbed Privacy/Code-Signing modals cleanly
         app.changelog_open = true;
         let _ = run_frame(&mut app, &ctx, 1.6, Vec::new());
         let out_cl = run_frame(&mut app, &ctx, 1.8, Vec::new());
         let tcl = collect_texts(&out_cl);
-        assert!(tcl.iter().any(|s| s == "CHANGELOG"));
+        assert!(tcl.iter().any(|s| s == "Changelog"));
+        assert!(tcl.iter().any(|s| s == "Technical Review"));
         let latest_ver_tag = format!("v{}", crate::app_info::CHANGELOG[0].version);
         let prev_ver_tag = format!("v{}", crate::app_info::CHANGELOG[1].version);
         assert!(tcl.iter().any(|s| s == &latest_ver_tag));
@@ -18266,6 +18439,42 @@ mod tests {
             0.0,
             "Changelog scrollbar must smoothly fade back to 0.0 after scrolling stops"
         );
+
+        // Click the `Technical Review` folder sub-tab inside Changelog modal and verify engineering bullets render
+        let tech_tab_rect = out_cl
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Technical Review" => {
+                    Some(egui::Rect::from_min_size(t.pos, t.galley.size()))
+                }
+                _ => None,
+            })
+            .expect("Technical Review folder sub-tab should render");
+        for (dt_off, pressed) in [(0.72, true), (0.74, false)] {
+            let _ = run_frame(
+                &mut app,
+                &ctx,
+                t_sim + dt_off,
+                vec![
+                    egui::Event::PointerMoved(tech_tab_rect.center()),
+                    egui::Event::PointerButton {
+                        pos: tech_tab_rect.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(app.changelog_tab, ChangelogTab::TechnicalReview);
+        let out_tech = run_frame(&mut app, &ctx, t_sim + 0.78, Vec::new());
+        let t_tech = collect_texts(&out_tech);
+        assert!(
+            t_tech.iter().any(|s| s.contains("single source of truth") || s.contains("3-to-1 vendor ceiling")),
+            "Technical Review sub-tab must display human engineering review bullets; saw {t_tech:?}"
+        );
+        app.changelog_tab = ChangelogTab::Changelog;
 
         app.changelog_open = false;
         app.credits_open = true;
