@@ -15,6 +15,7 @@ mod rate_limit;
 mod tracker;
 mod trade_pricing;
 mod ui;
+mod viscera;
 
 use anyhow::Result;
 use eframe::egui;

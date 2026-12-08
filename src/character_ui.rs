@@ -88,6 +88,12 @@ pub(super) struct CharacterTabUiState {
     pub editing_cost_input: String,
     /// Currency toggle for the inline cost editor (`false` = Divine, `true` = Chaos).
     pub editing_cost_is_chaos: bool,
+    /// Unified search / PoB link / paste input inside the Character `Viscera` sub-tab.
+    pub viscera_input: String,
+    /// True while the searchable Viscera dropdown is open below `viscera_input`.
+    pub viscera_dropdown_open: bool,
+    /// Immediate local validation notice inside the `Viscera` sub-tab (`(message, is_error)`).
+    pub viscera_local_notice: Option<(String, bool)>,
     /// Optional forced preview item used by headless UI tests.
     #[cfg(test)]
     pub test_hover_override: Option<(CharItemRef, egui::Rect)>,
@@ -1675,6 +1681,408 @@ impl PoeWealthApp {
                 );
                 ui.add_space(6.0);
 
+                if active_tab == CharacterEstimatesTab::Viscera {
+                    // Compact unified input bar: search Viscera catalog, paste in-game Ctrl+C item, or import pobb.in/PoB code
+                    let bar_h = 26.0_f32;
+                    let (bar_r, _) =
+                        ui.allocate_exact_size(Vec2::new(inner_w, bar_h), egui::Sense::hover());
+                    let import_w = 64.0_f32;
+                    let inp_w = (bar_r.width() - import_w - 6.0).max(120.0);
+                    let inp_r = egui::Rect::from_min_size(bar_r.min, Vec2::new(inp_w, bar_h));
+                    let import_r = egui::Rect::from_min_size(
+                        egui::pos2(inp_r.right() + 6.0, bar_r.top()),
+                        Vec2::new(import_w, bar_h),
+                    );
+
+                    let has_clear = !self.char_ui.viscera_input.is_empty();
+                    let clear_r = egui::Rect::from_min_size(
+                        egui::pos2(inp_r.right() - 20.0, inp_r.center().y - 8.0),
+                        Vec2::splat(16.0),
+                    );
+                    let te_rect = if has_clear {
+                        egui::Rect::from_min_max(inp_r.min, egui::pos2(clear_r.left() - 2.0, inp_r.max.y))
+                    } else {
+                        inp_r
+                    };
+
+                    // Paint unified dark input container so optional clear `x` sits seamlessly inside the border
+                    let bp = ui.painter();
+                    bp.rect_filled(inp_r, CornerRadius::same(4), Color32::from_rgb(11, 13, 18));
+                    bp.rect_stroke(
+                        inp_r,
+                        CornerRadius::same(4),
+                        Stroke::new(
+                            1.0_f32,
+                            if self.char_ui.viscera_dropdown_open {
+                                ACCENT_GOLD_DIM
+                            } else {
+                                BORDER_SUBTLE
+                            },
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+
+                    let te_resp = ui.put(
+                        te_rect,
+                        egui::TextEdit::singleline(&mut self.char_ui.viscera_input)
+                            .id_salt("char_viscera_input")
+                            .frame(false)
+                            .font(FontId::proportional(11.5))
+                            .margin(Margin::symmetric(8, 5)),
+                    );
+                    super::paint_faded_input_hint(
+                        ui,
+                        &te_resp,
+                        self.char_ui.viscera_input.is_empty(),
+                        "Search Viscera, Ctrl+V item, or pobb.in link...",
+                        11.0,
+                        8.0,
+                    );
+
+                    if has_clear {
+                        let clr_resp = ui.interact(
+                            clear_r,
+                            ui.id().with("char_viscera_clear_btn"),
+                            egui::Sense::click(),
+                        );
+                        ui.painter().text(
+                            clear_r.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "x",
+                            Self::font_mono(11.0),
+                            if clr_resp.hovered() {
+                                TEXT_PRIMARY
+                            } else {
+                                TEXT_MUTED
+                            },
+                        );
+                        if clr_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if clr_resp.clicked() {
+                            self.char_ui.viscera_input.clear();
+                            self.char_ui.viscera_dropdown_open = false;
+                            self.char_ui.viscera_local_notice = None;
+                        }
+                    }
+
+                    if te_resp.gained_focus() || te_resp.changed() {
+                        self.char_ui.viscera_dropdown_open = true;
+                        self.char_ui.viscera_local_notice = None;
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        self.char_ui.viscera_dropdown_open = false;
+                    }
+
+                    // Intercept Ctrl+V anywhere on the Viscera tab (when not typing in a cost editor)
+                    // so multi-line in-game PoE `Ctrl+C` copies & `pobb.in` links work instantaneously.
+                    if self.char_ui.editing_cost_item_id.is_none() {
+                        let pasted_events: Vec<String> = ui.input(|i| {
+                            i.events
+                                .iter()
+                                .filter_map(|ev| match ev {
+                                    egui::Event::Paste(s) => Some(s.clone()),
+                                    _ => None,
+                                })
+                                .collect()
+                        });
+                        for pasted in pasted_events {
+                            if crate::viscera::looks_like_viscera_clipboard(&pasted) {
+                                match crate::viscera::parse_viscera_clipboard(&pasted) {
+                                    Ok(item) => {
+                                        self.handle.send(TrackerCommand::AddManualViscera(Box::new(item)));
+                                        self.char_ui.viscera_input.clear();
+                                        self.char_ui.viscera_dropdown_open = false;
+                                        self.char_ui.viscera_local_notice = None;
+                                    }
+                                    Err(err) => {
+                                        self.char_ui.viscera_local_notice =
+                                            Some((format!("{err}"), true));
+                                        self.char_ui.viscera_input.clear();
+                                        self.char_ui.viscera_dropdown_open = false;
+                                    }
+                                }
+                            } else if crate::viscera::extract_pobb_in_raw_url(&pasted).is_some()
+                                || crate::viscera::looks_like_pob_code(&pasted)
+                            {
+                                self.handle.send(TrackerCommand::ImportVisceraFromPob(pasted));
+                                self.char_ui.viscera_input.clear();
+                                self.char_ui.viscera_dropdown_open = false;
+                                self.char_ui.viscera_local_notice = None;
+                            }
+                        }
+                    }
+
+                    let trimmed_in = self.char_ui.viscera_input.trim().to_string();
+                    let is_pob_in = crate::viscera::extract_pobb_in_raw_url(&trimmed_in).is_some()
+                        || crate::viscera::looks_like_pob_code(&trimmed_in);
+                    let is_clip_in = crate::viscera::looks_like_viscera_clipboard(&trimmed_in);
+                    let can_import = !state.viscera_import_busy && (is_pob_in || is_clip_in);
+
+                    let imp_resp = ui.interact(
+                        import_r,
+                        ui.id().with("char_viscera_import_btn"),
+                        egui::Sense::click(),
+                    );
+                    let bp = ui.painter();
+                    let imp_fill = if !can_import {
+                        Color32::from_rgb(18, 21, 28)
+                    } else if imp_resp.hovered() {
+                        Color32::from_rgb(44, 36, 22)
+                    } else {
+                        Color32::from_rgb(28, 26, 24)
+                    };
+                    let imp_stroke = if can_import {
+                        ACCENT_GOLD_DIM
+                    } else {
+                        BORDER_SUBTLE
+                    };
+                    bp.rect_filled(import_r, CornerRadius::same(4), imp_fill);
+                    bp.rect_stroke(
+                        import_r,
+                        CornerRadius::same(4),
+                        Stroke::new(1.0_f32, imp_stroke),
+                        egui::StrokeKind::Inside,
+                    );
+                    bp.with_clip_rect(import_r.shrink(2.0)).text(
+                        import_r.center(),
+                        egui::Align2::CENTER_CENTER,
+                        if state.viscera_import_busy {
+                            "..."
+                        } else {
+                            "Import"
+                        },
+                        FontId::proportional(11.0),
+                        if can_import { ACCENT_GOLD } else { TEXT_MUTED },
+                    );
+                    if can_import && imp_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let enter_pressed =
+                        te_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                    let catalog_matches = if self.char_ui.viscera_dropdown_open && !is_pob_in && !is_clip_in {
+                        crate::viscera::search_viscera_catalog(&state.prices, &trimmed_in, 12)
+                    } else {
+                        Vec::new()
+                    };
+
+                    if (imp_resp.clicked() || enter_pressed) && can_import {
+                        if is_clip_in {
+                            match crate::viscera::parse_viscera_clipboard(&trimmed_in) {
+                                Ok(item) => {
+                                    self.handle.send(TrackerCommand::AddManualViscera(Box::new(item)));
+                                    self.char_ui.viscera_input.clear();
+                                    self.char_ui.viscera_dropdown_open = false;
+                                    self.char_ui.viscera_local_notice = None;
+                                }
+                                Err(err) => {
+                                    self.char_ui.viscera_local_notice =
+                                        Some((format!("{err}"), true));
+                                }
+                            }
+                        } else if is_pob_in {
+                            self.handle
+                                .send(TrackerCommand::ImportVisceraFromPob(trimmed_in.clone()));
+                            self.char_ui.viscera_input.clear();
+                            self.char_ui.viscera_dropdown_open = false;
+                            self.char_ui.viscera_local_notice = None;
+                        }
+                    } else if enter_pressed && !catalog_matches.is_empty() {
+                        let picked = &catalog_matches[0];
+                        let item = crate::viscera::build_viscera_from_catalog(picked, String::new());
+                        self.handle.send(TrackerCommand::AddManualViscera(Box::new(item)));
+                        self.char_ui.viscera_input.clear();
+                        self.char_ui.viscera_dropdown_open = false;
+                        self.char_ui.viscera_local_notice = None;
+                    }
+
+                    // Floating searchable Viscera catalog dropdown directly beneath input bar
+                    if self.char_ui.viscera_dropdown_open && !catalog_matches.is_empty() {
+                        let dd_w = inner_w;
+                        let dd_pos = egui::pos2(bar_r.left(), bar_r.bottom() + 4.0);
+                        let max_dd_h = (inner_bottom_y - dd_pos.y - 6.0).clamp(120.0, 280.0);
+                        let mut picked_entry: Option<crate::viscera::VisceraCatalogMatch> = None;
+                        let area_resp = egui::Area::new(egui::Id::new("char_viscera_search_dropdown"))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(dd_pos)
+                            .fade_in(false)
+                            .show(ui.ctx(), |ui| {
+                                egui::Frame::new()
+                                    .fill(Color32::from_rgb(13, 16, 22))
+                                    .corner_radius(CornerRadius::same(5))
+                                    .stroke(Stroke::new(1.0_f32, ACCENT_GOLD_DIM))
+                                    .shadow(egui::Shadow {
+                                        offset: [0, 8],
+                                        blur: 18,
+                                        spread: 0,
+                                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 190),
+                                    })
+                                    .inner_margin(Margin::symmetric(6, 5))
+                                    .show(ui, |ui| {
+                                        let inner_dd_w = (dd_w - 14.0).max(180.0);
+                                        ui.set_min_width(inner_dd_w);
+                                        ui.set_max_width(inner_dd_w);
+                                        let desired_dd_h = ((catalog_matches.len() as f32) * 40.0 + 4.0)
+                                            .min(max_dd_h)
+                                            .max(42.0);
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("char_viscera_dd_scroll")
+                                            .min_scrolled_height(desired_dd_h)
+                                            .max_height(max_dd_h)
+                                            .auto_shrink([false, false])
+                                            .show(ui, |ui| {
+                                                ui.spacing_mut().item_spacing.y = 2.0;
+                                                let row_w = (ui.available_width() - 2.0).max(160.0);
+                                                let (visc_title_col, visc_border_col, _) =
+                                                    poe_rarity_palette(15);
+                                                for (di, entry) in catalog_matches.iter().enumerate() {
+                                                    let (rr, rresp) = ui.allocate_exact_size(
+                                                        Vec2::new(row_w, 38.0),
+                                                        egui::Sense::click(),
+                                                    );
+                                                    let p = ui.painter();
+                                                    if rresp.hovered() {
+                                                        p.rect_filled(
+                                                            rr,
+                                                            CornerRadius::same(3),
+                                                            Color32::from_rgb(28, 32, 42),
+                                                        );
+                                                        ui.ctx().set_cursor_icon(
+                                                            egui::CursorIcon::PointingHand,
+                                                        );
+                                                    } else if di % 2 == 1 {
+                                                        p.rect_filled(
+                                                            rr,
+                                                            CornerRadius::same(3),
+                                                            Color32::from_rgba_unmultiplied(
+                                                                255, 255, 255, 4,
+                                                            ),
+                                                        );
+                                                    }
+
+                                                    // Slot pill badge on left (`Head` / `Body` / `Arm` / `Leg`)
+                                                    let badge_w = 40.0_f32;
+                                                    let badge_r = egui::Rect::from_min_size(
+                                                        egui::pos2(
+                                                            rr.left() + 5.0,
+                                                            rr.center().y - 9.0,
+                                                        ),
+                                                        Vec2::new(badge_w, 18.0),
+                                                    );
+                                                    p.rect_filled(
+                                                        badge_r,
+                                                        CornerRadius::same(3),
+                                                        Color32::from_rgb(32, 16, 22),
+                                                    );
+                                                    p.rect_stroke(
+                                                        badge_r,
+                                                        CornerRadius::same(3),
+                                                        Stroke::new(1.0_f32, visc_border_col),
+                                                        egui::StrokeKind::Inside,
+                                                    );
+                                                    p.with_clip_rect(badge_r).text(
+                                                        badge_r.center(),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        entry.slot_label,
+                                                        Self::font_mono(9.5),
+                                                        visc_title_col,
+                                                    );
+
+                                                    // Right chaos/divine price
+                                                    let p_w = 72.0_f32;
+                                                    let p_clip = egui::Rect::from_min_max(
+                                                        egui::pos2(rr.right() - p_w, rr.top()),
+                                                        rr.max,
+                                                    );
+                                                    p.with_clip_rect(p_clip).text(
+                                                        egui::pos2(rr.right() - 6.0, rr.center().y),
+                                                        egui::Align2::RIGHT_CENTER,
+                                                        format_chaos_or_div(entry.chaos, div_rate),
+                                                        Self::font_mono(11.0),
+                                                        ACCENT_GOLD,
+                                                    );
+
+                                                    // Center title + mod variant
+                                                    let mid_l = badge_r.right() + 7.0;
+                                                    let mid_r = (p_clip.left() - 6.0).max(mid_l + 40.0);
+                                                    let top_c = egui::Rect::from_min_max(
+                                                        egui::pos2(mid_l, rr.top()),
+                                                        egui::pos2(mid_r, rr.top() + 20.0),
+                                                    );
+                                                    let bot_c = egui::Rect::from_min_max(
+                                                        egui::pos2(mid_l, rr.top() + 19.0),
+                                                        egui::pos2(mid_r, rr.bottom()),
+                                                    );
+                                                    p.with_clip_rect(top_c).text(
+                                                        egui::pos2(mid_l, rr.top() + 11.0),
+                                                        egui::Align2::LEFT_CENTER,
+                                                        &entry.name,
+                                                        Self::font_poe_smallcaps(12.5),
+                                                        visc_title_col,
+                                                    );
+                                                    if !entry.variant.is_empty() {
+                                                        p.with_clip_rect(bot_c).text(
+                                                            egui::pos2(mid_l, rr.top() + 28.0),
+                                                            egui::Align2::LEFT_CENTER,
+                                                            &entry.variant,
+                                                            FontId::proportional(10.0),
+                                                            TEXT_SECONDARY,
+                                                        );
+                                                    }
+                                                    if rresp.clicked() {
+                                                        picked_entry = Some(entry.clone());
+                                                    }
+                                                }
+                                            });
+                                    });
+                            });
+                        if let Some(picked) = picked_entry {
+                            let item =
+                                crate::viscera::build_viscera_from_catalog(&picked, String::new());
+                            self.handle.send(TrackerCommand::AddManualViscera(Box::new(item)));
+                            self.char_ui.viscera_input.clear();
+                            self.char_ui.viscera_dropdown_open = false;
+                            self.char_ui.viscera_local_notice = None;
+                        } else if !te_resp.has_focus()
+                            && ui.input(|i| i.pointer.any_pressed())
+                            && !area_resp
+                                .response
+                                .rect
+                                .union(bar_r)
+                                .contains(ui.input(|i| {
+                                    i.pointer.interact_pos().unwrap_or(egui::Pos2::ZERO)
+                                }))
+                        {
+                            self.char_ui.viscera_dropdown_open = false;
+                        }
+                    }
+
+                    // Inline status / error notice (local paste validation or async PoB import status)
+                    let active_notice = self
+                        .char_ui
+                        .viscera_local_notice
+                        .as_ref()
+                        .or(state.viscera_import_notice.as_ref());
+                    if let Some((msg, is_err)) = active_notice {
+                        ui.add_space(4.0);
+                        let (nr, _) =
+                            ui.allocate_exact_size(Vec2::new(inner_w, 16.0), egui::Sense::hover());
+                        ui.painter().with_clip_rect(nr).text(
+                            egui::pos2(nr.left() + 2.0, nr.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            msg,
+                            FontId::proportional(10.5),
+                            if *is_err {
+                                Color32::from_rgb(224, 124, 124)
+                            } else {
+                                Color32::from_rgb(138, 206, 178)
+                            },
+                        );
+                    }
+                    ui.add_space(6.0);
+                }
+
                 if let Some(ref err) = state.character_unique_error {
                     let (er, _) =
                         ui.allocate_exact_size(Vec2::new(inner_w, 18.0), egui::Sense::hover());
@@ -2052,33 +2460,70 @@ impl PoeWealthApp {
                     ui.add_space(6.0);
                 }
 
-                let list_h = (inner_bottom_y - ui.cursor().top()).max(80.0);
+                let viscera_footer_h = if active_tab == CharacterEstimatesTab::Viscera {
+                    30.0_f32
+                } else {
+                    0.0_f32
+                };
+                let list_h = (inner_bottom_y - ui.cursor().top() - viscera_footer_h).max(60.0);
                 let active_list_empty = match active_tab {
                     CharacterEstimatesTab::Gear => gear_estimates.is_empty(),
                     CharacterEstimatesTab::Gems => gem_estimates.is_empty(),
                     CharacterEstimatesTab::Viscera => viscera_estimates.is_empty(),
                 };
                 if active_list_empty {
-                    let (empty_r, _) =
-                        ui.allocate_exact_size(Vec2::new(inner_w, list_h), egui::Sense::hover());
-                    let empty_msg = match active_tab {
-                        CharacterEstimatesTab::Gems => {
-                            "Sync your character to inspect socketed skill gems and run Trade price checks."
-                        }
-                        CharacterEstimatesTab::Viscera => {
-                            "No equipped Viscera detected on this character. Sync after attaching Viscera at the Wickerman."
-                        }
-                        CharacterEstimatesTab::Gear => {
-                            "Sync your character to inspect gear modifiers and run Trade price checks."
-                        }
-                    };
-                    ui.painter().with_clip_rect(empty_r).text(
-                        empty_r.center(),
-                        egui::Align2::CENTER_CENTER,
-                        empty_msg,
-                        FontId::proportional(11.5),
-                        TEXT_MUTED,
+                    let (empty_r, _) = ui.allocate_exact_size(
+                        Vec2::new(inner_w, list_h + viscera_footer_h),
+                        egui::Sense::hover(),
                     );
+                    if active_tab == CharacterEstimatesTab::Viscera {
+                        let p = ui.painter().with_clip_rect(empty_r);
+                        let line1 = "Search above, press Ctrl+C in-game then Ctrl+V here, or paste a pobb.in link.";
+                        let line2 = "Live auto-sync is planned once official GGG OAuth 2.1 access is enabled.";
+                        let g1 = p.layout(
+                            line1.to_string(),
+                            FontId::proportional(11.5),
+                            TEXT_SECONDARY,
+                            (inner_w - 24.0).max(160.0),
+                        );
+                        let g2 = p.layout(
+                            line2.to_string(),
+                            FontId::proportional(10.5),
+                            TEXT_MUTED,
+                            (inner_w - 24.0).max(160.0),
+                        );
+                        let tot_h = g1.size().y + 6.0 + g2.size().y;
+                        let start_y = (empty_r.center().y - tot_h * 0.5).max(empty_r.top() + 8.0);
+                        p.galley(
+                            egui::pos2(empty_r.center().x - g1.size().x * 0.5, start_y),
+                            g1,
+                            TEXT_SECONDARY,
+                        );
+                        p.galley(
+                            egui::pos2(
+                                empty_r.center().x - g2.size().x * 0.5,
+                                start_y + tot_h - g2.size().y,
+                            ),
+                            g2,
+                            TEXT_MUTED,
+                        );
+                    } else {
+                        let empty_msg = match active_tab {
+                            CharacterEstimatesTab::Gems => {
+                                "Sync your character to inspect socketed skill gems and run Trade price checks."
+                            }
+                            CharacterEstimatesTab::Gear | CharacterEstimatesTab::Viscera => {
+                                "Sync your character to inspect gear modifiers and run Trade price checks."
+                            }
+                        };
+                        ui.painter().with_clip_rect(empty_r).text(
+                            empty_r.center(),
+                            egui::Align2::CENTER_CENTER,
+                            empty_msg,
+                            FontId::proportional(11.5),
+                            TEXT_MUTED,
+                        );
+                    }
                     return;
                 }
 
@@ -2216,6 +2661,32 @@ impl PoeWealthApp {
                             }
                         }
                     });
+
+                if active_tab == CharacterEstimatesTab::Viscera {
+                    let (fr, _) = ui.allocate_exact_size(
+                        Vec2::new(inner_w, viscera_footer_h),
+                        egui::Sense::hover(),
+                    );
+                    let fp = ui.painter();
+                    fp.line_segment(
+                        [
+                            egui::pos2(fr.left(), fr.top() + 3.0),
+                            egui::pos2(fr.right(), fr.top() + 3.0),
+                        ],
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(54, 62, 78, 85)),
+                    );
+                    let note_galley = fp.layout(
+                        "Ctrl+C in-game -> Ctrl+V here, search above, or paste pobb.in. Live auto-sync planned with GGG OAuth 2.1.".to_string(),
+                        FontId::proportional(9.8),
+                        TEXT_MUTED,
+                        inner_w,
+                    );
+                    fp.with_clip_rect(fr).galley(
+                        egui::pos2(fr.left(), fr.top() + 6.0),
+                        note_galley,
+                        TEXT_MUTED,
+                    );
+                }
             });
     }
 
@@ -2379,11 +2850,14 @@ impl PoeWealthApp {
             );
         }
 
-        // Right price + source column
-        let price_col_w = 110.0_f32.min(row_w * 0.32);
+        // Right price + source column (leaving room for quiet `x` remove button on manual Viscera)
+        let is_manual_viscera = est.is_viscera && est.item_id.starts_with("manual_visc:");
+        let remove_col_w = if is_manual_viscera { 22.0_f32 } else { 0.0 };
+        let price_right = row_r.right() - remove_col_w;
+        let price_col_w = 108.0_f32.min((row_w - remove_col_w) * 0.32);
         let price_clip = egui::Rect::from_min_max(
-            egui::pos2(row_r.right() - price_col_w, row_r.top()),
-            row_r.max,
+            egui::pos2(price_right - price_col_w, row_r.top()),
+            egui::pos2(price_right, row_r.bottom()),
         );
         let text_left = icon_r.right() + 9.0;
         let text_right = (price_clip.left() - 8.0).max(text_left + 40.0);
@@ -2459,7 +2933,7 @@ impl PoeWealthApp {
             ("--".to_string(), TEXT_MUTED)
         };
         rp.with_clip_rect(price_clip).text(
-            egui::pos2(row_r.right() - 6.0, row_r.top() + 15.0),
+            egui::pos2(price_right - 6.0, row_r.top() + 15.0),
             egui::Align2::RIGHT_CENTER,
             price_txt,
             Self::font_mono(12.0),
@@ -2493,14 +2967,52 @@ impl PoeWealthApp {
             ("Manual check".to_string(), TEXT_MUTED)
         };
         rp.with_clip_rect(price_clip).text(
-            egui::pos2(row_r.right() - 6.0, row_r.top() + 38.0),
+            egui::pos2(price_right - 6.0, row_r.top() + 38.0),
             egui::Align2::RIGHT_CENTER,
             src_txt,
             FontId::proportional(10.0),
             src_col,
         );
 
-        if resp.hovered() {
+        let mut remove_clicked = false;
+        if is_manual_viscera {
+            let x_r = egui::Rect::from_center_size(
+                egui::pos2(row_r.right() - 11.0, row_r.center().y),
+                Vec2::splat(16.0),
+            );
+            let x_resp = ui.interact(
+                x_r,
+                ui.id().with(("viscera_row_rm", &est.item_id)),
+                egui::Sense::click(),
+            );
+            let xp = ui.painter();
+            if x_resp.hovered() {
+                xp.rect_filled(x_r, CornerRadius::same(3), Color32::from_rgb(56, 26, 30));
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            xp.text(
+                x_r.center(),
+                egui::Align2::CENTER_CENTER,
+                "x",
+                Self::font_mono(10.5),
+                if x_resp.hovered() {
+                    Color32::from_rgb(240, 152, 152)
+                } else {
+                    TEXT_MUTED
+                },
+            );
+            if x_resp.clicked() {
+                remove_clicked = true;
+                self.handle.send(TrackerCommand::RemoveManualViscera {
+                    slot_id: est.slot_id.clone(),
+                });
+                if is_expanded {
+                    self.char_ui.expanded_estimate_id = None;
+                }
+            }
+        }
+
+        if resp.hovered() && !remove_clicked {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         if est.is_viscera {
@@ -2512,7 +3024,7 @@ impl PoeWealthApp {
                 }
             }
         }
-        if resp.clicked() {
+        if resp.clicked() && !remove_clicked {
             if is_expanded {
                 self.char_ui.expanded_estimate_id = None;
             } else {
@@ -5738,6 +6250,76 @@ mod tests {
         assert!(
             gear_pill.right() < gems_pill.left() && gems_pill.right() < visc_pill.left(),
             "Sub-tab labels must sit cleanly left-to-right without overlap: gear={gear_pill:?}, gems={gems_pill:?}, visc={visc_pill:?}"
+        );
+        assert!(
+            has("GGG OAuth 2.1"),
+            "Expected live auto-sync GGG OAuth 2.1 roadmap note in Viscera sub-tab"
+        );
+
+        // Verify searchable Viscera dropdown renders cleanly when typing a query (2 passes for egui::Area sizing)
+        {
+            let mut st = app.handle.state.lock();
+            st.prices = std::sync::Arc::new(prices);
+        }
+        app.char_ui.viscera_input = "shaper".to_string();
+        app.char_ui.viscera_dropdown_open = true;
+        let mut dd_texts: Vec<String> = Vec::new();
+        for _ in 0..2 {
+            let out_dd = ctx.run(raw.clone(), |c| {
+                egui::CentralPanel::default().show(c, |ui| {
+                    let state = app.handle.state.lock().clone();
+                    app.render_character(ui, &state);
+                });
+            });
+            dd_texts.clear();
+            fn walk_dd(s: &egui::Shape, out: &mut Vec<String>) {
+                match s {
+                    egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                    egui::Shape::Vec(v) => {
+                        for c in v {
+                            walk_dd(c, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for cs in &out_dd.shapes {
+                walk_dd(&cs.shape, &mut dd_texts);
+            }
+        }
+        assert!(
+            dd_texts.iter().any(|t| t == "Head"),
+            "Expected Head slot badge in Viscera search dropdown"
+        );
+        assert!(
+            dd_texts
+                .iter()
+                .any(|t| t.contains("Utility Flasks gain # Charges")),
+            "Expected ninja variant subtitle in Viscera search dropdown, got: {dd_texts:?}"
+        );
+
+        // Verify Ctrl+V in-game Viscera paste is intercepted immediately and closes dropdown
+        let mut paste_raw = raw.clone();
+        paste_raw.events.push(egui::Event::Paste(
+            "Item Class: Viscera\nGreater Gladiator's Heart\n--------\nTorso\n--------\nItem Level: 75\n--------\n+6 to Maximum Rage\n--------\nTake this to the Wickerman in a town or hideout to attach it.".to_string(),
+        ));
+        let _ = ctx.run(paste_raw, |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                let state = app.handle.state.lock().clone();
+                app.render_character(ui, &state);
+            });
+        });
+        assert!(
+            app.char_ui.viscera_input.is_empty(),
+            "Intercepted Ctrl+V Viscera paste must clear the input box"
+        );
+        assert!(
+            !app.char_ui.viscera_dropdown_open,
+            "Intercepted Ctrl+V Viscera paste must close the dropdown"
+        );
+        assert!(
+            app.char_ui.viscera_local_notice.is_none(),
+            "Valid pasted Viscera must not raise a local error notice"
         );
     }
 }

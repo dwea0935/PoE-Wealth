@@ -562,6 +562,9 @@ pub struct TrackerState {
     pub character_unique_estimating: bool,
     pub character_unique_progress: Option<(usize, usize)>,
     pub character_unique_error: Option<String>,
+    pub viscera_import_busy: bool,
+    /// Inline status notice in the Character `Viscera` sub-tab (`(message, is_error)`).
+    pub viscera_import_notice: Option<(String, bool)>,
     pub stash_tabs: Arc<Vec<StashTabMeta>>,
     /// Cached item row count per `tab_id` from SQLite (used to badge tabs & power `Non-empty`).
     pub tab_item_counts: Arc<HashMap<String, usize>>,
@@ -734,6 +737,20 @@ pub enum TrackerCommand {
     },
     /// Runs throttled, rate-limit-aware GGG Trade API estimates for equipped Viscera.
     EstimateCharacterViscera,
+    /// Adds or replaces one equipped Viscera slot manually (via dropdown search or Ctrl+C paste).
+    AddManualViscera(Box<crate::poe_api::CharacterItem>),
+    /// Removes a manually tracked Viscera slot for the active character.
+    RemoveManualViscera {
+        slot_id: String,
+    },
+    /// Imports equipped Wickerman Viscera slots from a `pobb.in` link or raw PoB share code.
+    ImportVisceraFromPob(String),
+    /// Internal async completion for `ImportVisceraFromPob`.
+    PobVisceraImportFinished {
+        character_name: String,
+        league: String,
+        result: Result<Vec<crate::poe_api::CharacterItem>, String>,
+    },
     CancelEstimateCharacterUniques,
     CharacterUniqueEstimateUpdated {
         character_name: String,
@@ -1167,6 +1184,8 @@ impl TrackerHandle {
             character_unique_estimating: false,
             character_unique_progress: None,
             character_unique_error: None,
+            viscera_import_busy: false,
+            viscera_import_notice: None,
             stash_tabs: Arc::new(vec![
                 StashTabMeta {
                     id: "t1".to_string(),
@@ -2098,6 +2117,8 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         character_unique_estimating: false,
         character_unique_progress: None,
         character_unique_error: None,
+        viscera_import_busy: false,
+        viscera_import_notice: None,
         stash_tabs: Arc::new(stash_tabs),
         tab_item_counts: Arc::new(tab_item_counts),
         prices: Arc::new(cached_prices),
@@ -2266,6 +2287,114 @@ fn reload_gear_events_state(g: &mut TrackerState, db: &WealthDb, league: &str) {
     g.queued_gear_snapshot_events = db.count_queued_character_gear_events(league);
 }
 
+fn resolve_viscera_icon(g: &TrackerState, item: &mut crate::poe_api::CharacterItem) {
+    if !item.icon.trim().is_empty() {
+        return;
+    }
+    let name_l = item.name.trim().to_ascii_lowercase();
+    let (stripped, _) = crate::trade_pricing::split_viscera_trade_type(&item.name);
+    let stripped_l = stripped.trim().to_ascii_lowercase();
+
+    if let Some(hit) = g.items.iter().find(|it| {
+        !it.icon.is_empty()
+            && (it.name.eq_ignore_ascii_case(&item.name)
+                || it.base_type.eq_ignore_ascii_case(&item.name))
+    }) {
+        item.icon = hit.icon.clone();
+        return;
+    }
+    if let Some(hit) = g.items.iter().find(|it| {
+        !it.icon.is_empty()
+            && it.category == "Viscera"
+            && crate::trade_pricing::split_viscera_trade_type(&it.name)
+                .0
+                .eq_ignore_ascii_case(stripped)
+    }) {
+        item.icon = hit.icon.clone();
+        return;
+    }
+    if let Some(url) = g
+        .prices
+        .currency_icons
+        .get(&name_l)
+        .or_else(|| g.prices.currency_icons.get(&stripped_l))
+    {
+        item.icon = url.clone();
+    }
+}
+
+fn merge_manual_viscera_into_snapshot(
+    snap: &mut CharacterGearSnapshot,
+    manual: Vec<crate::poe_api::CharacterItem>,
+) {
+    for item in manual {
+        let already_present = snap
+            .viscera
+            .iter()
+            .any(|v| v.inventory_id.eq_ignore_ascii_case(&item.inventory_id));
+        if !already_present {
+            snap.viscera.push(item);
+        }
+    }
+    snap.viscera.sort_by(|a, b| {
+        crate::poe_api::viscera_slot_order(&a.inventory_id)
+            .cmp(&crate::poe_api::viscera_slot_order(&b.inventory_id))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
+fn apply_manual_viscera_state(
+    g: &mut TrackerState,
+    db: &WealthDb,
+    ledger_league: &str,
+    character_name: &str,
+    manual_items: Vec<crate::poe_api::CharacterItem>,
+) {
+    let mut snap = match g.character_gear.as_ref() {
+        Some(existing) => (**existing).clone(),
+        None => CharacterGearSnapshot {
+            character_name: character_name.to_string(),
+            league: ledger_league.to_string(),
+            class: String::new(),
+            level: 0,
+            fetched_at: Utc::now(),
+            equipped: Vec::new(),
+            passive_jewels: Vec::new(),
+            viscera: Vec::new(),
+            passive_global_mods: Vec::new(),
+            has_third_ring_slot: false,
+        },
+    };
+    // Preserve live non-manual API viscera (if any), and replace manual slots with the updated DB list
+    snap.viscera
+        .retain(|v| !v.id.starts_with("manual_visc:"));
+    merge_manual_viscera_into_snapshot(&mut snap, manual_items);
+    for v in &mut snap.viscera {
+        resolve_viscera_icon(g, v);
+    }
+
+    let div_rate = g.divine_chaos();
+    let (gear_costs, pending_upgrades, _) = db
+        .sync_character_gear_ledger(ledger_league, character_name, &snap, div_rate)
+        .unwrap_or_default();
+    let prev_viscera = g.character_viscera_estimates.clone();
+    let mut fresh_viscera = build_initial_character_viscera_estimates(&snap, &g.prices);
+    merge_previous_estimates(&mut fresh_viscera, &prev_viscera, false);
+    apply_gear_costs(&mut fresh_viscera, &gear_costs);
+    let ninja_pairs: Vec<(String, Option<f64>)> = fresh_viscera
+        .iter()
+        .map(|r| (r.item_id.clone(), r.ninja_chaos))
+        .collect();
+    let _ = db.update_character_gear_ninja_baselines(ledger_league, character_name, &ninja_pairs);
+    let _ = db.save_character_equipment_cache(ledger_league, character_name, &snap);
+
+    g.character_gear = Some(Arc::new(snap));
+    g.character_viscera_estimates = Arc::new(fresh_viscera);
+    g.pending_gear_upgrades = Arc::new(pending_upgrades);
+    reload_gear_events_state(g, db, ledger_league);
+    refresh_build_approx(g, db);
+}
+
 fn refresh_build_approx(g: &mut TrackerState, db: &WealthDb) {
     if !g.character_unique_estimates.is_empty()
         || !g.character_gem_estimates.is_empty()
@@ -2376,12 +2505,18 @@ fn restore_cached_character_view(
     let ch_name = g.config.character_name.trim().to_string();
     let league = g.config.league.trim().to_string();
     if !ch_name.is_empty() && !league.is_empty() {
-        if let Some(snap) = db.load_character_equipment_cache(&league, &ch_name) {
+        if let Some(mut snap) = db.load_character_equipment_cache(&league, &ch_name) {
             let ledger_league = if snap.league.trim().is_empty() {
                 league
             } else {
                 snap.league.clone()
             };
+            let manual_viscera =
+                db.load_character_manual_viscera(&ledger_league, &snap.character_name);
+            merge_manual_viscera_into_snapshot(&mut snap, manual_viscera);
+            for v in &mut snap.viscera {
+                resolve_viscera_icon(g, v);
+            }
             let (gear_costs, pending_upgrades) = db
                 .load_character_gear_costs(&ledger_league, &snap.character_name)
                 .unwrap_or_default();
@@ -2403,6 +2538,8 @@ fn restore_cached_character_view(
             g.character_unique_estimating = false;
             g.character_unique_progress = None;
             g.character_unique_error = None;
+            g.viscera_import_busy = false;
+            g.viscera_import_notice = None;
             refresh_build_approx(g, db);
             return true;
         }
@@ -2416,6 +2553,8 @@ fn restore_cached_character_view(
     g.character_unique_estimating = false;
     g.character_unique_progress = None;
     g.character_unique_error = None;
+    g.viscera_import_busy = false;
+    g.viscera_import_notice = None;
     refresh_build_approx(g, db);
     false
 }
@@ -3347,17 +3486,28 @@ async fn run_tracker_loop(
                                 .eq_ignore_ascii_case(&character_name)
                             {
                                 match result {
-                                    Ok((snap, passive_warn)) => {
-                                        let gear_n = snap.gear_count();
-                                        let flask_n = snap.flask_count();
-                                        let jewel_n = snap.total_jewels();
-                                        let gem_n = snap.total_socketed_gems();
-                                        let viscera_n = snap.viscera_count();
+                                    Ok((mut snap, passive_warn)) => {
                                         let ledger_league = if snap.league.trim().is_empty() {
                                             g.config.league.clone()
                                         } else {
                                             snap.league.clone()
                                         };
+                                        let manual_viscera = db.load_character_manual_viscera(
+                                            &ledger_league,
+                                            &character_name,
+                                        );
+                                        merge_manual_viscera_into_snapshot(
+                                            &mut snap,
+                                            manual_viscera,
+                                        );
+                                        for v in &mut snap.viscera {
+                                            resolve_viscera_icon(&g, v);
+                                        }
+                                        let gear_n = snap.gear_count();
+                                        let flask_n = snap.flask_count();
+                                        let jewel_n = snap.total_jewels();
+                                        let gem_n = snap.total_socketed_gems();
+                                        let viscera_n = snap.viscera_count();
                                         let div_rate = g.divine_chaos();
                                         let (gear_costs, pending_upgrades, newly_queued) = db
                                             .sync_character_gear_ledger(
@@ -4060,6 +4210,235 @@ async fn run_tracker_loop(
                             );
                         }
                     }
+                    TrackerCommand::AddManualViscera(item_box) => {
+                        let mut item = *item_box;
+                        {
+                            let mut g = handle.state.lock();
+                            let ch_name = g.config.character_name.trim().to_string();
+                            let ledger_league = g
+                                .character_gear
+                                .as_ref()
+                                .map(|s| s.league.clone())
+                                .filter(|l| !l.trim().is_empty())
+                                .unwrap_or_else(|| g.config.league.clone());
+                            if ch_name.is_empty() || ledger_league.trim().is_empty() {
+                                g.viscera_import_notice = Some((
+                                    "Select a character and league first.".to_string(),
+                                    true,
+                                ));
+                            } else {
+                                resolve_viscera_icon(&g, &mut item);
+                                let slot_lbl =
+                                    crate::trade_pricing::friendly_slot_label(&item.inventory_id);
+                                let item_name = item.name.clone();
+                                match db.upsert_character_manual_viscera(
+                                    &ledger_league,
+                                    &ch_name,
+                                    &[item],
+                                ) {
+                                    Ok(manual_list) => {
+                                        apply_manual_viscera_state(
+                                            &mut g,
+                                            &db,
+                                            &ledger_league,
+                                            &ch_name,
+                                            manual_list,
+                                        );
+                                        g.viscera_import_notice = Some((
+                                            format!("Added {item_name} ({slot_lbl})."),
+                                            false,
+                                        ));
+                                        g.status_banner = format!(
+                                            "Equipped Viscera {item_name} ({slot_lbl}) for {ch_name}."
+                                        );
+                                    }
+                                    Err(err) => {
+                                        g.viscera_import_notice =
+                                            Some((format!("Could not save Viscera: {err}"), true));
+                                    }
+                                }
+                            }
+                        }
+                        handle.request_repaint();
+                    }
+                    TrackerCommand::RemoveManualViscera { slot_id } => {
+                        {
+                            let mut g = handle.state.lock();
+                            let ch_name = g.config.character_name.trim().to_string();
+                            let ledger_league = g
+                                .character_gear
+                                .as_ref()
+                                .map(|s| s.league.clone())
+                                .filter(|l| !l.trim().is_empty())
+                                .unwrap_or_else(|| g.config.league.clone());
+                            if !ch_name.is_empty() && !ledger_league.trim().is_empty() {
+                                match db.remove_character_manual_viscera(
+                                    &ledger_league,
+                                    &ch_name,
+                                    &slot_id,
+                                ) {
+                                    Ok(manual_list) => {
+                                        apply_manual_viscera_state(
+                                            &mut g,
+                                            &db,
+                                            &ledger_league,
+                                            &ch_name,
+                                            manual_list,
+                                        );
+                                        let slot_lbl =
+                                            crate::trade_pricing::friendly_slot_label(&slot_id);
+                                        g.viscera_import_notice = Some((
+                                            format!("Removed {slot_lbl} Viscera slot."),
+                                            false,
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        g.viscera_import_notice = Some((
+                                            format!("Could not remove Viscera: {err}"),
+                                            true,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        handle.request_repaint();
+                    }
+                    TrackerCommand::ImportVisceraFromPob(raw_input) => {
+                        let trimmed = raw_input.trim().to_string();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let (ch_name, ledger_league) = {
+                            let mut g = handle.state.lock();
+                            let ch = g.config.character_name.trim().to_string();
+                            let lg = g
+                                .character_gear
+                                .as_ref()
+                                .map(|s| s.league.clone())
+                                .filter(|l| !l.trim().is_empty())
+                                .unwrap_or_else(|| g.config.league.clone());
+                            if ch.is_empty() || lg.trim().is_empty() {
+                                g.viscera_import_notice = Some((
+                                    "Select a character and league first.".to_string(),
+                                    true,
+                                ));
+                                drop(g);
+                                handle.request_repaint();
+                                continue;
+                            }
+                            g.viscera_import_busy = true;
+                            g.viscera_import_notice = Some(("Importing Viscera from PoB...".to_string(), false));
+                            (ch, lg)
+                        };
+                        handle.request_repaint();
+
+                        let tx = handle.cmd_tx.clone();
+                        tokio::spawn(async move {
+                            let res = async move {
+                                let code = if let Some(raw_url) =
+                                    crate::viscera::extract_pobb_in_raw_url(&trimmed)
+                                {
+                                    let client = reqwest::Client::builder()
+                                        .user_agent(crate::app_info::GGG_USER_AGENT)
+                                        .timeout(std::time::Duration::from_secs(15))
+                                        .build()
+                                        .map_err(|e| format!("HTTP client error: {e}"))?;
+                                    let resp = client
+                                        .get(&raw_url)
+                                        .send()
+                                        .await
+                                        .map_err(|e| format!("Failed fetching pobb.in: {e}"))?;
+                                    if !resp.status().is_success() {
+                                        return Err(format!(
+                                            "pobb.in returned HTTP {}",
+                                            resp.status().as_u16()
+                                        ));
+                                    }
+                                    resp.text()
+                                        .await
+                                        .map_err(|e| format!("Failed reading pobb.in body: {e}"))?
+                                } else {
+                                    trimmed
+                                };
+                                crate::viscera::parse_pob_viscera_from_code(&code)
+                                    .map_err(|e| format!("{e:#}"))
+                            }
+                            .await;
+                            let _ = tx.send(TrackerCommand::PobVisceraImportFinished {
+                                character_name: ch_name,
+                                league: ledger_league,
+                                result: res,
+                            });
+                        });
+                    }
+                    TrackerCommand::PobVisceraImportFinished {
+                        character_name,
+                        league,
+                        result,
+                    } => {
+                        {
+                            let mut g = handle.state.lock();
+                            g.viscera_import_busy = false;
+                            if g.config
+                                .character_name
+                                .eq_ignore_ascii_case(&character_name)
+                            {
+                                match result {
+                                    Ok(mut items) => {
+                                        if items.is_empty() {
+                                            g.viscera_import_notice = Some((
+                                                "No equipped Wickerman Viscera found in that PoB build."
+                                                    .to_string(),
+                                                true,
+                                            ));
+                                        } else {
+                                            let count = items.len();
+                                            for it in &mut items {
+                                                resolve_viscera_icon(&g, it);
+                                            }
+                                            match db.upsert_character_manual_viscera(
+                                                &league,
+                                                &character_name,
+                                                &items,
+                                            ) {
+                                                Ok(manual_list) => {
+                                                    apply_manual_viscera_state(
+                                                        &mut g,
+                                                        &db,
+                                                        &league,
+                                                        &character_name,
+                                                        manual_list,
+                                                    );
+                                                    g.viscera_import_notice = Some((
+                                                        format!(
+                                                            "Imported {count} Viscera from PoB."
+                                                        ),
+                                                        false,
+                                                    ));
+                                                    g.status_banner = format!(
+                                                        "Imported {count} equipped Viscera from PoB for {character_name}."
+                                                    );
+                                                }
+                                                Err(err) => {
+                                                    g.viscera_import_notice = Some((
+                                                        format!(
+                                                            "Could not save imported Viscera: {err}"
+                                                        ),
+                                                        true,
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        g.viscera_import_notice =
+                                            Some((format!("PoB import failed: {err}"), true));
+                                    }
+                                }
+                            }
+                        }
+                        handle.request_repaint();
+                    }
                     TrackerCommand::CharacterUniqueEstimateUpdated {
                         character_name,
                         item_id,
@@ -4754,6 +5133,8 @@ async fn run_tracker_loop(
                             g.character_unique_estimating = false;
                             g.character_unique_progress = None;
                             g.character_unique_error = None;
+                            g.viscera_import_busy = false;
+                            g.viscera_import_notice = None;
                             g.stash_tabs = Arc::new(Vec::new());
                             g.tab_item_counts = Arc::new(HashMap::new());
                             g.price_spike_guards = Arc::new(HashMap::new());

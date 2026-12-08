@@ -852,6 +852,15 @@ impl WealthDb {
                 PRIMARY KEY (league, character_name)
             );
 
+            CREATE TABLE IF NOT EXISTS character_manual_viscera (
+                league          TEXT NOT NULL,
+                character_name  TEXT NOT NULL,
+                slot_id         TEXT NOT NULL,
+                item_json       TEXT NOT NULL,
+                updated_at      TEXT NOT NULL,
+                PRIMARY KEY (league, character_name, slot_id)
+            );
+
             CREATE TABLE IF NOT EXISTS snapshot_filtered_spikes (
                 id              INTEGER PRIMARY KEY AUTOINCREMENT,
                 snapshot_id     INTEGER NOT NULL REFERENCES economy_snapshots(id) ON DELETE CASCADE,
@@ -3594,6 +3603,106 @@ impl WealthDb {
         serde_json::from_str(&raw_json).ok()
     }
 
+    /// Upserts one or more manually added / pasted / PoB-imported Viscera slots for
+    /// `(league, character_name)`, persisting them independently so `Sync Char` never wipes them.
+    pub fn upsert_character_manual_viscera(
+        &self,
+        league: &str,
+        character_name: &str,
+        items: &[crate::poe_api::CharacterItem],
+    ) -> Result<Vec<crate::poe_api::CharacterItem>> {
+        let lg = league.trim();
+        let ch = character_name.trim();
+        if lg.is_empty() || ch.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = Utc::now().to_rfc3339();
+        {
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction()?;
+            for item in items {
+                let slot = if item.inventory_id.trim().is_empty() {
+                    "Viscera"
+                } else {
+                    item.inventory_id.trim()
+                };
+                let raw_json = serde_json::to_string(item)?;
+                tx.execute(
+                    "DELETE FROM character_manual_viscera
+                      WHERE lower(league) = lower(?1)
+                        AND lower(character_name) = lower(?2)
+                        AND lower(slot_id) = lower(?3)",
+                    params![lg, ch, slot],
+                )?;
+                tx.execute(
+                    "INSERT INTO character_manual_viscera
+                        (league, character_name, slot_id, item_json, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![lg, ch, slot, raw_json, now],
+                )?;
+            }
+            tx.commit()?;
+        }
+        Ok(self.load_character_manual_viscera(lg, ch))
+    }
+
+    /// Removes a manually added / imported Viscera slot for `(league, character_name)`.
+    pub fn remove_character_manual_viscera(
+        &self,
+        league: &str,
+        character_name: &str,
+        slot_id: &str,
+    ) -> Result<Vec<crate::poe_api::CharacterItem>> {
+        let lg = league.trim();
+        let ch = character_name.trim();
+        if !lg.is_empty() && !ch.is_empty() {
+            let conn = self.conn.lock();
+            conn.execute(
+                "DELETE FROM character_manual_viscera
+                  WHERE lower(league) = lower(?1)
+                    AND lower(character_name) = lower(?2)
+                    AND lower(slot_id) = lower(?3)",
+                params![lg, ch, slot_id.trim()],
+            )?;
+        }
+        Ok(self.load_character_manual_viscera(lg, ch))
+    }
+
+    /// Loads persisted manual / pasted / PoB-imported Viscera for `(league, character_name)`,
+    /// sorted canonically (`Head -> Body -> Arm -> Leg`).
+    pub fn load_character_manual_viscera(
+        &self,
+        league: &str,
+        character_name: &str,
+    ) -> Vec<crate::poe_api::CharacterItem> {
+        let lg = league.trim();
+        let ch = character_name.trim();
+        if lg.is_empty() || ch.is_empty() {
+            return Vec::new();
+        }
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare_cached(
+            "SELECT item_json
+               FROM character_manual_viscera
+              WHERE lower(league) = lower(?1) AND lower(character_name) = lower(?2)",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![lg, ch], |r| r.get::<_, String>(0)) else {
+            return Vec::new();
+        };
+        let mut out: Vec<crate::poe_api::CharacterItem> = rows
+            .flatten()
+            .filter_map(|raw| serde_json::from_str::<crate::poe_api::CharacterItem>(&raw).ok())
+            .collect();
+        out.sort_by(|a, b| {
+            crate::poe_api::viscera_slot_order(&a.inventory_id)
+                .cmp(&crate::poe_api::viscera_slot_order(&b.inventory_id))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        out
+    }
+
     /// Persists filtered / clamped / quarantined API spike audit records for `snapshot_id`.
     pub fn save_snapshot_filtered_spikes(
         &self,
@@ -5410,6 +5519,27 @@ mod tests {
         assert_eq!(bd.viscera_priced, 2);
         assert!((bd.viscera_chaos - 1200.0).abs() < 0.01);
         assert!((bd.total_chaos() - 1200.0).abs() < 0.01);
+
+        // 4. Verify manual Viscera persistence & slot replacement/removal
+        let manual_saved = db
+            .upsert_character_manual_viscera(
+                "Covens",
+                "WickExile",
+                &[
+                    mk_visc("manual_visc:VisceraLeg:1", "VisceraLeg", "Lesser Pocked Leg"),
+                    mk_visc("manual_visc:VisceraHead:1", "VisceraHead", "Greater Shaper's Head"),
+                ],
+            )
+            .unwrap();
+        assert_eq!(manual_saved.len(), 2);
+        assert_eq!(manual_saved[0].inventory_id, "VisceraHead");
+        assert_eq!(manual_saved[1].inventory_id, "VisceraLeg");
+
+        let after_rm = db
+            .remove_character_manual_viscera("Covens", "WickExile", "VisceraHead")
+            .unwrap();
+        assert_eq!(after_rm.len(), 1);
+        assert_eq!(after_rm[0].inventory_id, "VisceraLeg");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
