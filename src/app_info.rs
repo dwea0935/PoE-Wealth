@@ -31,6 +31,21 @@ pub struct ChangelogEntry {
 
 pub const CHANGELOG: &[ChangelogEntry] = &[
     ChangelogEntry {
+        version: "1.2.13",
+        date: "2026-12-08",
+        title: "Clickable Overview Snapshot Dots, Faded Italic Search Hints & Unified Spike Gate",
+        changes: &[
+            "Clicking directly on any snapshot dot on the Overview Net Worth History graph now jumps straight to the Snapshots tab, scrolls that snapshot into view, highlights it, and opens the breakdown tab showing what changed.",
+            "Restyled placeholder text across the Goals search box, Stash filter box, and Settings/Character inputs in a soft translucent italic font that smoothly fades away when you click into the field to type.",
+            "Unified Essence, Blight Oil, and currency Divination Card price spikes into the interactive spike confirmation check-gate so speculative market jumps always show their confirmation prompt and appear under Snapshots -> Price Changes -> Filtered Spikes while staying completely excluded from Net Worth and Divine/hr unless confirmed.",
+        ],
+        technical_review: &[
+            "2D snapshot-dot hit-testing & virtualized jump: Added strict 8 px Euclidean dot hit-testing on render_net_worth_chart (ignoring clicks along empty curve segments), programmatic virtualized row offset targeting on Snapshots ScrollArea::show_rows, proactive archive prefetching, and a 1.5 s arrival highlight ring.",
+            "Custom translucent italic input hints: Registered system TrueType Italic fonts (Noto Sans Italic / Liberation Sans Italic / Segoe UI Italic with embedded Fontin Italic fallback) and painted placeholders directly inside TextEdit bounds at ~42% opacity, bypassing egui's global override_text_color and animating opacity to zero over 130 ms on focus.",
+            "Unified spike quarantine & filtered badge: Connected deterministic vendor/card ceiling detections (>= 1 Divine stack excess) into sync_price_spike_guards_for_stash and surfaced filtered spike counts directly on the Snapshots -> Price Changes (M · N filtered) sub-tab pill.",
+        ],
+    },
+    ChangelogEntry {
         version: "1.2.12",
         date: "2026-12-08",
         title: "Filtered Price Spikes Log & Instant Per-Character Equipment Cache",
@@ -507,12 +522,13 @@ mod tests {
         assert_eq!(APP_NAME, "PoE Wealth");
         assert_eq!(APP_DEVELOPER, "Dwea");
         assert_eq!(APP_ID, "local.poe.wealth");
-        assert_eq!(APP_VERSION, "1.2.12");
+        assert_eq!(APP_VERSION, "1.2.13");
         assert!(APP_REPO_URL.contains("PoE-Wealth"));
         assert!(APP_PRIVACY_URL.ends_with("/PRIVACY.md"));
         assert!(APP_CODE_SIGNING_URL.ends_with("/CODE_SIGNING.md"));
         assert!(!CHANGELOG.is_empty());
         assert_eq!(CHANGELOG[0].version, APP_VERSION);
+        assert!(CHANGELOG.iter().any(|c| c.version == "1.2.12"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.11"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.10"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.9"));
