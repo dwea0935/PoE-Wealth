@@ -14,7 +14,9 @@ use crate::config::{
     database_path, history_path, load_config, load_poesessid, save_config, save_poesessid,
     AppConfig, CurrencyRatePair,
 };
-use crate::db::{CharacterGearEvent, PendingGearUpgrade, PriceSpikeGuardRow, WealthDb};
+use crate::db::{
+    CharacterGearEvent, PendingGearUpgrade, PriceSpikeGuardRow, SnapshotFilteredSpike, WealthDb,
+};
 use crate::goals::{
     build_history_from_sparkline, send_goal_reached_notification, GoalDetailsPayload, TrackedGoal,
 };
@@ -95,9 +97,9 @@ impl PricedItemRow {
                 "Skill Gem" => 4,
                 "Div Card" => 6,
                 "Viscera" => 15,
-                "Currency" | "Fragment" | "Scarab" | "Essence" | "Delve" | "Oil"
-                | "Blight Oil" | "Catalyst" | "Delirium Orb" | "Vial" | "Omen" | "Tattoo"
-                | "Thread" | "Astrolabe" => 5,
+                "Currency" | "Fragment" | "Scarab" | "Essence" | "Delve" | "Oil" | "Blight Oil"
+                | "Catalyst" | "Delirium Orb" | "Vial" | "Omen" | "Tattoo" | "Thread"
+                | "Astrolabe" => 5,
                 _ => 0,
             },
             _ => 5,
@@ -395,6 +397,8 @@ pub struct TrackerState {
     pub snapshots: Arc<Vec<EconomySnapshot>>,
     /// Bounded 32-slot LRU cache of on-demand decompressed `>=7d` snapshot payloads.
     pub archived_detail_cache: Arc<SnapshotArchiveLru>,
+    /// Per-snapshot audit log of clamped, quarantined, rejected, or reverted anomalous API prices.
+    pub filtered_spikes_by_snapshot: Arc<HashMap<i64, Vec<SnapshotFilteredSpike>>>,
     pub goals: Arc<Vec<TrackedGoal>>,
     pub session_started_at: DateTime<Utc>,
     pub session_baseline_chaos: f64,
@@ -485,7 +489,9 @@ impl TrackerState {
 
 #[derive(Debug)]
 pub enum TrackerCommand {
-    RefreshPrices { force: bool },
+    RefreshPrices {
+        force: bool,
+    },
     FetchLeagues,
     FetchCharacters,
     FetchCharacterGear,
@@ -494,13 +500,24 @@ pub enum TrackerCommand {
         result: Result<(CharacterGearSnapshot, Option<String>), String>,
     },
     /// Rebuilds immediate `poe.ninja` baselines when switching active weapon set (`I | II`).
-    SyncCharacterUniqueBaselines { weapon_set_two: bool },
+    SyncCharacterUniqueBaselines {
+        weapon_set_two: bool,
+    },
     /// Toggles a single checkable modifier in an item's Trade query checklist.
-    ToggleCharacterItemMod { item_id: String, mod_id: String },
+    ToggleCharacterItemMod {
+        item_id: String,
+        mod_id: String,
+    },
     /// Toggles exact-roll vs roll-range floor on a single numeric modifier.
-    ToggleCharacterItemModExact { item_id: String, mod_id: String },
+    ToggleCharacterItemModExact {
+        item_id: String,
+        mod_id: String,
+    },
     /// Sets exact-roll vs roll-range floor across all toggleable numeric modifiers on one item.
-    SetCharacterItemAllExact { item_id: String, exact: bool },
+    SetCharacterItemAllExact {
+        item_id: String,
+        exact: bool,
+    },
     /// Toggles per-item Trade query options (`Non-corrupted` / `Exact Base`).
     ToggleCharacterItemOption {
         item_id: String,
@@ -518,11 +535,17 @@ pub enum TrackerCommand {
     UniqueRollsLoaded(Arc<UniqueRollIndex>),
     /// Runs an on-demand Trade API query for one item (Unique, Rare, Cluster Jewel, or Flask)
     /// using its exact checked modifiers.
-    EstimateSingleCharacterItem { item_id: String },
+    EstimateSingleCharacterItem {
+        item_id: String,
+    },
     /// Runs throttled, rate-limit-aware GGG Trade API roll-matched estimates for equipped gear.
-    EstimateCharacterUniques { weapon_set_two: bool },
+    EstimateCharacterUniques {
+        weapon_set_two: bool,
+    },
     /// Runs throttled, rate-limit-aware GGG Trade API estimates for equipped Skill Gems.
-    EstimateCharacterGems { weapon_set_two: bool },
+    EstimateCharacterGems {
+        weapon_set_two: bool,
+    },
     CancelEstimateCharacterUniques,
     CharacterUniqueEstimateUpdated {
         character_name: String,
@@ -552,19 +575,32 @@ pub enum TrackerCommand {
         loaded: Vec<(i64, ArchivedSnapshotPayload)>,
     },
     ResetSession,
-    SaveSettings { config: AppConfig, new_poesessid: Option<String> },
+    SaveSettings {
+        config: AppConfig,
+        new_poesessid: Option<String>,
+    },
     SelectCharacter(String),
     /// Updates the exact set of checked stash tabs queried from GGG & included in valuation.
     UpdateTrackedTabs(Vec<String>),
     UpdateCurrencyRatePairs(Vec<CurrencyRatePair>),
-    AddTrackedGoal { name: String, variant: String, raw_category: String },
+    AddTrackedGoal {
+        name: String,
+        variant: String,
+        raw_category: String,
+    },
     RemoveTrackedGoal(i64),
     SetActiveGoal(i64),
-    SetGoalQuantity { id: i64, qty: u32 },
+    SetGoalQuantity {
+        id: i64,
+        qty: u32,
+    },
     ToggleGoalNotify(i64),
     TestGoalNotification(i64),
     RefreshGoalDetails(i64),
-    GoalDetailsLoaded { id: i64, payload: GoalDetailsPayload },
+    GoalDetailsLoaded {
+        id: i64,
+        payload: GoalDetailsPayload,
+    },
     LaunchWebLogin,
     WebLoginCompleted(Result<Option<WebLoginResult>, String>),
     /// Confirms (`confirm_organic = true`) or rejects/clamps (`confirm_organic = false`) a quarantined price spike.
@@ -639,10 +675,12 @@ impl TrackerHandle {
     pub fn request_archived_snapshots(&self, mut requests: Vec<(i64, u8)>) -> u64 {
         requests.truncate(8);
         let seq = self.archive_req_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = self.cmd_tx.send(TrackerCommand::RequestArchivedSnapshotDetails {
-            req_seq: seq,
-            requests,
-        });
+        let _ = self
+            .cmd_tx
+            .send(TrackerCommand::RequestArchivedSnapshotDetails {
+                req_seq: seq,
+                requests,
+            });
         seq
     }
 
@@ -817,8 +855,7 @@ impl TrackerHandle {
         let test_rolls = UniqueRollIndex::default();
         let test_unique_est =
             build_initial_character_estimates(&test_gear, &test_prices, false, &test_rolls);
-        let test_gem_est =
-            build_initial_character_gem_estimates(&test_gear, &test_prices, false);
+        let test_gem_est = build_initial_character_gem_estimates(&test_gear, &test_prices, false);
         let test_gear_chaos: f64 = test_unique_est
             .iter()
             .filter_map(|e| e.effective_chaos())
@@ -1104,6 +1141,7 @@ impl TrackerHandle {
                 },
             ]),
             archived_detail_cache: Arc::new(SnapshotArchiveLru::default()),
+            filtered_spikes_by_snapshot: Arc::new(HashMap::new()),
             goals: Arc::new(vec![TrackedGoal {
                 id: 1,
                 league: "Covens".to_string(),
@@ -1216,69 +1254,70 @@ fn dummy_character_gear_for_test(now: DateTime<Utc>) -> CharacterGearSnapshot {
         }
         .to_string(),
     };
-    let make_gem = |id: &str, name: &str, socket_idx: u8, lv: u8, qual: u8, support: bool| CharacterItem {
-        id: id.to_string(),
-        name: name.to_string(),
-        type_line: name.to_string(),
-        base_type: name.to_string(),
-        frame_type: 4,
-        ilvl: 0,
-        w: 1,
-        h: 1,
-        x: 0,
-        y: 0,
-        inventory_id: String::new(),
-        corrupted: lv >= 21,
-        twice_corrupted: false,
-        identified: true,
-        mirrored: false,
-        split: false,
-        fractured: false,
-        synthesised: false,
-        is_relic: false,
-        searing: false,
-        tangled: false,
-        influences: Vec::new(),
-        sockets: Vec::new(),
-        links: 0,
-        socket_index: Some(socket_idx),
-        gem_colour: "I".to_string(),
-        is_support: support,
-        is_abyss_jewel: false,
-        gem_level: Some(lv),
-        gem_quality: Some(qual),
-        icon: String::new(),
-        tooltip: ItemTooltipData {
-            properties: if support {
-                vec![
-                    "Critical, Support".to_string(),
-                    format!("Level: {lv}"),
-                    format!("Quality: +{qual}%"),
-                ]
-            } else {
-                vec![
-                    "Spell, Brand, Lightning".to_string(),
-                    if lv >= 21 {
-                        format!("Level: {lv} (Max)")
-                    } else {
-                        format!("Level: {lv}")
-                    },
-                    format!("Quality: +{qual}%"),
-                ]
+    let make_gem =
+        |id: &str, name: &str, socket_idx: u8, lv: u8, qual: u8, support: bool| CharacterItem {
+            id: id.to_string(),
+            name: name.to_string(),
+            type_line: name.to_string(),
+            base_type: name.to_string(),
+            frame_type: 4,
+            ilvl: 0,
+            w: 1,
+            h: 1,
+            x: 0,
+            y: 0,
+            inventory_id: String::new(),
+            corrupted: lv >= 21,
+            twice_corrupted: false,
+            identified: true,
+            mirrored: false,
+            split: false,
+            fractured: false,
+            synthesised: false,
+            is_relic: false,
+            searing: false,
+            tangled: false,
+            influences: Vec::new(),
+            sockets: Vec::new(),
+            links: 0,
+            socket_index: Some(socket_idx),
+            gem_colour: "I".to_string(),
+            is_support: support,
+            is_abyss_jewel: false,
+            gem_level: Some(lv),
+            gem_quality: Some(qual),
+            icon: String::new(),
+            tooltip: ItemTooltipData {
+                properties: if support {
+                    vec![
+                        "Critical, Support".to_string(),
+                        format!("Level: {lv}"),
+                        format!("Quality: +{qual}%"),
+                    ]
+                } else {
+                    vec![
+                        "Spell, Brand, Lightning".to_string(),
+                        if lv >= 21 {
+                            format!("Level: {lv} (Max)")
+                        } else {
+                            format!("Level: {lv}")
+                        },
+                        format!("Quality: +{qual}%"),
+                    ]
+                },
+                requirements: vec!["Requires Level 70, 155 Int".to_string()],
+                sec_descr_text: "Creates a magical brand which attaches to nearby enemies."
+                    .to_string(),
+                explicit_mods: vec![
+                    "Deals 612 to 918 Lightning Damage".to_string(),
+                    "Activates every 0.50 seconds while Attached".to_string(),
+                ],
+                descr_text: "Place into an item socket of the right colour to gain this skill."
+                    .to_string(),
+                ..ItemTooltipData::default()
             },
-            requirements: vec!["Requires Level 70, 155 Int".to_string()],
-            sec_descr_text: "Creates a magical brand which attaches to nearby enemies."
-                .to_string(),
-            explicit_mods: vec![
-                "Deals 612 to 918 Lightning Damage".to_string(),
-                "Activates every 0.50 seconds while Attached".to_string(),
-            ],
-            descr_text: "Place into an item socket of the right colour to gain this skill."
-                .to_string(),
-            ..ItemTooltipData::default()
-        },
-        socketed_items: Vec::new(),
-    };
+            socketed_items: Vec::new(),
+        };
 
     let equipped = vec![
         CharacterItem {
@@ -1372,7 +1411,7 @@ fn dummy_character_gear_for_test(now: DateTime<Utc>) -> CharacterGearSnapshot {
                     "+5% to maximum Cold Resistance".to_string(),
                     "Replenishes Energy Shield by 2% of Armour when you Block".to_string(),
                 ],
-                flavour_text: vec!["In the heart of the glacier, the shield holds." .to_string()],
+                flavour_text: vec!["In the heart of the glacier, the shield holds.".to_string()],
                 ..ItemTooltipData::default()
             },
             socketed_items: vec![make_gem("og1", "Tempest Shield", 0, 20, 20, false)],
@@ -1453,7 +1492,9 @@ fn dummy_character_gear_for_test(now: DateTime<Utc>) -> CharacterGearSnapshot {
             gem_quality: None,
             icon: String::new(),
             tooltip: ItemTooltipData {
-                implicit_mods: vec!["90% Cost & Reservation Multiplier of Socketed Gems".to_string()],
+                implicit_mods: vec![
+                    "90% Cost & Reservation Multiplier of Socketed Gems".to_string()
+                ],
                 explicit_mods: vec![
                     "21% increased maximum Life, Mana and Global Energy Shield".to_string(),
                     "Transfiguration of Soul".to_string(),
@@ -1521,12 +1562,21 @@ fn dummy_character_gear_for_test(now: DateTime<Utc>) -> CharacterGearSnapshot {
                     "+46% to Lightning Resistance".to_string(),
                     "14% chance to Suppress Spell Damage".to_string(),
                 ],
-                crafted_mods: vec!["10% of Physical Damage from Hits taken as Fire Damage".to_string()],
+                crafted_mods: vec![
+                    "10% of Physical Damage from Hits taken as Fire Damage".to_string()
+                ],
                 ..ItemTooltipData::default()
             },
             socketed_items: vec![
                 make_gem("bg1", "Penance Brand of Dissipation", 0, 21, 20, false),
-                make_gem("bg2", "Awakened Lightning Penetration Support", 1, 5, 20, true),
+                make_gem(
+                    "bg2",
+                    "Awakened Lightning Penetration Support",
+                    1,
+                    5,
+                    20,
+                    true,
+                ),
                 make_gem("bg3", "Swiftbrand Support", 2, 20, 20, true),
                 make_gem("bg4", "Empower Support", 3, 4, 0, true),
                 make_gem("bg5", "Inspiration Support", 4, 20, 20, true),
@@ -1756,8 +1806,10 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
     let snapshots = db
         .load_economy_snapshots(&config.league, MAX_LOADED_SNAPSHOT_HEADERS)
         .unwrap_or_default();
-    let net_worth_history: Vec<NetWorthPoint> =
-        snapshots.iter().map(EconomySnapshot::to_net_worth_point).collect();
+    let net_worth_history: Vec<NetWorthPoint> = snapshots
+        .iter()
+        .map(EconomySnapshot::to_net_worth_point)
+        .collect();
     let goals = db.load_goals(&config.league).unwrap_or_default();
     let stale_goal_ids: Vec<i64> = goals
         .iter()
@@ -1787,12 +1839,10 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         !sess.is_empty() && !config.account_name.trim().is_empty() && stash_tabs.is_empty();
 
     let now_init = Utc::now();
-    let next_auto_snapshot_at = (config.auto_snapshot_mins > 0).then(|| {
-        now_init + chrono::Duration::minutes(config.auto_snapshot_mins as i64)
-    });
-    let next_price_refresh_at = (config.auto_price_refresh_mins > 0).then(|| {
-        now_init + chrono::Duration::minutes(config.auto_price_refresh_mins as i64)
-    });
+    let next_auto_snapshot_at = (config.auto_snapshot_mins > 0)
+        .then(|| now_init + chrono::Duration::minutes(config.auto_snapshot_mins as i64));
+    let next_price_refresh_at = (config.auto_price_refresh_mins > 0)
+        .then(|| now_init + chrono::Duration::minutes(config.auto_price_refresh_mins as i64));
     // Anchor session to the start of the active contiguous play session (consecutive gaps <= 2h,
     // newest snapshot within 2h of now) so restarting the app preserves live session stats, while
     // `Reset Session` zeroes cleanly on demand.
@@ -1813,6 +1863,10 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
     let init_spike_guards = db
         .load_price_spike_guards(&config.league)
         .unwrap_or_default();
+    let init_filtered_spikes = db
+        .load_filtered_spikes_for_league(&config.league)
+        .unwrap_or_default();
+    let init_rolls = UniqueRollIndex::load_cached_sync();
     let mut init_state = TrackerState {
         poesessid_configured: !sess.is_empty(),
         league_catalog: init_catalog,
@@ -1854,6 +1908,7 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         net_worth_history: Arc::new(net_worth_history),
         snapshots: Arc::new(snapshots),
         archived_detail_cache: Arc::new(SnapshotArchiveLru::default()),
+        filtered_spikes_by_snapshot: Arc::new(init_filtered_spikes),
         goals: Arc::new(goals),
         session_started_at: initial_session_start,
         session_baseline_chaos: initial_session_baseline,
@@ -1921,6 +1976,7 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
     } else {
         recompute_session_from_snapshots(&mut init_state);
     }
+    let _ = restore_cached_character_view(&mut init_state, &db, &init_rolls);
 
     let state = Arc::new(Mutex::new(init_state));
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -1972,11 +2028,7 @@ fn rebuild_available_leagues(g: &mut TrackerState) {
         build_sorted_league_list(&g.league_catalog, &char_leagues, &g.config.league);
 }
 
-fn persist_gear_row_prefs(
-    g: &TrackerState,
-    db: &WealthDb,
-    row: &CharacterItemEstimate,
-) {
+fn persist_gear_row_prefs(g: &TrackerState, db: &WealthDb, row: &CharacterItemEstimate) {
     let league = g
         .character_gear
         .as_ref()
@@ -2091,14 +2143,71 @@ fn merge_previous_estimates(
     }
 }
 
+/// Restores a character's cached equipped paper-doll `CharacterGearSnapshot` and saved
+/// Trade / `poe.ninja` / `Paid` estimates directly from SQLite in <1 ms with zero GGG API calls.
+fn restore_cached_character_view(
+    g: &mut TrackerState,
+    db: &WealthDb,
+    unique_rolls: &UniqueRollIndex,
+) -> bool {
+    let ch_name = g.config.character_name.trim().to_string();
+    let league = g.config.league.trim().to_string();
+    if !ch_name.is_empty() && !league.is_empty() {
+        if let Some(snap) = db.load_character_equipment_cache(&league, &ch_name) {
+            let ledger_league = if snap.league.trim().is_empty() {
+                league
+            } else {
+                snap.league.clone()
+            };
+            let (gear_costs, pending_upgrades) = db
+                .load_character_gear_costs(&ledger_league, &snap.character_name)
+                .unwrap_or_default();
+            let mut initial_items =
+                build_initial_character_estimates(&snap, &g.prices, false, unique_rolls);
+            apply_gear_costs(&mut initial_items, &gear_costs);
+            let mut initial_gems = build_initial_character_gem_estimates(&snap, &g.prices, false);
+            apply_gear_costs(&mut initial_gems, &gear_costs);
+            sort_gem_estimates(&mut initial_gems);
+
+            g.character_gear = Some(Arc::new(snap));
+            g.character_unique_estimates = Arc::new(initial_items);
+            g.character_gem_estimates = Arc::new(initial_gems);
+            g.pending_gear_upgrades = Arc::new(pending_upgrades);
+            g.character_gear_error = None;
+            g.character_unique_estimating = false;
+            g.character_unique_progress = None;
+            g.character_unique_error = None;
+            refresh_build_approx(g, db);
+            return true;
+        }
+    }
+    g.character_gear = None;
+    g.character_gear_error = None;
+    g.character_unique_estimates = Arc::new(Vec::new());
+    g.character_gem_estimates = Arc::new(Vec::new());
+    g.pending_gear_upgrades = Arc::new(Vec::new());
+    g.character_unique_estimating = false;
+    g.character_unique_progress = None;
+    g.character_unique_error = None;
+    refresh_build_approx(g, db);
+    false
+}
+
 fn refresh_snapshots_state_from_db(g: &mut TrackerState, db: &WealthDb) {
     let snaps = db
         .load_economy_snapshots(&g.config.league, MAX_LOADED_SNAPSHOT_HEADERS)
         .unwrap_or_default();
-    let nw: Vec<NetWorthPoint> = snaps.iter().map(EconomySnapshot::to_net_worth_point).collect();
+    let nw: Vec<NetWorthPoint> = snaps
+        .iter()
+        .map(EconomySnapshot::to_net_worth_point)
+        .collect();
     g.snapshots = Arc::new(snaps);
     g.net_worth_history = Arc::new(nw);
     g.archived_detail_cache = Arc::new(SnapshotArchiveLru::default());
+    g.filtered_spikes_by_snapshot = Arc::new(
+        db.load_filtered_spikes_for_league(&g.config.league)
+            .unwrap_or_default(),
+    );
     if g.snapshots.is_empty() {
         g.session_baseline_chaos = g.total_chaos;
         g.session_profit_chaos = 0.0;
@@ -2133,22 +2242,21 @@ pub(crate) fn auto_repair_historical_ceiling_spikes(
         }
     }
     let mut loaded_all_cards = false;
-    let ensure_card_lookup = |name_lc: &str,
-                              cards: &mut HashMap<String, NormalizedItem>,
-                              loaded_all: &mut bool| {
-        if !cards.contains_key(name_lc) && !*loaded_all {
-            *loaded_all = true;
-            if let Ok(all_items) = db.load_stash_items_for_tabs(&league, None) {
-                for it in all_items {
-                    if it.frame_type == 6 {
-                        cards
-                            .entry(it.display_name.trim().to_ascii_lowercase())
-                            .or_insert(it);
+    let ensure_card_lookup =
+        |name_lc: &str, cards: &mut HashMap<String, NormalizedItem>, loaded_all: &mut bool| {
+            if !cards.contains_key(name_lc) && !*loaded_all {
+                *loaded_all = true;
+                if let Ok(all_items) = db.load_stash_items_for_tabs(&league, None) {
+                    for it in all_items {
+                        if it.frame_type == 6 {
+                            cards
+                                .entry(it.display_name.trim().to_ascii_lowercase())
+                                .or_insert(it);
+                        }
                     }
                 }
             }
-        }
-    };
+        };
 
     let is_user_confirmed = |name_lc: &str, guards: &HashMap<String, PriceSpikeGuardRow>| -> bool {
         guards.values().any(|gr| {
@@ -2165,11 +2273,18 @@ pub(crate) fn auto_repair_historical_ceiling_spikes(
             }
             ensure_card_lookup(&name_lc, &mut cards_by_name, &mut loaded_all_cards);
             let sample_card = cards_by_name.get(&name_lc);
-            if let Some(max_sane) = g.prices.deterministic_item_ceiling_chaos(&name, sample_card) {
+            if let Some((max_sane, act_kind, act_reason)) = g
+                .prices
+                .deterministic_item_ceiling_details(&name, sample_card)
+            {
                 if curr_u > max_sane {
-                    if let Ok(Some(_)) =
-                        db.revert_historical_price_spike(&league, snap_id, &name, Some(max_sane))
-                    {
+                    if let Ok(Some(_)) = db.revert_historical_price_spike(
+                        &league,
+                        snap_id,
+                        &name,
+                        Some(max_sane),
+                        Some((act_kind, &act_reason)),
+                    ) {
                         repaired += 1;
                     }
                 }
@@ -2189,8 +2304,9 @@ pub(crate) fn auto_repair_historical_ceiling_spikes(
             }
             ensure_card_lookup(&name_lc, &mut cards_by_name, &mut loaded_all_cards);
             let sample_card = cards_by_name.get(&name_lc);
-            if let Some(max_sane) =
-                g.prices.deterministic_item_ceiling_chaos(&bs.name, sample_card)
+            if let Some(max_sane) = g
+                .prices
+                .deterministic_item_ceiling_chaos(&bs.name, sample_card)
             {
                 if bs.unit_chaos > max_sane {
                     let clamped = sample_card
@@ -2284,7 +2400,11 @@ fn check_and_fire_goal_notifications(g: &mut TrackerState, db: &WealthDb) {
         if let Some(goal) = Arc::make_mut(&mut g.goals).iter_mut().find(|x| x.id == id) {
             goal.notified_reached = true;
         }
-        let qty_pfx = if qty > 1 { format!("{qty}x ") } else { String::new() };
+        let qty_pfx = if qty > 1 {
+            format!("{qty}x ")
+        } else {
+            String::new()
+        };
         let title = format!("Goal Reached: {qty_pfx}{name}");
         let body = format!(
             "Budget {} covers target price {} (Stash).",
@@ -2795,12 +2915,13 @@ async fn run_tracker_loop(
                         handle.request_repaint();
                     }
                     TrackerCommand::SaveSettings { mut config, new_poesessid } => {
-                        let (prev_log, prev_league, prev_account, was_bound) = {
+                        let (prev_log, prev_league, prev_account, prev_char, was_bound) = {
                             let g = handle.state.lock();
                             (
                                 g.config.client_log_path.clone(),
                                 g.config.league.clone(),
                                 g.config.account_name.clone(),
+                                g.config.character_name.clone(),
                                 g.is_account_bound(),
                             )
                         };
@@ -2872,6 +2993,10 @@ async fn run_tracker_loop(
                                     .unwrap_or_default(),
                                 );
                                 g.archived_detail_cache = Arc::new(SnapshotArchiveLru::default());
+                                g.filtered_spikes_by_snapshot = Arc::new(
+                                    db.load_filtered_spikes_for_league(&config.league)
+                                        .unwrap_or_default(),
+                                );
                                 reload_gear_events_state(&mut g, &db, &config.league);
                                 g.char_snapshot_queued = g.queued_gear_snapshot_events > 0;
                                 let (anchor_ts, anchor_base) =
@@ -2883,8 +3008,13 @@ async fn run_tracker_loop(
                                     Arc::new(db.load_goals(&config.league).unwrap_or_default());
                                 g.last_stash_sync = db.last_stash_sync_time(&config.league);
                                 g.db_stats = db.db_stats(&config.league, Some(&db_p));
-                                refresh_build_approx(&mut g, &db);
                                 rebuild_available_leagues(&mut g);
+                            }
+                            if league_changed
+                                || !config.character_name.eq_ignore_ascii_case(&prev_char)
+                            {
+                                handle.cancel_unique_estimates();
+                                let _ = restore_cached_character_view(&mut g, &db, &unique_rolls);
                             }
                             reload_valuation_from_db(&mut g, &db);
                             g.status_banner = "Settings saved locally.".to_string();
@@ -3046,6 +3176,11 @@ async fn run_tracker_loop(
                                             .first()
                                             .map(|u| u.name.clone())
                                             .unwrap_or_default();
+                                        let _ = db.save_character_equipment_cache(
+                                            &ledger_league,
+                                            &character_name,
+                                            &snap,
+                                        );
                                         g.character_gear = Some(Arc::new(snap));
                                         g.character_unique_estimates = Arc::new(initial_items);
                                         g.character_gem_estimates = Arc::new(initial_gems);
@@ -3722,20 +3857,20 @@ async fn run_tracker_loop(
                             let mut g = handle.state.lock();
                             let changed = !g.config.character_name.eq_ignore_ascii_case(&trimmed);
                             g.config.character_name = trimmed.clone();
+                            let mut restored_from_cache = false;
                             if changed {
                                 handle.cancel_unique_estimates();
-                                g.character_gear = None;
-                                g.character_gear_error = None;
-                                g.character_unique_estimates = Arc::new(Vec::new());
-                                g.character_gem_estimates = Arc::new(Vec::new());
-                                g.pending_gear_upgrades = Arc::new(Vec::new());
-                                g.character_unique_estimating = false;
-                                g.character_unique_progress = None;
-                                g.character_unique_error = None;
-                                refresh_build_approx(&mut g, &db);
+                                restored_from_cache =
+                                    restore_cached_character_view(&mut g, &db, &unique_rolls);
                             }
                             let _ = save_config(&g.config);
-                            g.status_banner = format!("Switched active character to {trimmed}.");
+                            g.status_banner = if restored_from_cache {
+                                format!(
+                                    "Switched active character to {trimmed} (loaded saved equipment & price estimates)."
+                                )
+                            } else {
+                                format!("Switched active character to {trimmed}.")
+                            };
                         }
                         handle.request_repaint();
                     }
@@ -4148,9 +4283,17 @@ async fn run_tracker_loop(
                                         && it.display_name.trim().eq_ignore_ascii_case(&item_name)
                                 });
                             }
-                            let ceiling_opt = g
+                            let ceiling_details = g
                                 .prices
-                                .deterministic_item_ceiling_chaos(&item_name, sample_card);
+                                .deterministic_item_ceiling_details(&item_name, sample_card);
+                            let ceiling_opt = ceiling_details.as_ref().map(|(c, _, _)| *c);
+                            let audit_opt = ceiling_details
+                                .as_ref()
+                                .map(|(_, k, r)| (*k, r.as_str()))
+                                .or(Some((
+                                    "reverted",
+                                    "Manually reverted price spike from snapshot history",
+                                )));
 
                             if let Ok(Some((anchor_c, spiked_c, cat))) = db
                                 .revert_historical_price_spike(
@@ -4158,6 +4301,7 @@ async fn run_tracker_loop(
                                     snapshot_id,
                                     &item_name,
                                     ceiling_opt,
+                                    audit_opt,
                                 )
                             {
                                 // Lock any matching held stash item variants to `"rejected"` so an active
@@ -4252,6 +4396,7 @@ async fn run_tracker_loop(
                             g.net_worth_history = Arc::new(Vec::new());
                             g.snapshots = Arc::new(Vec::new());
                             g.archived_detail_cache = Arc::new(SnapshotArchiveLru::default());
+                            g.filtered_spikes_by_snapshot = Arc::new(HashMap::new());
                             g.goals = Arc::new(Vec::new());
                             g.session_started_at = Utc::now();
                             g.session_baseline_chaos = 0.0;
@@ -4431,7 +4576,12 @@ async fn refresh_tracked_stash_flow(
     let targets: Vec<StashTabMeta> = {
         let mut g = handle.state.lock();
         g.quota = api.limiter().snapshot();
-        let selected: HashSet<&str> = g.config.tracked_tab_ids.iter().map(String::as_str).collect();
+        let selected: HashSet<&str> = g
+            .config
+            .tracked_tab_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
         let matched: Vec<StashTabMeta> = tabs
             .iter()
             .filter(|t| {
@@ -4459,23 +4609,25 @@ async fn refresh_tracked_stash_flow(
     let mut cancelled = false;
     let mut live_counts = db.load_tab_item_counts(&cfg.league).unwrap_or_default();
     let allowed_set: HashSet<String> = targets.iter().map(|t| t.id.clone()).collect();
-    let mut tabs_cache: HashMap<String, Vec<NormalizedItem>> = HashMap::with_capacity(total_targets);
+    let mut tabs_cache: HashMap<String, Vec<NormalizedItem>> =
+        HashMap::with_capacity(total_targets);
     for it in db
         .load_stash_items_for_tabs(&cfg.league, Some(&allowed_set))
         .unwrap_or_default()
     {
         tabs_cache.entry(it.tab_id.clone()).or_default().push(it);
     }
-    let flatten_cached_tabs = |cache: &HashMap<String, Vec<NormalizedItem>>| -> Vec<NormalizedItem> {
-        let total_len: usize = cache.values().map(Vec::len).sum();
-        let mut flat = Vec::with_capacity(total_len);
-        for t in &targets {
-            if let Some(v) = cache.get(&t.id) {
-                flat.extend(v.iter().cloned());
+    let flatten_cached_tabs =
+        |cache: &HashMap<String, Vec<NormalizedItem>>| -> Vec<NormalizedItem> {
+            let total_len: usize = cache.values().map(Vec::len).sum();
+            let mut flat = Vec::with_capacity(total_len);
+            for t in &targets {
+                if let Some(v) = cache.get(&t.id) {
+                    flat.extend(v.iter().cloned());
+                }
             }
-        }
-        flat
-    };
+            flat
+        };
 
     for (idx, tab) in targets.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -4616,6 +4768,7 @@ async fn refresh_tracked_stash_flow(
         let (
             curr_baseline,
             snap_candidate,
+            filtered_spikes,
             skip_idle_auto,
             db_path_buf,
             committed_char_queued,
@@ -4645,11 +4798,7 @@ async fn refresh_tracked_stash_flow(
             } else {
                 (
                     diff_economy_snapshots(&prev_baseline, &curr_base, g.config.min_item_chaos),
-                    diff_economy_price_changes(
-                        &prev_baseline,
-                        &curr_base,
-                        g.config.min_item_chaos,
-                    ),
+                    diff_economy_price_changes(&prev_baseline, &curr_base, g.config.min_item_chaos),
                 )
             };
 
@@ -4683,8 +4832,7 @@ async fn refresh_tracked_stash_flow(
                 && deltas.is_empty()
                 && delta_chaos.abs() < 1.0
                 && prev_snap.is_some_and(|p| {
-                    p.deltas.is_empty()
-                        && now.signed_duration_since(p.timestamp).num_minutes() < 60
+                    p.deltas.is_empty() && now.signed_duration_since(p.timestamp).num_minutes() < 60
                 });
 
             let snap = EconomySnapshot {
@@ -4709,9 +4857,16 @@ async fn refresh_tracked_stash_flow(
                 gems_chaos: build_bd.gems_chaos,
                 gear_events: Vec::new(),
             };
+            let snap_spikes = collect_snapshot_filtered_spikes(
+                &curr_raw_stash,
+                &g.prices,
+                &g.price_spike_guards,
+                g.divine_chaos(),
+            );
             (
                 curr_base,
                 snap,
+                snap_spikes,
                 skip_idle,
                 PathBuf::from(&g.db_path),
                 has_queued_char,
@@ -4724,7 +4879,9 @@ async fn refresh_tracked_stash_flow(
         }
 
         if !skip_idle_auto {
-            let _ = db.insert_economy_snapshot(&cfg.league, &snap_candidate);
+            if let Ok(snap_id) = db.insert_economy_snapshot(&cfg.league, &snap_candidate) {
+                let _ = db.save_snapshot_filtered_spikes(snap_id, &filtered_spikes);
+            }
         }
 
         let stats = db
@@ -4733,9 +4890,13 @@ async fn refresh_tracked_stash_flow(
         let reloaded = db
             .load_economy_snapshots(&cfg.league, MAX_LOADED_SNAPSHOT_HEADERS)
             .unwrap_or_default();
+        let reloaded_spikes = db
+            .load_filtered_spikes_for_league(&cfg.league)
+            .unwrap_or_default();
 
         let mut g = handle.state.lock();
         g.snapshots = Arc::new(reloaded);
+        g.filtered_spikes_by_snapshot = Arc::new(reloaded_spikes);
         reload_gear_events_state(&mut g, db, &cfg.league);
         if !skip_idle_auto {
             g.char_snapshot_queued = g.queued_gear_snapshot_events > 0;
@@ -4747,9 +4908,7 @@ async fn refresh_tracked_stash_flow(
                 "Snapshot paused at {synced_tabs}/{total_targets} tabs — {synced_tabs} tabs saved"
             )
         } else if skip_idle_auto {
-            format!(
-                "Auto-snapshot checked {synced_tabs}/{total_targets} tabs — no economy changes"
-            )
+            format!("Auto-snapshot checked {synced_tabs}/{total_targets} tabs — no economy changes")
         } else {
             let sign = if snap_candidate.delta_chaos >= 0.0 {
                 "+"
@@ -4933,6 +5092,114 @@ fn fallback_raw_category(item: &NormalizedItem) -> &'static str {
     }
 }
 
+/// Collects all active filtered / clamped / quarantined API price anomalies on currently held
+/// stash items (`>= 1 Divine` total avoided inflation) so the saved snapshot preserves a transparent
+/// audit trail under `Snapshots -> Price Changes -> Filtered Spikes`.
+pub(crate) fn collect_snapshot_filtered_spikes(
+    raw_stash_items: &[NormalizedItem],
+    prices: &PriceTable,
+    guards: &HashMap<String, PriceSpikeGuardRow>,
+    divine_chaos: f64,
+) -> Vec<SnapshotFilteredSpike> {
+    struct AggRow {
+        label: String,
+        category: String,
+        qty: u32,
+        applied_unit: f64,
+        raw_api_unit: Option<f64>,
+        action_kind: &'static str,
+        reason: String,
+        icon: String,
+    }
+
+    let min_avoided = divine_chaos.max(20.0);
+    let mut map: HashMap<String, AggRow> = HashMap::new();
+
+    for item in raw_stash_items {
+        if item.source_tab == "Backpack"
+            || item.stack_size == 0
+            || crate::poe_api::is_ignored_scroll_item(item)
+        {
+            continue;
+        }
+        let Some(m) = prices.price_item(item) else {
+            continue;
+        };
+        let (key, label) = raw_baseline_identity_and_label(item);
+
+        // 1. Deterministic 3:1 vendor or Divination Card turn-in clamp
+        let mut hit: Option<(f64, f64, &'static str, String)> = prices
+            .inspect_item_clamp(item, m.unit_chaos)
+            .map(|(raw_c, kind, note)| (raw_c, m.unit_chaos, kind, note));
+
+        // 2. Quarantined (`pending`) or user-clamped (`rejected`) spike guard
+        if hit.is_none() {
+            if let Some(gr) = guards.get(&key) {
+                if (gr.decision == "pending" || gr.decision == "rejected")
+                    && m.unit_chaos > gr.safe_unit_chaos + 1.0
+                {
+                    let (kind, note) = if gr.decision == "pending" {
+                        (
+                            "quarantined",
+                            "Held at historic price pending 7-day graph confirmation".to_string(),
+                        )
+                    } else {
+                        (
+                            "rejected",
+                            "Excluded speculative API spike — kept historic price".to_string(),
+                        )
+                    };
+                    hit = Some((m.unit_chaos, gr.safe_unit_chaos.max(0.0), kind, note));
+                }
+            }
+        }
+
+        if let Some((raw_u, safe_u, kind, reason)) = hit {
+            map.entry(key)
+                .and_modify(|e| {
+                    e.qty = e.qty.saturating_add(item.stack_size);
+                    if e.icon.is_empty() && !item.icon.is_empty() {
+                        e.icon = item.icon.clone();
+                    }
+                })
+                .or_insert_with(|| AggRow {
+                    label,
+                    category: m.category,
+                    qty: item.stack_size,
+                    applied_unit: safe_u,
+                    raw_api_unit: Some(raw_u),
+                    action_kind: kind,
+                    reason,
+                    icon: item.icon.clone(),
+                });
+        }
+    }
+
+    let mut out: Vec<SnapshotFilteredSpike> = map
+        .into_values()
+        .filter_map(|r| {
+            let raw_u = r.raw_api_unit?;
+            let avoided = (raw_u - r.applied_unit).max(0.0) * (r.qty as f64);
+            if avoided < min_avoided {
+                return None;
+            }
+            Some(SnapshotFilteredSpike {
+                name: r.label,
+                category: r.category,
+                quantity: r.qty,
+                raw_unit_chaos: raw_u,
+                safe_unit_chaos: r.applied_unit,
+                avoided_chaos: avoided,
+                action_kind: r.action_kind.to_string(),
+                reason: r.reason,
+                icon: r.icon,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| b.avoided_chaos.total_cmp(&a.avoided_chaos));
+    out
+}
+
 /// Mutates a character item or skill gem estimate row by `item_id` across both `character_unique_estimates`
 /// and `character_gem_estimates`, optionally re-sorting gem estimates when modified.
 fn mutate_character_estimate_row<T>(
@@ -4987,7 +5254,10 @@ fn spawn_batch_character_estimates(
     let tx = handle.cmd_tx.clone();
     let cancel = Arc::clone(&handle.unique_est_cancel);
     let total = queue.len();
-    let item_ids: Vec<String> = queue.iter().map(|(it, _, _, _, _, _)| it.id.clone()).collect();
+    let item_ids: Vec<String> = queue
+        .iter()
+        .map(|(it, _, _, _, _, _)| it.id.clone())
+        .collect();
     tokio::spawn(async move {
         let mut cancelled = false;
         for (idx, (item, display_name, mods, non_corr, match_base, allow_relax)) in
@@ -5072,8 +5342,9 @@ fn raw_baseline_identity_and_label(item: &NormalizedItem) -> (String, String) {
             "0l"
         };
         let flasks = item.flask_count_hint.unwrap_or(0);
-        let voices = crate::trade_pricing::extract_voices_passive_count(&item.tooltip.explicit_mods)
-            .unwrap_or(0);
+        let voices =
+            crate::trade_pricing::extract_voices_passive_count(&item.tooltip.explicit_mods)
+                .unwrap_or(0);
         key.push_str(&format!(
             "|{}|{link_tag}|f{flasks}|v{voices}",
             item.base_type.to_ascii_lowercase()
@@ -5087,10 +5358,7 @@ fn raw_baseline_identity_and_label(item: &NormalizedItem) -> (String, String) {
         key.push_str(&format!(
             "|t{}|{}",
             item.map_tier.unwrap_or(0),
-            item.map_hint
-                .as_deref()
-                .unwrap_or("")
-                .to_ascii_lowercase()
+            item.map_hint.as_deref().unwrap_or("").to_ascii_lowercase()
         ));
     }
 
@@ -5428,7 +5696,11 @@ fn sync_price_spike_guards_for_stash(
     for (item_key, agg) in by_key {
         let live_c = agg.matched.unit_chaos;
         let active_days = if !agg.matched.graph_slots.is_empty() {
-            agg.matched.graph_slots.iter().filter(|s| s.is_some()).count()
+            agg.matched
+                .graph_slots
+                .iter()
+                .filter(|s| s.is_some())
+                .count()
         } else {
             agg.matched.sparkline.len()
         };
@@ -5674,11 +5946,7 @@ fn set_busy(handle: &TrackerHandle, msg: Option<String>) {
     handle.request_repaint();
 }
 
-fn set_sync_status(
-    handle: &TrackerHandle,
-    msg: Option<String>,
-    progress: Option<SyncProgress>,
-) {
+fn set_sync_status(handle: &TrackerHandle, msg: Option<String>, progress: Option<SyncProgress>) {
     let mut g = handle.state.lock();
     g.busy_message = msg;
     g.sync_progress = progress;
@@ -6129,7 +6397,10 @@ mod tests {
         // Verify pure price shift on held items produces exact Price Changes with zero Item Flow
         let mut price_before = prev_base.clone();
         let mut price_after = prev_base.clone();
-        price_before.get_mut("v2|divine orb|ft5").unwrap().unit_chaos = 190.9;
+        price_before
+            .get_mut("v2|divine orb|ft5")
+            .unwrap()
+            .unit_chaos = 190.9;
         price_after.get_mut("v2|divine orb|ft5").unwrap().unit_chaos = 190.5;
         price_before.get_mut("v2|divine orb|ft5").unwrap().quantity = 100;
         price_after.get_mut("v2|divine orb|ft5").unwrap().quantity = 100;
@@ -6268,9 +6539,33 @@ mod tests {
         };
 
         let items = vec![
-            mk_item("Penance Brand of Dissipation", 4, Some(20), Some(20), false, vec![], "Gems"),
-            mk_item("Penance Brand of Dissipation", 4, Some(19), Some(20), true, vec![], "Gems"),
-            mk_item("Penance Brand of Dissipation", 4, Some(1), None, false, vec![], "Gems"),
+            mk_item(
+                "Penance Brand of Dissipation",
+                4,
+                Some(20),
+                Some(20),
+                false,
+                vec![],
+                "Gems",
+            ),
+            mk_item(
+                "Penance Brand of Dissipation",
+                4,
+                Some(19),
+                Some(20),
+                true,
+                vec![],
+                "Gems",
+            ),
+            mk_item(
+                "Penance Brand of Dissipation",
+                4,
+                Some(1),
+                None,
+                false,
+                vec![],
+                "Gems",
+            ),
             mk_item(
                 "Greater Gemling Torso",
                 15,
@@ -6292,7 +6587,11 @@ mod tests {
         ];
 
         recompute_valuation(&mut g, &items);
-        assert_eq!(g.items.len(), 5, "distinct gem qualities and Viscera mods must stay separate");
+        assert_eq!(
+            g.items.len(),
+            5,
+            "distinct gem qualities and Viscera mods must stay separate"
+        );
         assert_eq!(g.items[0].name, "Greater Gemling Torso");
         assert_eq!(g.items[0].unit_chaos, 1905.0);
         assert_eq!(
@@ -6490,5 +6789,290 @@ mod tests {
             .spike_badge_for_row(scorn_row)
             .expect("Rejected spike shows CLAMPED badge on Stash row");
         assert!(!badge.is_pending);
+    }
+
+    #[test]
+    fn collect_snapshot_filtered_spikes_records_vendor_card_quarantined_and_rejected_anomalies() {
+        let mut prices = PriceTable {
+            divine_chaos: 200.0,
+            total_entries: 10,
+            ..PriceTable::default()
+        };
+        prices.by_name.insert(
+            "divine orb".into(),
+            vec![PriceEntry {
+                name: "Divine Orb".into(),
+                category: "Currency".into(),
+                variant: String::new(),
+                chaos: 200.0,
+                change_7d_pct: Some(5.0),
+                sparkline: vec![0.0; 7],
+            }],
+        );
+        prices.by_name.insert(
+            "orb of fusing".into(),
+            vec![PriceEntry {
+                name: "Orb of Fusing".into(),
+                category: "Currency".into(),
+                variant: String::new(),
+                chaos: 0.25,
+                change_7d_pct: Some(0.0),
+                sparkline: vec![0.0; 7],
+            }],
+        );
+        prices.by_name.insert(
+            "lucky connections".into(),
+            vec![PriceEntry {
+                name: "Lucky Connections".into(),
+                category: "DivinationCard".into(),
+                variant: String::new(),
+                chaos: 20_000.0,
+                change_7d_pct: Some(0.0),
+                sparkline: vec![0.0],
+            }],
+        );
+        prices.by_name.insert(
+            "wailing essence of loathing".into(),
+            vec![PriceEntry {
+                name: "Wailing Essence of Loathing".into(),
+                category: "Essence".into(),
+                variant: String::new(),
+                chaos: 0.33,
+                change_7d_pct: Some(0.0),
+                sparkline: vec![0.0],
+            }],
+        );
+        prices.vendor_clamps.insert(
+            "wailing essence of loathing".into(),
+            (
+                74_000.0,
+                "Capped via 3:1 Essence vendor upgrade rule against Deafening Essence of Loathing"
+                    .into(),
+            ),
+        );
+        prices.by_name.insert(
+            "deafening essence of scorn".into(),
+            vec![PriceEntry {
+                name: "Deafening Essence of Scorn".into(),
+                category: "Essence".into(),
+                variant: String::new(),
+                chaos: 50_000.0,
+                change_7d_pct: Some(0.0),
+                sparkline: vec![0.0],
+            }],
+        );
+
+        let mk_item = |id: &str, name: &str, qty: u32, frame_type: u8, tab: &str| NormalizedItem {
+            id: id.into(),
+            display_name: name.into(),
+            base_type: name.into(),
+            stack_size: qty,
+            frame_type,
+            ilvl: 0,
+            corrupted: false,
+            identified: true,
+            links: 0,
+            gem_level: None,
+            gem_quality: None,
+            map_tier: None,
+            map_hint: None,
+            flask_count_hint: None,
+            inventory_id: String::new(),
+            source_tab: tab.into(),
+            tab_id: tab.into(),
+            icon: String::new(),
+            tooltip: ItemTooltipData::default(),
+        };
+
+        let mut lucky = mk_item("lc1", "Lucky Connections", 5, 6, "Div");
+        lucky.tooltip.properties = vec!["Stack Size: 5/7".into()];
+        lucky.tooltip.card_reward_raw = vec!["<currencyitem>{20x Orb of Fusing}".into()];
+
+        let wailing = mk_item("we1", "Wailing Essence of Loathing", 1, 5, "Essence");
+        let scorn = mk_item("de1", "Deafening Essence of Scorn", 2, 5, "Essence");
+
+        let (scorn_key, _) = raw_baseline_identity_and_label(&scorn);
+        let mut guards = HashMap::new();
+        guards.insert(
+            scorn_key.clone(),
+            crate::db::PriceSpikeGuardRow {
+                item_key: scorn_key,
+                item_name: "Deafening Essence of Scorn".into(),
+                category: "Essence".into(),
+                safe_unit_chaos: 4.0,
+                decision: "pending".into(),
+                decided_chaos: 0.0,
+                updated_at: Utc::now(),
+            },
+        );
+
+        let spikes =
+            collect_snapshot_filtered_spikes(&[lucky, wailing, scorn], &prices, &guards, 200.0);
+        assert_eq!(
+            spikes.len(),
+            3,
+            "Expected 3 filtered spikes, got {spikes:?}"
+        );
+        assert!(spikes
+            .iter()
+            .any(|s| s.name == "Lucky Connections" && s.action_kind == "card_cap"));
+        assert!(spikes
+            .iter()
+            .any(|s| s.name == "Wailing Essence of Loathing" && s.action_kind == "vendor_cap"));
+        assert!(spikes
+            .iter()
+            .any(|s| s.name == "Deafening Essence of Scorn" && s.action_kind == "quarantined"));
+    }
+
+    #[test]
+    fn per_character_equipment_cache_restores_gear_gems_and_trade_prices_across_switches() {
+        let db = WealthDb::open_in_memory().unwrap();
+        let rolls = UniqueRollIndex::default();
+
+        let char_a_json = r#"{
+            "character": {"name": "DweatideBrand", "league": "Covens", "class": "Elementalist", "level": 97},
+            "items": [
+                {
+                    "id": "mb_a",
+                    "name": "Mageblood",
+                    "typeLine": "Heavy Belt",
+                    "baseType": "Heavy Belt",
+                    "frameType": 3,
+                    "ilvl": 85,
+                    "w": 2,
+                    "h": 1,
+                    "inventoryId": "Belt",
+                    "explicitMods": ["Leftmost 4 Magic Utility Flasks constantly apply their Flask Effects to you"]
+                },
+                {
+                    "id": "helm_a",
+                    "name": "Grim Brow",
+                    "typeLine": "Lich's Circlet",
+                    "baseType": "Lich's Circlet",
+                    "frameType": 2,
+                    "ilvl": 86,
+                    "w": 2,
+                    "h": 2,
+                    "inventoryId": "Helm",
+                    "sockets": [{"group": 0, "sColour": "R"}],
+                    "socketedItems": [
+                        {
+                            "id": "gem_a",
+                            "name": "",
+                            "typeLine": "Awakened Empower Support",
+                            "baseType": "Awakened Empower Support",
+                            "frameType": 4,
+                            "support": true,
+                            "socket": 0,
+                            "properties": [{"name": "Level", "values": [["4", 0]]}]
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let char_b_json = r#"{
+            "character": {"name": "BossPathfinder", "league": "Covens", "class": "Pathfinder", "level": 100},
+            "items": [
+                {
+                    "id": "prog_b",
+                    "name": "Progenesis",
+                    "typeLine": "Amethyst Flask",
+                    "baseType": "Amethyst Flask",
+                    "frameType": 3,
+                    "ilvl": 85,
+                    "w": 1,
+                    "h": 2,
+                    "x": 0,
+                    "inventoryId": "Flask"
+                }
+            ]
+        }"#;
+
+        let snap_a =
+            crate::poe_api::parse_character_items_response(char_a_json, "DweatideBrand").unwrap();
+        let snap_b =
+            crate::poe_api::parse_character_items_response(char_b_json, "BossPathfinder").unwrap();
+
+        db.save_character_equipment_cache("Covens", "DweatideBrand", &snap_a)
+            .unwrap();
+        db.save_character_equipment_cache("Covens", "BossPathfinder", &snap_b)
+            .unwrap();
+
+        db.sync_character_gear_ledger("Covens", "DweatideBrand", &snap_a, 200.0)
+            .unwrap();
+        db.save_character_gear_trade_estimate(
+            "Covens",
+            "DweatideBrand",
+            "mb_a",
+            Some(80_800.0),
+            7,
+            Some("https://www.pathofexile.com/trade/search/Covens/abc"),
+            "Trade (7)",
+        )
+        .unwrap();
+        db.set_character_gear_cost(
+            "Covens",
+            "DweatideBrand",
+            "mb_a",
+            Some(375.0),
+            "div",
+            Some(75_000.0),
+        )
+        .unwrap();
+        db.save_character_gear_trade_estimate(
+            "Covens",
+            "DweatideBrand",
+            "gem_a",
+            Some(18_000.0),
+            12,
+            Some("https://www.pathofexile.com/trade/search/Covens/gem"),
+            "Trade (12)",
+        )
+        .unwrap();
+
+        db.sync_character_gear_ledger("Covens", "BossPathfinder", &snap_b, 200.0)
+            .unwrap();
+        db.save_character_gear_trade_estimate(
+            "Covens",
+            "BossPathfinder",
+            "prog_b",
+            Some(12_400.0),
+            19,
+            Some("https://www.pathofexile.com/trade/search/Covens/prog"),
+            "Trade (19)",
+        )
+        .unwrap();
+
+        let handle = TrackerHandle::dummy_for_test();
+        let mut g = handle.state.lock().clone();
+        g.config.league = "Covens".into();
+
+        // 1. Switch to Character B: restores Progenesis + 12,400c Trade price instantaneously
+        g.config.character_name = "BossPathfinder".into();
+        assert!(restore_cached_character_view(&mut g, &db, &rolls));
+        assert_eq!(
+            g.character_gear.as_ref().unwrap().character_name,
+            "BossPathfinder"
+        );
+        assert_eq!(g.character_unique_estimates.len(), 1);
+        assert_eq!(g.character_unique_estimates[0].trade_chaos, Some(12_400.0));
+        assert!(g.character_gem_estimates.is_empty());
+
+        // 2. Switch back to Character A: restores Mageblood (80,800c + 75,000c paid) AND Awakened Empower (18,000c)
+        g.config.character_name = "DweatideBrand".into();
+        assert!(restore_cached_character_view(&mut g, &db, &rolls));
+        assert_eq!(
+            g.character_gear.as_ref().unwrap().character_name,
+            "DweatideBrand"
+        );
+        let mb_row = g
+            .character_unique_estimates
+            .iter()
+            .find(|r| r.item_id == "mb_a")
+            .expect("Mageblood restored");
+        assert_eq!(mb_row.trade_chaos, Some(80_800.0));
+        assert_eq!(mb_row.paid_chaos, Some(75_000.0));
+        assert_eq!(g.character_gem_estimates.len(), 1);
+        assert_eq!(g.character_gem_estimates[0].trade_chaos, Some(18_000.0));
     }
 }

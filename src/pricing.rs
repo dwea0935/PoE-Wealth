@@ -35,6 +35,10 @@ pub struct PriceTable {
     /// `Some(pct)` = relative % point) keyed by `"{category}\x1f{lower_name}\x1f{variant}"`.
     #[serde(default)]
     pub graph_slots: HashMap<String, Vec<Option<f32>>>,
+    /// Audit map of items automatically clamped by 3:1 Essence / Blight Oil vendor ladders:
+    /// `lowercased_name -> (raw_api_chaos, reason)`.
+    #[serde(default)]
+    pub vendor_clamps: HashMap<String, (f64, String)>,
     pub total_entries: usize,
     /// Precomputed sorted currency names so UI dropdowns never re-scan 60k entries per frame.
     #[serde(skip)]
@@ -117,7 +121,7 @@ pub struct LeagueCatalog {
     pub ninja_old_economy: Vec<String>,
 }
 
-const CURRENT_PRICE_CACHE_SCHEMA_V: u8 = 3;
+const CURRENT_PRICE_CACHE_SCHEMA_V: u8 = 4;
 
 const ESSENCE_VENDOR_TIERS: [&str; 7] = [
     "whispering",
@@ -157,7 +161,10 @@ fn graph_slot_map_key(category: &str, name_lower: &str, variant: &str) -> String
 /// or Oils (such as `Wailing Essence of Loathing` trading 1x for 373 Divines while `Screaming`
 /// is 0.45c and `Deafening` is 10.36c) from poisoning valuation, while leaving genuine top-tier
 /// spikes (`Deafening` / `Golden Oil`) intact for the interactive Suspicious Spike Quarantine Gate.
-fn apply_vendor_tier_ceilings(by_name: &mut HashMap<String, Vec<PriceEntry>>) {
+fn apply_vendor_tier_ceilings(
+    by_name: &mut HashMap<String, Vec<PriceEntry>>,
+) -> HashMap<String, (f64, String)> {
+    let mut clamps: HashMap<String, (f64, String)> = HashMap::new();
     // 1. Standard 7-tier Essences (`"{Tier} Essence of {Kind}"`)
     let mut essence_kinds: Vec<String> = Vec::new();
     for (k, rows) in by_name.iter() {
@@ -172,19 +179,36 @@ fn apply_vendor_tier_ceilings(by_name: &mut HashMap<String, Vec<PriceEntry>>) {
     }
     for kind in essence_kinds {
         let mut tier_vals: [Option<(f64, usize)>; 7] = [None; 7];
+        let mut tier_names: [String; 7] = std::array::from_fn(|_| String::new());
         for (ti, prefix) in ESSENCE_VENDOR_TIERS.iter().enumerate() {
             let full_key = format!("{prefix} essence of {kind}");
             if let Some(rows) = by_name.get(&full_key) {
                 if let Some(e) = rows.iter().find(|r| r.category == "Essence") {
                     tier_vals[ti] = Some((e.chaos, e.sparkline.len()));
+                    tier_names[ti] = e.name.clone();
                 }
             }
         }
-        clamp_three_to_one_ladder(&tier_vals, |ti, clamped_chaos| {
+        clamp_three_to_one_ladder(&tier_vals, |ti, anchor_hi, clamped_chaos| {
             let full_key = format!("{} essence of {kind}", ESSENCE_VENDOR_TIERS[ti]);
+            let anchor_lbl = if !tier_names[anchor_hi].is_empty() {
+                tier_names[anchor_hi].clone()
+            } else {
+                format!("{} Essence of {kind}", ESSENCE_VENDOR_TIERS[anchor_hi])
+            };
             if let Some(rows) = by_name.get_mut(&full_key) {
                 for r in rows.iter_mut().filter(|r| r.category == "Essence") {
+                    let orig = r.chaos;
                     r.chaos = clamped_chaos;
+                    clamps.insert(
+                        full_key.clone(),
+                        (
+                            orig,
+                            format!(
+                                "Capped via 3:1 Essence vendor upgrade rule against {anchor_lbl}"
+                            ),
+                        ),
+                    );
                 }
             }
         });
@@ -192,25 +216,44 @@ fn apply_vendor_tier_ceilings(by_name: &mut HashMap<String, Vec<PriceEntry>>) {
 
     // 2. 13-tier Blight Oils (`Clear Oil -> ... -> Golden Oil`)
     let mut oil_vals: [Option<(f64, usize)>; 13] = [None; 13];
+    let mut oil_names: [String; 13] = std::array::from_fn(|_| String::new());
     for (ti, oil_key) in OIL_VENDOR_TIERS.iter().enumerate() {
         if let Some(rows) = by_name.get(*oil_key) {
             if let Some(e) = rows.iter().find(|r| r.category == "Oil") {
                 oil_vals[ti] = Some((e.chaos, e.sparkline.len()));
+                oil_names[ti] = e.name.clone();
             }
         }
     }
-    clamp_three_to_one_ladder(&oil_vals, |ti, clamped_chaos| {
-        if let Some(rows) = by_name.get_mut(OIL_VENDOR_TIERS[ti]) {
+    clamp_three_to_one_ladder(&oil_vals, |ti, anchor_hi, clamped_chaos| {
+        let oil_key = OIL_VENDOR_TIERS[ti];
+        let anchor_lbl = if !oil_names[anchor_hi].is_empty() {
+            oil_names[anchor_hi].clone()
+        } else {
+            OIL_VENDOR_TIERS[anchor_hi].to_string()
+        };
+        if let Some(rows) = by_name.get_mut(oil_key) {
             for r in rows.iter_mut().filter(|r| r.category == "Oil") {
+                let orig = r.chaos;
                 r.chaos = clamped_chaos;
+                clamps.insert(
+                    oil_key.to_string(),
+                    (
+                        orig,
+                        format!(
+                            "Capped via 3:1 Blight Oil vendor upgrade rule against {anchor_lbl}"
+                        ),
+                    ),
+                );
             }
         }
     });
+    clamps
 }
 
 fn clamp_three_to_one_ladder<const N: usize>(
     tiers: &[Option<(f64, usize)>; N],
-    mut apply_clamp: impl FnMut(usize, f64),
+    mut apply_clamp: impl FnMut(usize, usize, f64),
 ) {
     // Skip using a sparse (`<= 2` active days) upper tier as an anchor if a liquid (`>= 4` days)
     // lower tier exists and the upper tier exceeds `3^(gap) * 10x` of that liquid lower tier
@@ -239,7 +282,7 @@ fn clamp_three_to_one_ladder<const N: usize>(
             // 1 unit of a strictly inferior lower tier can never organically exceed 3x a higher tier
             // when 3 lower units deterministically vendor-upgrade into 1 higher unit.
             if t_chaos > h_chaos * 3.0 {
-                apply_clamp(t, vendor_equiv);
+                apply_clamp(t, h, vendor_equiv);
                 anchor = Some((t, vendor_equiv));
                 continue;
             }
@@ -313,6 +356,7 @@ impl Default for PriceTable {
             by_name: HashMap::new(),
             currency_icons: HashMap::new(),
             graph_slots: HashMap::new(),
+            vendor_clamps: HashMap::new(),
             total_entries: 0,
             cached_currency_names: Vec::new(),
         }
@@ -330,10 +374,16 @@ impl PriceTable {
             .filter(|e| e.category == "Currency")
             .map(|e| (e.name.clone(), e.chaos))
             .collect();
-        if !pairs.iter().any(|(n, _)| n.eq_ignore_ascii_case("Chaos Orb")) {
+        if !pairs
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case("Chaos Orb"))
+        {
             pairs.push(("Chaos Orb".to_string(), 1.0));
         }
-        if !pairs.iter().any(|(n, _)| n.eq_ignore_ascii_case("Divine Orb")) {
+        if !pairs
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case("Divine Orb"))
+        {
             pairs.push(("Divine Orb".to_string(), divine_chaos));
         }
         pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -423,7 +473,11 @@ impl PriceTable {
             if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
                 for it in items {
                     let name = it.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
-                    let img = it.get("image").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let img = it
+                        .get("image")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
                     if !name.is_empty() && !img.is_empty() {
                         let full = if img.starts_with('/') {
                             format!("https://web.poecdn.com{img}")
@@ -502,7 +556,7 @@ impl PriceTable {
             }
         }
 
-        apply_vendor_tier_ceilings(&mut by_name);
+        let vendor_clamps = apply_vendor_tier_ceilings(&mut by_name);
 
         // Chaos Orb itself is always exactly 1.0c
         by_name.insert(
@@ -530,6 +584,7 @@ impl PriceTable {
             by_name,
             currency_icons: HashMap::new(),
             graph_slots,
+            vendor_clamps,
             total_entries,
             cached_currency_names,
         }
@@ -631,6 +686,135 @@ impl PriceTable {
         let intrinsic = ((reward_qty as f64) * reward_unit / (set_size as f64)).max(0.01);
         let max_sane = (intrinsic * 3.0).max(intrinsic + 15.0);
         Some((intrinsic, max_sane))
+    }
+
+    /// Inspects whether `item` had an anomalous upstream `poe.ninja` price clamped by either
+    /// a deterministic `<currencyitem>` Divination Card turn-in rule or a 3:1 vendor ladder.
+    /// Returns `Some((raw_api_unit_chaos, action_kind, reason))`.
+    pub fn inspect_item_clamp(
+        &self,
+        item: &NormalizedItem,
+        applied_unit_chaos: f64,
+    ) -> Option<(f64, &'static str, String)> {
+        let name_key = item.display_name.trim().to_ascii_lowercase();
+        if item.frame_type == 6 {
+            if let Some((set_size, reward_qty, reward_name)) =
+                parse_divination_card_currency_turn_in(item)
+            {
+                if let Some((_intrinsic, max_sane)) = self.divination_card_currency_ceiling(item) {
+                    if let Some(best) = self
+                        .by_name
+                        .get(&name_key)
+                        .and_then(|rows| rows.iter().find(|e| e.category != "BaseType"))
+                    {
+                        if best.chaos > max_sane && best.chaos > applied_unit_chaos + 1.0 {
+                            return Some((
+                                best.chaos,
+                                "card_cap",
+                                format!(
+                                    "Capped via Divination Card turn-in reward ({reward_qty}x {reward_name} / {set_size} cards)"
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((raw_c, note)) = self.vendor_clamps.get(&name_key) {
+            if *raw_c > applied_unit_chaos + 1.0 {
+                return Some((*raw_c, "vendor_cap", note.clone()));
+            }
+        }
+        None
+    }
+
+    /// Returns `(max_sane_unit_chaos, action_kind, reason)` whenever `name` is governed by a
+    /// deterministic game-mechanic ceiling (Divination Card currency turn-in or 3:1 Essence / Oil ladder).
+    pub fn deterministic_item_ceiling_details(
+        &self,
+        name: &str,
+        sample_card: Option<&NormalizedItem>,
+    ) -> Option<(f64, &'static str, String)> {
+        if let Some(card) = sample_card {
+            if let Some((set_size, reward_qty, reward_name)) =
+                parse_divination_card_currency_turn_in(card)
+            {
+                if let Some((_intrinsic, max_sane)) = self.divination_card_currency_ceiling(card) {
+                    return Some((
+                        max_sane,
+                        "card_cap",
+                        format!(
+                            "Capped via Divination Card turn-in reward ({reward_qty}x {reward_name} / {set_size} cards)"
+                        ),
+                    ));
+                }
+            }
+        }
+        let lower = name.trim().to_ascii_lowercase();
+        let horizon = self.league_graph_horizon();
+        let div = self.divine_chaos.max(20.0);
+
+        if let Some((prefix, kind_raw)) = lower.split_once(" essence of ") {
+            let kind = kind_raw.trim();
+            if let Some(ti) = ESSENCE_VENDOR_TIERS[..6]
+                .iter()
+                .position(|&p| p == prefix.trim())
+            {
+                for (hi, upper_prefix) in ESSENCE_VENDOR_TIERS.iter().enumerate().skip(ti + 1) {
+                    let upper_key = format!("{upper_prefix} essence of {kind}");
+                    if let Some(rows) = self.by_name.get(&upper_key) {
+                        if let Some(e) = rows.iter().find(|r| {
+                            r.category == "Essence"
+                                && r.chaos.is_finite()
+                                && r.chaos > 0.0
+                                && !(horizon >= 4 && r.sparkline.len() <= 2 && r.chaos >= div * 2.0)
+                        }) {
+                            let steps = (hi - ti) as i32;
+                            let equiv = (e.chaos / 3.0_f64.powi(steps)).max(0.01);
+                            let ceil = (equiv * 9.0).max(e.chaos * 3.0).max(15.0);
+                            return Some((
+                                ceil,
+                                "vendor_cap",
+                                format!(
+                                    "Capped via 3:1 Essence vendor upgrade rule against {}",
+                                    e.name
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(ti) = OIL_VENDOR_TIERS[..12]
+            .iter()
+            .position(|&o| o == lower.as_str())
+        {
+            for (hi, upper_oil) in OIL_VENDOR_TIERS.iter().enumerate().skip(ti + 1) {
+                if let Some(rows) = self.by_name.get(*upper_oil) {
+                    if let Some(e) = rows.iter().find(|r| {
+                        r.category == "Oil"
+                            && r.chaos.is_finite()
+                            && r.chaos > 0.0
+                            && !(horizon >= 4 && r.sparkline.len() <= 2 && r.chaos >= div * 2.0)
+                    }) {
+                        let steps = (hi - ti) as i32;
+                        let equiv = (e.chaos / 3.0_f64.powi(steps)).max(0.01);
+                        let ceil = (equiv * 9.0).max(e.chaos * 3.0).max(15.0);
+                        return Some((
+                            ceil,
+                            "vendor_cap",
+                            format!(
+                                "Capped via 3:1 Blight Oil vendor upgrade rule against {}",
+                                e.name
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+
+        None
     }
 
     /// Returns a deterministic game-mechanic upper bound (`max_sane_unit_chaos`) for items
@@ -749,7 +933,11 @@ impl PriceTable {
         // skill `display_title_override` (`"Transfigured Y"`) rather than the 1c `"Vaal X"` base!
         let candidates = self.by_name.get(&name_key).or_else(|| {
             if item.frame_type == 4 {
-                let ov_key = item.tooltip.display_title_override.trim().to_ascii_lowercase();
+                let ov_key = item
+                    .tooltip
+                    .display_title_override
+                    .trim()
+                    .to_ascii_lowercase();
                 if !ov_key.is_empty() && name_key.contains(" (") {
                     self.by_name.get(&ov_key)
                 } else {
@@ -947,8 +1135,7 @@ impl PriceTable {
 
         let lvl = item.gem_level.unwrap_or(1);
         let qual = item.gem_quality.unwrap_or(0);
-        let (picked, _exact_probe) =
-            match_skill_gem_entry(candidates, lvl, qual, item.corrupted)?;
+        let (picked, _exact_probe) = match_skill_gem_entry(candidates, lvl, qual, item.corrupted)?;
 
         Some(PricedMatch {
             unit_chaos: picked.chaos,
@@ -1049,8 +1236,7 @@ impl PriceTable {
 
         let lookup_cat = |key: &str, cat_pred: fn(&str) -> bool| -> Option<PricedMatch> {
             let rows = self.by_name.get(key)?;
-            let matched: Vec<&PriceEntry> =
-                rows.iter().filter(|e| cat_pred(&e.category)).collect();
+            let matched: Vec<&PriceEntry> = rows.iter().filter(|e| cat_pred(&e.category)).collect();
             if matched.is_empty() {
                 return None;
             }
@@ -1146,14 +1332,8 @@ impl PriceTable {
         // 7. Conqueror / Elder Guardian / Shaper Guardian Influenced Maps
         match hint {
             Some(
-                h @ ("Baran"
-                | "Al-Hezmin"
-                | "Drox"
-                | "Veritania"
-                | "The Purifier"
-                | "The Constrictor"
-                | "The Eradicator"
-                | "The Enslaver"),
+                h @ ("Baran" | "Al-Hezmin" | "Drox" | "Veritania" | "The Purifier"
+                | "The Constrictor" | "The Eradicator" | "The Enslaver"),
             ) => {
                 let k = format!("{} map (tier {tier})", h.to_ascii_lowercase());
                 if let Some(m) = lookup_cat(&k, |c| c == "Map") {
@@ -1311,7 +1491,6 @@ fn detect_current_challenge_name(
 /// Fetches both `poe.ninja` economy state and GGG's official active leagues list in parallel
 /// so Trade, Hardcore, SSF, Ruthless, Standard, and outdated classification are all accurate.
 pub async fn fetch_league_catalog_with_client(client: &reqwest::Client) -> Result<LeagueCatalog> {
-
     let ninja_fut = async {
         let resp = client
             .get("https://poe.ninja/poe1/api/data/index-state")
@@ -2009,48 +2188,188 @@ mod tests {
                 });
         };
         add(&mut table, "Nightmare Map", "Map", "T0, Gen-24", 54.0);
-        add(&mut table, "Originator Map (Tier 16)", "Map", "T0, Gen-24", 42.0);
-        add(&mut table, "Baran Vaal Temple Map", "Map", "T0, Atlas", 85.0);
+        add(
+            &mut table,
+            "Originator Map (Tier 16)",
+            "Map",
+            "T0, Gen-24",
+            42.0,
+        );
+        add(
+            &mut table,
+            "Baran Vaal Temple Map",
+            "Map",
+            "T0, Atlas",
+            85.0,
+        );
         add(&mut table, "Vaal Temple Map", "Map", "T0, Atlas", 69.0);
         add(&mut table, "Baran Map (Tier 16)", "Map", "T0, Gen-24", 25.0);
-        add(&mut table, "The Purifier Map (Tier 16)", "Map", "T0, Gen-24", 7.0);
+        add(
+            &mut table,
+            "The Purifier Map (Tier 16)",
+            "Map",
+            "T0, Gen-24",
+            7.0,
+        );
         add(&mut table, "Shaper Guardian Map", "Map", "T0, Gen-24", 5.0);
-        add(&mut table, "Blight-ravaged Map (Tier 16)", "BlightRavagedMap", "T0, Gen-24", 119.0);
-        add(&mut table, "Doryani's Machinarium", "UniqueMap", "T0", 190.3);
+        add(
+            &mut table,
+            "Blight-ravaged Map (Tier 16)",
+            "BlightRavagedMap",
+            "T0, Gen-24",
+            119.0,
+        );
+        add(
+            &mut table,
+            "Doryani's Machinarium",
+            "UniqueMap",
+            "T0",
+            190.3,
+        );
         add(&mut table, "Hidden Sanctuary", "ValdoMap", "T0", 52415.0);
 
-        let mk = |display: &str, base: &str, frame: u8, tier: Option<u8>, hint: Option<&str>| NormalizedItem {
-            id: "m".into(),
-            display_name: display.into(),
-            base_type: base.into(),
-            stack_size: 1,
-            frame_type: frame,
-            ilvl: 84,
-            corrupted: false,
-            identified: true,
-            links: 0,
-            gem_level: None,
-            gem_quality: None,
-            map_tier: tier,
-            map_hint: hint.map(str::to_string),
-            flask_count_hint: None,
-            inventory_id: String::new(),
-            source_tab: "Maps".into(),
-            tab_id: "t".into(),
-            icon: String::new(),
-            tooltip: crate::poe_api::ItemTooltipData::default(),
+        let mk = |display: &str, base: &str, frame: u8, tier: Option<u8>, hint: Option<&str>| {
+            NormalizedItem {
+                id: "m".into(),
+                display_name: display.into(),
+                base_type: base.into(),
+                stack_size: 1,
+                frame_type: frame,
+                ilvl: 84,
+                corrupted: false,
+                identified: true,
+                links: 0,
+                gem_level: None,
+                gem_quality: None,
+                map_tier: tier,
+                map_hint: hint.map(str::to_string),
+                flask_count_hint: None,
+                inventory_id: String::new(),
+                source_tab: "Maps".into(),
+                tab_id: "t".into(),
+                icon: String::new(),
+                tooltip: crate::poe_api::ItemTooltipData::default(),
+            }
         };
 
-        assert_eq!(table.price_item(&mk("Nightmare Map", "Abomination Map", 2, Some(17), Some("Nightmare"))).unwrap().unit_chaos, 54.0);
-        assert_eq!(table.price_item(&mk("Originator Map (Tier 16)", "Strand Map", 2, Some(16), Some("Originator"))).unwrap().unit_chaos, 42.0);
-        assert_eq!(table.price_item(&mk("Baran Vaal Temple Map", "Vaal Temple Map", 2, Some(16), Some("Baran"))).unwrap().unit_chaos, 85.0);
-        assert_eq!(table.price_item(&mk("Vaal Temple Map", "Vaal Temple Map", 2, Some(16), None)).unwrap().unit_chaos, 69.0);
-        assert_eq!(table.price_item(&mk("Baran Map (Tier 16)", "Crimson Temple Map", 2, Some(16), Some("Baran"))).unwrap().unit_chaos, 25.0);
-        assert_eq!(table.price_item(&mk("The Purifier Map (Tier 16)", "Dunes Map", 2, Some(16), Some("The Purifier"))).unwrap().unit_chaos, 7.0);
-        assert_eq!(table.price_item(&mk("Shaper Guardian Map", "Forge of the Phoenix Map", 2, Some(16), Some("Shaper Guardian"))).unwrap().unit_chaos, 5.0);
-        assert_eq!(table.price_item(&mk("Blight-ravaged Map (Tier 16)", "Blight-ravaged Map", 2, Some(16), Some("Blight-ravaged"))).unwrap().unit_chaos, 119.0);
-        assert_eq!(table.price_item(&mk("Doryani's Machinarium", "Maze Map", 3, Some(16), None)).unwrap().unit_chaos, 190.3);
-        assert_eq!(table.price_item(&mk("Hidden Sanctuary", "Sanctuary Map", 9, Some(17), Some("Valdo"))).unwrap().unit_chaos, 52415.0);
+        assert_eq!(
+            table
+                .price_item(&mk(
+                    "Nightmare Map",
+                    "Abomination Map",
+                    2,
+                    Some(17),
+                    Some("Nightmare")
+                ))
+                .unwrap()
+                .unit_chaos,
+            54.0
+        );
+        assert_eq!(
+            table
+                .price_item(&mk(
+                    "Originator Map (Tier 16)",
+                    "Strand Map",
+                    2,
+                    Some(16),
+                    Some("Originator")
+                ))
+                .unwrap()
+                .unit_chaos,
+            42.0
+        );
+        assert_eq!(
+            table
+                .price_item(&mk(
+                    "Baran Vaal Temple Map",
+                    "Vaal Temple Map",
+                    2,
+                    Some(16),
+                    Some("Baran")
+                ))
+                .unwrap()
+                .unit_chaos,
+            85.0
+        );
+        assert_eq!(
+            table
+                .price_item(&mk("Vaal Temple Map", "Vaal Temple Map", 2, Some(16), None))
+                .unwrap()
+                .unit_chaos,
+            69.0
+        );
+        assert_eq!(
+            table
+                .price_item(&mk(
+                    "Baran Map (Tier 16)",
+                    "Crimson Temple Map",
+                    2,
+                    Some(16),
+                    Some("Baran")
+                ))
+                .unwrap()
+                .unit_chaos,
+            25.0
+        );
+        assert_eq!(
+            table
+                .price_item(&mk(
+                    "The Purifier Map (Tier 16)",
+                    "Dunes Map",
+                    2,
+                    Some(16),
+                    Some("The Purifier")
+                ))
+                .unwrap()
+                .unit_chaos,
+            7.0
+        );
+        assert_eq!(
+            table
+                .price_item(&mk(
+                    "Shaper Guardian Map",
+                    "Forge of the Phoenix Map",
+                    2,
+                    Some(16),
+                    Some("Shaper Guardian")
+                ))
+                .unwrap()
+                .unit_chaos,
+            5.0
+        );
+        assert_eq!(
+            table
+                .price_item(&mk(
+                    "Blight-ravaged Map (Tier 16)",
+                    "Blight-ravaged Map",
+                    2,
+                    Some(16),
+                    Some("Blight-ravaged")
+                ))
+                .unwrap()
+                .unit_chaos,
+            119.0
+        );
+        assert_eq!(
+            table
+                .price_item(&mk("Doryani's Machinarium", "Maze Map", 3, Some(16), None))
+                .unwrap()
+                .unit_chaos,
+            190.3
+        );
+        assert_eq!(
+            table
+                .price_item(&mk(
+                    "Hidden Sanctuary",
+                    "Sanctuary Map",
+                    9,
+                    Some(17),
+                    Some("Valdo")
+                ))
+                .unwrap()
+                .unit_chaos,
+            52415.0
+        );
     }
 
     #[test]
@@ -2229,14 +2548,56 @@ mod tests {
                     sparkline: vec![0.0; 7],
                 });
         };
-        add(&mut table, "Penance Brand of Dissipation", "SkillGem", "21/20c", 1143.0);
-        add(&mut table, "Penance Brand of Dissipation", "SkillGem", "20/20", 190.0);
-        add(&mut table, "Penance Brand of Dissipation", "SkillGem", "20/20c", 62.7);
-        add(&mut table, "Penance Brand of Dissipation", "SkillGem", "1/20", 30.0);
-        add(&mut table, "Penance Brand of Dissipation", "SkillGem", "1", 8.0);
+        add(
+            &mut table,
+            "Penance Brand of Dissipation",
+            "SkillGem",
+            "21/20c",
+            1143.0,
+        );
+        add(
+            &mut table,
+            "Penance Brand of Dissipation",
+            "SkillGem",
+            "20/20",
+            190.0,
+        );
+        add(
+            &mut table,
+            "Penance Brand of Dissipation",
+            "SkillGem",
+            "20/20c",
+            62.7,
+        );
+        add(
+            &mut table,
+            "Penance Brand of Dissipation",
+            "SkillGem",
+            "1/20",
+            30.0,
+        );
+        add(
+            &mut table,
+            "Penance Brand of Dissipation",
+            "SkillGem",
+            "1",
+            8.0,
+        );
         // Huge ImbuedGem entry sharing the same gem name must NOT pollute normal SkillGem pricing!
-        add(&mut table, "Penance Brand of Dissipation", "ImbuedGem", "Penance", 2_393_820.0);
-        add(&mut table, "Flame Link", "ImbuedGem", "Penance", 2_393_820.0);
+        add(
+            &mut table,
+            "Penance Brand of Dissipation",
+            "ImbuedGem",
+            "Penance",
+            2_393_820.0,
+        );
+        add(
+            &mut table,
+            "Flame Link",
+            "ImbuedGem",
+            "Penance",
+            2_393_820.0,
+        );
         add(&mut table, "Enlighten Support", "SkillGem", "4c", 1330.0);
         add(&mut table, "Enlighten Support", "SkillGem", "3", 190.5);
         add(&mut table, "Enlighten Support", "SkillGem", "1", 14.0);
@@ -2381,10 +2742,7 @@ mod tests {
             resolve_pricing_league("Solo Self-Found", &catalog),
             "Standard"
         );
-        assert_eq!(
-            resolve_pricing_league("Hardcore SSF", &catalog),
-            "Hardcore"
-        );
+        assert_eq!(resolve_pricing_league("Hardcore SSF", &catalog), "Hardcore");
     }
 
     #[test]
@@ -2495,12 +2853,15 @@ mod tests {
             },
         };
         // Must fall back to `Cold Snap of Power` (140c), NEVER `Vaal Cold Snap` (3c)!
-        let pm_gem = table.price_item(&vaal_trans_gem).expect("vaal transfigured gem priced");
+        let pm_gem = table
+            .price_item(&vaal_trans_gem)
+            .expect("vaal transfigured gem priced");
         assert!((pm_gem.unit_chaos - 140.0).abs() < 0.01);
     }
 
     #[test]
-    fn vendor_tier_ceilings_clamp_wailing_essence_and_oil_wash_trades_while_preserving_top_tier_for_gate() {
+    fn vendor_tier_ceilings_clamp_wailing_essence_and_oil_wash_trades_while_preserving_top_tier_for_gate(
+    ) {
         let raw_json = r#"{
             "currencyOverviews": [
                 {
@@ -2547,7 +2908,11 @@ mod tests {
 
         // 2. Amber Oil (39,500c) clamped along 3:1 ladder below Silver Oil (27c / 3^(11-2))
         let amber = &table.by_name["amber oil"][0];
-        assert!(amber.chaos < 1.0, "Amber Oil wash-trade must clamp below 1c; got {}", amber.chaos);
+        assert!(
+            amber.chaos < 1.0,
+            "Amber Oil wash-trade must clamp below 1c; got {}",
+            amber.chaos
+        );
         // Non-ladder Reflective Oil must remain untouched
         assert!((table.by_name["reflective oil"][0].chaos - 450.0).abs() < 0.01);
 
@@ -2563,7 +2928,8 @@ mod tests {
     }
 
     #[test]
-    fn divination_card_currency_turn_in_ceilings_clamp_lucky_connections_without_touching_normal_cards() {
+    fn divination_card_currency_turn_in_ceilings_clamp_lucky_connections_without_touching_normal_cards(
+    ) {
         let raw_json = r#"{
             "currencyOverviews": [
                 {
