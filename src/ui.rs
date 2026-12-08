@@ -4686,11 +4686,7 @@ impl PoeWealthApp {
             } else {
                 goal.name.clone()
             };
-            let hover_tip = format!(
-                "{name_display}\nTarget: {price_txt} ({pct}% funded)\nClick to open in Goals"
-            );
             ActiveGoalCardInfo {
-                goal_id: goal.id,
                 name: name_display,
                 icon: goal.icon.clone(),
                 name_color: rarity_col,
@@ -4699,11 +4695,9 @@ impl PoeWealthApp {
                 progress,
                 affordable,
                 footer_txt,
-                hover_tip,
             }
         });
 
-        let mut clicked_goal_nav: Option<Option<i64>> = None;
         let outer_avail_w = ui.available_width().max(320.0);
         let outer_avail_h = ui.available_height();
         ui.vertical(|ui| {
@@ -4755,16 +4749,13 @@ impl PoeWealthApp {
                             last_snap_sub_tip.as_deref(),
                             last_watchdog.as_ref(),
                         );
-                        if render_active_goal_kpi_card(
+                        render_active_goal_kpi_card(
                             ui,
                             Some(&mut self.icons),
                             card_w,
                             active_goal_info.as_ref(),
                             ACCENT_GOLD,
-                        ) {
-                            clicked_goal_nav =
-                                Some(active_goal_info.as_ref().map(|g| g.goal_id));
-                        }
+                        );
                         self.render_currency_rates_card(ui, state, card_w);
                     });
                 } else {
@@ -4796,24 +4787,15 @@ impl PoeWealthApp {
                     ui.add_space(gap);
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
-                        if render_active_goal_kpi_card(
+                        render_active_goal_kpi_card(
                             ui,
                             Some(&mut self.icons),
                             card_w,
                             active_goal_info.as_ref(),
                             ACCENT_GOLD,
-                        ) {
-                            clicked_goal_nav =
-                                Some(active_goal_info.as_ref().map(|g| g.goal_id));
-                        }
+                        );
                         self.render_currency_rates_card(ui, state, card_w);
                     });
-                }
-                if let Some(goal_id_opt) = clicked_goal_nav {
-                    if let Some(gid) = goal_id_opt {
-                        self.selected_goal_id = Some(gid);
-                    }
-                    self.switch_tab(NavTab::Goals);
                 }
 
                 if !state.pending_price_spikes.is_empty() {
@@ -15749,7 +15731,6 @@ fn render_net_worth_kpi_card(
 }
 
 struct ActiveGoalCardInfo {
-    goal_id: i64,
     name: String,
     icon: String,
     name_color: Color32,
@@ -15758,25 +15739,20 @@ struct ActiveGoalCardInfo {
     progress: f32,
     affordable: bool,
     footer_txt: String,
-    hover_tip: String,
 }
 
-/// Shared 104px `ACTIVE GOAL` KPI card for both PoE 1 (live pinned goal + progress bar + ETA)
-/// and PoE 2 (matching empty/ready state). Returns `true` when clicked to jump to the `Goals` tab.
+/// Shared static 104px `ACTIVE GOAL` KPI card for both PoE 1 (live pinned goal + progress bar + ETA)
+/// and PoE 2 (matching empty/ready state), matching the calm non-clickable style of sibling KPI cards.
 fn render_active_goal_kpi_card(
     ui: &mut egui::Ui,
     icons: Option<&mut IconCache>,
     width: f32,
     goal: Option<&ActiveGoalCardInfo>,
     accent: Color32,
-) -> bool {
-    let card_rect =
-        egui::Rect::from_min_size(ui.cursor().min, Vec2::new(width.max(120.0), 104.0));
-    let mut clicked = false;
+) {
     column_card(ui, width, 104.0, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         let inner_w = ui.available_width();
-        let hover_card = ui.rect_contains_pointer(card_rect);
 
         if let Some(g) = goal {
             // Row 1 (16px): ACTIVE GOAL | % + ETA (or AFFORDABLE)
@@ -15846,7 +15822,8 @@ fn render_active_goal_kpi_card(
                     );
                     let p = ui.painter();
                     p.rect_filled(bar_r, CornerRadius::same(2), BORDER_SUBTLE);
-                    let fill_w = (bar_r.width() * g.progress.clamp(0.0, 1.0)).max(if g.progress > 0.005 { 3.0 } else { 0.0 });
+                    let fill_w = (bar_r.width() * g.progress.clamp(0.0, 1.0))
+                        .max(if g.progress > 0.005 { 3.0 } else { 0.0 });
                     if fill_w > 0.0 {
                         p.rect_filled(
                             egui::Rect::from_min_size(bar_r.min, Vec2::new(fill_w, 4.0)),
@@ -15870,7 +15847,7 @@ fn render_active_goal_kpi_card(
                 },
             );
         } else {
-            // Row 1 (16px): ACTIVE GOAL | Goals ->
+            // Row 1 (16px): ACTIVE GOAL
             ui.allocate_ui_with_layout(
                 Vec2::new(inner_w, 16.0),
                 egui::Layout::left_to_right(egui::Align::Center),
@@ -15880,13 +15857,6 @@ fn render_active_goal_kpi_card(
                             .font(PoeWealthApp::font_semibold(10.0))
                             .color(TEXT_MUTED),
                     );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new("Goals ->")
-                                .font(FontId::proportional(10.0))
-                                .color(if hover_card { accent } else { TEXT_MUTED }),
-                        );
-                    });
                 },
             );
             ui.add_space(8.0);
@@ -15920,33 +15890,6 @@ fn render_active_goal_kpi_card(
             );
         }
     });
-
-    let click_resp = ui.interact(
-        card_rect,
-        ui.id().with("overview_active_goal_kpi_click"),
-        egui::Sense::click(),
-    );
-    if click_resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        ui.painter().rect_stroke(
-            card_rect,
-            CornerRadius::same(3),
-            Stroke::new(
-                1.0_f32,
-                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 120),
-            ),
-            egui::StrokeKind::Inside,
-        );
-    }
-    if click_resp.clicked() {
-        clicked = true;
-    }
-    if let Some(g) = goal {
-        click_resp.on_hover_text(&g.hover_tip);
-    } else {
-        click_resp.on_hover_text("Open Goals to track a target item and monitor farming ETA");
-    }
-    clicked
 }
 
 /// Paints a static, non-expanding `FX` indicator pill (hover-only, zero geometry growth on hover)
@@ -22304,7 +22247,7 @@ mod tests {
                 },
             );
         }
-        assert_eq!(app.active_tab, NavTab::Goals);
-        assert_eq!(app.selected_goal_id, Some(42));
+        assert_eq!(app.active_tab, NavTab::Overview);
+        assert_eq!(app.selected_goal_id, None);
     }
 }

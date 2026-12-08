@@ -583,7 +583,6 @@ impl PoeWealthApp {
     pub(super) fn render_poe2_overview(&mut self, ui: &mut egui::Ui) {
         let outer_avail_w = ui.available_width().max(320.0);
         let outer_avail_h = ui.available_height();
-        let mut jump_to_goals = false;
         let mut jump_to_settings = false;
         let mut jump_to_stash = false;
 
@@ -605,9 +604,7 @@ impl PoeWealthApp {
                         None,
                     );
                     render_poe2_last_snapshot_kpi_card(ui, card_w);
-                    if render_active_goal_kpi_card(ui, None, card_w, None, POE2_ACCENT) {
-                        jump_to_goals = true;
-                    }
+                    render_active_goal_kpi_card(ui, None, card_w, None, POE2_ACCENT);
                     if render_poe2_currency_rates_kpi_card(ui, card_w, &self.poe2_ui.rate_pairs) {
                         jump_to_settings = true;
                     }
@@ -628,9 +625,7 @@ impl PoeWealthApp {
                 ui.add_space(gap);
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
-                    if render_active_goal_kpi_card(ui, None, card_w, None, POE2_ACCENT) {
-                        jump_to_goals = true;
-                    }
+                    render_active_goal_kpi_card(ui, None, card_w, None, POE2_ACCENT);
                     if render_poe2_currency_rates_kpi_card(ui, card_w, &self.poe2_ui.rate_pairs) {
                         jump_to_settings = true;
                     }
@@ -750,9 +745,7 @@ impl PoeWealthApp {
             });
         });
 
-        if jump_to_goals {
-            self.switch_tab(NavTab::Goals);
-        } else if jump_to_settings {
+        if jump_to_settings {
             self.switch_tab(NavTab::Settings);
         } else if jump_to_stash {
             self.switch_tab(NavTab::Inventory);
