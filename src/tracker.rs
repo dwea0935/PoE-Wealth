@@ -172,6 +172,10 @@ pub struct EconomySnapshot {
     /// Held-item unit price shifts since the previous snapshot (`Price Changes`, top 120).
     #[serde(default)]
     pub price_deltas: Vec<SnapshotPriceDelta>,
+    /// Character whose equipped build was valued on this snapshot (prevents cross-character switches
+    /// from appearing as fake build value losses or gains).
+    #[serde(default)]
+    pub build_character: String,
     /// Equipped build value (`gear_chaos + gems_chaos`) captured at snapshot time, strictly separate
     /// from liquid Stash `total_chaos` and `delta_chaos`.
     #[serde(default)]
@@ -222,6 +226,9 @@ impl EconomySnapshot {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SnapshotWatchdogNotice {
     pub is_sign_inversion: bool,
+    pub prev_chaos: f64,
+    pub curr_chaos: f64,
+    pub chaos_delta: f64,
     pub prev_divine_rate: f64,
     pub curr_divine_rate: f64,
     pub divine_rate_pct: f64,
@@ -230,8 +237,7 @@ pub struct SnapshotWatchdogNotice {
     pub real_div_delta: f64,
     pub nominal_div_delta: f64,
     pub fx_dilution_div: f64,
-    pub headline: String,
-    pub explanation: String,
+    pub summary_lines: [String; 2],
     pub short_card_note: String,
 }
 
@@ -268,23 +274,23 @@ pub fn analyze_snapshot_divergence(
 
     // 1. Positive Chaos delta (+X div badge) while actual Divine total dropped (Divine rose in Chaos)
     if chaos_delta >= d1 * 0.25 && real_div_delta <= -0.5 && d1 > d0 {
-        let held_clause = if held_div_qty > 0 {
-            format!(", including {held_div_qty} held Divine Orbs repricing upward in Chaos")
+        let line1 = if held_div_qty > 0 {
+            format!("Chaos value grew by {chaos_delta:+.0}c (including {held_div_qty} held Divines).")
         } else {
-            String::new()
+            format!("Chaos value grew by {chaos_delta:+.0}c ({nominal_div_delta:+.1} div at current rate).")
         };
-        let headline = format!(
-            "1 div rose {d0:.1}c -> {d1:.1}c ({div_rate_pct:+.1}%)  ·  Divine total {real_div_delta:+.2} div ({prev_div:.2} -> {curr_div:.2} div)"
-        );
-        let explanation = format!(
-            "Your stash grew by {chaos_delta:+.0}c ({nominal_div_delta:+.2} div at {d1:.1}c/div{held_clause}), so the Chaos-based delta is positive — but because 1 Divine rose from {d0:.1}c to {d1:.1}c ({div_rate_pct:+.1}%), your Chaos-priced stacks lost {:.2} div in purchasing power, bringing total Divine value from {prev_div:.2} div to {curr_div:.2} div ({real_div_delta:+.2} div).",
-            fx_dilution_div.abs()
+        let line2 = format!(
+            "Divines rose {div_rate_pct:+.1}%, so Chaos items buy {:.1} fewer Divines.",
+            real_div_delta.abs()
         );
         let short_card_note = format!(
             "{chaos_delta:+.0}c, but {real_div_delta:+.1} div total (1d: {d0:.0}c->{d1:.0}c)"
         );
         return Some(SnapshotWatchdogNotice {
             is_sign_inversion: true,
+            prev_chaos: c0,
+            curr_chaos: c1,
+            chaos_delta,
             prev_divine_rate: d0,
             curr_divine_rate: d1,
             divine_rate_pct: div_rate_pct,
@@ -293,25 +299,26 @@ pub fn analyze_snapshot_divergence(
             real_div_delta,
             nominal_div_delta,
             fx_dilution_div,
-            headline,
-            explanation,
+            summary_lines: [line1, line2],
             short_card_note,
         });
     }
 
     // 2. Negative Chaos delta (-X div badge) while actual Divine total grew (Divine fell in Chaos)
     if chaos_delta <= -d1 * 0.25 && real_div_delta >= 0.5 && d1 < d0 {
-        let headline = format!(
-            "1 div fell {d0:.1}c -> {d1:.1}c ({div_rate_pct:+.1}%)  ·  Divine total {real_div_delta:+.2} div ({prev_div:.2} -> {curr_div:.2} div)"
-        );
-        let explanation = format!(
-            "Your Chaos total dipped by {chaos_delta:.0}c ({nominal_div_delta:.2} div at {d1:.1}c/div), so the Chaos-based delta is negative — but because 1 Divine became cheaper ({d0:.1}c -> {d1:.1}c, {div_rate_pct:.1}%), your Chaos-priced stacks gained +{fx_dilution_div:.2} div in purchasing power, lifting total Divine value from {prev_div:.2} div to {curr_div:.2} div (+{real_div_delta:.2} div)."
+        let line1 = format!("Chaos value dipped by {chaos_delta:.0}c.");
+        let line2 = format!(
+            "Divines dropped {:.1}%, so Chaos items buy +{real_div_delta:.1} more Divines.",
+            div_rate_pct.abs()
         );
         let short_card_note = format!(
             "{chaos_delta:.0}c, but +{real_div_delta:.1} div total (1d: {d0:.0}c->{d1:.0}c)"
         );
         return Some(SnapshotWatchdogNotice {
             is_sign_inversion: true,
+            prev_chaos: c0,
+            curr_chaos: c1,
+            chaos_delta,
             prev_divine_rate: d0,
             curr_divine_rate: d1,
             divine_rate_pct: div_rate_pct,
@@ -320,25 +327,27 @@ pub fn analyze_snapshot_divergence(
             real_div_delta,
             nominal_div_delta,
             fx_dilution_div,
-            headline,
-            explanation,
+            summary_lines: [line1, line2],
             short_card_note,
         });
     }
 
     // 3. Large same-sign exchange-rate distortion (>= 4% Divine shift AND >= 4 Divines dilution/boost)
     if div_rate_pct.abs() >= 4.0 && fx_dilution_div.abs() >= 4.0 {
-        let headline = format!(
-            "1 div shifted {d0:.1}c -> {d1:.1}c ({div_rate_pct:+.1}%)  ·  Divine total {real_div_delta:+.2} div ({prev_div:.2} -> {curr_div:.2} div)"
+        let line1 = format!(
+            "Chaos value changed by {chaos_delta:+.0}c ({nominal_div_delta:+.1} div at current rate)."
         );
-        let explanation = format!(
-            "Chaos total changed by {chaos_delta:+.0}c ({nominal_div_delta:+.2} div at {d1:.1}c/div), while the {d0:.1}c -> {d1:.1}c ({div_rate_pct:+.1}%) Divine exchange-rate shift contributed {fx_dilution_div:+.2} div of purchasing-power movement — resulting in a {real_div_delta:+.2} div net change in Divine wealth ({prev_div:.2} div -> {curr_div:.2} div)."
+        let line2 = format!(
+            "A {div_rate_pct:+.1}% Divine rate shift moved buying power by {fx_dilution_div:+.1} div."
         );
         let short_card_note = format!(
-            "{chaos_delta:+.0}c · Divine total {real_div_delta:+.1} div (1d: {d0:.0}c->{d1:.0}c)"
+            "{chaos_delta:+.0}c · Buying power {real_div_delta:+.1} div (1d: {d0:.0}c->{d1:.0}c)"
         );
         return Some(SnapshotWatchdogNotice {
             is_sign_inversion: false,
+            prev_chaos: c0,
+            curr_chaos: c1,
+            chaos_delta,
             prev_divine_rate: d0,
             curr_divine_rate: d1,
             divine_rate_pct: div_rate_pct,
@@ -347,8 +356,7 @@ pub fn analyze_snapshot_divergence(
             real_div_delta,
             nominal_div_delta,
             fx_dilution_div,
-            headline,
-            explanation,
+            summary_lines: [line1, line2],
             short_card_note,
         });
     }
@@ -1226,6 +1234,7 @@ impl TrackerHandle {
                     price_count: 0,
                     deltas: Vec::new(),
                     price_deltas: Vec::new(),
+                    build_character: "StormBrandExile".to_string(),
                     build_chaos: 28000.0,
                     build_delta_chaos: 0.0,
                     gear_chaos: 22280.0,
@@ -1273,6 +1282,7 @@ impl TrackerHandle {
                         total_chaos: -18.0,
                         icon: String::new(),
                     }],
+                    build_character: "StormBrandExile".to_string(),
                     build_chaos: test_build_chaos,
                     build_delta_chaos: test_build_chaos - 28000.0,
                     gear_chaos: test_gear_chaos,
@@ -1943,6 +1953,7 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
     let stash_items = db
         .load_stash_items_for_tabs(&config.league, Some(&allowed_tabs))
         .unwrap_or_default();
+    let _ = db.backfill_and_repair_snapshot_build_characters(&config.league);
     let snapshots = db
         .load_economy_snapshots(&config.league, MAX_LOADED_SNAPSHOT_HEADERS)
         .unwrap_or_default();
@@ -2063,14 +2074,14 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         busy_message: None,
         sync_progress: None,
         status_banner: if sess.is_empty() {
-            "Ready — open Settings to sign in with Path of Exile".to_string()
+            "Ready. Open Settings to sign in with Path of Exile".to_string()
         } else if !stash_items.is_empty() {
             format!(
-                "Loaded {} cached items from SQLite — updating poe.ninja prices...",
+                "Loaded {} cached items from SQLite. Updating poe.ninja prices...",
                 stash_items.len()
             )
         } else {
-            "Ready — loading poe.ninja prices...".to_string()
+            "Ready. Loading poe.ninja prices...".to_string()
         },
         last_error: None,
         quota: limiter.snapshot(),
@@ -2552,7 +2563,7 @@ fn check_and_fire_goal_notifications(g: &mut TrackerState, db: &WealthDb) {
             format_chaos_or_div(target_chaos, div_rate)
         );
         send_goal_reached_notification(&title, &body);
-        g.status_banner = format!("Goal reached: {qty_pfx}{name} — desktop alert sent.");
+        g.status_banner = format!("Goal reached: {qty_pfx}{name}. Desktop alert sent.");
     }
 }
 
@@ -2885,7 +2896,7 @@ async fn run_tracker_loop(
                                 }
                                 g.status_banner = if g.config.tracked_tab_ids.is_empty() {
                                     format!(
-                                        "Loaded {} stash tabs in {} (all unchecked) — select tabs to query in Stash.",
+                                        "Loaded {} stash tabs in {} (all unchecked). Select tabs to query in Stash.",
                                         playable_tabs.len(),
                                         g.config.league
                                     )
@@ -3125,6 +3136,8 @@ async fn run_tracker_loop(
                                 g.active_spike_badges = Arc::new(HashMap::new());
                                 g.stash_tabs =
                                     Arc::new(db.load_stash_tabs(&config.league).unwrap_or_default());
+                                let _ = db
+                                    .backfill_and_repair_snapshot_build_characters(&config.league);
                                 g.snapshots = Arc::new(
                                     db.load_economy_snapshots(
                                         &config.league,
@@ -4134,7 +4147,7 @@ async fn run_tracker_loop(
                                 let mut g = handle.state.lock();
                                 g.goals = Arc::new(db.load_goals(&league).unwrap_or_default());
                                 g.status_banner =
-                                    format!("Added \"{name}\" to tracked goals — loading poe.ninja stats...");
+                                    format!("Added \"{name}\" to tracked goals. Loading poe.ninja stats...");
                                 drop(g);
                                 handle.request_repaint();
                                 spawn_goal_details_fetch(&handle, id, &http_pool);
@@ -4308,7 +4321,7 @@ async fn run_tracker_loop(
                                             g.config.account_name.clone()
                                         };
                                         g.status_banner = format!(
-                                            "Signed in as {acct_disp} — select stash tabs to query."
+                                            "Signed in as {acct_disp}. Select stash tabs to query."
                                         );
                                         !g.config.account_name.trim().is_empty()
                                     };
@@ -4382,12 +4395,12 @@ async fn run_tracker_loop(
                                 reload_valuation_from_db(&mut g, &db);
                                 g.status_banner = if confirm_organic {
                                     format!(
-                                        "Confirmed organic growth for {item_name} ({}) — included in Net Worth & future Snapshots.",
+                                        "Confirmed organic growth for {item_name} ({}), included in Net Worth & future Snapshots.",
                                         format_chaos_or_div(spiked_c, div_rate)
                                     )
                                 } else {
                                     format!(
-                                        "Kept historic price for {item_name} ({}) — {} spike excluded from Net Worth & Snapshots.",
+                                        "Kept historic price for {item_name} ({}). {} spike excluded from Net Worth & Snapshots.",
                                         format_chaos_or_div(hist_c, div_rate),
                                         format_chaos_or_div(spiked_c, div_rate)
                                     )
@@ -4551,7 +4564,7 @@ async fn run_tracker_loop(
                             rebuild_available_leagues(&mut g);
                             g.account_reset_seq = g.account_reset_seq.saturating_add(1);
                             g.status_banner =
-                                "Account disconnected — sign in with Path of Exile to begin."
+                                "Account disconnected. Sign in with Path of Exile to begin."
                                     .to_string();
                         }
                         let _ = handle
@@ -4652,7 +4665,7 @@ async fn refresh_tracked_stash_flow(
     if cfg.tracked_tab_ids.is_empty() {
         let mut g = handle.state.lock();
         g.status_banner =
-            "No stash tabs checked — select the tabs you want to query in Stash.".to_string();
+            "No stash tabs checked. Select the tabs you want to query in Stash.".to_string();
         drop(g);
         set_sync_status(handle, None, None);
         return;
@@ -4739,7 +4752,7 @@ async fn refresh_tracked_stash_flow(
     if total_targets == 0 {
         let mut g = handle.state.lock();
         g.status_banner =
-            "No stash tabs checked — select the tabs you want to query in Stash.".to_string();
+            "No stash tabs checked. Select the tabs you want to query in Stash.".to_string();
         drop(g);
         set_sync_status(handle, None, None);
         return;
@@ -4898,7 +4911,7 @@ async fn refresh_tracked_stash_flow(
         recompute_valuation(&mut g, &flat);
         check_and_fire_goal_notifications(&mut g, db);
         g.status_banner = format!(
-            "Snapshot paused at {synced_tabs}/{total_targets} tabs — {synced_tabs} tabs saved"
+            "Snapshot paused at {synced_tabs}/{total_targets} tabs ({synced_tabs} tabs saved)"
         );
     } else if synced_tabs > 0 {
         let now = Utc::now();
@@ -4952,13 +4965,23 @@ async fn refresh_tracked_stash_flow(
             };
 
             // Snapshot the active character's latest synced build valuation (Gear + Gems) from SQLite/live
-            // state strictly separately from Stash wealth, and never skip an auto-snapshot when a
-            // character sync snapshot or gear/gem upgrade event is queued!
-            let build_bd = db.compute_character_build_breakdown(&cfg.league, &cfg.character_name);
+            // state strictly separately from Stash wealth, comparing build delta strictly against the last
+            // snapshot recorded on that same character so switching characters never fakes a build loss!
+            let build_character = cfg.character_name.trim().to_string();
+            let build_bd = db.compute_character_build_breakdown(&cfg.league, &build_character);
             let build_chaos = build_bd.total_chaos();
-            let prev_build = prev_snap.map(|p| p.build_chaos).unwrap_or(0.0);
-            let build_delta_chaos = if prev_build > 0.0 && build_chaos > 0.0 {
-                build_chaos - prev_build
+            let prev_same_char_build = if !build_character.is_empty() {
+                g.snapshots
+                    .iter()
+                    .rev()
+                    .find(|p| p.build_character.eq_ignore_ascii_case(&build_character))
+                    .map(|p| p.build_chaos)
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let build_delta_chaos = if prev_same_char_build > 0.0 && build_chaos > 0.0 {
+                build_chaos - prev_same_char_build
             } else {
                 0.0
             };
@@ -4991,6 +5014,7 @@ async fn refresh_tracked_stash_flow(
                 price_count: price_deltas.len().min(120),
                 deltas,
                 price_deltas,
+                build_character,
                 build_chaos,
                 build_delta_chaos,
                 gear_chaos: build_bd.gear_chaos,
@@ -5045,10 +5069,10 @@ async fn refresh_tracked_stash_flow(
         g.db_stats = stats;
         g.status_banner = if cancelled {
             format!(
-                "Snapshot paused at {synced_tabs}/{total_targets} tabs — {synced_tabs} tabs saved"
+                "Snapshot paused at {synced_tabs}/{total_targets} tabs ({synced_tabs} tabs saved)"
             )
         } else if skip_idle_auto {
-            format!("Auto-snapshot checked {synced_tabs}/{total_targets} tabs — no economy changes")
+            format!("Auto-snapshot checked {synced_tabs}/{total_targets} tabs (no economy changes)")
         } else {
             let sign = if snap_candidate.delta_chaos >= 0.0 {
                 "+"
@@ -5286,7 +5310,7 @@ pub(crate) fn collect_snapshot_filtered_spikes(
                     } else {
                         (
                             "rejected",
-                            "Excluded speculative API spike — kept historic price".to_string(),
+                            "Excluded speculative API spike (kept historic price)".to_string(),
                         )
                     };
                     hit = Some((m.unit_chaos, gr.safe_unit_chaos.max(0.0), kind, note));
@@ -6318,6 +6342,7 @@ mod tests {
             price_count: 0,
             deltas: Vec::new(),
             price_deltas: Vec::new(),
+            build_character: String::new(),
             build_chaos: 0.0,
             build_delta_chaos: 0.0,
             gear_chaos: 0.0,
@@ -6387,6 +6412,7 @@ mod tests {
             price_count: prices.len(),
             deltas: flow,
             price_deltas: prices,
+            build_character: String::new(),
             build_chaos: 0.0,
             build_delta_chaos: 0.0,
             gear_chaos: 0.0,
@@ -7392,10 +7418,11 @@ mod tests {
                     } else {
                         Vec::new()
                     },
-                    build_chaos: 0.0,
-                    build_delta_chaos: 0.0,
                     gear_chaos: 0.0,
                     gems_chaos: 0.0,
+                    build_character: String::new(),
+                    build_chaos: 0.0,
+                    build_delta_chaos: 0.0,
                     gear_events: Vec::new(),
                 }
             };
@@ -7411,8 +7438,8 @@ mod tests {
             (wd.nominal_div_delta + wd.fx_dilution_div - wd.real_div_delta).abs() < 1e-6,
             "Exact currency-decomposition identity must hold"
         );
-        assert!(wd.explanation.contains("153 held Divine Orbs"));
-        assert!(wd.explanation.contains("469.35 div to 440.30 div"));
+        assert!(wd.summary_lines[0].contains("153 held Divines"));
+        assert!(wd.summary_lines[1].contains("29.0 fewer Divines"));
 
         // 2. Stable Divine rate (206.0 -> 206.2): quiet, zero Watchdog noise
         let s_quiet = mk_snap(74, 1800, 97_200.0, 514.7, 206.2, 0);

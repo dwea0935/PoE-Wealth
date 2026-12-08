@@ -1,11 +1,11 @@
 [package]
 name = "poe-wealth"
-version = "1.2.14"
+version = "1.2.15"
 edition = "2021"
 authors = ["Dwea"]
 license = "MIT"
 repository = "https://github.com/dwea0935/PoE-Wealth"
-description = "Native Path of Exile net-worth, stash valuation, and goal tracker for Linux & Windows — developed by Dwea"
+description = "Native Path of Exile net-worth, stash valuation, and goal tracker for Linux & Windows, developed by Dwea"
 keywords = ["path-of-exile", "poe", "wealth", "tracker", "wayland", "windows"]
 categories = ["games", "gui"]
 default-run = "poe-wealth"

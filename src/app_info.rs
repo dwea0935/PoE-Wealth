@@ -31,12 +31,26 @@ pub struct ChangelogEntry {
 
 pub const CHANGELOG: &[ChangelogEntry] = &[
     ChangelogEntry {
+        version: "1.2.15",
+        date: "2026-12-08",
+        title: "Icon-Driven FX Buying-Power Popup & Per-Character Snapshot Builds",
+        changes: &[
+            "Moved the Exchange-Rate Watchdog out of a permanent banner above Price Changes into a compact FX hover popup featuring Chaos Orb and Divine Orb icons, three aligned before-and-after rows, and a short two-line summary.",
+            "Tracked which character belongs to each snapshot's build value so switching to a lower-budget character no longer reports a false build loss on your next snapshot (and automatically repaired past cross-character snapshot deltas).",
+            "Cleaned up punctuation across status notices, tooltips, and release notes for faster scanning.",
+        ],
+        technical_review: &[
+            "Icon-driven FX hover card: Replaced the inline Watchdog block in Economy Diff Breakdown with hoverable FX badges on divergent snapshot rows, the breakdown header, and the Overview Last Snapshot card, rendering Divine rate, Chaos total, and Divine buying-power rows with cached GGG currency icons.",
+            "Per-character snapshot build ledger: Added build_character on economy_snapshots, linked build_delta_chaos strictly against the most recent snapshot taken on the same character, and added a startup migration that infers legacy snapshot characters from character_gear_events and per-character build totals.",
+        ],
+    },
+    ChangelogEntry {
         version: "1.2.14",
         date: "2026-12-08",
         title: "Local Exchange-Rate & Purchasing-Power Watchdog",
         changes: &[
             "Added a built-in Exchange-Rate Watchdog that detects and explains when a swing in the Chaos-to-Divine exchange rate causes your Chaos delta to show a positive gain even though your total Divine net worth dropped (or vice versa).",
-            "Surfaced the Watchdog breakdown inline inside Snapshots -> Economy Diff Breakdown, as an FX badge and hover tooltip on divergent snapshot rows, and on the Overview Last Snapshot card — calculated locally from your snapshot history with zero external API calls.",
+            "Surfaced the Watchdog breakdown on Snapshots and on the Overview Last Snapshot card, calculated locally from your snapshot history with zero external API calls.",
         ],
         technical_review: &[
             "Exact currency-decomposition identity: Decomposed each snapshot transition (C0, D0) -> (C1, D1) into its Chaos-denominated delta at the current rate ((C1 - C0) / D1) plus exchange-rate dilution on held Chaos stacks (C0 * (1/D1 - 1/D0) = real_div_delta - nominal_div_delta) in O(1) arithmetic.",
@@ -94,11 +108,11 @@ pub const CHANGELOG: &[ChangelogEntry] = &[
         changes: &[
             "Replaced the uneven shaded fill under the Net Worth History and Goal charts with a clean, uniform integral fill so steep slopes and closely spaced snapshots no longer cast diagonal bright and dark bands across the graph.",
             "Restored larger, balanced currency icons inside the Overview Currency Rates card so conversion pairs stay crisp and readable across both normal and maximized window sizes.",
-            "Fixed the right outer margin on the Character tab where the Inventory panel sat only 1–2 pixels from the window border instead of matching the left, top, and bottom spacing.",
+            "Fixed the right outer margin on the Character tab where the Inventory panel sat only 1-2 pixels from the window border instead of matching the left, top, and bottom spacing.",
         ],
         technical_review: &[
             "Uniform integral area mesh: Previously, each chart trapezoid assigned full top opacity to both curve endpoints regardless of their Y height and split quads along a single diagonal, producing Gouraud triangle creases and sharp brightness walls at steep jumps. Replaced with a shared-vertex monotonic triangle strip painted at uniform opacity and bounded by a subtle baseline stroke.",
-            "Currency Rates slot breakpoints: Lowered the multi-pair icon breakpoint in the Overview Currency Rates KPI card and matched base and quote icon dimensions so normal ~1024–1115 px windows no longer drop down to the compact 14–15 px fallback tier.",
+            "Currency Rates slot breakpoints: Lowered the multi-pair icon breakpoint in the Overview Currency Rates KPI card and matched base and quote icon dimensions so normal ~1024-1115 px windows no longer drop down to the compact 14-15 px fallback tier.",
             "Character tab outer margin budget: Accounted for the 1 px card border strokes on both Character panels and constrained the left estimates ScrollArea within inner_w so its non-floating scrollbar gutter no longer pushes the right Inventory card 18 px into the outer window margin.",
         ],
     },
@@ -120,7 +134,7 @@ pub const CHANGELOG: &[ChangelogEntry] = &[
         date: "2026-12-08",
         title: "Stopping Fake Market Spikes From Wrecking Your Net Worth",
         changes: &[
-            "We noticed market manipulation and single-item RMT trades on the Currency Exchange could cause poe.ninja to report absurd prices — like a single low-tier Wailing Essence jumping to 370+ Divines — and suddenly blow up your Net Worth graph.",
+            "We noticed market manipulation and single-item RMT trades on the Currency Exchange could cause poe.ninja to report absurd prices (like a single low-tier Wailing Essence jumping to 370+ Divines) and suddenly blow up your Net Worth graph.",
             "Low-tier Essences and Blight Oils are now automatically capped using Path of Exile's 3-to-1 vendor upgrade rule, so a cheap crafting tier can never be valued higher than the tier three of them combine into.",
             "For every other item in your stash, sudden multi-Divine price jumps are held back before they can touch your Net Worth, Divine/hr farming rate, or saved Snapshots. An inline banner on Overview and Snapshots (plus a badge in Stash) shows the item's 7-day trading graph so you can confirm whether a price jump is real or dismiss it.",
         ],
@@ -137,10 +151,10 @@ pub const CHANGELOG: &[ChangelogEntry] = &[
         changes: &[
             "Previously, older snapshots had their detailed item breakdowns trimmed after a week to keep the main database small. PoE Wealth now keeps every historical snapshot and per-item breakdown permanently without deleting old history.",
             "Snapshots older than 7 days, 30 days, and 6 months are automatically moved into separate compressed archive files in the background so your daily database stays fast and lightweight.",
-            "Reworked the Snapshots timeline so scrolling back through thousands of older snapshots stays smooth — even if you drag the scrollbar straight to the bottom — while older item details load quietly in the background once you stop scrolling.",
+            "Reworked the Snapshots timeline so scrolling back through thousands of older snapshots stays smooth, even if you drag the scrollbar straight to the bottom, while older item details load quietly in the background once you stop scrolling.",
         ],
         technical_review: &[
-            "4-tier SQLite archives: Snapshots under 7 days remain uncompressed in poe-wealth.db for instant access. Older snapshot breakdowns move into companion SQLite files (7–30 days at DEFLATE level 3, 30–180 days at level 6, and 180+ days at level 9) using a compact binary layout that deduplicates repeated item names, categories, and GGG CDN icon URL prefixes. Companion archive files are only created on disk once snapshots reach those ages.",
+            "4-tier SQLite archives: Snapshots under 7 days remain uncompressed in poe-wealth.db for instant access. Older snapshot breakdowns move into companion SQLite files (7-30 days at DEFLATE level 3, 30-180 days at level 6, and 180+ days at level 9) using a compact binary layout that deduplicates repeated item names, categories, and GGG CDN icon URL prefixes. Companion archive files are only created on disk once snapshots reach those ages.",
             "Virtualized scrolling & settle gate: Startup loads lightweight ~120-byte snapshot headers while the list renders only the ~18 rows currently visible in the viewport. Active scrollbar dragging suppresses all background archive reads until scrolling settles for 120 ms, and a sequence counter drops stale intermediate requests.",
             "Bounded memory: Decompressed historical breakdowns are held in a 32-snapshot LRU cache, keeping decompressed archive memory under 1 MB even across multi-year histories.",
         ],
@@ -151,11 +165,11 @@ pub const CHANGELOG: &[ChangelogEntry] = &[
         title: "Snapshots Toolbar Polish & Fullscreen Character Scaling",
         changes: &[
             "Unified the Compact DB, Reset Session, and Take Snapshot buttons on the Snapshots tab so they share the exact same size, gold styling, and alignment, and added a live database size readout right next to Compact DB.",
-            "Fixed the large empty gap below the Character tab cards when maximizing the window on 1080p, 1440p, 4K, and ultrawide monitors — both the Gear/Gem Estimates panel and the Inventory paper-doll now scale cleanly to fill the screen.",
+            "Fixed the large empty gap below the Character tab cards when maximizing the window on 1080p, 1440p, 4K, and ultrawide monitors. Both the Gear/Gem Estimates panel and the Inventory paper-doll now scale cleanly to fill the screen.",
             "Fixed a browser caching hiccup on poewealth.cc where returning visitors could briefly see the previous version number right after a new release went live.",
         ],
         technical_review: &[
-            "Exact button geometry: Standard immediate-mode buttons inside mixed right-to-left layouts can drift vertically by 1–2 px due to internal font padding. Painting all three action buttons through shared fixed-size 112×24 allocations locks their vertical centers to the pixel.",
+            "Exact button geometry: Standard immediate-mode buttons inside mixed right-to-left layouts can drift vertically by 1-2 px due to internal font padding. Painting all three action buttons through shared fixed-size 112×24 allocations locks their vertical centers to the pixel.",
             "Proportional paper-doll scaling: Derived the Character tab's equipment grid and jewel row scale from both available column width and viewport height so fullscreen windows expand cleanly without distorting authentic Path of Exile slot proportions.",
             "Zero-stale release metadata: Switched poewealth.cc's HTML and JSON release endpoints to strict no-store cache headers paired with server-embedded release bootstrap data and automatic tab-focus revalidation.",
         ],
@@ -196,7 +210,7 @@ pub const CHANGELOG: &[ChangelogEntry] = &[
         date: "2026-12-06",
         title: "Equipped Skill Gem Pricing & Build Upgrade History",
         changes: &[
-            "Added a Gems sub-tab on the Character screen that prices all of your equipped Active and Support gems — including Transfigured, Vaal, Awakened, and 21/20 corrupted gems — sorted from most expensive to cheapest.",
+            "Added a Gems sub-tab on the Character screen that prices all of your equipped Active and Support gems (including Transfigured, Vaal, Awakened, and 21/20 corrupted gems), sorted from most expensive to cheapest.",
             "Syncing your character now notices whenever you equip or upgrade a piece of gear or gem and records that upgrade into your next economy snapshot under Snapshots -> Gear Upgrades.",
             "Updated the approximate build value on Overview to include both your equipped gear and your socketed gems, while keeping your build value separate from your liquid Stash Net Worth and Divine/hr.",
         ],
@@ -211,7 +225,7 @@ pub const CHANGELOG: &[ChangelogEntry] = &[
         date: "2026-12-06",
         title: "Roll-Aware Gear Price Checks, Trinket & 3rd Ring Slots",
         changes: &[
-            "Added expandable Trade price-checking on the Character tab using proven modifier rules adapted from Awakened PoE Trade — supporting Timeless Jewel seeds, Watcher's Eye auras, weapon DPS, armour defences, oil anointments, cluster jewels, and high-roll uniques.",
+            "Added expandable Trade price-checking on the Character tab using proven modifier rules adapted from Awakened PoE Trade, supporting Timeless Jewel seeds, Watcher's Eye auras, weapon DPS, armour defences, oil anointments, cluster jewels, and high-roll uniques.",
             "Added the Heist Thieves' Trinket slot next to your flasks and the third ring slot when your character uses The Unseen Hand.",
             "Saved your checked gear prices across restarts, added an optional prompt to record what you actually paid for an upgrade, and showed an approximate build value right on Overview.",
         ],
@@ -267,7 +281,7 @@ pub const CHANGELOG: &[ChangelogEntry] = &[
         date: "2026-12-06",
         title: "All Leagues Supported (SSF, HC, Ruthless & Private) + Guided Setup",
         changes: &[
-            "Added full support for Hardcore, SSF, Ruthless, Standard, and Private Leagues — automatically matching SSF/Ruthless characters to trade-league reference prices and supporting Private League economies.",
+            "Added full support for Hardcore, SSF, Ruthless, Standard, and Private Leagues, automatically matching SSF/Ruthless characters to trade-league reference prices and supporting Private League economies.",
             "Added a guided first-time setup flow that walks you from signing in, to picking which stash tabs you want to track (without wasting API quota on empty tabs), to taking your first snapshot.",
             "Added a Disconnect Account button in Settings to wipe your local session and reset local data whenever you want, along with Credits and Changelog views.",
         ],
@@ -281,7 +295,7 @@ pub const CHANGELOG: &[ChangelogEntry] = &[
         date: "2026-12-06",
         title: "Initial Release for Linux & Windows",
         changes: &[
-            "Launched PoE Wealth as a fast, lightweight desktop tracker for Windows and Linux — built to check your liquid Stash value without browser bloat or third-party accounts.",
+            "Launched PoE Wealth as a fast, lightweight desktop tracker for Windows and Linux, built to check your liquid Stash value without browser bloat or third-party accounts.",
             "Included the Net-Worth Overview dashboard, category breakdown, customizable currency exchange rates, and Stash tab valuation with 7-day price trends and hold-to-inspect item tooltips (including Divination Card art).",
             "Included local Economy Snapshots that separate real drops and trades (Item Flow) from market price drift (Price Changes), plus chase-item Goal tracking with desktop notifications.",
         ],
@@ -355,9 +369,9 @@ pub const PRIVACY_POLICY_SECTIONS: &[PolicySection] = &[
     PolicySection {
         heading: "2. Outbound Network Requests",
         bullets: &[
-            "Grinding Gear Games (pathofexile.com, api.pathofexile.com) — official login, league/character lists, and your own stash tabs using your POESESSID cookie while respecting X-Rate-Limit headers.",
-            "poe.ninja — public, unauthenticated league economy pricing, currency exchange rates, and historical price graphs. No credentials, account names, or character names are ever sent.",
-            "PoEDB (poedb.tw, cdn.poedb.tw), web.poecdn.com, and poewiki.net — public, unauthenticated item tooltip details, stash-tab icons, and Divination Card artwork cached locally on disk.",
+            "Grinding Gear Games (pathofexile.com, api.pathofexile.com): official login, league/character lists, and your own stash tabs using your POESESSID cookie while respecting X-Rate-Limit headers.",
+            "poe.ninja: public, unauthenticated league economy pricing, currency exchange rates, and historical price graphs. No credentials, account names, or character names are ever sent.",
+            "PoEDB (poedb.tw, cdn.poedb.tw), web.poecdn.com, and poewiki.net: public, unauthenticated item tooltip details, stash-tab icons, and Divination Card artwork cached locally on disk.",
             "External links (GitHub, Credits, Privacy Policy, Code Signing) only open in your default system browser when you explicitly click them.",
         ],
     },
@@ -511,7 +525,7 @@ pub fn format_help_text() -> String {
     );
 
     format!(
-        "{APP_NAME} v{APP_VERSION} — {APP_CREDIT}\n\
+        "{APP_NAME} v{APP_VERSION} ({APP_CREDIT})\n\
          {APP_DESCRIPTION}\n\n\
          USAGE:\n  \
          {APP_BIN_NAME} [OPTIONS]\n\n\
@@ -535,12 +549,13 @@ mod tests {
         assert_eq!(APP_NAME, "PoE Wealth");
         assert_eq!(APP_DEVELOPER, "Dwea");
         assert_eq!(APP_ID, "local.poe.wealth");
-        assert_eq!(APP_VERSION, "1.2.14");
+        assert_eq!(APP_VERSION, "1.2.15");
         assert!(APP_REPO_URL.contains("PoE-Wealth"));
         assert!(APP_PRIVACY_URL.ends_with("/PRIVACY.md"));
         assert!(APP_CODE_SIGNING_URL.ends_with("/CODE_SIGNING.md"));
         assert!(!CHANGELOG.is_empty());
         assert_eq!(CHANGELOG[0].version, APP_VERSION);
+        assert!(CHANGELOG.iter().any(|c| c.version == "1.2.14"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.13"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.12"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.11"));

@@ -2755,7 +2755,7 @@ impl PoeWealthApp {
                                     ui.painter().with_clip_rect(empty_mod_r).text(
                                         egui::pos2(empty_mod_r.left(), empty_mod_r.center().y),
                                         egui::Align2::LEFT_CENTER,
-                                        "No checkable modifiers — Check Trade queries base item.",
+                                        "No checkable modifiers. Check Trade queries base item.",
                                         FontId::proportional(10.5),
                                         TEXT_MUTED,
                                     );
