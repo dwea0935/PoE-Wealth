@@ -18,7 +18,8 @@ use crate::db::{
     CharacterGearEvent, PendingGearUpgrade, PriceSpikeGuardRow, SnapshotFilteredSpike, WealthDb,
 };
 use crate::goals::{
-    build_history_from_sparkline, send_goal_reached_notification, GoalDetailsPayload, TrackedGoal,
+    build_history_from_sparkline, poe2_goal_db_league_key, send_goal_reached_notification,
+    GoalDetailsPayload, TrackedGoal,
 };
 use crate::login_window::{spawn_and_await_login_window, WebLoginResult};
 use crate::oauth::OAuthTokenBundle;
@@ -641,6 +642,11 @@ pub struct TrackerState {
     pub poe2_prices: Arc<Poe2PriceTable>,
     /// True while fetching live `poe.ninja/poe2` prices and official Trade 2 static icons.
     pub poe2_prices_loading: bool,
+    /// Persistent PoE 2 tracked goals isolated under `poe2:{league}` in SQLite.
+    pub poe2_goals: Arc<Vec<TrackedGoal>>,
+    /// Live zone name parsed from Path of Exile 2 `Client.txt`.
+    pub poe2_current_zone: String,
+    pub poe2_in_safe_zone: bool,
     /// Live status banner shown in the top command bar and Settings while in PoE 2 mode.
     pub poe2_status_banner: String,
 }
@@ -667,6 +673,18 @@ impl TrackerState {
 
     pub fn divine_chaos(&self) -> f64 {
         self.prices.divine_chaos.max(1.0)
+    }
+
+    pub fn poe2_divine_exalted(&self) -> f64 {
+        self.poe2_prices.divine_exalted.max(1.0)
+    }
+
+    pub fn lookup_poe2_goal_price(
+        &self,
+        goal: &TrackedGoal,
+    ) -> Option<&crate::poe2_pricing::Poe2PriceEntry> {
+        let key = goal.name.trim().to_ascii_lowercase();
+        self.poe2_prices.by_name.get(&key)
     }
 
     /// Normalized 1-hour farming rate in Divine/hr over the trailing 60-minute window
@@ -891,6 +909,23 @@ pub enum TrackerCommand {
     },
     /// Persists customizable PoE 2 Overview currency conversion pairs (1 to 3 pairs).
     UpdatePoe2CurrencyRatePairs(Vec<CurrencyRatePair>),
+    AddPoe2TrackedGoal {
+        name: String,
+        raw_category: String,
+    },
+    RemovePoe2TrackedGoal(i64),
+    SetPoe2ActiveGoal(i64),
+    SetPoe2GoalQuantity {
+        id: i64,
+        qty: u32,
+    },
+    TogglePoe2GoalNotify(i64),
+    TestPoe2GoalNotification(i64),
+    RefreshPoe2GoalDetails(i64),
+    Poe2GoalDetailsLoaded {
+        id: i64,
+        payload: GoalDetailsPayload,
+    },
 }
 
 #[derive(Clone)]
@@ -1580,6 +1615,9 @@ impl TrackerHandle {
                 t
             }),
             poe2_prices_loading: false,
+            poe2_goals: Arc::new(Vec::new()),
+            poe2_current_zone: "Clearfell Encampment".to_string(),
+            poe2_in_safe_zone: true,
             poe2_status_banner: "PoE 2 ready. Open Settings to link your Path of Exile account."
                 .to_string(),
         };
@@ -2223,6 +2261,14 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         .filter(|g| crate::goals::goal_needs_refresh(g))
         .map(|g| g.id)
         .collect();
+    let poe2_goals = db
+        .load_goals(&poe2_goal_db_league_key(&config.poe2_league))
+        .unwrap_or_default();
+    let stale_poe2_goal_ids: Vec<i64> = poe2_goals
+        .iter()
+        .filter(|g| crate::goals::goal_needs_refresh(g))
+        .map(|g| g.id)
+        .collect();
     let last_stash_sync = db
         .last_stash_sync_time(&config.league)
         .or_else(|| snapshots.last().map(|p| p.timestamp));
@@ -2354,6 +2400,9 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         poe2_characters_loading: false,
         poe2_prices: Arc::new(cached_poe2_prices),
         poe2_prices_loading: false,
+        poe2_goals: Arc::new(poe2_goals),
+        poe2_current_zone: "Waiting for PoE 2 Client.txt...".to_string(),
+        poe2_in_safe_zone: true,
         poe2_status_banner: init_poe2_banner,
         config,
     };
@@ -2439,6 +2488,9 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
     }
     for gid in stale_goal_ids {
         let _ = cmd_tx.send(TrackerCommand::RefreshGoalDetails(gid));
+    }
+    for gid in stale_poe2_goal_ids {
+        let _ = cmd_tx.send(TrackerCommand::RefreshPoe2GoalDetails(gid));
     }
 
     Ok(handle)
@@ -3105,12 +3157,26 @@ async fn run_tracker_loop(
 ) {
     let (zone_tx, mut zone_rx) = mpsc::unbounded_channel::<ZoneEvent>();
     let mut watcher_stop: Option<oneshot::Sender<()>> = None;
+    let (poe2_zone_tx, mut poe2_zone_rx) = mpsc::unbounded_channel::<ZoneEvent>();
+    let mut poe2_watcher_stop: Option<oneshot::Sender<()>> = None;
 
-    let initial_log_path = handle.state.lock().config.client_log_path.clone();
+    let (initial_log_path, initial_poe2_log_path) = {
+        let g = handle.state.lock();
+        (
+            g.config.client_log_path.clone(),
+            g.config.poe2_client_log_path.clone(),
+        )
+    };
     if !initial_log_path.trim().is_empty() {
         watcher_stop = Some(spawn_client_log_watcher(
             PathBuf::from(&initial_log_path),
             zone_tx.clone(),
+        ));
+    }
+    if !initial_poe2_log_path.trim().is_empty() {
+        poe2_watcher_stop = Some(spawn_client_log_watcher(
+            PathBuf::from(&initial_poe2_log_path),
+            poe2_zone_tx.clone(),
         ));
     }
 
@@ -5442,6 +5508,7 @@ async fn run_tracker_loop(
                             g.poe2_account_leagues.clear();
                             g.poe2_characters = Arc::new(Vec::new());
                             g.poe2_characters_loading = false;
+                            g.poe2_goals = Arc::new(Vec::new());
                             g.characters = Arc::new(Vec::new());
                             g.character_gear = None;
                             g.character_gear_loading = false;
@@ -5622,6 +5689,10 @@ async fn run_tracker_loop(
                                 if let Some(ref c) = chal {
                                     g.config.poe2_league = c.clone();
                                     let _ = save_config(&g.config);
+                                    g.poe2_goals = Arc::new(
+                                        db.load_goals(&poe2_goal_db_league_key(&g.config.poe2_league))
+                                            .unwrap_or_default(),
+                                    );
                                     switched_poe2_league = true;
                                 }
                             }
@@ -5823,6 +5894,10 @@ async fn run_tracker_loop(
                                 &lg,
                                 &g.config.poe2_character_name,
                             );
+                            g.poe2_goals = Arc::new(
+                                db.load_goals(&poe2_goal_db_league_key(&lg))
+                                    .unwrap_or_default(),
+                            );
                             rebuild_poe2_available_leagues(&mut g);
                             let _ = save_config(&g.config);
                             g.poe2_status_banner = if g.config.poe2_character_name.is_empty() {
@@ -5894,7 +5969,23 @@ async fn run_tracker_loop(
                             } else {
                                 poe2_character_name.trim().to_string()
                             };
+                            let prev_p2_log = g.config.poe2_client_log_path.clone();
                             g.config.poe2_client_log_path = poe2_client_log_path.trim().to_string();
+                            g.poe2_goals = Arc::new(
+                                db.load_goals(&poe2_goal_db_league_key(&g.config.poe2_league))
+                                    .unwrap_or_default(),
+                            );
+                            if g.config.poe2_client_log_path != prev_p2_log {
+                                if let Some(stop) = poe2_watcher_stop.take() {
+                                    let _ = stop.send(());
+                                }
+                                if !g.config.poe2_client_log_path.is_empty() {
+                                    poe2_watcher_stop = Some(spawn_client_log_watcher(
+                                        PathBuf::from(&g.config.poe2_client_log_path),
+                                        poe2_zone_tx.clone(),
+                                    ));
+                                }
+                            }
                             rebuild_poe2_available_leagues(&mut g);
                             let _ = save_config(&g.config);
                             g.oauth_error = None;
@@ -6032,6 +6123,181 @@ async fn run_tracker_loop(
                         drop(g);
                         handle.request_repaint();
                     }
+                    TrackerCommand::AddPoe2TrackedGoal { name, raw_category } => {
+                        let p2_league = handle.state.lock().config.poe2_league.clone();
+                        let db_key = poe2_goal_db_league_key(&p2_league);
+                        match db.upsert_tracked_goal(&db_key, &name, "", &raw_category) {
+                            Ok(id) => {
+                                let seed_payload = {
+                                    let g = handle.state.lock();
+                                    let matched =
+                                        g.poe2_prices.by_name.get(&name.trim().to_ascii_lowercase());
+                                    let fallback_icon = g
+                                        .poe2_prices
+                                        .icon_for(&name)
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let last_unit_ex = matched
+                                        .map(|e| e.exalted_value)
+                                        .filter(|&v| v > 0.0)
+                                        .unwrap_or(0.0);
+                                    let spark_hist = matched
+                                        .map(|e| {
+                                            build_history_from_sparkline(
+                                                e.exalted_value,
+                                                &e.sparkline,
+                                            )
+                                        })
+                                        .unwrap_or_default();
+                                    if !fallback_icon.is_empty()
+                                        || !spark_hist.is_empty()
+                                        || last_unit_ex > 0.0
+                                    {
+                                        Some(GoalDetailsPayload {
+                                            icon: fallback_icon,
+                                            base_type: String::new(),
+                                            level_required: None,
+                                            item_class: crate::goals::canonical_item_class(
+                                                &raw_category,
+                                                None,
+                                            ),
+                                            properties: Vec::new(),
+                                            enchant_mods: Vec::new(),
+                                            implicit_mods: Vec::new(),
+                                            explicit_mods: Vec::new(),
+                                            mutated_mods: Vec::new(),
+                                            sec_descr: String::new(),
+                                            corrupted: false,
+                                            flavour_text: String::new(),
+                                            description: String::new(),
+                                            tooltip_rev: 0,
+                                            listing_count: matched
+                                                .map(|e| {
+                                                    e.volume_divine
+                                                        .round()
+                                                        .clamp(0.0, u32::MAX as f64)
+                                                        as u32
+                                                })
+                                                .unwrap_or(0),
+                                            last_unit_chaos: last_unit_ex,
+                                            history: spark_hist,
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(seed) = seed_payload {
+                                    let _ = db.update_goal_details(id, &seed);
+                                }
+                                let mut g = handle.state.lock();
+                                g.poe2_goals = Arc::new(db.load_goals(&db_key).unwrap_or_default());
+                                g.poe2_status_banner = format!(
+                                    "Added \"{name}\" to PoE 2 goals. Loading poe2db.tw stats..."
+                                );
+                                drop(g);
+                                handle.request_repaint();
+                                spawn_poe2_goal_details_fetch(&handle, id, &http_pool);
+                            }
+                            Err(err) => {
+                                handle.state.lock().poe2_status_banner =
+                                    format!("Failed tracking PoE 2 goal: {err}");
+                                handle.request_repaint();
+                            }
+                        }
+                    }
+                    TrackerCommand::RemovePoe2TrackedGoal(id) => {
+                        let db_key = poe2_goal_db_league_key(&handle.state.lock().config.poe2_league);
+                        let _ = db.delete_goal(id);
+                        let mut g = handle.state.lock();
+                        g.poe2_goals = Arc::new(db.load_goals(&db_key).unwrap_or_default());
+                        drop(g);
+                        handle.request_repaint();
+                    }
+                    TrackerCommand::SetPoe2ActiveGoal(id) => {
+                        let db_key = poe2_goal_db_league_key(&handle.state.lock().config.poe2_league);
+                        let _ = db.set_active_goal(&db_key, id);
+                        let mut g = handle.state.lock();
+                        g.poe2_goals = Arc::new(db.load_goals(&db_key).unwrap_or_default());
+                        drop(g);
+                        handle.request_repaint();
+                    }
+                    TrackerCommand::SetPoe2GoalQuantity { id, qty } => {
+                        let db_key = poe2_goal_db_league_key(&handle.state.lock().config.poe2_league);
+                        let _ = db.set_goal_qty(id, qty);
+                        let mut g = handle.state.lock();
+                        g.poe2_goals = Arc::new(db.load_goals(&db_key).unwrap_or_default());
+                        drop(g);
+                        handle.request_repaint();
+                    }
+                    TrackerCommand::TogglePoe2GoalNotify(id) => {
+                        let (db_key, next_enabled) = {
+                            let g = handle.state.lock();
+                            let cur = g
+                                .poe2_goals
+                                .iter()
+                                .find(|x| x.id == id)
+                                .map(|x| x.notify_on_reach)
+                                .unwrap_or(false);
+                            (poe2_goal_db_league_key(&g.config.poe2_league), !cur)
+                        };
+                        let _ = db.set_goal_notify(id, next_enabled);
+                        let mut g = handle.state.lock();
+                        g.poe2_goals = Arc::new(db.load_goals(&db_key).unwrap_or_default());
+                        if let Some(goal) = g.poe2_goals.iter().find(|x| x.id == id) {
+                            g.poe2_status_banner = if next_enabled {
+                                format!(
+                                    "PoE 2 goal alert armed for {} (right-click bell to test).",
+                                    goal.name
+                                )
+                            } else {
+                                format!("PoE 2 goal alert muted for {}.", goal.name)
+                            };
+                        }
+                        drop(g);
+                        handle.request_repaint();
+                    }
+                    TrackerCommand::TestPoe2GoalNotification(id) => {
+                        let g = handle.state.lock();
+                        if let Some(goal) = g.poe2_goals.iter().find(|x| x.id == id) {
+                            let div_ex = g.poe2_divine_exalted();
+                            let unit_ex = g
+                                .lookup_poe2_goal_price(goal)
+                                .map(|e| e.exalted_value)
+                                .filter(|&v| v > 0.0)
+                                .or_else(|| {
+                                    (goal.last_unit_chaos > 0.0).then_some(goal.last_unit_chaos)
+                                })
+                                .unwrap_or(0.0);
+                            let target_ex = unit_ex * goal.target_qty.max(1) as f64;
+                            let target_str = if div_ex > 0.0 && target_ex >= div_ex {
+                                format!("{:.2} div", target_ex / div_ex)
+                            } else {
+                                format!("{target_ex:.0} ex")
+                            };
+                            send_goal_reached_notification(
+                                &format!("PoE 2 Goal Alert Test: {}", goal.name),
+                                &format!("Desktop alert active. Target cost: {target_str}."),
+                            );
+                        }
+                    }
+                    TrackerCommand::RefreshPoe2GoalDetails(id) => {
+                        spawn_poe2_goal_details_fetch(&handle, id, &http_pool);
+                    }
+                    TrackerCommand::Poe2GoalDetailsLoaded { id, payload } => {
+                        let db_key = poe2_goal_db_league_key(&handle.state.lock().config.poe2_league);
+                        let _ = db.update_goal_details(id, &payload);
+                        let mut g = handle.state.lock();
+                        g.poe2_goals = Arc::new(db.load_goals(&db_key).unwrap_or_default());
+                        if let Some(goal) = g.poe2_goals.iter().find(|x| x.id == id) {
+                            g.poe2_status_banner = format!(
+                                "Updated PoE 2 goal details for {} ({} historic points)",
+                                goal.name,
+                                goal.history.len()
+                            );
+                        }
+                        drop(g);
+                        handle.request_repaint();
+                    }
                 }
             }
 
@@ -6040,6 +6306,14 @@ async fn run_tracker_loop(
                 let mut g = handle.state.lock();
                 g.current_zone = zone_ev.zone_name;
                 g.in_safe_zone = zone_ev.is_safe_zone;
+                drop(g);
+                handle.request_repaint();
+            }
+
+            Some(p2_zone_ev) = poe2_zone_rx.recv() => {
+                let mut g = handle.state.lock();
+                g.poe2_current_zone = p2_zone_ev.zone_name;
+                g.poe2_in_safe_zone = p2_zone_ev.is_safe_zone;
                 drop(g);
                 handle.request_repaint();
             }
@@ -7687,6 +7961,83 @@ fn spawn_goal_details_fetch(handle: &TrackerHandle, goal_id: i64, http_pool: &re
                 payload,
             });
         }
+    });
+}
+
+fn spawn_poe2_goal_details_fetch(
+    handle: &TrackerHandle,
+    goal_id: i64,
+    http_pool: &reqwest::Client,
+) {
+    let (
+        price_league,
+        name,
+        raw_cat,
+        api_type,
+        details_id,
+        fallback_exalted,
+        divine_exalted,
+        fallback_icon,
+        fallback_sparkline,
+    ) = {
+        let g = handle.state.lock();
+        let Some(goal) = g.poe2_goals.iter().find(|x| x.id == goal_id) else {
+            return;
+        };
+        let entry = g.lookup_poe2_goal_price(goal);
+        let api_type = entry
+            .map(|e| e.api_type.clone())
+            .unwrap_or_else(|| "Currency".to_string());
+        let details_id = entry.map(|e| e.details_id.clone()).unwrap_or_default();
+        let fallback_exalted = entry
+            .map(|e| e.exalted_value)
+            .filter(|&v| v > 0.0)
+            .unwrap_or(goal.last_unit_chaos);
+        let fallback_icon = g
+            .poe2_prices
+            .icon_for(&goal.name)
+            .unwrap_or(&goal.icon)
+            .to_string();
+        let fallback_sparkline = entry.map(|e| e.sparkline.clone()).unwrap_or_default();
+        let price_league = if !g.poe2_prices.league.trim().is_empty() && g.poe2_prices.total_entries > 0
+        {
+            g.poe2_prices.league.clone()
+        } else {
+            resolve_poe2_pricing_league(&g.config.poe2_league, &g.poe2_league_catalog)
+        };
+        (
+            price_league,
+            goal.name.clone(),
+            goal.raw_category.clone(),
+            api_type,
+            details_id,
+            fallback_exalted,
+            g.poe2_divine_exalted(),
+            fallback_icon,
+            fallback_sparkline,
+        )
+    };
+
+    let tx = handle.cmd_tx.clone();
+    let client = http_pool.clone();
+    tokio::spawn(async move {
+        let payload = crate::goals::fetch_poe2_goal_item_details_with_client(
+            &client,
+            &price_league,
+            &name,
+            &raw_cat,
+            &api_type,
+            &details_id,
+            fallback_exalted,
+            divine_exalted,
+            &fallback_icon,
+            &fallback_sparkline,
+        )
+        .await;
+        let _ = tx.send(TrackerCommand::Poe2GoalDetailsLoaded {
+            id: goal_id,
+            payload,
+        });
     });
 }
 

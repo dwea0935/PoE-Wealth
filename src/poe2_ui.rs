@@ -61,7 +61,6 @@ pub(super) struct Poe2UiState {
     pub table_unit: Poe2CurrencyUnit,
     pub stash_search: String,
     pub stash_category: String,
-    pub goal_search: String,
     pub snapshot_diff_tab: SnapshotDiffTab,
     pub price_changes_show_filtered: bool,
     pub gear_upgrades_all_history: bool,
@@ -80,7 +79,6 @@ impl Default for Poe2UiState {
             table_unit: Poe2CurrencyUnit::Divine,
             stash_search: String::new(),
             stash_category: "All".to_string(),
-            goal_search: String::new(),
             snapshot_diff_tab: SnapshotDiffTab::ItemFlow,
             price_changes_show_filtered: false,
             gear_upgrades_all_history: false,
@@ -672,6 +670,60 @@ impl PoeWealthApp {
             "0 ex  |  0 valued stacks".to_string()
         };
 
+        let div_rate = state.poe2_divine_exalted();
+        let active_goal = state
+            .poe2_goals
+            .iter()
+            .find(|g| g.is_active_goal)
+            .or_else(|| state.poe2_goals.first());
+        let active_goal_info: Option<ActiveGoalCardInfo> = active_goal.map(|goal| {
+            let price_entry = state.lookup_poe2_goal_price(goal);
+            let unit_ex = price_entry
+                .map(|e| e.exalted_value)
+                .filter(|&v| v > 0.0)
+                .or_else(|| (goal.last_unit_chaos > 0.0).then_some(goal.last_unit_chaos))
+                .or_else(|| goal.history.last().map(|p| p.chaos_value))
+                .unwrap_or(0.0);
+            let target_ex = unit_ex * goal.target_qty.max(1) as f64;
+            let header_right = price_entry
+                .and_then(|e| e.change_7d_pct)
+                .filter(|p| p.abs() >= 0.5)
+                .map(|p| {
+                    let sign = if p > 0.0 { "+" } else { "" };
+                    format!("7D {sign}{p:.0}%")
+                })
+                .unwrap_or_default();
+            let pct_label = "0% done".to_string();
+            let ratio_label = if target_ex <= 0.0 {
+                "--".to_string()
+            } else if target_ex >= div_rate * 0.95 {
+                let tgt_d = target_ex / div_rate;
+                if tgt_d >= 100.0 {
+                    format!("0 / {} div", crate::tracker::format_grouped_int(tgt_d))
+                } else {
+                    format!("0.0 / {tgt_d:.1} div")
+                }
+            } else {
+                format!("0 / {} ex", crate::tracker::format_grouped_int(target_ex))
+            };
+            let (rarity_col, _, _) = poe_rarity_palette(goal.effective_item_class());
+            let name_display = if goal.target_qty > 1 {
+                format!("{}x {}", goal.target_qty, goal.name)
+            } else {
+                goal.name.clone()
+            };
+            ActiveGoalCardInfo {
+                name: name_display,
+                icon: goal.icon.clone(),
+                name_color: rarity_col,
+                header_right,
+                pct_label,
+                ratio_label,
+                progress: 0.0,
+                affordable: false,
+            }
+        });
+
         ui.vertical(|ui| {
             let content_top_y = ui.cursor().top();
             let avail_w = outer_avail_w.min(ui.available_width()).floor();
@@ -684,7 +736,13 @@ impl PoeWealthApp {
                     ui.spacing_mut().item_spacing.x = gap;
                     render_net_worth_kpi_card(ui, card_w, "0.00 div", &nw_sub, None);
                     render_poe2_last_snapshot_kpi_card(ui, card_w);
-                    render_active_goal_kpi_card(ui, None, card_w, None, POE2_ACCENT);
+                    render_active_goal_kpi_card(
+                        ui,
+                        Some(&mut self.icons),
+                        card_w,
+                        active_goal_info.as_ref(),
+                        POE2_ACCENT,
+                    );
                     self.render_poe2_currency_rates_kpi_card(ui, state, card_w);
                 });
             } else {
@@ -697,7 +755,13 @@ impl PoeWealthApp {
                 ui.add_space(gap);
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
-                    render_active_goal_kpi_card(ui, None, card_w, None, POE2_ACCENT);
+                    render_active_goal_kpi_card(
+                        ui,
+                        Some(&mut self.icons),
+                        card_w,
+                        active_goal_info.as_ref(),
+                        POE2_ACCENT,
+                    );
                     self.render_poe2_currency_rates_kpi_card(ui, state, card_w);
                 });
             }
@@ -1025,110 +1089,6 @@ impl PoeWealthApp {
                     });
                 },
             );
-        });
-    }
-
-    /// Goals tab in PoE 2 mode (1:1 structural parity with PoE 1 `render_goals`:
-    /// left `TRACK AN ITEM` + `TRACKED LIST (0)` cards, right full-height inspector empty state).
-    pub(super) fn render_poe2_goals(&mut self, ui: &mut egui::Ui) {
-        let avail_w = ui.available_width().max(320.0);
-        let avail_h = ui.available_height().max(380.0);
-        let gap = 14.0_f32;
-        let left_w = (avail_w * 0.27).clamp(286.0, 356.0).floor();
-        let right_w = (avail_w - left_w - gap).floor().max(320.0);
-        let col_h = avail_h.floor();
-
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-
-            // Left column: `TRACK AN ITEM` + `TRACKED LIST (0)` (exact PoE 1 structure)
-            ui.allocate_ui_with_layout(
-                Vec2::new(left_w, col_h),
-                egui::Layout::top_down(egui::Align::LEFT),
-                |ui| {
-                    ui.set_min_width(left_w);
-                    ui.set_max_width(left_w);
-                    ui.spacing_mut().item_spacing.y = 0.0;
-
-                    column_card(ui, left_w, 0.0, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("TRACK AN ITEM")
-                                    .font(Self::font_semibold(10.0))
-                                    .color(TEXT_MUTED),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        RichText::new("0 priced")
-                                            .font(Self::font_mono(10.0))
-                                            .color(TEXT_MUTED),
-                                    );
-                                },
-                            );
-                        });
-                        ui.add_space(6.0);
-                        let search_w = ui.available_width();
-                        render_search_input_with_actions(
-                            ui,
-                            "poe2_goal_search_input",
-                            &mut self.poe2_ui.goal_search,
-                            "Search item (e.g. Astramentis)...",
-                            search_w,
-                            28.0,
-                        );
-                    });
-
-                    ui.add_space(12.0);
-
-                    let list_card_h = ui.available_height().max(180.0);
-                    column_card(ui, left_w, list_card_h, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("TRACKED LIST (0)")
-                                    .font(Self::font_semibold(10.0))
-                                    .color(TEXT_MUTED),
-                            );
-                        });
-                        ui.add_space(8.0);
-                        ui.add_space(28.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(
-                                    "No items tracked yet. Search any item above to add it and track price history, PoE 2 stats, and farming ETA.",
-                                )
-                                .font(FontId::proportional(11.5))
-                                .color(TEXT_MUTED),
-                            )
-                            .wrap(),
-                        );
-                    });
-                },
-            );
-
-            // Right column: Exact PoE 1 empty inspector state
-            column_card(ui, right_w, col_h, |ui| {
-                ui.add_space((col_h * 0.30).max(40.0));
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new("Goal Tracking & Economy Inspector")
-                            .font(Self::font_poe_smallcaps(18.0))
-                            .color(POE2_ACCENT),
-                    );
-                    ui.add_space(8.0);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(
-                                "Search for any Path of Exile 2 item on the left to inspect its live price, historic price curve, and stats, then set it as your active goal to estimate remaining farming time from your snapshots.",
-                            )
-                            .font(FontId::proportional(12.0))
-                            .color(TEXT_MUTED),
-                        )
-                        .wrap(),
-                    );
-                });
-            });
         });
     }
 
@@ -2749,7 +2709,7 @@ mod tests {
                         GameMode::Poe2 => match app.active_tab {
                             NavTab::Overview => app.render_poe2_overview(ui, &state),
                             NavTab::Inventory => app.render_poe2_inventory(ui),
-                            NavTab::Goals => app.render_poe2_goals(ui),
+                            NavTab::Goals => app.render_goals(ui, &state),
                             NavTab::Snapshots => app.render_poe2_snapshots(ui),
                             NavTab::Character => app.render_poe2_character(ui),
                             NavTab::Settings => app.render_poe2_settings(ui, &state),
@@ -3085,5 +3045,166 @@ mod tests {
             }
             other => panic!("Unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn poe2_goals_search_tooltip_history_chart_and_overview_active_goal_work() {
+        let ctx = egui::Context::default();
+        install_crisp_fonts(&ctx);
+        apply_obsidian_theme(&ctx);
+
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = make_test_app();
+        app.handle.cmd_tx = cmd_tx;
+        app.set_game_mode(GameMode::Poe2);
+        app.active_tab = NavTab::Goals;
+
+        let mut state = app.handle.state.lock().clone();
+        let sz = Vec2::new(1360.0, 860.0);
+
+        let run_frame = |app: &mut PoeWealthApp, st: &TrackerState, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, sz)),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.render_top_panels(ctx, st);
+                    egui::CentralPanel::default().show(ctx, |ui| match app.active_tab {
+                        NavTab::Overview => app.render_poe2_overview(ui, st),
+                        NavTab::Goals => app.render_goals(ui, st),
+                        _ => {}
+                    });
+                    if app.goal_search_open && app.active_tab == NavTab::Goals {
+                        app.render_goal_search_popup(ctx, st);
+                    }
+                },
+            )
+        };
+        let click_at = |app: &mut PoeWealthApp, st: &TrackerState, pos: egui::Pos2| {
+            let _ = run_frame(app, st, vec![egui::Event::PointerMoved(pos)]);
+            let _ = run_frame(
+                app,
+                st,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            run_frame(
+                app,
+                st,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            )
+        };
+
+        // 1. Typing "Mirror" opens floating dropdown with PoE 2 exchange catalog & Exalted/Divine prices
+        app.goal_search_query = "Mirror".to_string();
+        app.goal_search_open = true;
+        let _ = run_frame(&mut app, &state, Vec::new());
+        let search_frame = run_frame(&mut app, &state, Vec::new());
+        let search_texts = collect_texts(&search_frame.shapes);
+        assert!(
+            search_texts.iter().any(|s| s == "Mirror of Kalandra")
+                && search_texts.iter().any(|s| s == "650 div"),
+            "PoE 2 Goals dropdown must list Mirror of Kalandra at 650 div; saw: {search_texts:?}"
+        );
+
+        // 2. Clicking the dropdown row dispatches AddPoe2TrackedGoal
+        let mirror_pos = find_text_center(&search_frame.shapes, "Mirror of Kalandra")
+            .expect("Mirror of Kalandra row must be clickable in PoE 2 Goals dropdown");
+        let _ = click_at(&mut app, &state, mirror_pos);
+        match cmd_rx
+            .try_recv()
+            .expect("Clicking PoE 2 goal match must emit AddPoe2TrackedGoal")
+        {
+            TrackerCommand::AddPoe2TrackedGoal { name, raw_category } => {
+                assert_eq!(name, "Mirror of Kalandra");
+                assert_eq!(raw_category, "Currency");
+            }
+            other => panic!("Unexpected command: {other:?}"),
+        }
+
+        // 3. Seed an active PoE 2 tracked goal with poe2db tooltip mods + daily history
+        let now = Utc::now();
+        state.poe2_goals = std::sync::Arc::new(vec![crate::goals::TrackedGoal {
+            id: 77,
+            league: crate::goals::poe2_goal_db_league_key(&state.config.poe2_league),
+            name: "Soul Core of Azcapa".to_string(),
+            variant: String::new(),
+            raw_category: "SoulCores".to_string(),
+            base_type: "Soul Core".to_string(),
+            item_class: 5,
+            icon: String::new(),
+            target_qty: 1,
+            is_active_goal: true,
+            notify_on_reach: false,
+            notified_reached: false,
+            last_unit_chaos: 604.0,
+            listing_count: 0,
+            level_required: None,
+            properties: vec!["Stack Size: 1/10".to_string()],
+            enchant_mods: Vec::new(),
+            implicit_mods: Vec::new(),
+            explicit_mods: vec!["Martial Weapons: +15 to Spirit".to_string()],
+            mutated_mods: Vec::new(),
+            corrupted: false,
+            sec_descr: String::new(),
+            flavour_text: String::new(),
+            description: "Place into an empty Rune Socket.".to_string(),
+            history: vec![
+                crate::goals::GoalHistoryPoint {
+                    timestamp: now - chrono::Duration::days(2),
+                    chaos_value: 540.0,
+                    listing_count: 0,
+                },
+                crate::goals::GoalHistoryPoint {
+                    timestamp: now,
+                    chaos_value: 604.0,
+                    listing_count: 0,
+                },
+            ],
+            tooltip_rev: crate::goals::GOAL_TOOLTIP_REV,
+            added_at: now,
+        }]);
+
+        let goal_frame = run_frame(&mut app, &state, Vec::new());
+        let goal_texts = collect_texts(&goal_frame.shapes);
+        assert!(
+            goal_texts.iter().any(|s| s == "TRACKED LIST (1)")
+                && goal_texts.iter().any(|s| s == "Soul Core of Azcapa")
+                && goal_texts.iter().any(|s| s == "ACTIVE")
+                && goal_texts.iter().any(|s| s == "Exalted")
+                && goal_texts.iter().any(|s| s == "Divine")
+                && goal_texts
+                    .iter()
+                    .any(|s| s.contains("Martial Weapons: +15 to Spirit")),
+            "PoE 2 Goals tab must render tracked goal, ACTIVE badge, Exalted/Divine chart toggle, and poe2db tooltip mods; saw: {goal_texts:?}"
+        );
+
+        // 4. Switch to PoE 2 Overview: ACTIVE GOAL KPI card must display Soul Core of Azcapa & 604 ex target
+        app.active_tab = NavTab::Overview;
+        let ov_frame = run_frame(&mut app, &state, Vec::new());
+        let ov_texts = collect_texts(&ov_frame.shapes);
+        assert!(
+            ov_texts.iter().any(|s| s == "ACTIVE GOAL")
+                && ov_texts.iter().any(|s| s == "Soul Core of Azcapa")
+                && ov_texts.iter().any(|s| s == "0 / 604 ex"),
+            "PoE 2 Overview ACTIVE GOAL KPI card must render active PoE 2 goal name and Exalted target; saw: {ov_texts:?}"
+        );
     }
 }

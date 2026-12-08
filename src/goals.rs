@@ -1845,6 +1845,12 @@ fn extract_mod_texts(val: Option<&serde_json::Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Namespaces PoE 2 tracked goals inside `tracked_goals` so PoE 2 `"Standard"` never collides
+/// with PoE 1 `"Standard"` while reusing all atomic SQLite goal queries and cleanup logic.
+pub fn poe2_goal_db_league_key(league: &str) -> String {
+    format!("poe2:{}", league.trim())
+}
+
 pub fn canonical_item_class(raw_cat: &str, reported_class: Option<u8>) -> u8 {
     let cat = raw_cat.trim();
     if cat.starts_with("Unique")
@@ -1852,7 +1858,15 @@ pub fn canonical_item_class(raw_cat: &str, reported_class: Option<u8>) -> u8 {
     {
         return 3;
     }
-    if matches!(cat, "SkillGem" | "ImbuedGem") {
+    if matches!(
+        cat,
+        "SkillGem"
+            | "ImbuedGem"
+            | "Uncut Gem"
+            | "UncutGems"
+            | "Lineage Support"
+            | "LineageSupportGems"
+    ) {
         return 4;
     }
     if cat == "DivinationCard" {
@@ -1874,7 +1888,27 @@ pub fn canonical_item_class(raw_cat: &str, reported_class: Option<u8>) -> u8 {
         return reported_class.filter(|c| (1..=3).contains(c)).unwrap_or(0);
     }
     if is_exchange_category(cat)
-        || matches!(cat, "Thread" | "Astrolabe" | "ScryingOrb" | "Wombgift")
+        || matches!(
+            cat,
+            "Thread"
+                | "Astrolabe"
+                | "ScryingOrb"
+                | "Wombgift"
+                | "Rune"
+                | "Runes"
+                | "Soul Core"
+                | "SoulCores"
+                | "Essence"
+                | "Essences"
+                | "Delirium"
+                | "Breach"
+                | "Expedition"
+                | "Ritual"
+                | "Abyss"
+                | "Idol"
+                | "Idols"
+                | "Verisium"
+        )
     {
         return 5;
     }
@@ -1884,6 +1918,225 @@ pub fn canonical_item_class(raw_cat: &str, reported_class: Option<u8>) -> u8 {
         Some(9 | 10) => 3,
         _ => 5,
     }
+}
+
+/// Parses daily historic price series from `poe.ninja/poe2/api/economy/exchange/current/details`,
+/// converting rates into Exalted Orbs (PoE 2's base trade denomination).
+pub fn parse_poe2_exchange_details_history(body: &str, divine_exalted: f64) -> Vec<GoalHistoryPoint> {
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(pairs) = root.get("pairs").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let div_ex = divine_exalted.max(1.0);
+
+    // Prefer the `divine` pair (highest liquidity on poe.ninja/poe2), falling back to `exalted` or first pair.
+    let chosen = pairs
+        .iter()
+        .find(|p| {
+            p.get("id")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("divine"))
+                && p.get("history")
+                    .and_then(|h| h.as_array())
+                    .is_some_and(|a| !a.is_empty())
+        })
+        .or_else(|| {
+            pairs.iter().find(|p| {
+                p.get("id")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("exalted"))
+                    && p.get("history")
+                        .and_then(|h| h.as_array())
+                        .is_some_and(|a| !a.is_empty())
+            })
+        })
+        .or_else(|| {
+            pairs.iter().find(|p| {
+                p.get("history")
+                    .and_then(|h| h.as_array())
+                    .is_some_and(|a| !a.is_empty())
+            })
+        });
+
+    let Some(pair_obj) = chosen else {
+        return Vec::new();
+    };
+    let pair_id = pair_obj
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("divine");
+    let multiplier = if pair_id.eq_ignore_ascii_case("exalted") {
+        1.0
+    } else {
+        div_ex
+    };
+
+    let Some(hist_arr) = pair_obj.get("history").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut pts: Vec<GoalHistoryPoint> = Vec::with_capacity(hist_arr.len());
+    for row in hist_arr {
+        let Some(ts_s) = row.get("timestamp").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Ok(ts) = DateTime::parse_from_rfc3339(ts_s) else {
+            continue;
+        };
+        let Some(rate) = row
+            .get("rate")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v > 0.0)
+        else {
+            continue;
+        };
+        let vol = row
+            .get("volumePrimaryValue")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
+        pts.push(GoalHistoryPoint {
+            timestamp: ts.with_timezone(&Utc),
+            chaos_value: rate * multiplier,
+            listing_count: vol.round().clamp(0.0, u32::MAX as f64) as u32,
+        });
+    }
+    pts.sort_by_key(|p| p.timestamp);
+    pts.dedup_by_key(|p| p.timestamp);
+    pts
+}
+
+async fn fetch_poe2db_tooltip_by_slug(
+    client: &reqwest::Client,
+    slug: &str,
+    raw_category: &str,
+) -> Result<PoedbTooltipData> {
+    if slug.is_empty() {
+        anyhow::bail!("Empty poe2db slug");
+    }
+    let url = format!("https://poe2db.tw/us/{}", urlencoding::encode(slug));
+    let resp = client
+        .get(&url)
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        anyhow::bail!("poe2db returned HTTP {}", resp.status());
+    }
+    let html = resp.text().await?;
+    parse_poedb_popup_html_for_category(&html, raw_category, false, "")
+        .context("No usable newItemPopup in poe2db HTML")
+}
+
+/// Fetches PoE 2 goal details concurrently from `poe.ninja/poe2` (multi-day history) and
+/// `poe2db.tw` (authentic PoE 2 item properties, mods, flavour text, and usage instructions).
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_poe2_goal_item_details_with_client(
+    client: &reqwest::Client,
+    league: &str,
+    name: &str,
+    raw_category: &str,
+    api_type: &str,
+    details_id: &str,
+    fallback_exalted: f64,
+    divine_exalted: f64,
+    fallback_icon: &str,
+    fallback_sparkline: &[f32],
+) -> GoalDetailsPayload {
+    let history_fut = async {
+        if api_type.trim().is_empty() || details_id.trim().is_empty() {
+            return Vec::new();
+        }
+        let url = format!(
+            "https://poe.ninja/poe2/api/economy/exchange/current/details?league={}&type={}&id={}",
+            urlencoding::encode(league.trim()),
+            urlencoding::encode(api_type.trim()),
+            urlencoding::encode(details_id.trim()),
+        );
+        let Ok(resp) = client
+            .get(&url)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+        else {
+            return Vec::new();
+        };
+        if !resp.status().is_success() {
+            return Vec::new();
+        }
+        let Ok(text) = resp.text().await else {
+            return Vec::new();
+        };
+        parse_poe2_exchange_details_history(&text, divine_exalted)
+    };
+
+    let poe2db_fut = async {
+        let slug = poedb_slug(name);
+        if let Ok(parsed) = fetch_poe2db_tooltip_by_slug(client, &slug, raw_category).await {
+            return Some(parsed);
+        }
+        if let Some(paren) = name.find('(') {
+            let trimmed = name[..paren].trim();
+            let alt = poedb_slug(trimmed);
+            if !alt.is_empty() && alt != slug {
+                if let Ok(parsed) = fetch_poe2db_tooltip_by_slug(client, &alt, raw_category).await {
+                    return Some(parsed);
+                }
+            }
+        }
+        None
+    };
+
+    let (mut history, tooltip_opt) = tokio::join!(history_fut, poe2db_fut);
+    if history.is_empty() && fallback_exalted > 0.0 && !fallback_sparkline.is_empty() {
+        history = build_history_from_sparkline(fallback_exalted, fallback_sparkline);
+    }
+
+    let last_unit = history
+        .last()
+        .map(|p| p.chaos_value)
+        .filter(|&v| v > 0.0)
+        .unwrap_or(fallback_exalted);
+    let listing_count = history.last().map(|p| p.listing_count).unwrap_or(0);
+
+    let mut payload = GoalDetailsPayload {
+        icon: fallback_icon.to_string(),
+        base_type: String::new(),
+        level_required: None,
+        item_class: canonical_item_class(raw_category, None),
+        properties: Vec::new(),
+        enchant_mods: Vec::new(),
+        implicit_mods: Vec::new(),
+        explicit_mods: Vec::new(),
+        mutated_mods: Vec::new(),
+        sec_descr: String::new(),
+        corrupted: false,
+        flavour_text: String::new(),
+        description: String::new(),
+        tooltip_rev: GOAL_TOOLTIP_REV,
+        listing_count,
+        last_unit_chaos: last_unit,
+        history,
+    };
+
+    if let Some(tip) = tooltip_opt {
+        if payload.icon.trim().is_empty() && !tip.icon.trim().is_empty() {
+            payload.icon = tip.icon;
+        }
+        payload.base_type = tip.base_type;
+        payload.level_required = tip.level_required;
+        payload.properties = tip.properties;
+        payload.implicit_mods = tip.implicit_mods;
+        payload.explicit_mods = tip.explicit_mods;
+        payload.mutated_mods = tip.mutated_mods;
+        payload.sec_descr = tip.sec_descr;
+        payload.corrupted = tip.corrupted;
+        payload.flavour_text = tip.flavour_text;
+        payload.description = tip.description;
+    }
+
+    payload
 }
 
 fn guess_item_class(raw_cat: &str) -> u8 {
@@ -2222,6 +2475,58 @@ mod tests {
         assert_eq!(canonical_item_class("Currency", None), 5);
         assert_eq!(canonical_item_class("Fragment", None), 5);
         assert_eq!(canonical_item_class("Scarab", None), 5);
+        // PoE 2 exchange & gem categories
+        assert_eq!(canonical_item_class("Soul Core", None), 5);
+        assert_eq!(canonical_item_class("Uncut Gem", None), 4);
+        assert_eq!(canonical_item_class("Lineage Support", None), 4);
+    }
+
+    #[test]
+    fn parses_poe2_exchange_details_history_and_poe2db_item_popups() {
+        let hist_json = r#"{
+            "pairs": [
+                {
+                    "id": "divine",
+                    "rate": 0.5,
+                    "history": [
+                        {"timestamp": "2026-12-08T00:00:00Z", "rate": 0.50, "volumePrimaryValue": 42.0},
+                        {"timestamp": "2026-12-06T00:00:00Z", "rate": 0.40, "volumePrimaryValue": 31.0}
+                    ]
+                }
+            ]
+        }"#;
+        let pts = parse_poe2_exchange_details_history(hist_json, 1000.0);
+        assert_eq!(pts.len(), 2);
+        // Sorted chronologically (Dec 6 then Dec 8) and converted to Exalted Orbs
+        assert!((pts[0].chaos_value - 400.0).abs() < 0.01);
+        assert!((pts[1].chaos_value - 500.0).abs() < 0.01);
+        assert_eq!(pts[1].listing_count, 42);
+
+        let poe2db_html = r#"
+        <div class="newItemPopup CurrencyPopup item-popup--poe2">
+            <div class="itemHeader singleLine">
+                <div class="itemName typeLine"><span class="lc">Soul Core of Azcapa</span></div>
+            </div>
+            <div class="content">
+                <div class="Stats">
+                    <div class="property">Soul Core</div>
+                    <div class="property">Stack Size: <span class="colourDefault">1 / 10</span></div>
+                    <div class="separator"></div>
+                    <div class="implicitMod">Martial Weapon: <span class="mod-value">+15</span> to Spirit</div>
+                    <div class="implicitMod">Gloves: <span class="mod-value">10</span>% increased Quantity of Gold Dropped by Slain Enemies</div>
+                </div>
+                <div class="separator"></div>
+                <div class="default fst-italic">Place into an empty Rune Socket to apply its bonus.</div>
+            </div>
+        </div>
+        <div class="itemboximage"><img src="https://cdn.poe2db.tw/image/Art/2DItems/Currency/SoulCoreAzcapa.webp"/></div>
+        "#;
+        let tip = parse_poedb_popup_html_for_category(poe2db_html, "Soul Core", false, "")
+            .expect("poe2db Soul Core popup must parse cleanly");
+        assert!(tip.properties.iter().any(|p| p.contains("Stack Size")));
+        assert_eq!(tip.implicit_mods.len(), 2);
+        assert!(tip.implicit_mods[0].contains("+15 to Spirit"));
+        assert!(tip.description.contains("Rune Socket"));
     }
 
     #[test]
