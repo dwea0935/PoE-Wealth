@@ -1,15 +1,24 @@
 use super::*;
 use crate::poe_api::{CharacterGearSnapshot, CharacterItem, ItemSocket};
 
-/// Stable identifier for any hoverable/inspectable item on the Character Inventory card
-/// (equipped slot, flask, passive-tree jewel, or individual socketed gem / Abyssal Jewel).
+/// Stable identifier for any hoverable/inspectable item on the Character tab
+/// (equipped slot, flask, passive-tree jewel, individual socketed gem / Abyssal Jewel, or Viscera).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum CharItemRef {
     Slot(String),
     Flask(u16),
     PassiveJewel(usize),
     Socketed { slot: String, index: usize },
+    Viscera(usize),
 }
+
+/// Current PoE 1 league borrowed-power sub-tab configuration inside the Character Estimates card.
+/// At league end, swap these constants (or set `LEAGUE_MECHANIC_TAB_ENABLED = false`) to rename,
+/// hide, or replace the 3rd sub-tab cleanly without rewriting panel layout logic.
+pub(super) const LEAGUE_MECHANIC_TAB_ENABLED: bool = true;
+pub(super) const LEAGUE_MECHANIC_TAB_NAME: &str = "Viscera";
+pub(super) const LEAGUE_MECHANIC_HEADER_TITLE: &str = "VISCERA ESTIMATES";
+pub(super) const LEAGUE_MECHANIC_ESTIMATE_BTN: &str = "Estimate Viscera";
 
 /// Maximum number of passive-tree jewel slots placed on a single centered row
 /// beneath the 5-Flask tray (`10 * 0.86u + 9 * 0.09u = 9.41u <= 9.52u` inventory width).
@@ -46,12 +55,13 @@ pub(super) enum CharacterEstimatesTab {
     #[default]
     Gear,
     Gems,
+    Viscera,
 }
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct CharacterTabUiState {
     pub weapon_set_two: bool,
-    /// Active sub-tab in the left estimates panel (`Gear` vs `Gems`).
+    /// Active sub-tab in the left estimates panel (`Gear` vs `Gems` vs `Viscera`).
     pub estimates_tab: CharacterEstimatesTab,
     /// Tracks which character name we already auto-requested once so failed syncs don't loop.
     pub auto_requested_char: Option<String>,
@@ -259,6 +269,11 @@ fn slot_display_label(inventory_id: &str) -> &'static str {
         "Ring3" => "Unseen Ring",
         "Trinket" => "Trinket",
         "Flask" => "Flask",
+        "VisceraHead" => "Viscera Head",
+        "VisceraBody" => "Viscera Body",
+        "VisceraArm" => "Viscera Arm",
+        "VisceraLeg" => "Viscera Leg",
+        "Viscera" => "Viscera",
         _ => "Gear",
     }
 }
@@ -582,6 +597,10 @@ fn resolve_char_item<'a>(
             };
             Some((child, format!("{kind} · {}", slot_display_label(slot))))
         }
+        CharItemRef::Viscera(idx) => snap
+            .viscera
+            .get(*idx)
+            .map(|i| (i, slot_display_label(&i.inventory_id).to_string())),
     }
 }
 
@@ -815,8 +834,10 @@ impl PoeWealthApp {
                             self.render_unique_estimates_card(
                                 ui,
                                 state,
+                                snap,
                                 left_space_w,
                                 inner_h,
+                                &mut hovered_tooltip,
                             );
                         },
                     );
@@ -1232,28 +1253,37 @@ impl PoeWealthApp {
         }
     }
 
-    /// Renders the left-side Build Valuation panel split into `Gear` and `Gems` sub-tabs.
-    /// Clicking any gear piece or socketed Skill Gem expands its modifier/level/quality checklist
-    /// with per-item manual `Check Trade`, inline `Paid` cost tracking, and batch `Estimate Gear`
-    /// / `Estimate Gems`.
+    /// Renders the left-side Build Valuation panel split into `Gear`, `Gems`, and the active league
+    /// mechanic (`Viscera`) sub-tabs. Clicking any item expands its modifier/level/quality checklist
+    /// with per-item manual `Check Trade`, inline `Paid` cost tracking, and batch estimation.
     fn render_unique_estimates_card(
         &mut self,
         ui: &mut egui::Ui,
         state: &TrackerState,
+        snap: &CharacterGearSnapshot,
         card_w: f32,
         target_inner_h: f32,
+        hovered_tooltip: &mut Option<(CharItemRef, egui::Rect)>,
     ) {
         let div_rate = state.divine_chaos();
         let gear_estimates = state.character_unique_estimates.as_ref();
         let gem_estimates = state.character_gem_estimates.as_ref();
+        let viscera_estimates = state.character_viscera_estimates.as_ref();
+        if !LEAGUE_MECHANIC_TAB_ENABLED && self.char_ui.estimates_tab == CharacterEstimatesTab::Viscera
+        {
+            self.char_ui.estimates_tab = CharacterEstimatesTab::Gear;
+        }
         let active_tab = self.char_ui.estimates_tab;
-        let is_gems_tab = active_tab == CharacterEstimatesTab::Gems;
 
         let gear_total_chaos: f64 = gear_estimates
             .iter()
             .filter_map(|e| e.effective_chaos())
             .sum();
         let gem_total_chaos: f64 = gem_estimates
+            .iter()
+            .filter_map(|e| e.effective_chaos())
+            .sum();
+        let viscera_total_chaos: f64 = viscera_estimates
             .iter()
             .filter_map(|e| e.effective_chaos())
             .sum();
@@ -1275,12 +1305,12 @@ impl PoeWealthApp {
                 ui.set_max_size(Vec2::new(inner_w, inner_h));
                 let inner_bottom_y = ui.cursor().top() + inner_h;
 
-                // Header bar: Title + summary total on left, `Estimate Gear` / `Estimate Gems` / `Cancel` button on right
+                // Header bar: Title + summary total on left, `Estimate Gear` / `Estimate Gems` / `Estimate Viscera` / `Cancel` button on right
                 let header_h = 38.0_f32;
                 let (hdr_rect, _) =
                     ui.allocate_exact_size(Vec2::new(inner_w, header_h), egui::Sense::hover());
 
-                let btn_w = 128.0_f32.min(inner_w * 0.42);
+                let btn_w = 132.0_f32.min(inner_w * 0.42);
                 let btn_h = 26.0_f32;
                 let btn_rect = egui::Rect::from_min_size(
                     egui::pos2(hdr_rect.right() - btn_w, hdr_rect.center().y - btn_h * 0.5),
@@ -1292,10 +1322,10 @@ impl PoeWealthApp {
                     egui::Sense::click(),
                 );
                 let is_running = state.character_unique_estimating;
-                let has_items = if is_gems_tab {
-                    !gem_estimates.is_empty()
-                } else {
-                    !gear_estimates.is_empty()
+                let has_items = match active_tab {
+                    CharacterEstimatesTab::Gear => !gear_estimates.is_empty(),
+                    CharacterEstimatesTab::Gems => !gem_estimates.is_empty(),
+                    CharacterEstimatesTab::Viscera => !viscera_estimates.is_empty(),
                 };
                 let btn_enabled = is_running || has_items;
 
@@ -1304,53 +1334,77 @@ impl PoeWealthApp {
                     hdr_rect.min,
                     egui::pos2((btn_rect.left() - 8.0).max(hdr_rect.left() + 40.0), hdr_rect.max.y),
                 );
+                let header_title = match active_tab {
+                    CharacterEstimatesTab::Gear => "GEAR ESTIMATES",
+                    CharacterEstimatesTab::Gems => "GEM ESTIMATES",
+                    CharacterEstimatesTab::Viscera => LEAGUE_MECHANIC_HEADER_TITLE,
+                };
                 p.with_clip_rect(left_clip).text(
                     egui::pos2(hdr_rect.left(), hdr_rect.top() + 2.0),
                     egui::Align2::LEFT_TOP,
-                    if is_gems_tab {
-                        "GEM ESTIMATES"
-                    } else {
-                        "GEAR ESTIMATES"
-                    },
+                    header_title,
                     Self::font_poe_bold(13.5),
                     ACCENT_GOLD,
                 );
-                let summary_str = if is_gems_tab {
-                    if gem_estimates.is_empty() {
-                        "No socketed skill gems loaded".to_string()
-                    } else if gem_total_chaos > 0.0 {
-                        format!(
-                            "{} gems ({} active · {} support) · Est. {}",
-                            gem_estimates.len(),
-                            active_gem_count,
-                            support_gem_count,
-                            format_chaos_or_div(gem_total_chaos, div_rate)
-                        )
-                    } else {
-                        format!(
-                            "{} gems ({} active · {} support) · Click gem to inspect",
-                            gem_estimates.len(),
-                            active_gem_count,
-                            support_gem_count
-                        )
+                let summary_str = match active_tab {
+                    CharacterEstimatesTab::Gems => {
+                        if gem_estimates.is_empty() {
+                            "No socketed skill gems loaded".to_string()
+                        } else if gem_total_chaos > 0.0 {
+                            format!(
+                                "{} gems ({} active · {} support) · Est. {}",
+                                gem_estimates.len(),
+                                active_gem_count,
+                                support_gem_count,
+                                format_chaos_or_div(gem_total_chaos, div_rate)
+                            )
+                        } else {
+                            format!(
+                                "{} gems ({} active · {} support) · Click gem to inspect",
+                                gem_estimates.len(),
+                                active_gem_count,
+                                support_gem_count
+                            )
+                        }
                     }
-                } else if gear_estimates.is_empty() {
-                    "No equipped gear loaded".to_string()
-                } else if gear_total_chaos > 0.0 {
-                    format!(
-                        "{} items ({} unique{}) · Est. {}",
-                        gear_estimates.len(),
-                        unique_count,
-                        if unique_count == 1 { "" } else { "s" },
-                        format_chaos_or_div(gear_total_chaos, div_rate)
-                    )
-                } else {
-                    format!(
-                        "{} items ({} unique{}) · Click item to check mods",
-                        gear_estimates.len(),
-                        unique_count,
-                        if unique_count == 1 { "" } else { "s" }
-                    )
+                    CharacterEstimatesTab::Viscera => {
+                        let count = viscera_estimates.len();
+                        let count_lbl = if count <= 4 {
+                            format!("{count}/4 equipped")
+                        } else {
+                            format!("{count} equipped")
+                        };
+                        if count == 0 {
+                            "No equipped Viscera loaded".to_string()
+                        } else if viscera_total_chaos > 0.0 {
+                            format!(
+                                "{count_lbl} · Est. {}",
+                                format_chaos_or_div(viscera_total_chaos, div_rate)
+                            )
+                        } else {
+                            format!("{count_lbl} · Click item to check mods")
+                        }
+                    }
+                    CharacterEstimatesTab::Gear => {
+                        if gear_estimates.is_empty() {
+                            "No equipped gear loaded".to_string()
+                        } else if gear_total_chaos > 0.0 {
+                            format!(
+                                "{} items ({} unique{}) · Est. {}",
+                                gear_estimates.len(),
+                                unique_count,
+                                if unique_count == 1 { "" } else { "s" },
+                                format_chaos_or_div(gear_total_chaos, div_rate)
+                            )
+                        } else {
+                            format!(
+                                "{} items ({} unique{}) · Click item to check mods",
+                                gear_estimates.len(),
+                                unique_count,
+                                if unique_count == 1 { "" } else { "s" }
+                            )
+                        }
+                    }
                 };
                 p.with_clip_rect(left_clip).text(
                     egui::pos2(hdr_rect.left(), hdr_rect.top() + 21.0),
@@ -1360,7 +1414,7 @@ impl PoeWealthApp {
                     TEXT_SECONDARY,
                 );
 
-                // Batch action button (`Estimate Gear` / `Estimate Gems` / `Cancel (k/n)`)
+                // Batch action button (`Estimate Gear` / `Estimate Gems` / `Estimate Viscera` / `Cancel (k/n)`)
                 let btn_fill = if !btn_enabled {
                     Color32::from_rgb(18, 21, 28)
                 } else if is_running {
@@ -1401,10 +1455,12 @@ impl PoeWealthApp {
                     } else {
                         "Cancel".to_string()
                     }
-                } else if is_gems_tab {
-                    "Estimate Gems".to_string()
                 } else {
-                    "Estimate Gear".to_string()
+                    match active_tab {
+                        CharacterEstimatesTab::Gear => "Estimate Gear".to_string(),
+                        CharacterEstimatesTab::Gems => "Estimate Gems".to_string(),
+                        CharacterEstimatesTab::Viscera => LEAGUE_MECHANIC_ESTIMATE_BTN.to_string(),
+                    }
                 };
                 p.with_clip_rect(btn_rect.shrink(3.0)).text(
                     btn_rect.center(),
@@ -1420,56 +1476,84 @@ impl PoeWealthApp {
                     if is_running {
                         self.handle
                             .send(TrackerCommand::CancelEstimateCharacterUniques);
-                    } else if is_gems_tab {
-                        self.handle.send(TrackerCommand::EstimateCharacterGems {
-                            weapon_set_two: self.char_ui.weapon_set_two,
-                        });
                     } else {
-                        self.handle.send(TrackerCommand::EstimateCharacterUniques {
-                            weapon_set_two: self.char_ui.weapon_set_two,
-                        });
+                        match active_tab {
+                            CharacterEstimatesTab::Gear => {
+                                self.handle.send(TrackerCommand::EstimateCharacterUniques {
+                                    weapon_set_two: self.char_ui.weapon_set_two,
+                                });
+                            }
+                            CharacterEstimatesTab::Gems => {
+                                self.handle.send(TrackerCommand::EstimateCharacterGems {
+                                    weapon_set_two: self.char_ui.weapon_set_two,
+                                });
+                            }
+                            CharacterEstimatesTab::Viscera => {
+                                self.handle.send(TrackerCommand::EstimateCharacterViscera);
+                            }
+                        }
                     }
                 }
 
-                // Sub-tab switcher strip (`Gear (N)` | `Gems (M)`) + queued snapshot indicator
+                // Sub-tab switcher strip (`Gear (N)` | `Gems (M)` | `Viscera (K)`) + queued snapshot indicator
                 ui.add_space(6.0);
                 let subbar_h = 24.0_f32;
                 let (sub_r, _) =
                     ui.allocate_exact_size(Vec2::new(inner_w, subbar_h), egui::Sense::hover());
                 let gear_tab_lbl = format!("Gear ({})", gear_estimates.len());
                 let gems_tab_lbl = format!("Gems ({})", gem_estimates.len());
-                let tab_w = 88.0_f32.min((inner_w * 0.24).max(74.0));
-                let tab_gap = 6.0_f32;
-                let gear_tab_r = egui::Rect::from_min_size(sub_r.min, Vec2::new(tab_w, subbar_h));
-                let gems_tab_r = egui::Rect::from_min_size(
-                    egui::pos2(gear_tab_r.right() + tab_gap, sub_r.top()),
-                    Vec2::new(tab_w, subbar_h),
-                );
-                let gear_tab_resp = ui.interact(
-                    gear_tab_r,
-                    ui.id().with("char_est_subtab_gear"),
-                    egui::Sense::click(),
-                );
-                let gems_tab_resp = ui.interact(
-                    gems_tab_r,
-                    ui.id().with("char_est_subtab_gems"),
-                    egui::Sense::click(),
-                );
+                let viscera_tab_lbl =
+                    format!("{LEAGUE_MECHANIC_TAB_NAME} ({})", viscera_estimates.len());
+                let tab_font = FontId::proportional(11.0);
+                let tab_gap = 5.0_f32;
+                let mut tab_specs: Vec<(CharacterEstimatesTab, &str, String)> = vec![
+                    (CharacterEstimatesTab::Gear, "char_est_subtab_gear", gear_tab_lbl),
+                    (CharacterEstimatesTab::Gems, "char_est_subtab_gems", gems_tab_lbl),
+                ];
+                if LEAGUE_MECHANIC_TAB_ENABLED {
+                    tab_specs.push((
+                        CharacterEstimatesTab::Viscera,
+                        "char_est_subtab_viscera",
+                        viscera_tab_lbl,
+                    ));
+                }
+                let raw_widths: Vec<f32> = tab_specs
+                    .iter()
+                    .map(|(_, _, lbl)| {
+                        let tw = ui
+                            .painter()
+                            .layout_no_wrap(lbl.clone(), tab_font.clone(), TEXT_PRIMARY)
+                            .rect
+                            .width();
+                        (tw + 14.0).clamp(58.0, 96.0).ceil()
+                    })
+                    .collect();
+                let max_tabs_total = (inner_w - 6.0).max(160.0);
+                let sum_raw: f32 =
+                    raw_widths.iter().sum::<f32>() + tab_gap * tab_specs.len().saturating_sub(1) as f32;
+                let scale_tabs = if sum_raw > max_tabs_total {
+                    (max_tabs_total / sum_raw).clamp(0.65, 1.0)
+                } else {
+                    1.0
+                };
+                let mut tab_rects: Vec<egui::Rect> = Vec::with_capacity(tab_specs.len());
+                let mut tab_resps: Vec<egui::Response> = Vec::with_capacity(tab_specs.len());
+                let mut tx = sub_r.left();
+                for ((_, salt, _), raw_w) in tab_specs.iter().zip(raw_widths.iter()) {
+                    let w = (*raw_w * scale_tabs).floor().max(48.0);
+                    let r = egui::Rect::from_min_size(egui::pos2(tx, sub_r.top()), Vec2::new(w, subbar_h));
+                    let resp = ui.interact(r, ui.id().with(*salt), egui::Sense::click());
+                    tab_rects.push(r);
+                    tab_resps.push(resp);
+                    tx = r.right() + tab_gap;
+                }
                 let sp = ui.painter();
-                for (tab_rect, tab_lbl, active, hovered) in [
-                    (
-                        gear_tab_r,
-                        gear_tab_lbl.as_str(),
-                        !is_gems_tab,
-                        gear_tab_resp.hovered(),
-                    ),
-                    (
-                        gems_tab_r,
-                        gems_tab_lbl.as_str(),
-                        is_gems_tab,
-                        gems_tab_resp.hovered(),
-                    ),
-                ] {
+                let mut any_tab_hovered = false;
+                for (i, (tab_kind, _, tab_lbl)) in tab_specs.iter().enumerate() {
+                    let tab_rect = tab_rects[i];
+                    let hovered = tab_resps[i].hovered();
+                    any_tab_hovered |= hovered;
+                    let active = active_tab == *tab_kind;
                     let fill = if active {
                         Color32::from_rgb(34, 29, 20)
                     } else if hovered {
@@ -1502,22 +1586,22 @@ impl PoeWealthApp {
                         tab_rect.center(),
                         egui::Align2::CENTER_CENTER,
                         tab_lbl,
-                        FontId::proportional(11.0),
+                        tab_font.clone(),
                         txt_col,
                     );
                 }
-                if gear_tab_resp.hovered() || gems_tab_resp.hovered() {
+                if any_tab_hovered {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
-                if gear_tab_resp.clicked() {
-                    self.char_ui.estimates_tab = CharacterEstimatesTab::Gear;
-                }
-                if gems_tab_resp.clicked() {
-                    self.char_ui.estimates_tab = CharacterEstimatesTab::Gems;
+                for (i, (tab_kind, _, _)) in tab_specs.iter().enumerate() {
+                    if tab_resps[i].clicked() {
+                        self.char_ui.estimates_tab = *tab_kind;
+                    }
                 }
 
                 // Right-aligned status pill: queued character snapshot or combined build total
-                let right_info_left = (gems_tab_r.right() + 8.0).min(sub_r.right());
+                let last_tab_right = tab_rects.last().map(|r| r.right()).unwrap_or(sub_r.left());
+                let right_info_left = (last_tab_right + 8.0).min(sub_r.right());
                 if sub_r.right() - right_info_left >= 64.0 {
                     let right_clip = egui::Rect::from_min_max(
                         egui::pos2(right_info_left, sub_r.top()),
@@ -1545,10 +1629,10 @@ impl PoeWealthApp {
                             egui::Sense::hover(),
                         );
                         q_resp.on_hover_text(
-                            "Character sync snapshot and detected gear/gem upgrades are queued and will commit automatically on the next global snapshot.",
+                            "Character sync snapshot and detected gear/gem/viscera upgrades are queued and will commit automatically on the next global snapshot.",
                         );
                     } else {
-                        let combined = gear_total_chaos + gem_total_chaos;
+                        let combined = gear_total_chaos + gem_total_chaos + viscera_total_chaos;
                         if combined > 0.0 {
                             sp.with_clip_rect(right_clip).text(
                                 egui::pos2(sub_r.right(), sub_r.center().y),
@@ -1650,10 +1734,10 @@ impl PoeWealthApp {
                         egui::Sense::click(),
                     );
                     let bp = ui.painter();
-                    let upg_kind_title = if upg.item_kind == "gem" {
-                        "GEM UPGRADE DETECTED"
-                    } else {
-                        "GEAR UPGRADE DETECTED"
+                    let upg_kind_title = match upg.item_kind.as_str() {
+                        "gem" => "GEM UPGRADE DETECTED",
+                        "viscera" => "VISCERA UPGRADE DETECTED",
+                        _ => "GEAR UPGRADE DETECTED",
                     };
                     let hdr_txt = if state.pending_gear_upgrades.len() > 1 {
                         format!(
@@ -1969,32 +2053,39 @@ impl PoeWealthApp {
                 }
 
                 let list_h = (inner_bottom_y - ui.cursor().top()).max(80.0);
-                let active_list_empty = if is_gems_tab {
-                    gem_estimates.is_empty()
-                } else {
-                    gear_estimates.is_empty()
+                let active_list_empty = match active_tab {
+                    CharacterEstimatesTab::Gear => gear_estimates.is_empty(),
+                    CharacterEstimatesTab::Gems => gem_estimates.is_empty(),
+                    CharacterEstimatesTab::Viscera => viscera_estimates.is_empty(),
                 };
                 if active_list_empty {
                     let (empty_r, _) =
                         ui.allocate_exact_size(Vec2::new(inner_w, list_h), egui::Sense::hover());
+                    let empty_msg = match active_tab {
+                        CharacterEstimatesTab::Gems => {
+                            "Sync your character to inspect socketed skill gems and run Trade price checks."
+                        }
+                        CharacterEstimatesTab::Viscera => {
+                            "No equipped Viscera detected on this character. Sync after attaching Viscera at the Wickerman."
+                        }
+                        CharacterEstimatesTab::Gear => {
+                            "Sync your character to inspect gear modifiers and run Trade price checks."
+                        }
+                    };
                     ui.painter().with_clip_rect(empty_r).text(
                         empty_r.center(),
                         egui::Align2::CENTER_CENTER,
-                        if is_gems_tab {
-                            "Sync your character to inspect socketed skill gems and run Trade price checks."
-                        } else {
-                            "Sync your character to inspect gear modifiers and run Trade price checks."
-                        },
+                        empty_msg,
                         FontId::proportional(11.5),
                         TEXT_MUTED,
                     );
                     return;
                 }
 
-                let scroll_id = if is_gems_tab {
-                    "char_gem_estimates_scroll"
-                } else {
-                    "char_unique_estimates_scroll"
+                let scroll_id = match active_tab {
+                    CharacterEstimatesTab::Gear => "char_unique_estimates_scroll",
+                    CharacterEstimatesTab::Gems => "char_gem_estimates_scroll",
+                    CharacterEstimatesTab::Viscera => "char_viscera_estimates_scroll",
                 };
                 egui::ScrollArea::vertical()
                     .id_salt(scroll_id)
@@ -2007,87 +2098,128 @@ impl PoeWealthApp {
                         ui.set_max_width(avail_row_w);
                         let row_w = (avail_row_w - 4.0).min(inner_w - 10.0).max(180.0);
 
-                        if is_gems_tab {
-                            let active_gems: Vec<&crate::trade_pricing::CharacterItemEstimate> =
-                                gem_estimates.iter().filter(|e| !e.is_support_gem).collect();
-                            let support_gems: Vec<&crate::trade_pricing::CharacterItemEstimate> =
-                                gem_estimates.iter().filter(|e| e.is_support_gem).collect();
+                        match active_tab {
+                            CharacterEstimatesTab::Gems => {
+                                let active_gems: Vec<&crate::trade_pricing::CharacterItemEstimate> =
+                                    gem_estimates.iter().filter(|e| !e.is_support_gem).collect();
+                                let support_gems: Vec<&crate::trade_pricing::CharacterItemEstimate> =
+                                    gem_estimates.iter().filter(|e| e.is_support_gem).collect();
 
-                            let paint_gem_section_hdr =
-                                |ui: &mut egui::Ui, title: &str, gems: &[&crate::trade_pricing::CharacterItemEstimate]| {
-                                    let sec_chaos: f64 =
-                                        gems.iter().filter_map(|e| e.effective_chaos()).sum();
-                                    let (sr, _) = ui.allocate_exact_size(
-                                        Vec2::new(row_w, 22.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    let p = ui.painter();
-                                    p.rect_filled(
-                                        sr,
-                                        CornerRadius::same(3),
-                                        Color32::from_rgb(18, 23, 30),
-                                    );
-                                    p.line_segment(
-                                        [
-                                            egui::pos2(sr.left(), sr.bottom()),
-                                            egui::pos2(sr.right(), sr.bottom()),
-                                        ],
-                                        Stroke::new(
-                                            1.0_f32,
-                                            Color32::from_rgba_unmultiplied(44, 138, 132, 110),
-                                        ),
-                                    );
-                                    let right_w = 110.0_f32;
-                                    let left_clip = egui::Rect::from_min_max(
-                                        sr.min,
-                                        egui::pos2((sr.right() - right_w).max(sr.left() + 40.0), sr.max.y),
-                                    );
-                                    p.with_clip_rect(left_clip).text(
-                                        egui::pos2(sr.left() + 8.0, sr.center().y),
-                                        egui::Align2::LEFT_CENTER,
-                                        format!("{title} ({})", gems.len()),
-                                        Self::font_poe_bold(10.5),
-                                        Color32::from_rgb(86, 198, 192),
-                                    );
-                                    if sec_chaos > 0.0 {
-                                        let right_clip = egui::Rect::from_min_max(
-                                            egui::pos2(sr.right() - right_w, sr.top()),
-                                            sr.max,
+                                let paint_gem_section_hdr =
+                                    |ui: &mut egui::Ui, title: &str, gems: &[&crate::trade_pricing::CharacterItemEstimate]| {
+                                        let sec_chaos: f64 =
+                                            gems.iter().filter_map(|e| e.effective_chaos()).sum();
+                                        let (sr, _) = ui.allocate_exact_size(
+                                            Vec2::new(row_w, 22.0),
+                                            egui::Sense::hover(),
                                         );
-                                        p.with_clip_rect(right_clip).text(
-                                            egui::pos2(sr.right() - 8.0, sr.center().y),
-                                            egui::Align2::RIGHT_CENTER,
-                                            format_chaos_or_div(sec_chaos, div_rate),
-                                            Self::font_mono(10.5),
-                                            TEXT_SECONDARY,
+                                        let p = ui.painter();
+                                        p.rect_filled(
+                                            sr,
+                                            CornerRadius::same(3),
+                                            Color32::from_rgb(18, 23, 30),
+                                        );
+                                        p.line_segment(
+                                            [
+                                                egui::pos2(sr.left(), sr.bottom()),
+                                                egui::pos2(sr.right(), sr.bottom()),
+                                            ],
+                                            Stroke::new(
+                                                1.0_f32,
+                                                Color32::from_rgba_unmultiplied(44, 138, 132, 110),
+                                            ),
+                                        );
+                                        let right_w = 110.0_f32;
+                                        let left_clip = egui::Rect::from_min_max(
+                                            sr.min,
+                                            egui::pos2((sr.right() - right_w).max(sr.left() + 40.0), sr.max.y),
+                                        );
+                                        p.with_clip_rect(left_clip).text(
+                                            egui::pos2(sr.left() + 8.0, sr.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            format!("{title} ({})", gems.len()),
+                                            Self::font_poe_bold(10.5),
+                                            Color32::from_rgb(86, 198, 192),
+                                        );
+                                        if sec_chaos > 0.0 {
+                                            let right_clip = egui::Rect::from_min_max(
+                                                egui::pos2(sr.right() - right_w, sr.top()),
+                                                sr.max,
+                                            );
+                                            p.with_clip_rect(right_clip).text(
+                                                egui::pos2(sr.right() - 8.0, sr.center().y),
+                                                egui::Align2::RIGHT_CENTER,
+                                                format_chaos_or_div(sec_chaos, div_rate),
+                                                Self::font_mono(10.5),
+                                                TEXT_SECONDARY,
+                                            );
+                                        }
+                                    };
+
+                                if !active_gems.is_empty() {
+                                    paint_gem_section_hdr(ui, "ACTIVE GEMS", &active_gems);
+                                    for (idx, est) in active_gems.iter().enumerate() {
+                                        self.render_estimate_item_row(
+                                            ui,
+                                            est,
+                                            idx,
+                                            row_w,
+                                            div_rate,
+                                            snap,
+                                            hovered_tooltip,
                                         );
                                     }
-                                };
-
-                            if !active_gems.is_empty() {
-                                paint_gem_section_hdr(ui, "ACTIVE GEMS", &active_gems);
-                                for (idx, est) in active_gems.iter().enumerate() {
-                                    self.render_estimate_item_row(ui, est, idx, row_w, div_rate);
+                                }
+                                if !support_gems.is_empty() {
+                                    if !active_gems.is_empty() {
+                                        ui.add_space(6.0);
+                                    }
+                                    paint_gem_section_hdr(ui, "SUPPORT GEMS", &support_gems);
+                                    for (idx, est) in support_gems.iter().enumerate() {
+                                        self.render_estimate_item_row(
+                                            ui,
+                                            est,
+                                            idx,
+                                            row_w,
+                                            div_rate,
+                                            snap,
+                                            hovered_tooltip,
+                                        );
+                                    }
                                 }
                             }
-                            if !support_gems.is_empty() {
-                                if !active_gems.is_empty() {
-                                    ui.add_space(6.0);
-                                }
-                                paint_gem_section_hdr(ui, "SUPPORT GEMS", &support_gems);
-                                for (idx, est) in support_gems.iter().enumerate() {
-                                    self.render_estimate_item_row(ui, est, idx, row_w, div_rate);
+                            CharacterEstimatesTab::Viscera => {
+                                for (idx, est) in viscera_estimates.iter().enumerate() {
+                                    self.render_estimate_item_row(
+                                        ui,
+                                        est,
+                                        idx,
+                                        row_w,
+                                        div_rate,
+                                        snap,
+                                        hovered_tooltip,
+                                    );
                                 }
                             }
-                        } else {
-                            for (idx, est) in gear_estimates.iter().enumerate() {
-                                self.render_estimate_item_row(ui, est, idx, row_w, div_rate);
+                            CharacterEstimatesTab::Gear => {
+                                for (idx, est) in gear_estimates.iter().enumerate() {
+                                    self.render_estimate_item_row(
+                                        ui,
+                                        est,
+                                        idx,
+                                        row_w,
+                                        div_rate,
+                                        snap,
+                                        hovered_tooltip,
+                                    );
+                                }
                             }
                         }
                     });
             });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_estimate_item_row(
         &mut self,
         ui: &mut egui::Ui,
@@ -2095,6 +2227,8 @@ impl PoeWealthApp {
         idx: usize,
         row_w: f32,
         div_rate: f64,
+        snap: &CharacterGearSnapshot,
+        hovered_tooltip: &mut Option<(CharItemRef, egui::Rect)>,
     ) {
         use crate::trade_pricing::QueryModKind;
 
@@ -2369,6 +2503,15 @@ impl PoeWealthApp {
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
+        if est.is_viscera {
+            if let Some(viscera_idx) = snap.viscera.iter().position(|v| v.id == est.item_id) {
+                if !is_expanded && resp.hovered() {
+                    *hovered_tooltip = Some((CharItemRef::Viscera(viscera_idx), row_r));
+                } else if is_expanded && ui.rect_contains_pointer(icon_r) {
+                    *hovered_tooltip = Some((CharItemRef::Viscera(viscera_idx), icon_r));
+                }
+            }
+        }
         if resp.clicked() {
             if is_expanded {
                 self.char_ui.expanded_estimate_id = None;
@@ -2581,58 +2724,60 @@ impl PoeWealthApp {
                                 let opts_max_x = (right_btns_left - 8.0).max(tb_r.left() + 20.0);
                                 let mut opt_x = tb_r.left();
 
-                                let opt1_w = 100.0_f32.min((opts_max_x - opt_x).max(0.0));
-                                if opt1_w >= 48.0 {
-                                    let opt1_r = egui::Rect::from_min_size(
-                                        egui::pos2(opt_x, tb_r.center().y - 10.0),
-                                        Vec2::new(opt1_w, 20.0),
-                                    );
-                                    let opt1_resp = ui.interact(
-                                        opt1_r,
-                                        ui.id().with(("est_opt_noncorr", &est.item_id)),
-                                        egui::Sense::click(),
-                                    );
-                                    let box1 = egui::Rect::from_min_size(
-                                        egui::pos2(opt1_r.left(), opt1_r.center().y - 6.0),
-                                        Vec2::splat(12.0),
-                                    );
-                                    let dp = ui.painter();
-                                    draw_mini_checkbox(
-                                        dp,
-                                        box1,
-                                        est.include_non_corrupted,
-                                        opt1_resp.hovered(),
-                                    );
-                                    dp.with_clip_rect(opt1_r).text(
-                                        egui::pos2(box1.right() + 5.0, opt1_r.center().y),
-                                        egui::Align2::LEFT_CENTER,
-                                        if opt1_w >= 94.0 {
-                                            "Non-corrupted"
-                                        } else {
-                                            "Non-corr"
-                                        },
-                                        FontId::proportional(10.5),
-                                        if est.include_non_corrupted {
-                                            TEXT_PRIMARY
-                                        } else {
-                                            TEXT_MUTED
-                                        },
-                                    );
-                                    if opt1_resp.hovered() {
-                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                    }
-                                    if opt1_resp.clicked() {
-                                        self.handle.send(
-                                            TrackerCommand::ToggleCharacterItemOption {
-                                                item_id: est.item_id.clone(),
-                                                include_non_corrupted: Some(
-                                                    !est.include_non_corrupted,
-                                                ),
-                                                match_base_type: None,
+                                if !est.is_viscera {
+                                    let opt1_w = 100.0_f32.min((opts_max_x - opt_x).max(0.0));
+                                    if opt1_w >= 48.0 {
+                                        let opt1_r = egui::Rect::from_min_size(
+                                            egui::pos2(opt_x, tb_r.center().y - 10.0),
+                                            Vec2::new(opt1_w, 20.0),
+                                        );
+                                        let opt1_resp = ui.interact(
+                                            opt1_r,
+                                            ui.id().with(("est_opt_noncorr", &est.item_id)),
+                                            egui::Sense::click(),
+                                        );
+                                        let box1 = egui::Rect::from_min_size(
+                                            egui::pos2(opt1_r.left(), opt1_r.center().y - 6.0),
+                                            Vec2::splat(12.0),
+                                        );
+                                        let dp = ui.painter();
+                                        draw_mini_checkbox(
+                                            dp,
+                                            box1,
+                                            est.include_non_corrupted,
+                                            opt1_resp.hovered(),
+                                        );
+                                        dp.with_clip_rect(opt1_r).text(
+                                            egui::pos2(box1.right() + 5.0, opt1_r.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            if opt1_w >= 94.0 {
+                                                "Non-corrupted"
+                                            } else {
+                                                "Non-corr"
+                                            },
+                                            FontId::proportional(10.5),
+                                            if est.include_non_corrupted {
+                                                TEXT_PRIMARY
+                                            } else {
+                                                TEXT_MUTED
                                             },
                                         );
+                                        if opt1_resp.hovered() {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if opt1_resp.clicked() {
+                                            self.handle.send(
+                                                TrackerCommand::ToggleCharacterItemOption {
+                                                    item_id: est.item_id.clone(),
+                                                    include_non_corrupted: Some(
+                                                        !est.include_non_corrupted,
+                                                    ),
+                                                    match_base_type: None,
+                                                },
+                                            );
+                                        }
+                                        opt_x += opt1_w + 8.0;
                                     }
-                                    opt_x += opt1_w + 8.0;
                                 }
 
                                 if !est.is_unique() && !est.is_gem {
@@ -5444,6 +5589,155 @@ mod tests {
         assert_eq!(
             truncate_chars_ellipsis("フラッシュフラスコテスト", 10, 8, "..."),
             "フラッシュフラス..."
+        );
+    }
+
+    #[test]
+    fn viscera_subtab_renders_estimates_drawer_and_floating_tooltip_without_overlap() {
+        let ctx = egui::Context::default();
+        install_crisp_fonts(&ctx);
+        apply_obsidian_theme(&ctx);
+        let mut app = crate::ui::tests::make_test_app();
+        app.active_tab = NavTab::Character;
+        app.char_ui.estimates_tab = CharacterEstimatesTab::Viscera;
+
+        let visc_head = CharacterItem {
+            id: "visc_h1".into(),
+            name: "Greater Shaper's Head".into(),
+            type_line: "Greater Shaper's Head".into(),
+            base_type: "Greater Shaper's Head".into(),
+            frame_type: 15,
+            ilvl: 85,
+            w: 1,
+            h: 1,
+            x: 0,
+            y: 0,
+            inventory_id: "VisceraHead".into(),
+            corrupted: false,
+            twice_corrupted: false,
+            identified: true,
+            mirrored: false,
+            split: false,
+            fractured: false,
+            synthesised: false,
+            is_relic: false,
+            searing: false,
+            tangled: false,
+            influences: Vec::new(),
+            sockets: Vec::new(),
+            links: 0,
+            socket_index: None,
+            gem_colour: String::new(),
+            is_support: false,
+            is_abyss_jewel: false,
+            gem_level: None,
+            gem_quality: None,
+            icon: String::new(),
+            tooltip: crate::poe_api::ItemTooltipData {
+                properties: vec!["Head".into()],
+                implicit_mods: vec!["Utility Flasks gain 2 Charges every 3 seconds".into()],
+                descr_text: "Take this to the Wickerman in a town or hideout to attach it.".into(),
+                ..Default::default()
+            },
+            socketed_items: Vec::new(),
+        };
+
+        let mut prices = crate::pricing::PriceTable {
+            divine_chaos: 190.0,
+            ..Default::default()
+        };
+        prices.by_name.insert(
+            "greater shaper's head".into(),
+            vec![crate::pricing::PriceEntry {
+                name: "Greater Shaper's Head".into(),
+                category: "Viscera".into(),
+                variant: "Utility Flasks gain # Charges every # seconds".into(),
+                chaos: 950.0,
+                change_7d_pct: None,
+                sparkline: Vec::new(),
+            }],
+        );
+
+        {
+            let mut st = app.handle.state.lock();
+            st.poesessid_configured = true;
+            st.config.account_name = "Exile#1234".to_string();
+            st.config.character_name = "StormBrandExile".to_string();
+            if let Some(gear) = st.character_gear.as_mut() {
+                let snap = std::sync::Arc::make_mut(gear);
+                snap.viscera = vec![visc_head];
+                let ests = crate::trade_pricing::build_initial_character_viscera_estimates(
+                    snap, &prices,
+                );
+                st.character_viscera_estimates = std::sync::Arc::new(ests);
+            }
+        }
+        app.char_ui.expanded_estimate_id = Some("visc_h1".into());
+        app.char_ui.test_hover_override = Some((
+            CharItemRef::Viscera(0),
+            egui::Rect::from_min_size(egui::pos2(36.0, 220.0), Vec2::new(360.0, 54.0)),
+        ));
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(1280.0, 820.0),
+            )),
+            ..Default::default()
+        };
+        let mut texts: Vec<(String, egui::Rect)> = Vec::new();
+        for _ in 0..2 {
+            let out = ctx.run(raw.clone(), |c| {
+                egui::CentralPanel::default().show(c, |ui| {
+                    let state = app.handle.state.lock().clone();
+                    app.render_character(ui, &state);
+                });
+            });
+            texts.clear();
+            fn walk_text(s: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+                match s {
+                    egui::Shape::Text(t) => {
+                        out.push((t.galley.text().to_string(), t.visual_bounding_rect()));
+                    }
+                    egui::Shape::Vec(v) => {
+                        for c in v {
+                            walk_text(c, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for cs in &out.shapes {
+                walk_text(&cs.shape, &mut texts);
+            }
+        }
+
+        let has = |needle: &str| texts.iter().any(|(t, _)| t.contains(needle));
+        assert!(has("VISCERA ESTIMATES"), "Expected VISCERA ESTIMATES header");
+        assert!(has("Estimate Viscera"), "Expected Estimate Viscera batch button");
+        assert!(has("Viscera (1)"), "Expected Viscera (1) sub-tab pill");
+        assert!(has("Exact base"), "Expected Exact base checkbox inside Viscera drawer");
+        assert!(has("Check Trade"), "Expected Check Trade button inside Viscera drawer");
+        assert!(
+            !has("Non-corrupted") && !has("Non-corr"),
+            "Viscera drawer must hide Non-corrupted toggle"
+        );
+        assert!(
+            has("Utility Flasks gain 2 Charges every 3 seconds"),
+            "Expected floating PoE Viscera tooltip implicit text"
+        );
+        assert!(
+            has("Take this to the Wickerman"),
+            "Expected floating PoE Viscera tooltip description text"
+        );
+
+        // Verify the 3 sub-tab pills do not horizontally overlap each other
+        let gear_pill = texts.iter().find(|(t, _)| t.starts_with("Gear (")).unwrap().1;
+        let gems_pill = texts.iter().find(|(t, _)| t.starts_with("Gems (")).unwrap().1;
+        let visc_pill = texts.iter().find(|(t, _)| t.starts_with("Viscera (")).unwrap().1;
+        assert!(
+            gear_pill.right() < gems_pill.left() && gems_pill.right() < visc_pill.left(),
+            "Sub-tab labels must sit cleanly left-to-right without overlap: gear={gear_pill:?}, gems={gems_pill:?}, visc={visc_pill:?}"
         );
     }
 }

@@ -305,6 +305,10 @@ pub struct CharacterItemEstimate {
     pub gem_quality: Option<u8>,
     #[serde(default)]
     pub gem_imbued: bool,
+    /// True for equipped Wickerman / league-mechanic Viscera (`frame_type == 15`) listed in the
+    /// Character `Viscera` sub-tab.
+    #[serde(default)]
+    pub is_viscera: bool,
 }
 
 impl CharacterItemEstimate {
@@ -3429,10 +3433,60 @@ pub fn build_checkable_mods_for_item(
     mods
 }
 
+/// Returns true when a character item is a league-mechanic Viscera piece (`frame_type == 15`
+/// or equipped in `VisceraHead`/`VisceraBody`/`VisceraArm`/`VisceraLeg`).
+pub fn is_viscera_item(item: &CharacterItem) -> bool {
+    item.frame_type == 15 || crate::poe_api::is_viscera_inventory_slot(&item.inventory_id)
+}
+
+/// Splits a Viscera display/base name (e.g. `"Greater Shaper's Head"` or `"Lesser Champion's Banner"`)
+/// into the canonical GGG Trade API `query.type` (`"Shaper's Head"`, `"Champion's Banner"`) and
+/// optional tier prefix for `query.term` (`Some("Greater")`, `Some("Lesser")`, or `None`).
+pub fn split_viscera_trade_type(raw_name: &str) -> (&str, Option<&'static str>) {
+    let trimmed = raw_name.trim();
+    if let Some(rest) = trimmed.strip_prefix("Greater ") {
+        (rest.trim(), Some("Greater"))
+    } else if let Some(rest) = trimmed.strip_prefix("Lesser ") {
+        (rest.trim(), Some("Lesser"))
+    } else {
+        (trimmed, None)
+    }
+}
+
 /// Maps an equipped item slot / base type to GGG Trade API `type_filters.category.option`
 /// so Rare items can search across the entire slot category (`armour.helmet`, `accessory.ring`, etc.)
 /// rather than locking to one overly specific base type unless the user checks `Exact Base`.
 pub fn trade_category_for_item(item: &CharacterItem) -> Option<&'static str> {
+    if is_viscera_item(item) {
+        if item.inventory_id.eq_ignore_ascii_case("VisceraHead") {
+            return Some("viscera.head");
+        }
+        if item.inventory_id.eq_ignore_ascii_case("VisceraBody") {
+            return Some("viscera.body");
+        }
+        if item.inventory_id.eq_ignore_ascii_case("VisceraArm") {
+            return Some("viscera.arm");
+        }
+        if item.inventory_id.eq_ignore_ascii_case("VisceraLeg") {
+            return Some("viscera.leg");
+        }
+        for prop_line in &item.tooltip.properties {
+            let pl = prop_line.trim().to_ascii_lowercase();
+            if pl == "head" {
+                return Some("viscera.head");
+            }
+            if pl == "torso" || pl == "body" {
+                return Some("viscera.body");
+            }
+            if pl == "upper limb" || pl == "arm" {
+                return Some("viscera.arm");
+            }
+            if pl == "lower limb" || pl == "leg" {
+                return Some("viscera.leg");
+            }
+        }
+        return Some("viscera");
+    }
     let base_l = item.base_type.to_ascii_lowercase();
     if base_l.contains("cluster jewel") {
         return Some("jewel.cluster");
@@ -3594,6 +3648,11 @@ pub fn friendly_slot_label(inventory_id: &str) -> &'static str {
         "Ring3" => "Ring 3",
         "Trinket" => "Trinket",
         "Flask" => "Flask",
+        "VisceraHead" => "Head",
+        "VisceraBody" => "Body",
+        "VisceraArm" => "Arm",
+        "VisceraLeg" => "Leg",
+        "Viscera" => "Viscera",
         _ => "Jewel",
     }
 }
@@ -3744,6 +3803,7 @@ pub fn build_initial_character_estimates(
                 gem_level: None,
                 gem_quality: None,
                 gem_imbued: false,
+                is_viscera: false,
             }
         })
         .collect()
@@ -4028,11 +4088,252 @@ pub fn build_initial_character_gem_estimates(
                 gem_level: sock.gem_level,
                 gem_quality: sock.gem_quality,
                 gem_imbued: imbued,
+                is_viscera: false,
             });
         }
     }
     sort_gem_estimates(&mut out);
     out
+}
+
+/// Instant `poe.ninja` `Viscera` pricing lookup for an equipped Viscera piece.
+/// Returns `(chaos_price, variant_hint)`.
+pub fn lookup_character_viscera_in_ninja(
+    item: &CharacterItem,
+    prices: &PriceTable,
+) -> (Option<f64>, Option<String>) {
+    if !is_viscera_item(item) {
+        return (None, None);
+    }
+    let mut probes: Vec<String> = Vec::with_capacity(3);
+    for cand in [
+        item.name.as_str(),
+        item.type_line.as_str(),
+        item.base_type.as_str(),
+    ] {
+        let k = cand.trim().to_ascii_lowercase();
+        if !k.is_empty() && !probes.iter().any(|p| p == &k) {
+            probes.push(k);
+        }
+    }
+    let Some(candidates) = probes.iter().find_map(|k| prices.by_name.get(k)) else {
+        return (None, None);
+    };
+    crate::pricing::match_viscera_entry(
+        candidates,
+        &item.tooltip.implicit_mods,
+        &item.tooltip.explicit_mods,
+    )
+    .map(|(entry, include_hint)| {
+        let hint = include_hint
+            .then(|| entry.variant.trim().to_string())
+            .filter(|s| !s.is_empty());
+        (Some(entry.chaos), hint)
+    })
+    .unwrap_or((None, None))
+}
+
+/// Builds checkable Trade query rows for an equipped Viscera piece.
+/// Pre-selects its rolled implicit modifier(s) with conservative roll floors (or exact caps for
+/// downside/lower-is-better modifiers) and appends an optional unchecked Item Level filter.
+pub fn build_checkable_mods_for_viscera(item: &CharacterItem) -> Vec<CheckableQueryMod> {
+    let mut mods: Vec<CheckableQueryMod> = Vec::new();
+    let mut seq = 0usize;
+
+    let mut push_viscera_mod = |kind: QueryModKind, raw_line: &str| {
+        let clean = crate::poe_api::strip_poe_markup(raw_line);
+        let clean = clean.trim();
+        if clean.is_empty() {
+            return;
+        }
+        let lower = clean.to_ascii_lowercase();
+        let template = normalize_trade_template(clean);
+        let nums = extract_mod_numbers(clean);
+        let val = if nums.len() >= 2 && template.contains("# to #") && lower.contains(" damage") {
+            Some((nums[0] + nums[1]) * 0.5)
+        } else {
+            nums.first().copied()
+        };
+        let meta = find_item_mod_meta(item, kind, clean);
+        let roll_min = meta.and_then(|m| m.roll_min);
+        let roll_max = meta.and_then(|m| m.roll_max);
+        let trade_hash = meta.and_then(|m| m.trade_hash.clone());
+        let lower_better = is_lower_better_mod(&lower);
+
+        let (range_min, range_max, exact_min, exact_max, is_max_roll) = match val {
+            Some(v) => {
+                if let (Some(mn), Some(mx)) = (roll_min, roll_max) {
+                    if mx > mn + 1e-6 {
+                        if lower_better {
+                            let perfect = v <= mn + 1e-6;
+                            let r_max = awakened_percent_roll_delta_ceil(v, mn, mx);
+                            (None, Some(r_max), None, Some(v), perfect)
+                        } else {
+                            let perfect = v >= mx - 1e-6;
+                            let r_min = awakened_percent_roll_delta_floor(v, mn, mx);
+                            (Some(r_min), None, Some(v), None, perfect)
+                        }
+                    } else if lower_better {
+                        (None, Some(v), None, Some(v), false)
+                    } else {
+                        (Some(v), None, Some(v), None, false)
+                    }
+                } else if lower_better {
+                    let r_max = (v * 1.10).ceil();
+                    (None, Some(r_max), None, Some(v), false)
+                } else {
+                    let r_min = awakened_percent_roll_floor(v);
+                    (Some(r_min), None, Some(v), None, false)
+                }
+            }
+            None => (None, None, None, None, false),
+        };
+
+        let exact_roll = is_max_roll || val.is_some_and(|v| v <= 3.0 && (v - v.round()).abs() < 0.01);
+        let is_implicit = kind == QueryModKind::Implicit;
+        mods.push(CheckableQueryMod {
+            id: format!("{}:vm{seq}", item.id),
+            kind,
+            raw_text: clean.to_string(),
+            short_label: shorten_mod_label(clean),
+            template,
+            exact_lower: lower,
+            trade_hash,
+            rolled_value: val,
+            roll_min,
+            roll_max,
+            is_max_roll,
+            is_constant_unique_mod: false,
+            is_variant_mod: is_implicit,
+            is_timeless_seed: false,
+            range_min,
+            range_max,
+            exact_min,
+            exact_max,
+            exact_roll,
+            option_text: None,
+            priority: if is_implicit { 95 } else { 80 },
+            selected: is_implicit,
+            auto_selected: is_implicit,
+        });
+        seq += 1;
+    };
+
+    for line in &item.tooltip.implicit_mods {
+        push_viscera_mod(QueryModKind::Implicit, line);
+    }
+    for line in &item.tooltip.explicit_mods {
+        push_viscera_mod(QueryModKind::Explicit, line);
+    }
+
+    if item.ilvl > 0 {
+        let ilvl = item.ilvl as f64;
+        mods.push(CheckableQueryMod {
+            id: format!("{}:ilvl", item.id),
+            kind: QueryModKind::ItemLevel,
+            raw_text: format!("Item Level: {}", item.ilvl),
+            short_label: format!("iLvl {}", item.ilvl),
+            template: String::new(),
+            exact_lower: String::new(),
+            trade_hash: None,
+            rolled_value: Some(ilvl),
+            roll_min: Some(1.0),
+            roll_max: Some(100.0),
+            is_max_roll: false,
+            is_constant_unique_mod: false,
+            is_variant_mod: false,
+            is_timeless_seed: false,
+            range_min: Some(ilvl),
+            range_max: None,
+            exact_min: Some(ilvl),
+            exact_max: None,
+            exact_roll: true,
+            option_text: None,
+            priority: 30,
+            selected: false,
+            auto_selected: false,
+        });
+    }
+
+    mods
+}
+
+/// Builds the complete list of equipped Viscera (`VisceraHead`, `VisceraBody`, `VisceraArm`,
+/// `VisceraLeg`) priced instantly via `poe.ninja` with checkable rolled implicit filters.
+pub fn build_initial_character_viscera_estimates(
+    snap: &CharacterGearSnapshot,
+    prices: &PriceTable,
+) -> Vec<CharacterItemEstimate> {
+    let mut items: Vec<&CharacterItem> = snap
+        .viscera
+        .iter()
+        .filter(|i| !i.id.trim().is_empty())
+        .collect();
+    items.sort_by(|a, b| {
+        crate::poe_api::viscera_slot_order(&a.inventory_id)
+            .cmp(&crate::poe_api::viscera_slot_order(&b.inventory_id))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    items
+        .into_iter()
+        .map(|item| {
+            let (ninja_chaos, ninja_variant) = lookup_character_viscera_in_ninja(item, prices);
+            let mods = build_checkable_mods_for_viscera(item);
+            let (source, note) = if ninja_chaos.is_some() {
+                (
+                    UniqueEstimateSource::PoeNinja,
+                    "poe.ninja baseline".to_string(),
+                )
+            } else {
+                (
+                    UniqueEstimateSource::Manual,
+                    "Click Estimate Viscera or Check Trade".to_string(),
+                )
+            };
+            CharacterItemEstimate {
+                item_id: item.id.clone(),
+                slot_id: item.inventory_id.clone(),
+                slot_label: friendly_slot_label(&item.inventory_id).to_string(),
+                name: item.name.clone(),
+                base_type: item.base_type.clone(),
+                frame_type: if item.frame_type == 0 {
+                    15
+                } else {
+                    item.frame_type
+                },
+                ilvl: item.ilvl,
+                icon: item.icon.clone(),
+                links: 0,
+                corrupted: item.corrupted,
+                is_relic: false,
+                mods,
+                include_non_corrupted: false,
+                match_base_type: true,
+                ninja_chaos,
+                ninja_variant,
+                trade_chaos: None,
+                trade_listing_count: 0,
+                trade_query_url: None,
+                last_queried_mods: Vec::new(),
+                is_ninja_nobrainer: false,
+                source,
+                note,
+                checking: false,
+                error: None,
+                paid_amount: None,
+                paid_currency: None,
+                paid_chaos: None,
+                user_customized: false,
+                is_gem: false,
+                is_support_gem: false,
+                gem_level: None,
+                gem_quality: None,
+                gem_imbued: false,
+                is_viscera: true,
+            }
+        })
+        .collect()
 }
 
 /// Applies persisted SQLite cost-basis records, saved user checkbox/option preferences, AND
@@ -4640,7 +4941,8 @@ impl TradePriceClient {
             None
         };
         let is_gem = item.frame_type == 4 && !item.is_abyss_jewel;
-        let is_unique = matches!(item.frame_type, 3 | 9 | 10);
+        let is_viscera = is_viscera_item(item);
+        let is_unique = !is_viscera && matches!(item.frame_type, 3 | 9 | 10);
         let gem_items_map = if is_gem {
             Some(self.load_or_fetch_gem_items().await)
         } else {
@@ -4883,26 +5185,33 @@ impl TradePriceClient {
                     );
                 }
             }
-            if !is_gem && !non_corr && item.corrupted {
+            if !is_gem && !is_viscera && !non_corr && item.corrupted {
                 // Awakened `pathofexile-trade.ts:344-346`: separate single vs twice corrupted listings
                 misc_inner.insert(
                     "twice_corrupted".to_string(),
                     serde_json::json!({ "option": if item.twice_corrupted { "true" } else { "false" } }),
                 );
             }
-            if !is_gem && !item.mirrored {
+            if !is_gem && !is_viscera && !item.mirrored {
                 misc_inner.insert(
                     "mirrored".to_string(),
                     serde_json::json!({ "option": "false" }),
                 );
             }
-            if !is_gem && !is_unique && !item.fractured && !item.corrupted && !item.mirrored {
+            if !is_gem
+                && !is_viscera
+                && !is_unique
+                && !item.fractured
+                && !item.corrupted
+                && !item.mirrored
+            {
                 misc_inner.insert(
                     "fractured_item".to_string(),
                     serde_json::json!({ "option": "false" }),
                 );
             }
             if !is_gem
+                && !is_viscera
                 && !is_unique
                 && !item.split
                 && !item.corrupted
@@ -5006,7 +5315,7 @@ impl TradePriceClient {
             }
 
             let mut type_filter_inner = serde_json::Map::new();
-            if !is_gem && !is_unique && !match_base_type {
+            if is_viscera || (!is_gem && !is_unique && !match_base_type) {
                 if let Some(cat) = trade_category_for_item(item) {
                     type_filter_inner.insert(
                         "category".to_string(),
@@ -5019,7 +5328,7 @@ impl TradePriceClient {
                     "rarity".to_string(),
                     serde_json::json!({ "option": "magic" }),
                 );
-            } else if !is_unique && !is_gem {
+            } else if !is_unique && !is_gem && !is_viscera {
                 type_filter_inner.insert(
                     "rarity".to_string(),
                     serde_json::json!({ "option": "nonunique" }),
@@ -5055,6 +5364,23 @@ impl TradePriceClient {
                     "type".to_string(),
                     resolve_gem_trade_type(item, gem_items_map.as_deref().unwrap_or(&empty_gems)),
                 );
+            } else if is_viscera {
+                if match_base_type {
+                    let raw_base = if !item.base_type.trim().is_empty() {
+                        item.base_type.as_str()
+                    } else if !item.type_line.trim().is_empty() {
+                        item.type_line.as_str()
+                    } else {
+                        item.name.as_str()
+                    };
+                    let (trade_base, tier_prefix) = split_viscera_trade_type(raw_base);
+                    if !trade_base.is_empty() {
+                        query_obj.insert("type".to_string(), serde_json::json!(trade_base));
+                    }
+                    if let Some(prefix) = tier_prefix {
+                        query_obj.insert("term".to_string(), serde_json::json!(prefix));
+                    }
+                }
             } else if is_unique {
                 query_obj.insert("name".to_string(), serde_json::json!(item.name));
                 if match_base_type && !item.base_type.is_empty() {
@@ -5477,6 +5803,7 @@ mod tests {
             fetched_at: Utc::now(),
             equipped: vec![flask],
             passive_jewels: vec![ff],
+            viscera: Vec::new(),
             passive_global_mods: Vec::new(),
             has_third_ring_slot: false,
         };
@@ -5624,6 +5951,7 @@ mod tests {
             fetched_at: Utc::now(),
             equipped: vec![helm, mb],
             passive_jewels: vec![cluster8],
+            viscera: Vec::new(),
             passive_global_mods: Vec::new(),
             has_third_ring_slot: false,
         };
@@ -6296,6 +6624,7 @@ mod tests {
             fetched_at: Utc::now(),
             equipped: vec![chest, belt, w2],
             passive_jewels: Vec::new(),
+            viscera: Vec::new(),
             passive_global_mods: Vec::new(),
             has_third_ring_slot: false,
         };
@@ -6516,5 +6845,122 @@ mod tests {
             trade_currency_to_chaos(2.0, "mirror-shard", &prices),
             Some(19000.0)
         );
+    }
+
+    #[test]
+    fn viscera_estimates_price_via_ninja_split_trade_types_and_build_implicit_mods() {
+        assert_eq!(
+            split_viscera_trade_type("Greater Shaper's Head"),
+            ("Shaper's Head", Some("Greater"))
+        );
+        assert_eq!(
+            split_viscera_trade_type("Lesser Champion's Banner"),
+            ("Champion's Banner", Some("Lesser"))
+        );
+        assert_eq!(
+            split_viscera_trade_type("Defaced Bust"),
+            ("Defaced Bust", None)
+        );
+
+        let mut head = sample_item(
+            "v_head",
+            "VisceraHead",
+            15,
+            "Greater Shaper's Head",
+            "Greater Shaper's Head",
+            0,
+            false,
+            &[],
+            &[],
+            &["Utility Flasks gain 2 Charges every 3 seconds"],
+            &[],
+            &[],
+        );
+        head.ilvl = 85;
+        head.tooltip.properties = vec!["Head".into()];
+        head.tooltip.mod_meta = vec![ItemModMeta {
+            domain: "implicit".into(),
+            text: "Utility Flasks gain 2 Charges every 3 seconds".into(),
+            trade_hash: Some("implicit.stat_999111".into()),
+            roll_min: Some(1.0),
+            roll_max: Some(2.0),
+            tier: None,
+        }];
+
+        let mut body = sample_item(
+            "v_body",
+            "VisceraBody",
+            15,
+            "Lesser Champion's Banner",
+            "Lesser Champion's Banner",
+            0,
+            false,
+            &[],
+            &[],
+            &["Enemies near your Banner take 5% increased Cold Damage"],
+            &[],
+            &[],
+        );
+        body.ilvl = 74;
+        body.tooltip.properties = vec!["Torso".into()];
+
+        assert_eq!(trade_category_for_item(&head), Some("viscera.head"));
+        assert_eq!(trade_category_for_item(&body), Some("viscera.body"));
+
+        let mut prices = PriceTable {
+            divine_chaos: 190.0,
+            ..PriceTable::default()
+        };
+        prices.by_name.insert(
+            "greater shaper's head".into(),
+            vec![PriceEntry {
+                name: "Greater Shaper's Head".into(),
+                category: "Viscera".into(),
+                variant: "Utility Flasks gain # Charges every # seconds".into(),
+                chaos: 950.0,
+                change_7d_pct: Some(5.0),
+                sparkline: Vec::new(),
+            }],
+        );
+        prices.by_name.insert(
+            "lesser champion's banner".into(),
+            vec![PriceEntry {
+                name: "Lesser Champion's Banner".into(),
+                category: "Viscera".into(),
+                variant: "Enemies near your Banner take #% increased Cold Damage".into(),
+                chaos: 40.0,
+                change_7d_pct: None,
+                sparkline: Vec::new(),
+            }],
+        );
+
+        let snap = CharacterGearSnapshot {
+            character_name: "Exile".into(),
+            league: "Covens".into(),
+            class: "Elementalist".into(),
+            level: 98,
+            fetched_at: Utc::now(),
+            equipped: Vec::new(),
+            passive_jewels: Vec::new(),
+            viscera: vec![body, head],
+            passive_global_mods: Vec::new(),
+            has_third_ring_slot: false,
+        };
+
+        let ests = build_initial_character_viscera_estimates(&snap, &prices);
+        assert_eq!(ests.len(), 2);
+        // Sorted Head -> Body
+        assert_eq!(ests[0].item_id, "v_head");
+        assert_eq!(ests[0].slot_label, "Head");
+        assert!(ests[0].is_viscera);
+        assert!(ests[0].match_base_type);
+        assert!(!ests[0].include_non_corrupted);
+        assert_eq!(ests[0].ninja_chaos, Some(950.0));
+        assert!(ests[0].mods.iter().any(|m| m.kind == QueryModKind::Implicit && m.selected && m.is_max_roll));
+        assert!(ests[0].mods.iter().any(|m| m.kind == QueryModKind::ItemLevel && !m.selected));
+
+        assert_eq!(ests[1].item_id, "v_body");
+        assert_eq!(ests[1].slot_label, "Body");
+        assert_eq!(ests[1].ninja_chaos, Some(40.0));
     }
 }

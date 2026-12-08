@@ -370,6 +370,10 @@ pub struct CharacterGearSnapshot {
     pub equipped: Vec<CharacterItem>,
     /// Jewels & Cluster Jewels socketed in the Passive Skill Tree (`get-passive-skills`).
     pub passive_jewels: Vec<CharacterItem>,
+    /// Equipped Wickerman / league-mechanic Viscera (`VisceraHead`, `VisceraBody`,
+    /// `VisceraArm`, `VisceraLeg` from `get-items` `items` or `wickerman` arrays).
+    #[serde(default)]
+    pub viscera: Vec<CharacterItem>,
     /// Global gem level / quality modifier lines resolved from allocated passive tree nodes,
     /// masteries (`Cold Mastery`, `Chaos Mastery`, `Critical Mastery`), and `skill_overrides`
     /// (such as Runegrafts & Tattoos).
@@ -418,6 +422,10 @@ impl CharacterGearSnapshot {
             .iter()
             .filter(|i| i.inventory_id.eq_ignore_ascii_case("Flask"))
             .count()
+    }
+
+    pub fn viscera_count(&self) -> usize {
+        self.viscera.len()
     }
 
     pub fn total_socketed_gems(&self) -> usize {
@@ -1349,6 +1357,9 @@ impl PoeApiClient {
                     snap.passive_jewels = parsed.jewels;
                     snap.passive_global_mods = parsed.global_mods;
                     snap.has_third_ring_slot = parsed.has_third_ring_slot;
+                    if !parsed.viscera.is_empty() {
+                        merge_equipped_viscera(&mut snap.viscera, parsed.viscera);
+                    }
                     None
                 }
                 Err(err) => Some(format!("Passive jewels parse skipped: {err}")),
@@ -1431,6 +1442,93 @@ fn raw_to_character_item(raw: RawPoeItem) -> CharacterItem {
     }
 }
 
+pub fn is_viscera_inventory_slot(inventory_id: &str) -> bool {
+    inventory_id.eq_ignore_ascii_case("VisceraHead")
+        || inventory_id.eq_ignore_ascii_case("VisceraBody")
+        || inventory_id.eq_ignore_ascii_case("VisceraArm")
+        || inventory_id.eq_ignore_ascii_case("VisceraLeg")
+}
+
+pub fn viscera_slot_order(inventory_id: &str) -> u8 {
+    if inventory_id.eq_ignore_ascii_case("VisceraHead") {
+        0
+    } else if inventory_id.eq_ignore_ascii_case("VisceraBody") {
+        1
+    } else if inventory_id.eq_ignore_ascii_case("VisceraArm") {
+        2
+    } else if inventory_id.eq_ignore_ascii_case("VisceraLeg") {
+        3
+    } else {
+        4
+    }
+}
+
+fn canonicalize_viscera_inventory_id(item: &CharacterItem) -> String {
+    if item.inventory_id.eq_ignore_ascii_case("VisceraHead") {
+        return "VisceraHead".to_string();
+    }
+    if item.inventory_id.eq_ignore_ascii_case("VisceraBody") {
+        return "VisceraBody".to_string();
+    }
+    if item.inventory_id.eq_ignore_ascii_case("VisceraArm") {
+        return "VisceraArm".to_string();
+    }
+    if item.inventory_id.eq_ignore_ascii_case("VisceraLeg") {
+        return "VisceraLeg".to_string();
+    }
+    for prop_line in &item.tooltip.properties {
+        let pl = prop_line.trim().to_ascii_lowercase();
+        if pl == "head" {
+            return "VisceraHead".to_string();
+        }
+        if pl == "torso" || pl == "body" {
+            return "VisceraBody".to_string();
+        }
+        if pl == "upper limb" || pl == "arm" {
+            return "VisceraArm".to_string();
+        }
+        if pl == "lower limb" || pl == "leg" {
+            return "VisceraLeg".to_string();
+        }
+    }
+    if !item.inventory_id.trim().is_empty() {
+        item.inventory_id.clone()
+    } else {
+        "Viscera".to_string()
+    }
+}
+
+fn is_equipped_viscera_raw(raw: &RawPoeItem) -> bool {
+    if is_viscera_inventory_slot(&raw.inventory_id) {
+        return true;
+    }
+    raw.frame_type == 15
+        && !raw.inventory_id.eq_ignore_ascii_case("MainInventory")
+        && !raw.inventory_id.to_ascii_lowercase().starts_with("stash")
+}
+
+fn merge_equipped_viscera(dest: &mut Vec<CharacterItem>, incoming: Vec<CharacterItem>) {
+    for mut item in incoming {
+        item.inventory_id = canonicalize_viscera_inventory_id(&item);
+        let dup = if !item.id.trim().is_empty() {
+            dest.iter().any(|existing| existing.id == item.id)
+        } else {
+            dest.iter().any(|existing| {
+                existing.inventory_id.eq_ignore_ascii_case(&item.inventory_id)
+                    && existing.name.eq_ignore_ascii_case(&item.name)
+            })
+        };
+        if !dup {
+            dest.push(item);
+        }
+    }
+    dest.sort_by(|a, b| {
+        viscera_slot_order(&a.inventory_id)
+            .cmp(&viscera_slot_order(&b.inventory_id))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
 fn is_equipped_inventory_slot(inventory_id: &str) -> bool {
     matches!(
         inventory_id,
@@ -1483,17 +1581,35 @@ pub fn parse_character_items_response(
         .unwrap_or(0)
         .min(u32::MAX as u64) as u32;
 
-    let equipped: Vec<CharacterItem> = root
-        .get("items")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(parse_raw_item)
-                .filter(|raw| is_equipped_inventory_slot(&raw.inventory_id))
-                .map(raw_to_character_item)
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut equipped: Vec<CharacterItem> = Vec::new();
+    let mut viscera: Vec<CharacterItem> = Vec::new();
+    if let Some(arr) = root.get("items").and_then(|v| v.as_array()) {
+        for raw in arr.iter().filter_map(parse_raw_item) {
+            if is_equipped_inventory_slot(&raw.inventory_id) {
+                equipped.push(raw_to_character_item(raw));
+            } else if is_equipped_viscera_raw(&raw) {
+                viscera.push(raw_to_character_item(raw));
+            }
+        }
+    }
+    for wick_arr in [
+        root.get("wickerman").and_then(|v| v.as_array()),
+        root.get("character")
+            .and_then(|c| c.get("wickerman"))
+            .and_then(|v| v.as_array()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let extra: Vec<CharacterItem> = wick_arr
+            .iter()
+            .filter_map(parse_raw_item)
+            .map(raw_to_character_item)
+            .collect();
+        merge_equipped_viscera(&mut viscera, extra);
+    }
+    let initial_viscera = std::mem::take(&mut viscera);
+    merge_equipped_viscera(&mut viscera, initial_viscera);
 
     Ok(CharacterGearSnapshot {
         character_name,
@@ -1503,6 +1619,7 @@ pub fn parse_character_items_response(
         fetched_at: chrono::Utc::now(),
         equipped,
         passive_jewels: Vec::new(),
+        viscera,
         passive_global_mods: Vec::new(),
         has_third_ring_slot: false,
     })
@@ -1512,6 +1629,7 @@ pub fn parse_character_items_response(
 #[derive(Debug, Clone, Default)]
 pub struct PassiveSkillsParsed {
     pub jewels: Vec<CharacterItem>,
+    pub viscera: Vec<CharacterItem>,
     pub global_mods: Vec<String>,
     /// True when `The Unseen Hand` (Nameless Bloodline Ascendancy node `43902`, `+1 Ring Slot`) is allocated.
     pub has_third_ring_slot: bool,
@@ -1528,16 +1646,27 @@ pub fn parse_passive_skills_response(body: &str) -> Result<PassiveSkillsParsed> 
     })?;
     check_ggg_error(&root, "get-passive-skills")?;
 
-    let mut jewels: Vec<CharacterItem> = root
-        .get("items")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(parse_raw_item)
-                .map(raw_to_character_item)
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut jewels: Vec<CharacterItem> = Vec::new();
+    let mut viscera: Vec<CharacterItem> = Vec::new();
+    if let Some(arr) = root.get("items").and_then(|v| v.as_array()) {
+        for raw in arr.iter().filter_map(parse_raw_item) {
+            if is_equipped_viscera_raw(&raw) {
+                viscera.push(raw_to_character_item(raw));
+            } else {
+                jewels.push(raw_to_character_item(raw));
+            }
+        }
+    }
+    if let Some(wick_arr) = root.get("wickerman").and_then(|v| v.as_array()) {
+        let extra: Vec<CharacterItem> = wick_arr
+            .iter()
+            .filter_map(parse_raw_item)
+            .map(raw_to_character_item)
+            .collect();
+        merge_equipped_viscera(&mut viscera, extra);
+    }
+    let initial_viscera = std::mem::take(&mut viscera);
+    merge_equipped_viscera(&mut viscera, initial_viscera);
 
     // Organize cleanly: Cluster Jewels -> Unique Jewels -> Rare -> Magic -> socket index
     jewels.sort_by(|a, b| {
@@ -1644,6 +1773,7 @@ pub fn parse_passive_skills_response(body: &str) -> Result<PassiveSkillsParsed> 
 
     Ok(PassiveSkillsParsed {
         jewels,
+        viscera,
         global_mods: passive_global_mods,
         has_third_ring_slot,
     })
@@ -4288,5 +4418,112 @@ mod tests {
         assert_eq!(fb_bonuses.effective_level(), 31);
         assert_eq!(fb_bonuses.global_quality, 29);
         assert_eq!(fb_bonuses.socket_colour_quality, 10);
+    }
+
+    #[test]
+    fn parse_character_items_collects_equipped_viscera_from_items_and_wickerman() {
+        let json = r#"{
+            "character": {"name": "WickExile", "league": "Covens", "class": "Elementalist", "level": 97},
+            "items": [
+                {
+                    "id": "helm1",
+                    "inventoryId": "Helm",
+                    "name": "Crown of Eyes",
+                    "typeLine": "Hubris Circlet",
+                    "baseType": "Hubris Circlet",
+                    "frameType": 3
+                },
+                {
+                    "id": "visc_leg",
+                    "inventoryId": "VisceraLeg",
+                    "name": "",
+                    "typeLine": "Greater Arachnid Leg",
+                    "baseType": "Greater Arachnid Leg",
+                    "frameType": 15,
+                    "ilvl": 84,
+                    "properties": [{"name": "Lower Limb", "values": [], "displayMode": 0}],
+                    "implicitMods": ["Immune to Hinder"]
+                },
+                {
+                    "id": "visc_head",
+                    "inventoryId": "VisceraHead",
+                    "name": "",
+                    "typeLine": "Greater Shaper's Head",
+                    "baseType": "Greater Shaper's Head",
+                    "frameType": 15,
+                    "ilvl": 85,
+                    "properties": [{"name": "Head", "values": [], "displayMode": 0}],
+                    "implicitMods": [
+                        {
+                            "description": "Utility Flasks gain 2 Charges every 3 seconds",
+                            "domain": "implicit",
+                            "hash": "stat.implicit.stat_123456",
+                            "mods": [{"magnitudes": [{"min": "1", "max": "2"}]}]
+                        }
+                    ]
+                },
+                {
+                    "id": "bag_visc",
+                    "inventoryId": "MainInventory",
+                    "name": "",
+                    "typeLine": "Lesser Pocked Leg",
+                    "baseType": "Lesser Pocked Leg",
+                    "frameType": 15,
+                    "implicitMods": ["5% increased Armour"]
+                }
+            ],
+            "wickerman": [
+                {
+                    "id": "visc_body",
+                    "name": "",
+                    "typeLine": "Lesser Champion's Banner",
+                    "baseType": "Lesser Champion's Banner",
+                    "frameType": 15,
+                    "ilvl": 78,
+                    "properties": [{"name": "Torso", "values": [], "displayMode": 0}],
+                    "implicitMods": ["Enemies near your Banner take 5% increased Cold Damage"]
+                },
+                {
+                    "id": "visc_head",
+                    "inventoryId": "VisceraHead",
+                    "name": "",
+                    "typeLine": "Greater Shaper's Head",
+                    "baseType": "Greater Shaper's Head",
+                    "frameType": 15
+                },
+                {
+                    "id": "visc_arm",
+                    "inventoryId": "VisceraArm",
+                    "name": "",
+                    "typeLine": "Greater Scorched Arm",
+                    "baseType": "Greater Scorched Arm",
+                    "frameType": 15,
+                    "ilvl": 83,
+                    "properties": [{"name": "Upper Limb", "values": [], "displayMode": 0}],
+                    "implicitMods": ["Ignites you inflict deal Damage 12% Faster"]
+                }
+            ]
+        }"#;
+
+        let snap = parse_character_items_response(json, "Fallback").unwrap();
+        assert_eq!(snap.equipped.len(), 1);
+        assert_eq!(snap.equipped[0].id, "helm1");
+
+        // All 4 equipped Viscera collected, deduped, MainInventory excluded, sorted Head->Body->Arm->Leg
+        assert_eq!(snap.viscera.len(), 4);
+        let slots: Vec<&str> = snap.viscera.iter().map(|v| v.inventory_id.as_str()).collect();
+        assert_eq!(slots, vec!["VisceraHead", "VisceraBody", "VisceraArm", "VisceraLeg"]);
+        assert_eq!(snap.viscera[0].name, "Greater Shaper's Head");
+        assert_eq!(snap.viscera[1].name, "Lesser Champion's Banner");
+        assert_eq!(snap.viscera[2].name, "Greater Scorched Arm");
+        assert_eq!(snap.viscera[3].name, "Greater Arachnid Leg");
+        assert_eq!(
+            snap.viscera[0].tooltip.implicit_mods,
+            vec!["Utility Flasks gain 2 Charges every 3 seconds"]
+        );
+        assert_eq!(
+            snap.viscera[0].tooltip.mod_meta[0].trade_hash.as_deref(),
+            Some("implicit.stat_123456")
+        );
     }
 }

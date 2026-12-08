@@ -4716,6 +4716,9 @@ impl PoeWealthApp {
                     gems_chaos: state.build_gems_chaos,
                     gems_priced: state.build_gems_priced,
                     gems_total: state.build_gems_total,
+                    viscera_chaos: state.build_viscera_chaos,
+                    viscera_priced: state.build_viscera_priced,
+                    viscera_total: state.build_viscera_total,
                 });
                 if avail_w >= 720.0 {
                     let card_w = ((avail_w - gap * 3.0) / 4.0).floor();
@@ -7146,6 +7149,7 @@ impl PoeWealthApp {
                                         let (title_col, border_col, _) =
                                             poe_rarity_palette(ev.new_frame_type);
                                         let is_gem = ev.item_kind == "gem";
+                                        let is_viscera = ev.item_kind == "viscera";
                                         let rp = ui.painter();
                                         let bg = if resp.hovered() {
                                             Color32::from_rgb(23, 27, 36)
@@ -7191,7 +7195,13 @@ impl PoeWealthApp {
                                                 &ev.new_icon,
                                             );
                                         } else {
-                                            let initial = if is_gem { "G" } else { "I" };
+                                            let initial = if is_gem {
+                                                "G"
+                                            } else if is_viscera {
+                                                "V"
+                                            } else {
+                                                "I"
+                                            };
                                             rp.text(
                                                 icon_r.center(),
                                                 egui::Align2::CENTER_CENTER,
@@ -15783,6 +15793,9 @@ struct BuildApproxCardInfo {
     gems_chaos: f64,
     gems_priced: usize,
     gems_total: usize,
+    viscera_chaos: f64,
+    viscera_priced: usize,
+    viscera_total: usize,
 }
 
 /// Computes an authentic dynamic width for Stash hover tooltips (matching the Character tab):
@@ -16101,25 +16114,37 @@ fn render_net_worth_kpi_card(
                     mid_c.round()
                 )
             };
-            let breakdown_lines = if b.gems_total > 0 {
-                format!(
-                    "Equipped Gear: ~{} ({}/{} priced)\nEquipped Gems: ~{} ({}/{} priced)\n",
+            let mut breakdown_lines = String::new();
+            if b.gems_total > 0 || b.viscera_total > 0 {
+                breakdown_lines.push_str(&format!(
+                    "Equipped Gear: ~{} ({}/{} priced)\n",
                     format_chaos_or_div(b.gear_chaos, dr),
                     b.gear_priced,
                     b.gear_total,
-                    format_chaos_or_div(b.gems_chaos, dr),
-                    b.gems_priced,
-                    b.gems_total,
-                )
-            } else {
-                String::new()
-            };
+                ));
+                if b.gems_total > 0 {
+                    breakdown_lines.push_str(&format!(
+                        "Equipped Gems: ~{} ({}/{} priced)\n",
+                        format_chaos_or_div(b.gems_chaos, dr),
+                        b.gems_priced,
+                        b.gems_total,
+                    ));
+                }
+                if b.viscera_total > 0 {
+                    breakdown_lines.push_str(&format!(
+                        "Equipped Viscera: ~{} ({}/{} priced)\n",
+                        format_chaos_or_div(b.viscera_chaos, dr),
+                        b.viscera_priced,
+                        b.viscera_total,
+                    ));
+                }
+            }
             let tip = format!(
                 "Approximate equipped build value ({}/{} items priced from saved Trade checks, poe.ninja & Paid costs)\n\
                  {breakdown_lines}\
                  Total Estimate: ~{hi_div:.1} div ({:.0}c)\n\
                  Conservative resale range (-15% to 0%): {:.0}-{:.0} div\n\
-                 Tracked separately so equipped gear & gems never inflate liquid Stash Net Worth.",
+                 Tracked separately so equipped gear, gems & viscera never inflate liquid Stash Net Worth.",
                 b.priced, b.total, mid_c, lo_div, hi_div
             );
             (approx_str, range_txt, tip)

@@ -1155,73 +1155,21 @@ impl PriceTable {
         item: &NormalizedItem,
         candidates: &[PriceEntry],
     ) -> Option<PricedMatch> {
-        let visc_rows: Vec<&PriceEntry> = candidates
-            .iter()
-            .filter(|e| e.category == "Viscera")
-            .collect();
-        if visc_rows.is_empty() {
-            return None;
-        }
-
-        let mods: &[String] = if !item.tooltip.implicit_mods.is_empty() {
-            &item.tooltip.implicit_mods
-        } else {
-            &item.tooltip.explicit_mods
-        };
-
-        let make_match = |e: &PriceEntry, include_hint: bool| PricedMatch {
-            unit_chaos: e.chaos,
+        let (picked, include_hint) = match_viscera_entry(
+            candidates,
+            &item.tooltip.implicit_mods,
+            &item.tooltip.explicit_mods,
+        )?;
+        Some(PricedMatch {
+            unit_chaos: picked.chaos,
             category: "Viscera".to_string(),
-            change_7d_pct: e.change_7d_pct,
-            sparkline: e.sparkline.clone(),
-            graph_slots: self.graph_slots_for_entry(e),
+            change_7d_pct: picked.change_7d_pct,
+            sparkline: picked.sparkline.clone(),
+            graph_slots: self.graph_slots_for_entry(picked),
             variant_hint: include_hint
-                .then(|| e.variant.clone())
+                .then(|| picked.variant.clone())
                 .filter(|s| !s.is_empty()),
-        };
-
-        if !mods.is_empty() {
-            let norm_lines: Vec<String> = mods
-                .iter()
-                .map(|m| normalize_poe_mod_template(m))
-                .filter(|s| !s.is_empty())
-                .collect();
-            let full_norm = norm_lines.join(" / ");
-
-            // 1. Exact full match (covers single-line and `" / "`-joined multi-line Viscera 100%)
-            if let Some(exact) = visc_rows
-                .iter()
-                .find(|e| normalize_poe_mod_template(&e.variant) == full_norm)
-            {
-                return Some(make_match(exact, true));
-            }
-
-            // 2. Multi-implicit Viscera (e.g. Coven Queen's Crown): match any individual implicit
-            //    line (or contiguous multi-line template) and pick the highest-value rolled mod.
-            if let Some(best) = visc_rows
-                .iter()
-                .filter(|e| {
-                    let v_norm = normalize_poe_mod_template(&e.variant);
-                    !v_norm.is_empty()
-                        && (norm_lines.iter().any(|l| l == &v_norm)
-                            || (v_norm.contains(" / ") && full_norm.contains(&v_norm)))
-                })
-                .max_by(|a, b| a.chaos.total_cmp(&b.chaos))
-            {
-                return Some(make_match(best, true));
-            }
-        }
-
-        // 3. Unambiguous single-variant Viscera: expose its poe.ninja mod template even before re-sync.
-        if visc_rows.len() == 1 {
-            return Some(make_match(visc_rows[0], true));
-        }
-
-        // 4. Multi-variant Viscera without synced implicit mods yet: conservative floor price.
-        visc_rows
-            .iter()
-            .min_by(|a, b| a.chaos.total_cmp(&b.chaos))
-            .map(|e| make_match(e, false))
+        })
     }
 
     /// Resolves exact prices for all Path of Exile map classes:
@@ -1921,6 +1869,72 @@ pub(crate) fn match_skill_gem_entry(
                 .min_by(|a, b| a.chaos.total_cmp(&b.chaos))
         })?;
     Some((picked, exact_probe))
+}
+
+/// Matches a Viscera item's rolled `implicit_mods` (or fallback `explicit_mods`) against
+/// `poe.ninja`'s `Viscera` rows, supporting single-line, `" / "`-joined multi-line, and
+/// multi-implicit bases (e.g. Coven Queen's Crown). Returns `(entry, include_variant_hint)`.
+pub fn match_viscera_entry<'a>(
+    candidates: &'a [PriceEntry],
+    implicit_mods: &[String],
+    explicit_mods: &[String],
+) -> Option<(&'a PriceEntry, bool)> {
+    let visc_rows: Vec<&PriceEntry> = candidates
+        .iter()
+        .filter(|e| e.category == "Viscera")
+        .collect();
+    if visc_rows.is_empty() {
+        return None;
+    }
+
+    let mods: &[String] = if !implicit_mods.is_empty() {
+        implicit_mods
+    } else {
+        explicit_mods
+    };
+
+    if !mods.is_empty() {
+        let norm_lines: Vec<String> = mods
+            .iter()
+            .map(|m| normalize_poe_mod_template(m))
+            .filter(|s| !s.is_empty())
+            .collect();
+        let full_norm = norm_lines.join(" / ");
+
+        // 1. Exact full match (covers single-line and `" / "`-joined multi-line Viscera 100%)
+        if let Some(exact) = visc_rows
+            .iter()
+            .find(|e| normalize_poe_mod_template(&e.variant) == full_norm)
+        {
+            return Some((exact, true));
+        }
+
+        // 2. Multi-implicit Viscera (e.g. Coven Queen's Crown): match any individual implicit
+        //    line (or contiguous multi-line template) and pick the highest-value rolled mod.
+        if let Some(best) = visc_rows
+            .iter()
+            .filter(|e| {
+                let v_norm = normalize_poe_mod_template(&e.variant);
+                !v_norm.is_empty()
+                    && (norm_lines.iter().any(|l| l == &v_norm)
+                        || (v_norm.contains(" / ") && full_norm.contains(&v_norm)))
+            })
+            .max_by(|a, b| a.chaos.total_cmp(&b.chaos))
+        {
+            return Some((best, true));
+        }
+    }
+
+    // 3. Unambiguous single-variant Viscera: expose its poe.ninja mod template even before re-sync.
+    if visc_rows.len() == 1 {
+        return Some((visc_rows[0], true));
+    }
+
+    // 4. Multi-variant Viscera without synced implicit mods yet: conservative floor price.
+    visc_rows
+        .iter()
+        .min_by(|a, b| a.chaos.total_cmp(&b.chaos))
+        .map(|e| (*e, false))
 }
 
 /// Normalizes a rolled Path of Exile modifier line or `poe.ninja` range template into a canonical

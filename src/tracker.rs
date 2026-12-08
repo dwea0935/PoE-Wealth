@@ -32,8 +32,9 @@ use crate::pricing::{
 use crate::rate_limit::{GggRateLimiter, QuotaSnapshot};
 use crate::trade_pricing::{
     apply_gear_costs, apply_unique_roll_bounds, build_initial_character_estimates,
-    build_initial_character_gem_estimates, sort_gem_estimates, CharacterItemEstimate,
-    TradeEstimateOutcome, TradePriceClient, UniqueRollIndex,
+    build_initial_character_gem_estimates, build_initial_character_viscera_estimates,
+    sort_gem_estimates, CharacterItemEstimate, TradeEstimateOutcome, TradePriceClient,
+    UniqueRollIndex,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -535,15 +536,16 @@ pub struct TrackerState {
     pub character_gear_error: Option<String>,
     pub character_unique_estimates: Arc<Vec<CharacterItemEstimate>>,
     pub character_gem_estimates: Arc<Vec<CharacterItemEstimate>>,
+    pub character_viscera_estimates: Arc<Vec<CharacterItemEstimate>>,
     pub pending_gear_upgrades: Arc<Vec<PendingGearUpgrade>>,
     /// Chronological league-wide build upgrade/equip/unequip history (both queued and snapshot-bound).
     pub gear_upgrade_history: Arc<Vec<CharacterGearEvent>>,
-    /// Count of character gear/gem upgrade events currently queued (`snapshot_id IS NULL`)
+    /// Count of character gear/gem/viscera upgrade events currently queued (`snapshot_id IS NULL`)
     /// waiting for the next global economy snapshot.
     pub queued_gear_snapshot_events: usize,
     /// True after `Sync Char` runs until the next global economy snapshot commits the build state.
     pub char_snapshot_queued: bool,
-    /// Persisted approximate build value in Chaos (`build_gear_chaos + build_gems_chaos`),
+    /// Persisted approximate build value in Chaos (`build_gear_chaos + build_gems_chaos + build_viscera_chaos`),
     /// loaded immediately from SQLite on startup and kept strictly separate from liquid Stash Net Worth.
     pub build_approx_chaos: f64,
     pub build_approx_priced: usize,
@@ -554,6 +556,9 @@ pub struct TrackerState {
     pub build_gems_chaos: f64,
     pub build_gems_priced: usize,
     pub build_gems_total: usize,
+    pub build_viscera_chaos: f64,
+    pub build_viscera_priced: usize,
+    pub build_viscera_total: usize,
     pub character_unique_estimating: bool,
     pub character_unique_progress: Option<(usize, usize)>,
     pub character_unique_error: Option<String>,
@@ -624,6 +629,7 @@ impl TrackerState {
         self.character_unique_estimating
             || self.character_unique_estimates.iter().any(|e| e.checking)
             || self.character_gem_estimates.iter().any(|e| e.checking)
+            || self.character_viscera_estimates.iter().any(|e| e.checking)
     }
 
     pub fn divine_chaos(&self) -> f64 {
@@ -726,6 +732,8 @@ pub enum TrackerCommand {
     EstimateCharacterGems {
         weapon_set_two: bool,
     },
+    /// Runs throttled, rate-limit-aware GGG Trade API estimates for equipped Viscera.
+    EstimateCharacterViscera,
     CancelEstimateCharacterUniques,
     CharacterUniqueEstimateUpdated {
         character_name: String,
@@ -737,7 +745,7 @@ pub enum TrackerCommand {
         character_name: String,
         item_ids: Vec<String>,
         cancelled: bool,
-        is_gems: bool,
+        kind: BatchEstimateKind,
     },
     FetchStashTabList,
     RefreshTrackedStash,
@@ -1036,6 +1044,7 @@ impl TrackerHandle {
         let test_unique_est =
             build_initial_character_estimates(&test_gear, &test_prices, false, &test_rolls);
         let test_gem_est = build_initial_character_gem_estimates(&test_gear, &test_prices, false);
+        let test_viscera_est = build_initial_character_viscera_estimates(&test_gear, &test_prices);
         let test_gear_chaos: f64 = test_unique_est
             .iter()
             .filter_map(|e| e.effective_chaos())
@@ -1054,9 +1063,18 @@ impl TrackerHandle {
             .filter(|e| e.effective_chaos().is_some())
             .count();
         let test_gems_total = test_gem_est.len();
-        let test_build_chaos = test_gear_chaos + test_gems_chaos;
-        let test_build_priced = test_gear_priced + test_gems_priced;
-        let test_build_total = test_gear_total + test_gems_total;
+        let test_viscera_chaos: f64 = test_viscera_est
+            .iter()
+            .filter_map(|e| e.effective_chaos())
+            .sum();
+        let test_viscera_priced = test_viscera_est
+            .iter()
+            .filter(|e| e.effective_chaos().is_some())
+            .count();
+        let test_viscera_total = test_viscera_est.len();
+        let test_build_chaos = test_gear_chaos + test_gems_chaos + test_viscera_chaos;
+        let test_build_priced = test_gear_priced + test_gems_priced + test_viscera_priced;
+        let test_build_total = test_gear_total + test_gems_total + test_viscera_total;
         let test_gear_events = vec![
             CharacterGearEvent {
                 id: 1,
@@ -1129,6 +1147,7 @@ impl TrackerHandle {
             character_gear_error: None,
             character_unique_estimates: Arc::new(test_unique_est),
             character_gem_estimates: Arc::new(test_gem_est),
+            character_viscera_estimates: Arc::new(test_viscera_est),
             pending_gear_upgrades: Arc::new(Vec::new()),
             gear_upgrade_history: Arc::new(test_gear_events.clone()),
             queued_gear_snapshot_events: 0,
@@ -1142,6 +1161,9 @@ impl TrackerHandle {
             build_gems_chaos: test_gems_chaos,
             build_gems_priced: test_gems_priced,
             build_gems_total: test_gems_total,
+            build_viscera_chaos: test_viscera_chaos,
+            build_viscera_priced: test_viscera_priced,
+            build_viscera_total: test_viscera_total,
             character_unique_estimating: false,
             character_unique_progress: None,
             character_unique_error: None,
@@ -1960,6 +1982,7 @@ fn dummy_character_gear_for_test(now: DateTime<Utc>) -> CharacterGearSnapshot {
         fetched_at: now,
         equipped,
         passive_jewels,
+        viscera: Vec::new(),
         passive_global_mods: Vec::new(),
         has_third_ring_slot: false,
     }
@@ -2055,6 +2078,7 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         character_gear_error: None,
         character_unique_estimates: Arc::new(Vec::new()),
         character_gem_estimates: Arc::new(Vec::new()),
+        character_viscera_estimates: Arc::new(Vec::new()),
         pending_gear_upgrades: Arc::new(Vec::new()),
         gear_upgrade_history: Arc::new(init_gear_history),
         queued_gear_snapshot_events: init_queued_events,
@@ -2068,6 +2092,9 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         build_gems_chaos: init_build.gems_chaos,
         build_gems_priced: init_build.gems_priced,
         build_gems_total: init_build.gems_total,
+        build_viscera_chaos: init_build.viscera_chaos,
+        build_viscera_priced: init_build.viscera_priced,
+        build_viscera_total: init_build.viscera_total,
         character_unique_estimating: false,
         character_unique_progress: None,
         character_unique_error: None,
@@ -2225,6 +2252,7 @@ fn find_character_item_by_id(
     snap.equipped
         .iter()
         .chain(snap.passive_jewels.iter())
+        .chain(snap.viscera.iter())
         .chain(snap.equipped.iter().flat_map(|i| i.socketed_items.iter()))
         .find(|i| i.id == item_id)
         .cloned()
@@ -2239,7 +2267,10 @@ fn reload_gear_events_state(g: &mut TrackerState, db: &WealthDb, league: &str) {
 }
 
 fn refresh_build_approx(g: &mut TrackerState, db: &WealthDb) {
-    if !g.character_unique_estimates.is_empty() || !g.character_gem_estimates.is_empty() {
+    if !g.character_unique_estimates.is_empty()
+        || !g.character_gem_estimates.is_empty()
+        || !g.character_viscera_estimates.is_empty()
+    {
         let mut gear_sum = 0.0_f64;
         let mut gear_priced = 0usize;
         for row in g.character_unique_estimates.iter() {
@@ -2256,15 +2287,26 @@ fn refresh_build_approx(g: &mut TrackerState, db: &WealthDb) {
                 gems_priced += 1;
             }
         }
+        let mut viscera_sum = 0.0_f64;
+        let mut viscera_priced = 0usize;
+        for row in g.character_viscera_estimates.iter() {
+            if let Some(v) = row.effective_chaos().filter(|v| v.is_finite() && *v > 0.0) {
+                viscera_sum += v;
+                viscera_priced += 1;
+            }
+        }
         g.build_gear_chaos = gear_sum;
         g.build_gear_priced = gear_priced;
         g.build_gear_total = g.character_unique_estimates.len();
         g.build_gems_chaos = gems_sum;
         g.build_gems_priced = gems_priced;
         g.build_gems_total = g.character_gem_estimates.len();
-        g.build_approx_chaos = gear_sum + gems_sum;
-        g.build_approx_priced = gear_priced + gems_priced;
-        g.build_approx_total = g.build_gear_total + g.build_gems_total;
+        g.build_viscera_chaos = viscera_sum;
+        g.build_viscera_priced = viscera_priced;
+        g.build_viscera_total = g.character_viscera_estimates.len();
+        g.build_approx_chaos = gear_sum + gems_sum + viscera_sum;
+        g.build_approx_priced = gear_priced + gems_priced + viscera_priced;
+        g.build_approx_total = g.build_gear_total + g.build_gems_total + g.build_viscera_total;
     } else {
         let league = g.config.league.clone();
         let ch = g.config.character_name.clone();
@@ -2275,6 +2317,9 @@ fn refresh_build_approx(g: &mut TrackerState, db: &WealthDb) {
         g.build_gems_chaos = b.gems_chaos;
         g.build_gems_priced = b.gems_priced;
         g.build_gems_total = b.gems_total;
+        g.build_viscera_chaos = b.viscera_chaos;
+        g.build_viscera_priced = b.viscera_priced;
+        g.build_viscera_total = b.viscera_total;
         g.build_approx_chaos = b.total_chaos();
         g.build_approx_priced = b.total_priced();
         g.build_approx_total = b.total_items();
@@ -2346,10 +2391,13 @@ fn restore_cached_character_view(
             let mut initial_gems = build_initial_character_gem_estimates(&snap, &g.prices, false);
             apply_gear_costs(&mut initial_gems, &gear_costs);
             sort_gem_estimates(&mut initial_gems);
+            let mut initial_viscera = build_initial_character_viscera_estimates(&snap, &g.prices);
+            apply_gear_costs(&mut initial_viscera, &gear_costs);
 
             g.character_gear = Some(Arc::new(snap));
             g.character_unique_estimates = Arc::new(initial_items);
             g.character_gem_estimates = Arc::new(initial_gems);
+            g.character_viscera_estimates = Arc::new(initial_viscera);
             g.pending_gear_upgrades = Arc::new(pending_upgrades);
             g.character_gear_error = None;
             g.character_unique_estimating = false;
@@ -2363,6 +2411,7 @@ fn restore_cached_character_view(
     g.character_gear_error = None;
     g.character_unique_estimates = Arc::new(Vec::new());
     g.character_gem_estimates = Arc::new(Vec::new());
+    g.character_viscera_estimates = Arc::new(Vec::new());
     g.pending_gear_upgrades = Arc::new(Vec::new());
     g.character_unique_estimating = false;
     g.character_unique_progress = None;
@@ -3303,6 +3352,7 @@ async fn run_tracker_loop(
                                         let flask_n = snap.flask_count();
                                         let jewel_n = snap.total_jewels();
                                         let gem_n = snap.total_socketed_gems();
+                                        let viscera_n = snap.viscera_count();
                                         let ledger_league = if snap.league.trim().is_empty() {
                                             g.config.league.clone()
                                         } else {
@@ -3346,6 +3396,19 @@ async fn run_tracker_loop(
                                         apply_gear_costs(&mut initial_gems, &gear_costs);
                                         sort_gem_estimates(&mut initial_gems);
 
+                                        let prev_viscera = g.character_viscera_estimates.clone();
+                                        let mut initial_viscera =
+                                            build_initial_character_viscera_estimates(
+                                                &snap,
+                                                &g.prices,
+                                            );
+                                        merge_previous_estimates(
+                                            &mut initial_viscera,
+                                            &prev_viscera,
+                                            false,
+                                        );
+                                        apply_gear_costs(&mut initial_viscera, &gear_costs);
+
                                         let mut ninja_pairs: Vec<(String, Option<f64>)> =
                                             initial_items
                                                 .iter()
@@ -3353,6 +3416,11 @@ async fn run_tracker_loop(
                                                 .collect();
                                         ninja_pairs.extend(
                                             initial_gems
+                                                .iter()
+                                                .map(|r| (r.item_id.clone(), r.ninja_chaos)),
+                                        );
+                                        ninja_pairs.extend(
+                                            initial_viscera
                                                 .iter()
                                                 .map(|r| (r.item_id.clone(), r.ninja_chaos)),
                                         );
@@ -3374,6 +3442,7 @@ async fn run_tracker_loop(
                                         g.character_gear = Some(Arc::new(snap));
                                         g.character_unique_estimates = Arc::new(initial_items);
                                         g.character_gem_estimates = Arc::new(initial_gems);
+                                        g.character_viscera_estimates = Arc::new(initial_viscera);
                                         g.pending_gear_upgrades = Arc::new(pending_upgrades);
                                         reload_gear_events_state(&mut g, &db, &ledger_league);
                                         g.char_snapshot_queued = true;
@@ -3393,6 +3462,10 @@ async fn run_tracker_loop(
                                         } else if newly_queued > 0 {
                                             format!(
                                                 "Synced {character_name}: {newly_queued} build change(s) · character sync snapshot queued for next global snapshot."
+                                            )
+                                        } else if viscera_n > 0 {
+                                            format!(
+                                                "Synced {character_name}: {gear_n} gear · {flask_n} flasks · {jewel_n} jewels · {gem_n} gems · {viscera_n} viscera · character sync snapshot queued for next global snapshot."
                                             )
                                         } else {
                                             format!(
@@ -3416,6 +3489,7 @@ async fn run_tracker_loop(
                             if let Some(ref snap) = g.character_gear {
                                 let prev_gear = g.character_unique_estimates.clone();
                                 let prev_gems = g.character_gem_estimates.clone();
+                                let prev_viscera = g.character_viscera_estimates.clone();
                                 let mut fresh_gear = build_initial_character_estimates(
                                     snap,
                                     &g.prices,
@@ -3427,18 +3501,23 @@ async fn run_tracker_loop(
                                     &g.prices,
                                     weapon_set_two,
                                 );
+                                let mut fresh_viscera =
+                                    build_initial_character_viscera_estimates(snap, &g.prices);
                                 if let Ok((saved_costs, _)) = db.load_character_gear_costs(
                                     &g.config.league,
                                     &g.config.character_name,
                                 ) {
                                     apply_gear_costs(&mut fresh_gear, &saved_costs);
                                     apply_gear_costs(&mut fresh_gems, &saved_costs);
+                                    apply_gear_costs(&mut fresh_viscera, &saved_costs);
                                 }
                                 merge_previous_estimates(&mut fresh_gear, &prev_gear, true);
                                 merge_previous_estimates(&mut fresh_gems, &prev_gems, true);
+                                merge_previous_estimates(&mut fresh_viscera, &prev_viscera, true);
                                 sort_gem_estimates(&mut fresh_gems);
                                 g.character_unique_estimates = Arc::new(fresh_gear);
                                 g.character_gem_estimates = Arc::new(fresh_gems);
+                                g.character_viscera_estimates = Arc::new(fresh_viscera);
                                 refresh_build_approx(&mut g, &db);
                             }
                         }
@@ -3805,7 +3884,7 @@ async fn run_tracker_loop(
                                 trade_league,
                                 prices,
                                 queue,
-                                false,
+                                BatchEstimateKind::Gear,
                             );
                         }
                     }
@@ -3896,7 +3975,88 @@ async fn run_tracker_loop(
                                 trade_league,
                                 prices,
                                 queue,
-                                true,
+                                BatchEstimateKind::Gems,
+                            );
+                        }
+                    }
+                    TrackerCommand::EstimateCharacterViscera => {
+                        let Some(tc) = trade_client.clone() else {
+                            let mut g = handle.state.lock();
+                            g.character_unique_error =
+                                Some("Trade HTTP client unavailable.".to_string());
+                            drop(g);
+                            handle.request_repaint();
+                            continue;
+                        };
+                        let prep = {
+                            let mut g = handle.state.lock();
+                            if g.character_unique_estimating {
+                                None
+                            } else if let Some(snap) = g.character_gear.clone() {
+                                let trade_league =
+                                    resolve_pricing_league(&g.config.league, &g.league_catalog);
+                                let prices = g.prices.clone();
+                                let prev = g.character_viscera_estimates.clone();
+                                let mut estimates =
+                                    build_initial_character_viscera_estimates(&snap, &prices);
+                                if let Ok((saved_costs, _)) = db.load_character_gear_costs(
+                                    &g.config.league,
+                                    &g.config.character_name,
+                                ) {
+                                    apply_gear_costs(&mut estimates, &saved_costs);
+                                }
+                                merge_previous_estimates(&mut estimates, &prev, true);
+                                let mut queue = Vec::new();
+                                for est in &mut estimates {
+                                    if let Some(it) =
+                                        find_character_item_by_id(&snap, &est.item_id)
+                                    {
+                                        est.checking = true;
+                                        est.error = None;
+                                        queue.push((
+                                            it,
+                                            est.name.clone(),
+                                            est.mods.clone(),
+                                            est.include_non_corrupted,
+                                            est.match_base_type,
+                                            false,
+                                        ));
+                                    }
+                                }
+                                let total = queue.len();
+                                g.character_viscera_estimates = Arc::new(estimates);
+                                g.character_unique_error = None;
+                                if total > 0 {
+                                    g.character_unique_estimating = true;
+                                    g.character_unique_progress = Some((0, total));
+                                    handle.unique_est_cancel.store(false, Ordering::Relaxed);
+                                    Some((
+                                        g.config.character_name.clone(),
+                                        trade_league,
+                                        prices,
+                                        queue,
+                                    ))
+                                } else {
+                                    g.character_unique_estimating = false;
+                                    g.character_unique_progress = None;
+                                    g.status_banner =
+                                        "No equipped Viscera loaded to estimate.".to_string();
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        };
+                        handle.request_repaint();
+                        if let Some((ch_name, trade_league, prices, queue)) = prep {
+                            spawn_batch_character_estimates(
+                                &handle,
+                                tc,
+                                ch_name,
+                                trade_league,
+                                prices,
+                                queue,
+                                BatchEstimateKind::Viscera,
                             );
                         }
                     }
@@ -3982,7 +4142,8 @@ async fn run_tracker_loop(
                                 refresh_build_approx(&mut g, &db);
                                 let still_checking = g.character_unique_estimating
                                     || g.character_unique_estimates.iter().any(|r| r.checking)
-                                    || g.character_gem_estimates.iter().any(|r| r.checking);
+                                    || g.character_gem_estimates.iter().any(|r| r.checking)
+                                    || g.character_viscera_estimates.iter().any(|r| r.checking);
                                 if !still_checking {
                                     g.trade_busy_message = None;
                                 }
@@ -3994,7 +4155,7 @@ async fn run_tracker_loop(
                         character_name,
                         item_ids,
                         cancelled,
-                        is_gems,
+                        kind,
                     } => {
                         {
                             let mut g = handle.state.lock();
@@ -4020,13 +4181,25 @@ async fn run_tracker_loop(
                                         }
                                     }
                                 }
+                                {
+                                    let list = Arc::make_mut(&mut g.character_viscera_estimates);
+                                    for row in list.iter_mut() {
+                                        if item_ids.iter().any(|id| id == &row.item_id) {
+                                            row.checking = false;
+                                        }
+                                    }
+                                }
                                 if !g.character_unique_estimates.iter().any(|r| r.checking)
                                     && !g.character_gem_estimates.iter().any(|r| r.checking)
+                                    && !g.character_viscera_estimates.iter().any(|r| r.checking)
                                 {
                                     g.trade_busy_message = None;
                                 }
-                                let kind_lbl = if is_gems { "gem" } else { "gear" };
-                                let cap_lbl = if is_gems { "Gem" } else { "Gear" };
+                                let (kind_lbl, cap_lbl) = match kind {
+                                    BatchEstimateKind::Gear => ("gear", "Gear"),
+                                    BatchEstimateKind::Gems => ("gem", "Gem"),
+                                    BatchEstimateKind::Viscera => ("viscera", "Viscera"),
+                                };
                                 g.status_banner = if cancelled {
                                     format!("{cap_lbl} Trade estimation cancelled.")
                                 } else {
@@ -4561,6 +4734,7 @@ async fn run_tracker_loop(
                             g.character_gear_error = None;
                             g.character_unique_estimates = Arc::new(Vec::new());
                             g.character_gem_estimates = Arc::new(Vec::new());
+                            g.character_viscera_estimates = Arc::new(Vec::new());
                             g.pending_gear_upgrades = Arc::new(Vec::new());
                             g.gear_upgrade_history = Arc::new(Vec::new());
                             g.queued_gear_snapshot_events = 0;
@@ -4574,6 +4748,9 @@ async fn run_tracker_loop(
                             g.build_gems_chaos = 0.0;
                             g.build_gems_priced = 0;
                             g.build_gems_total = 0;
+                            g.build_viscera_chaos = 0.0;
+                            g.build_viscera_priced = 0;
+                            g.build_viscera_total = 0;
                             g.character_unique_estimating = false;
                             g.character_unique_progress = None;
                             g.character_unique_error = None;
@@ -5412,8 +5589,9 @@ pub(crate) fn collect_snapshot_filtered_spikes(
     out
 }
 
-/// Mutates a character item or skill gem estimate row by `item_id` across both `character_unique_estimates`
-/// and `character_gem_estimates`, optionally re-sorting gem estimates when modified.
+/// Mutates a character item, skill gem, or Viscera estimate row by `item_id` across
+/// `character_unique_estimates`, `character_gem_estimates`, and `character_viscera_estimates`,
+/// optionally re-sorting gem estimates when modified.
 fn mutate_character_estimate_row<T>(
     g: &mut TrackerState,
     item_id: &str,
@@ -5441,7 +5619,21 @@ fn mutate_character_estimate_row<T>(
         }
         return res;
     }
+    if g.character_viscera_estimates
+        .iter()
+        .any(|r| r.item_id == item_id)
+    {
+        let list = Arc::make_mut(&mut g.character_viscera_estimates);
+        return list.iter_mut().find(|r| r.item_id == item_id).and_then(f);
+    }
     None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchEstimateKind {
+    Gear,
+    Gems,
+    Viscera,
 }
 
 type BatchEstimateQueueItem = (
@@ -5460,7 +5652,7 @@ fn spawn_batch_character_estimates(
     trade_league: String,
     prices: Arc<PriceTable>,
     queue: Vec<BatchEstimateQueueItem>,
-    is_gems: bool,
+    kind: BatchEstimateKind,
 ) {
     let h_batch = handle.clone();
     let tx = handle.cmd_tx.clone();
@@ -5517,7 +5709,7 @@ fn spawn_batch_character_estimates(
             character_name: ch_name,
             item_ids,
             cancelled,
-            is_gems,
+            kind,
         });
     });
 }

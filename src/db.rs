@@ -105,7 +105,7 @@ pub struct CharacterGearEvent {
     pub timestamp: DateTime<Utc>,
     /// `"upgraded"` | `"equipped"` | `"unequipped"`
     pub event_kind: String,
-    /// `"gear"` | `"gem"`
+    /// `"gear"` | `"gem"` | `"viscera"`
     pub item_kind: String,
     pub slot_id: String,
     pub slot_label: String,
@@ -124,7 +124,7 @@ pub struct CharacterGearEvent {
     pub snapshot_id: Option<i64>,
 }
 
-/// Breakdown of equipped character build value across primary gear and active socketed gems.
+/// Breakdown of equipped character build value across primary gear, active socketed gems, and Viscera.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct BuildApproxBreakdown {
     pub gear_chaos: f64,
@@ -133,19 +133,25 @@ pub struct BuildApproxBreakdown {
     pub gems_chaos: f64,
     pub gems_priced: usize,
     pub gems_total: usize,
+    #[serde(default)]
+    pub viscera_chaos: f64,
+    #[serde(default)]
+    pub viscera_priced: usize,
+    #[serde(default)]
+    pub viscera_total: usize,
 }
 
 impl BuildApproxBreakdown {
     pub fn total_chaos(self) -> f64 {
-        self.gear_chaos + self.gems_chaos
+        self.gear_chaos + self.gems_chaos + self.viscera_chaos
     }
 
     pub fn total_priced(self) -> usize {
-        self.gear_priced + self.gems_priced
+        self.gear_priced + self.gems_priced + self.viscera_priced
     }
 
     pub fn total_items(self) -> usize {
-        self.gear_total + self.gems_total
+        self.gear_total + self.gems_total + self.viscera_total
     }
 }
 
@@ -2938,6 +2944,7 @@ impl WealthDb {
 
         let is_first_gear_sync = !existing.values().any(|r| r.item_kind == "gear");
         let is_first_gem_sync = !existing.values().any(|r| r.item_kind == "gem");
+        let is_first_viscera_sync = !existing.values().any(|r| r.item_kind == "viscera");
 
         // Collect all trackable equipped items + passive jewels + socketed skill gems (`frame_type == 4`)
         struct TrackedEntry<'a> {
@@ -2976,19 +2983,28 @@ impl WealthDb {
                 });
             }
         }
+        for v in &snap.viscera {
+            if !v.id.trim().is_empty() {
+                current_entries.push(TrackedEntry {
+                    item_kind: "viscera",
+                    slot_id: v.inventory_id.clone(),
+                    item: v,
+                });
+            }
+        }
 
         let current_ids: HashSet<&str> =
             current_entries.iter().map(|e| e.item.id.as_str()).collect();
 
-        // Track previously-equipped items/gems per `(item_kind, slot_id)` no longer equipped
+        // Track previously-equipped items/gems/viscera per `(item_kind, slot_id)` no longer equipped
         type RemovedSlotItems = Vec<(String, String, f64)>;
         let mut removed_by_slot: HashMap<(&str, String), RemovedSlotItems> = HashMap::new();
         for (old_id, old_row) in &existing {
             if old_row.currently_equipped && !current_ids.contains(old_id.as_str()) {
-                let k: &str = if old_row.item_kind == "gem" {
-                    "gem"
-                } else {
-                    "gear"
+                let k: &str = match old_row.item_kind.as_str() {
+                    "gem" => "gem",
+                    "viscera" => "viscera",
+                    _ => "gear",
                 };
                 removed_by_slot
                     .entry((k, old_row.slot_id.clone()))
@@ -3008,10 +3024,10 @@ impl WealthDb {
 
         for entry in &current_entries {
             let item = entry.item;
-            let is_first_for_kind = if entry.item_kind == "gem" {
-                is_first_gem_sync
-            } else {
-                is_first_gear_sync
+            let is_first_for_kind = match entry.item_kind {
+                "gem" => is_first_gem_sync,
+                "viscera" => is_first_viscera_sync,
+                _ => is_first_gear_sync,
             };
             if let Some(old_meta) = existing.get(&item.id) {
                 tx.execute(
@@ -3140,12 +3156,12 @@ impl WealthDb {
             }
         }
 
-        // Any remaining removed items/gems that weren't paired as replacements -> log as `"unequipped"`
+        // Any remaining removed items/gems/viscera that weren't paired as replacements -> log as `"unequipped"`
         for ((item_kind, slot_id), leftovers) in removed_by_slot {
-            let is_first_for_kind = if item_kind == "gem" {
-                is_first_gem_sync
-            } else {
-                is_first_gear_sync
+            let is_first_for_kind = match item_kind {
+                "gem" => is_first_gem_sync,
+                "viscera" => is_first_viscera_sync,
+                _ => is_first_gear_sync,
             };
             if is_first_for_kind {
                 continue;
@@ -3237,6 +3253,11 @@ impl WealthDb {
                     slot_label: if rec.item_kind == "gem" {
                         format!(
                             "{} · Gem",
+                            crate::trade_pricing::friendly_slot_label(&rec.slot_id)
+                        )
+                    } else if rec.item_kind == "viscera" {
+                        format!(
+                            "{} · Viscera",
                             crate::trade_pricing::friendly_slot_label(&rec.slot_id)
                         )
                     } else {
@@ -3449,17 +3470,27 @@ impl WealthDb {
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .or_else(|| row.2.filter(|v| v.is_finite() && *v > 0.0))
                 .or_else(|| row.3.filter(|v| v.is_finite() && *v > 0.0));
-            if row.0 == "gem" {
-                out.gems_total += 1;
-                if let Some(v) = eff {
-                    out.gems_chaos += v;
-                    out.gems_priced += 1;
+            match row.0.as_str() {
+                "gem" => {
+                    out.gems_total += 1;
+                    if let Some(v) = eff {
+                        out.gems_chaos += v;
+                        out.gems_priced += 1;
+                    }
                 }
-            } else {
-                out.gear_total += 1;
-                if let Some(v) = eff {
-                    out.gear_chaos += v;
-                    out.gear_priced += 1;
+                "viscera" => {
+                    out.viscera_total += 1;
+                    if let Some(v) = eff {
+                        out.viscera_chaos += v;
+                        out.viscera_priced += 1;
+                    }
+                }
+                _ => {
+                    out.gear_total += 1;
+                    if let Some(v) = eff {
+                        out.gear_chaos += v;
+                        out.gear_priced += 1;
+                    }
                 }
             }
         }
@@ -3899,6 +3930,11 @@ fn row_to_gear_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<CharacterGearEve
     let slot_label = if item_kind == "gem" {
         format!(
             "{} · Gem",
+            crate::trade_pricing::friendly_slot_label(&slot_id)
+        )
+    } else if item_kind == "viscera" {
+        format!(
+            "{} · Viscera",
             crate::trade_pricing::friendly_slot_label(&slot_id)
         )
     } else {
@@ -4417,6 +4453,7 @@ mod tests {
                 mk("ring_b", "Ring2", "Kalandra's Touch", "Ring", 3),
             ],
             passive_jewels: Vec::new(),
+            viscera: Vec::new(),
             passive_global_mods: Vec::new(),
             has_third_ring_slot: false,
         };
@@ -5264,5 +5301,116 @@ mod tests {
         let after_del = db.load_economy_snapshots("Covens", 10).unwrap();
         assert_eq!(after_del.len(), 2);
         assert!((after_del[1].build_delta_chaos - 1_800.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn viscera_ledger_persists_upgrades_and_includes_viscera_in_build_breakdown() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe_wealth_viscera_db_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = WealthDb::open(&dir.join("test.db")).unwrap();
+
+        let mk_visc = |id: &str, slot: &str, name: &str| crate::poe_api::CharacterItem {
+            id: id.into(),
+            name: name.into(),
+            type_line: name.into(),
+            base_type: name.into(),
+            frame_type: 15,
+            ilvl: 84,
+            w: 1,
+            h: 1,
+            x: 0,
+            y: 0,
+            inventory_id: slot.into(),
+            corrupted: false,
+            twice_corrupted: false,
+            identified: true,
+            mirrored: false,
+            split: false,
+            fractured: false,
+            synthesised: false,
+            is_relic: false,
+            searing: false,
+            tangled: false,
+            influences: Vec::new(),
+            sockets: Vec::new(),
+            links: 0,
+            socket_index: None,
+            gem_colour: String::new(),
+            is_support: false,
+            is_abyss_jewel: false,
+            gem_level: None,
+            gem_quality: None,
+            icon: String::new(),
+            tooltip: crate::poe_api::ItemTooltipData::default(),
+            socketed_items: Vec::new(),
+        };
+
+        // 1. First sync seeds Viscera baseline with zero upgrade prompts
+        let snap1 = crate::poe_api::CharacterGearSnapshot {
+            character_name: "WickExile".into(),
+            league: "Covens".into(),
+            class: "Elementalist".into(),
+            level: 98,
+            fetched_at: Utc::now(),
+            equipped: Vec::new(),
+            passive_jewels: Vec::new(),
+            viscera: vec![
+                mk_visc("v_head_old", "VisceraHead", "Lesser Defaced Bust"),
+                mk_visc("v_arm_1", "VisceraArm", "Greater Scorched Arm"),
+            ],
+            passive_global_mods: Vec::new(),
+            has_third_ring_slot: false,
+        };
+        let (costs1, pend1, q1) = db
+            .sync_character_gear_ledger("Covens", "WickExile", &snap1, 190.0)
+            .unwrap();
+        assert_eq!(costs1.len(), 2);
+        assert!(pend1.is_empty());
+        assert_eq!(q1, 0);
+
+        // 2. Replace Head Viscera -> triggers Viscera upgrade prompt & queued event
+        let mut snap2 = snap1.clone();
+        snap2.viscera[0] = mk_visc("v_head_new", "VisceraHead", "Greater Shaper's Head");
+        let (_costs2, pend2, q2) = db
+            .sync_character_gear_ledger("Covens", "WickExile", &snap2, 190.0)
+            .unwrap();
+        assert_eq!(q2, 1);
+        assert_eq!(pend2.len(), 1);
+        assert_eq!(pend2[0].item_kind, "viscera");
+        assert_eq!(pend2[0].slot_label, "Head · Viscera");
+        assert_eq!(
+            pend2[0].replaced_name.as_deref(),
+            Some("Lesser Defaced Bust")
+        );
+
+        // 3. Persist Trade + ninja estimates and confirm compute_character_build_breakdown counts them
+        db.save_character_gear_trade_estimate(
+            "Covens",
+            "WickExile",
+            "v_head_new",
+            Some(950.0),
+            6,
+            Some("https://www.pathofexile.com/trade/search/Covens/test"),
+            "Trade 6 listed",
+        )
+        .unwrap();
+        db.update_character_gear_ninja_baselines(
+            "Covens",
+            "WickExile",
+            &[("v_arm_1".to_string(), Some(250.0))],
+        )
+        .unwrap();
+
+        let bd = db.compute_character_build_breakdown("Covens", "WickExile");
+        assert_eq!(bd.viscera_total, 2);
+        assert_eq!(bd.viscera_priced, 2);
+        assert!((bd.viscera_chaos - 1200.0).abs() < 0.01);
+        assert!((bd.total_chaos() - 1200.0).abs() < 0.01);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
