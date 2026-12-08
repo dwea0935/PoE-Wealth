@@ -2214,11 +2214,11 @@ impl PoeWealthApp {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let lbl = if self.rates_picker_open {
-                            "Done"
+                            "DONE"
                         } else {
-                            "Edit"
+                            "EDIT"
                         };
-                        let font = FontId::proportional(10.5);
+                        let font = Self::font_semibold(10.0);
                         let galley =
                             ui.painter()
                                 .layout_no_wrap(lbl.to_string(), font.clone(), TEXT_MUTED);
@@ -2231,6 +2231,7 @@ impl PoeWealthApp {
                         ui.painter()
                             .text(r.center(), egui::Align2::CENTER_CENTER, lbl, font, col);
                         if active_vis {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             ui.painter().line_segment(
                                 [
                                     egui::pos2(r.left() + 2.0, r.bottom() - 1.0),
@@ -2243,7 +2244,6 @@ impl PoeWealthApp {
                         if resp.clicked() {
                             toggle_open = true;
                         }
-                        resp.on_hover_text("Configure 1 to 3 currency conversion pairs");
                     });
                 },
             );
@@ -2286,16 +2286,9 @@ impl PoeWealthApp {
                             );
                         }
 
-                        let (slot, resp) =
+                        let (slot, _) =
                             ui.allocate_exact_size(Vec2::new(slot_w, slot_h), egui::Sense::hover());
                         let p = ui.painter_at(slot);
-                        if resp.hovered() {
-                            p.rect_filled(
-                                slot.shrink2(Vec2::new(1.0, 1.0)),
-                                CornerRadius::same(4),
-                                Color32::from_rgba_unmultiplied(212, 169, 91, 16),
-                            );
-                        }
 
                         // Row 1: [Base Icon] -> [Quote Icon]
                         let icon_y = slot.top() + base_sz * 0.5 + 1.5;
@@ -2318,11 +2311,7 @@ impl PoeWealthApp {
                         // Crisp vector right-arrow between currency icons
                         let ax = start_x + base_sz + arrow_w * 0.5;
                         let half_len = (arrow_w * 0.28).clamp(2.0, 3.8);
-                        let arr_col = if resp.hovered() {
-                            ACCENT_GOLD
-                        } else {
-                            TEXT_MUTED
-                        };
+                        let arr_col = TEXT_MUTED;
                         p.line_segment(
                             [
                                 egui::pos2(ax - half_len, icon_y),
@@ -2350,11 +2339,7 @@ impl PoeWealthApp {
                         let val_txt = rate
                             .map(format_rate_value)
                             .unwrap_or_else(|| "--".to_string());
-                        let val_col = if resp.hovered() {
-                            ACCENT_GOLD
-                        } else {
-                            TEXT_PRIMARY
-                        };
+                        let val_col = TEXT_PRIMARY;
                         let mut job = egui::text::LayoutJob::single_section(
                             val_txt.clone(),
                             egui::TextFormat {
@@ -2375,39 +2360,6 @@ impl PoeWealthApp {
                             slot.bottom() - val_galley.size().y - 2.0,
                         );
                         p.galley(val_pos, val_galley, val_col);
-
-                        resp.on_hover_ui(|ui| {
-                            if let Some(r) = rate {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "1 {} = {} {}",
-                                        pair.base,
-                                        format_rate_value(r),
-                                        pair.quote
-                                    ))
-                                    .font(Self::font_semibold(11.5))
-                                    .color(TEXT_PRIMARY),
-                                );
-                                if let Some(bc) = state.prices.currency_chaos(&pair.base) {
-                                    if !pair.quote.eq_ignore_ascii_case("Chaos Orb") {
-                                        ui.label(
-                                            RichText::new(format!("{:.1} Chaos Orb", bc))
-                                                .font(Self::font_mono(10.5))
-                                                .color(TEXT_SECONDARY),
-                                        );
-                                    }
-                                }
-                            } else {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} -> {} (awaiting live price)",
-                                        pair.base, pair.quote
-                                    ))
-                                    .font(FontId::proportional(11.0))
-                                    .color(TEXT_MUTED),
-                                );
-                            }
-                        });
                     }
                 },
             );
@@ -4576,7 +4528,10 @@ impl PoeWealthApp {
             Some(s) => {
                 // Keep the relative age readout fresh (~0% CPU: at most once every 30s)
                 ui.ctx().request_repaint_after(Duration::from_secs(30));
-                let age_hdr = format!("taken {}", format_relative_age(s.timestamp, Utc::now()));
+                let age_hdr = format!(
+                    "TAKEN {}",
+                    format_relative_age(s.timestamp, Utc::now()).to_ascii_uppercase()
+                );
                 let sign = if s.delta_chaos >= 0.0 { "+" } else { "" };
                 let alt_val = if s.delta_chaos.abs() >= last_div_rate.max(20.0) * 0.95 {
                     format!("{sign}{:.0} c", s.delta_chaos)
@@ -4661,24 +4616,31 @@ impl PoeWealthApp {
             let header_right = if affordable {
                 "AFFORDABLE".to_string()
             } else if let Some(hrs) = eta.eta_hours {
-                format!("{pct}% · {}", format_eta_hours(hrs))
-            } else if target_chaos > 0.0 {
-                format!("{pct}%")
+                format_kpi_eta_caps(hrs)
             } else {
-                "Priceless".to_string()
+                String::new()
             };
-            let price_txt = if target_chaos > 0.0 {
-                format_chaos_or_div(target_chaos, div_rate)
-            } else {
+            let pct_label = format!("{pct}% done");
+            let ratio_label = if target_chaos <= 0.0 {
                 "--".to_string()
-            };
-            let remaining = (target_chaos - state.total_chaos).max(0.0);
-            let footer_txt = if affordable {
-                "Target reached! Ready to buy".to_string()
-            } else if target_chaos > 0.0 {
-                format!("Need {}", format_chaos_or_div(remaining, div_rate))
+            } else if target_chaos >= div_rate * 0.95 {
+                let cur_d = state.total_chaos / div_rate;
+                let tgt_d = target_chaos / div_rate;
+                if tgt_d >= 100.0 {
+                    format!(
+                        "{} / {} div",
+                        crate::tracker::format_grouped_int(cur_d),
+                        crate::tracker::format_grouped_int(tgt_d)
+                    )
+                } else {
+                    format!("{cur_d:.1} / {tgt_d:.1} div")
+                }
             } else {
-                "Awaiting live price".to_string()
+                format!(
+                    "{} / {} c",
+                    crate::tracker::format_grouped_int(state.total_chaos),
+                    crate::tracker::format_grouped_int(target_chaos)
+                )
             };
             let (rarity_col, _, _) = poe_rarity_palette(goal.effective_item_class());
             let name_display = if goal.target_qty > 1 {
@@ -4691,10 +4653,10 @@ impl PoeWealthApp {
                 icon: goal.icon.clone(),
                 name_color: rarity_col,
                 header_right,
-                price_txt,
+                pct_label,
+                ratio_label,
                 progress,
                 affordable,
-                footer_txt,
             }
         });
 
@@ -15730,19 +15692,45 @@ fn render_net_worth_kpi_card(
     });
 }
 
+fn format_kpi_eta_caps(hours: f64) -> String {
+    if hours <= 0.01 {
+        return "AFFORDABLE".to_string();
+    }
+    let total_mins = (hours * 60.0).round() as u64;
+    if total_mins < 60 {
+        return format!("ETA ~{}M", total_mins.max(1));
+    }
+    let h = total_mins / 60;
+    let m = total_mins % 60;
+    if h < 48 {
+        if m == 0 {
+            format!("ETA ~{h}H")
+        } else {
+            format!("ETA ~{h}H {m}M")
+        }
+    } else {
+        let d = (hours / 24.0).round().max(1.0) as u64;
+        if d == 1 {
+            "ETA ~1 DAY".to_string()
+        } else {
+            format!("ETA ~{d} DAYS")
+        }
+    }
+}
+
 struct ActiveGoalCardInfo {
     name: String,
     icon: String,
     name_color: Color32,
     header_right: String,
-    price_txt: String,
+    pct_label: String,
+    ratio_label: String,
     progress: f32,
     affordable: bool,
-    footer_txt: String,
 }
 
 /// Shared static 104px `ACTIVE GOAL` KPI card for both PoE 1 (live pinned goal + progress bar + ETA)
-/// and PoE 2 (matching empty/ready state), matching the calm non-clickable style of sibling KPI cards.
+/// and PoE 2 (matching empty/ready state), aligned pixel-for-pixel with `NET WORTH` and `LAST SNAPSHOT`.
 fn render_active_goal_kpi_card(
     ui: &mut egui::Ui,
     icons: Option<&mut IconCache>,
@@ -15753,140 +15741,159 @@ fn render_active_goal_kpi_card(
     column_card(ui, width, 104.0, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         let inner_w = ui.available_width();
+        let hdr_font = PoeWealthApp::font_semibold(10.0);
 
         if let Some(g) = goal {
-            // Row 1 (16px): ACTIVE GOAL | % + ETA (or AFFORDABLE)
-            ui.allocate_ui_with_layout(
-                Vec2::new(inner_w, 16.0),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.label(
-                        RichText::new("ACTIVE GOAL")
-                            .font(PoeWealthApp::font_semibold(10.0))
-                            .color(TEXT_MUTED),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&g.header_right)
-                                    .font(PoeWealthApp::font_mono_bold(10.0))
-                                    .color(if g.affordable { ACCENT_GREEN } else { accent }),
-                            )
-                            .truncate(),
-                        );
-                    });
-                },
+            // Row 1 (`16px`): ALL-CAPS `ACTIVE GOAL` left | ALL-CAPS `ETA ~...` (or `AFFORDABLE`) right
+            let (r1, _) = ui.allocate_exact_size(Vec2::new(inner_w, 16.0), egui::Sense::hover());
+            let p = ui.painter();
+            p.with_clip_rect(r1).text(
+                egui::pos2(r1.left(), r1.center().y),
+                egui::Align2::LEFT_CENTER,
+                "ACTIVE GOAL",
+                hdr_font.clone(),
+                TEXT_MUTED,
             );
+            if !g.header_right.is_empty() {
+                p.with_clip_rect(r1).text(
+                    egui::pos2(r1.right(), r1.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    &g.header_right,
+                    hdr_font,
+                    if g.affordable { ACCENT_GREEN } else { TEXT_MUTED },
+                );
+            }
+
             ui.add_space(8.0);
-            // Row 2 (28px): Icon + Item Name | Target Price
-            ui.allocate_ui_with_layout(
-                Vec2::new(inner_w, 28.0),
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| {
-                    ui.label(
-                        RichText::new(&g.price_txt)
-                            .font(PoeWealthApp::font_mono_bold(12.5))
-                            .color(accent),
+
+            // Row 2 (`28px`): Large 26px item icon (matching Currency Rates icons) + 21pt display name
+            let (r2, _) = ui.allocate_exact_size(Vec2::new(inner_w, 28.0), egui::Sense::hover());
+            let mut text_left = r2.left();
+            if let Some(ic) = icons {
+                if !g.icon.is_empty() {
+                    let icon_sz = 26.0_f32;
+                    let icon_r = egui::Rect::from_min_size(
+                        egui::pos2(r2.left(), (r2.center().y - icon_sz * 0.5).round()),
+                        Vec2::splat(icon_sz),
                     );
-                    ui.add_space(6.0);
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        if let Some(ic) = icons {
-                            if !g.icon.is_empty() {
-                                ic.paint_icon(ui, &g.icon, 20.0);
-                                ui.add_space(6.0);
-                            }
-                        }
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&g.name)
-                                    .font(PoeWealthApp::font_semibold(14.5))
-                                    .color(g.name_color),
-                            )
-                            .truncate(),
-                        );
-                    });
+                    ic.paint_icon_in_rect(ui.painter(), icon_r, &g.icon);
+                    text_left = icon_r.right() + 8.0;
+                }
+            }
+            let name_max_w = (r2.right() - text_left).max(40.0);
+            let p = ui.painter();
+            let mut name_sz = 21.0_f32;
+            for &sz in &[21.0_f32, 19.0, 17.5, 16.0, 14.5, 13.0] {
+                let w_est = p
+                    .layout_no_wrap(g.name.clone(), PoeWealthApp::font_semibold(sz), g.name_color)
+                    .size()
+                    .x;
+                name_sz = sz;
+                if w_est <= name_max_w {
+                    break;
+                }
+            }
+            let mut name_job = egui::text::LayoutJob::single_section(
+                g.name.clone(),
+                egui::TextFormat {
+                    font_id: PoeWealthApp::font_semibold(name_sz),
+                    color: g.name_color,
+                    ..Default::default()
                 },
             );
+            name_job.wrap = egui::text::TextWrapping {
+                max_width: name_max_w,
+                max_rows: 1,
+                break_anywhere: true,
+                overflow_character: Some('…'),
+            };
+            let name_galley = p.layout_job(name_job);
+            let name_y = (r2.center().y - name_galley.size().y * 0.5).round();
+            p.with_clip_rect(egui::Rect::from_min_max(
+                egui::pos2(text_left, r2.top()),
+                r2.max,
+            ))
+            .galley(egui::pos2(text_left, name_y), name_galley, g.name_color);
+
             ui.add_space(6.0);
-            // Row 3 (16px): Sleek 4px progress bar + Remaining summary
-            ui.allocate_ui_with_layout(
-                Vec2::new(inner_w, 16.0),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    let bar_w = (inner_w * 0.34).clamp(52.0, 96.0);
-                    let (bar_slot, _) =
-                        ui.allocate_exact_size(Vec2::new(bar_w, 16.0), egui::Sense::hover());
-                    let bar_r = egui::Rect::from_center_size(
-                        bar_slot.center(),
-                        Vec2::new(bar_w, 4.0),
-                    );
-                    let p = ui.painter();
-                    p.rect_filled(bar_r, CornerRadius::same(2), BORDER_SUBTLE);
-                    let fill_w = (bar_r.width() * g.progress.clamp(0.0, 1.0))
-                        .max(if g.progress > 0.005 { 3.0 } else { 0.0 });
-                    if fill_w > 0.0 {
-                        p.rect_filled(
-                            egui::Rect::from_min_size(bar_r.min, Vec2::new(fill_w, 4.0)),
-                            CornerRadius::same(2),
-                            if g.affordable { ACCENT_GREEN } else { accent },
-                        );
-                    }
-                    ui.add_space(8.0);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&g.footer_txt)
-                                .font(FontId::proportional(11.0))
-                                .color(if g.affordable {
-                                    ACCENT_GREEN
-                                } else {
-                                    TEXT_SECONDARY
-                                }),
-                        )
-                        .truncate(),
-                    );
-                },
+
+            // Row 3 (`16px`): `XX% done` left | optical-midline progress bar | `current / target div` right
+            let (r3, _) = ui.allocate_exact_size(Vec2::new(inner_w, 16.0), egui::Sense::hover());
+            let p = ui.painter();
+            let sub_font = FontId::proportional(11.0);
+            let pct_col = if g.affordable {
+                ACCENT_GREEN
+            } else {
+                TEXT_SECONDARY
+            };
+            let left_g = p.layout_no_wrap(g.pct_label.clone(), sub_font.clone(), pct_col);
+            let right_g = p.layout_no_wrap(g.ratio_label.clone(), sub_font, TEXT_SECONDARY);
+            let left_w = left_g.size().x;
+            let right_w = right_g.size().x;
+
+            let left_y = (r3.center().y - left_g.size().y * 0.5).round();
+            let right_y = (r3.center().y - right_g.size().y * 0.5).round();
+            let optical_cy = if left_g.mesh_bounds.is_positive() {
+                (left_y + (left_g.mesh_bounds.top() + left_g.mesh_bounds.bottom()) * 0.5).round()
+            } else {
+                r3.center().y.round()
+            };
+
+            p.with_clip_rect(r3)
+                .galley(egui::pos2(r3.left(), left_y), left_g, pct_col);
+            p.with_clip_rect(r3).galley(
+                egui::pos2((r3.right() - right_w).round(), right_y),
+                right_g,
+                TEXT_SECONDARY,
             );
+
+            let bar_l = (r3.left() + left_w + 8.0).round();
+            let bar_r = (r3.right() - right_w - 8.0).round();
+            if bar_r - bar_l >= 20.0 {
+                let bar_rect = egui::Rect::from_min_max(
+                    egui::pos2(bar_l, optical_cy - 2.0),
+                    egui::pos2(bar_r, optical_cy + 2.0),
+                );
+                p.rect_filled(bar_rect, CornerRadius::same(2), BORDER_SUBTLE);
+                let fill_w = (bar_rect.width() * g.progress.clamp(0.0, 1.0))
+                    .max(if g.progress > 0.005 { 3.0 } else { 0.0 });
+                if fill_w > 0.0 {
+                    p.rect_filled(
+                        egui::Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, 4.0)),
+                        CornerRadius::same(2),
+                        if g.affordable { ACCENT_GREEN } else { accent },
+                    );
+                }
+            }
         } else {
-            // Row 1 (16px): ACTIVE GOAL
-            ui.allocate_ui_with_layout(
-                Vec2::new(inner_w, 16.0),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.label(
-                        RichText::new("ACTIVE GOAL")
-                            .font(PoeWealthApp::font_semibold(10.0))
-                            .color(TEXT_MUTED),
-                    );
-                },
+            // Row 1 (`16px`): ALL-CAPS `ACTIVE GOAL`
+            let (r1, _) = ui.allocate_exact_size(Vec2::new(inner_w, 16.0), egui::Sense::hover());
+            ui.painter().with_clip_rect(r1).text(
+                egui::pos2(r1.left(), r1.center().y),
+                egui::Align2::LEFT_CENTER,
+                "ACTIVE GOAL",
+                hdr_font,
+                TEXT_MUTED,
             );
             ui.add_space(8.0);
-            // Row 2 (28px): None
-            ui.allocate_ui_with_layout(
-                Vec2::new(inner_w, 28.0),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.label(
-                        RichText::new("None")
-                            .font(PoeWealthApp::font_mono_bold(21.0))
-                            .color(TEXT_MUTED),
-                    );
-                },
+            // Row 2 (`28px`): `None` at 21pt matching sibling cards
+            let (r2, _) = ui.allocate_exact_size(Vec2::new(inner_w, 28.0), egui::Sense::hover());
+            ui.painter().with_clip_rect(r2).text(
+                egui::pos2(r2.left(), r2.center().y),
+                egui::Align2::LEFT_CENTER,
+                "None",
+                PoeWealthApp::font_mono_bold(21.0),
+                TEXT_MUTED,
             );
             ui.add_space(6.0);
-            // Row 3 (16px): Guidance prompt
-            ui.allocate_ui_with_layout(
-                Vec2::new(inner_w, 16.0),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new("Pin a target in Goals to track ETA")
-                                .font(FontId::proportional(11.0))
-                                .color(TEXT_SECONDARY),
-                        )
-                        .truncate(),
-                    );
-                },
+            // Row 3 (`16px`): Guidance prompt aligned on `r3.center().y`
+            let (r3, _) = ui.allocate_exact_size(Vec2::new(inner_w, 16.0), egui::Sense::hover());
+            ui.painter().with_clip_rect(r3).text(
+                egui::pos2(r3.left(), r3.center().y),
+                egui::Align2::LEFT_CENTER,
+                "Pin a target in Goals to track ETA",
+                FontId::proportional(11.0),
+                TEXT_SECONDARY,
             );
         }
     });
@@ -16143,92 +16150,174 @@ fn render_last_snapshot_kpi_card(
     column_card(ui, width, 104.0, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         let inner_w = ui.available_width();
-        ui.allocate_ui_with_layout(
-            Vec2::new(inner_w, 16.0),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.label(
-                    RichText::new("LAST SNAPSHOT")
-                        .font(PoeWealthApp::font_semibold(10.0))
-                        .color(TEXT_MUTED),
-                );
-                if let Some(hr) = header_right {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(hr)
-                                    .font(FontId::proportional(10.0))
-                                    .color(TEXT_MUTED),
-                            )
-                            .truncate(),
-                        );
-                    });
-                }
-            },
+        let hdr_font = PoeWealthApp::font_semibold(10.0);
+        let col_gap = 10.0_f32;
+
+        // Row 1 (`16px`): ALL-CAPS `LAST SNAPSHOT` left | ALL-CAPS `TAKEN ... AGO` right (exact NET WORTH grid)
+        let (r1, _) = ui.allocate_exact_size(Vec2::new(inner_w, 16.0), egui::Sense::hover());
+        let p = ui.painter();
+        p.with_clip_rect(r1).text(
+            egui::pos2(r1.left(), r1.center().y),
+            egui::Align2::LEFT_CENTER,
+            "LAST SNAPSHOT",
+            hdr_font.clone(),
+            TEXT_MUTED,
         );
+        if let Some(hr) = header_right {
+            p.with_clip_rect(r1).text(
+                egui::pos2(r1.right(), r1.center().y),
+                egui::Align2::RIGHT_CENTER,
+                hr,
+                hdr_font,
+                TEXT_MUTED,
+            );
+        }
+
         ui.add_space(8.0);
-        ui.allocate_ui_with_layout(
-            Vec2::new(inner_w, 28.0),
-            egui::Layout::right_to_left(egui::Align::Center),
-            |ui| {
-                if !rate_label.is_empty() {
-                    let rate_resp = ui.add(
-                        egui::Label::new(
-                            RichText::new(rate_label)
-                                .font(PoeWealthApp::font_mono_bold(11.5))
-                                .color(TEXT_SECONDARY),
-                        )
-                        .sense(egui::Sense::hover()),
-                    );
-                    if let Some(tip) = rate_hover {
-                        rate_resp.on_hover_text(tip);
-                    }
-                    ui.add_space(6.0);
+
+        // Row 2 (`28px`): symmetric `font_mono_bold` scaling on BOTH delta & farming rate (matching NET WORTH)
+        let (r2, _) = ui.allocate_exact_size(Vec2::new(inner_w, 28.0), egui::Sense::hover());
+        let has_fx = watchdog.is_some_and(|w| w.is_sign_inversion);
+        let fx_reserve = if has_fx { 30.0_f32 } else { 0.0_f32 };
+        let mut val_font_sz = 21.0_f32;
+        let mut left_val_w = 0.0_f32;
+        let mut right_val_w = 0.0_f32;
+        {
+            let p = ui.painter();
+            for &sz in &[21.0_f32, 19.0, 17.5, 16.0, 14.5, 13.0] {
+                let f = PoeWealthApp::font_mono_bold(sz);
+                let lw = p
+                    .layout_no_wrap(value.to_string(), f.clone(), value_color)
+                    .size()
+                    .x
+                    .ceil();
+                let rw = if rate_label.is_empty() {
+                    0.0
+                } else {
+                    p.layout_no_wrap(rate_label.to_string(), f, TEXT_PRIMARY)
+                        .size()
+                        .x
+                        .ceil()
+                };
+                val_font_sz = sz;
+                left_val_w = lw;
+                right_val_w = rw;
+                let gap_needed = if rate_label.is_empty() { 0.0 } else { col_gap };
+                if lw + fx_reserve + rw + gap_needed <= inner_w {
+                    break;
                 }
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    let val_resp = ui.add(
-                        egui::Label::new(
-                            RichText::new(value)
-                                .font(PoeWealthApp::font_mono_bold(21.0))
-                                .color(value_color),
-                        )
-                        .sense(egui::Sense::hover())
-                        .truncate(),
-                    );
-                    if watchdog.is_some_and(|w| w.is_sign_inversion) {
-                        ui.add_space(6.0);
-                        let fx_resp =
-                            render_fx_pill(ui, Vec2::new(24.0, 18.0), 9.0, 3, val_resp.hovered());
-                        if val_resp.hovered() || fx_resp.hovered() {
-                            show_fx_popup = true;
-                        }
-                    }
-                });
-            },
+            }
+        }
+        let val_font = PoeWealthApp::font_mono_bold(val_font_sz);
+        let left_hit = egui::Rect::from_min_size(
+            r2.min,
+            Vec2::new((left_val_w + 2.0).min(inner_w), 28.0),
         );
+        let val_resp = ui.interact(
+            left_hit,
+            ui.id().with("overview_last_snap_val_hover"),
+            egui::Sense::hover(),
+        );
+        ui.painter().with_clip_rect(left_hit).text(
+            egui::pos2(r2.left(), r2.center().y),
+            egui::Align2::LEFT_CENTER,
+            value,
+            val_font.clone(),
+            value_color,
+        );
+        if has_fx {
+            let fx_rect = egui::Rect::from_min_size(
+                egui::pos2(r2.left() + left_val_w + 6.0, (r2.center().y - 9.0).round()),
+                Vec2::new(24.0, 18.0),
+            );
+            let fx_resp = ui.interact(
+                fx_rect,
+                ui.id().with("overview_last_snap_fx_pill"),
+                egui::Sense::hover(),
+            );
+            let hovered = fx_resp.hovered() || val_resp.hovered();
+            let p = ui.painter();
+            p.rect_filled(
+                fx_rect,
+                CornerRadius::same(3),
+                if hovered {
+                    Color32::from_rgb(42, 34, 21)
+                } else {
+                    Color32::from_rgb(29, 24, 16)
+                },
+            );
+            p.rect_stroke(
+                fx_rect,
+                CornerRadius::same(3),
+                Stroke::new(
+                    1.0_f32,
+                    if hovered { ACCENT_GOLD } else { ACCENT_GOLD_DIM },
+                ),
+                egui::StrokeKind::Inside,
+            );
+            p.text(
+                fx_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "FX",
+                PoeWealthApp::font_semibold(9.0),
+                if hovered { ACCENT_GOLD } else { ACCENT_AMBER },
+            );
+            if hovered {
+                show_fx_popup = true;
+            }
+        }
+        if !rate_label.is_empty() {
+            let rate_hit = egui::Rect::from_min_max(
+                egui::pos2((r2.right() - right_val_w - 2.0).max(r2.left()), r2.top()),
+                r2.max,
+            );
+            ui.painter().with_clip_rect(rate_hit).text(
+                egui::pos2(r2.right(), r2.center().y),
+                egui::Align2::RIGHT_CENTER,
+                rate_label,
+                val_font,
+                TEXT_PRIMARY,
+            );
+            let rate_resp = ui.interact(
+                rate_hit,
+                ui.id().with("overview_last_snap_rate_hover"),
+                egui::Sense::hover(),
+            );
+            if let Some(tip) = rate_hover {
+                rate_resp.on_hover_text(tip);
+            }
+        }
+
         ui.add_space(6.0);
-        ui.allocate_ui_with_layout(
-            Vec2::new(inner_w, 16.0),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                let resp = ui.add(
-                    egui::Label::new(
-                        RichText::new(sub)
-                            .font(FontId::proportional(11.0))
-                            .color(TEXT_SECONDARY),
-                    )
-                    .sense(egui::Sense::hover())
-                    .truncate(),
-                );
-                if watchdog.is_some_and(|w| w.is_sign_inversion) {
-                    if resp.hovered() {
-                        show_fx_popup = true;
-                    }
-                } else if let Some(tip) = sub_hover {
-                    resp.on_hover_text(tip);
-                }
+
+        // Row 3 (`16px`): Subtitle aligned directly on `r3.center().y` (matching NET WORTH & ACTIVE GOAL)
+        let (r3, sub_resp) = ui.allocate_exact_size(Vec2::new(inner_w, 16.0), egui::Sense::hover());
+        let p = ui.painter();
+        let mut sub_job = egui::text::LayoutJob::single_section(
+            sub.to_string(),
+            egui::TextFormat {
+                font_id: FontId::proportional(11.0),
+                color: TEXT_SECONDARY,
+                ..Default::default()
             },
         );
+        sub_job.wrap = egui::text::TextWrapping {
+            max_width: inner_w,
+            max_rows: 1,
+            break_anywhere: true,
+            overflow_character: Some('…'),
+        };
+        let sub_g = p.layout_job(sub_job);
+        let sub_y = (r3.center().y - sub_g.size().y * 0.5).round();
+        p.with_clip_rect(r3)
+            .galley(egui::pos2(r3.left(), sub_y), sub_g, TEXT_SECONDARY);
+        if has_fx {
+            if sub_resp.hovered() {
+                show_fx_popup = true;
+            }
+        } else if let Some(tip) = sub_hover {
+            sub_resp.on_hover_text(tip);
+        }
     });
     if show_fx_popup {
         if let Some(wd) = watchdog.filter(|w| w.is_sign_inversion) {
@@ -19565,7 +19654,7 @@ mod tests {
             .expect("LAST SNAPSHOT header visible");
         let age_r = rects_ov
             .iter()
-            .find(|(s, _)| s.starts_with("taken "))
+            .find(|(s, _)| s.starts_with("TAKEN "))
             .map(|(_, r)| *r)
             .expect("Last snapshot taken timer visible in header");
         assert!(
@@ -22218,10 +22307,14 @@ mod tests {
         }
         assert!(
             texts.iter().any(|s| s == "ACTIVE GOAL")
+                && texts.iter().any(|s| s == "ETA ~4H 30M")
                 && texts.iter().any(|s| s == "Mageblood")
-                && texts.iter().any(|s| s.contains("20.00 div/hr"))
-                && texts.iter().any(|s| s.contains("Need")),
-            "Overview must display active goal Mageblood and united 20.00 div/hr rate; saw: {texts:?}"
+                && texts.iter().any(|s| s == "69% done")
+                && texts.iter().any(|s| s == "200 / 290 div")
+                && texts.iter().any(|s| s == "TAKEN 10 MINUTES AGO")
+                && texts.iter().any(|s| s == "EDIT")
+                && texts.iter().any(|s| s.contains("20.00 div/hr")),
+            "Overview must display unified KPI typography and live active goal metrics; saw: {texts:?}"
         );
 
         let pos = goal_pos.expect("Mageblood active goal card text rect");

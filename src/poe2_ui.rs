@@ -152,68 +152,79 @@ fn poe2_subtab_button(ui: &mut egui::Ui, label: &str, active: bool, height: f32)
 }
 
 /// Renders the PoE 2 `LAST SNAPSHOT` KPI card (exact 104px layout matching PoE 1,
-/// uniting `+0.00 div` delta and `0.00 div/hr` farming rate on Row 2).
+/// uniting `+0.00 div` delta and `0.00 div/hr` farming rate with symmetric `font_mono_bold` scaling).
 fn render_poe2_last_snapshot_kpi_card(ui: &mut egui::Ui, width: f32) {
     column_card(ui, width, 104.0, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         let inner_w = ui.available_width();
-        ui.allocate_ui_with_layout(
-            Vec2::new(inner_w, 16.0),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.label(
-                    RichText::new("LAST SNAPSHOT")
-                        .font(PoeWealthApp::font_semibold(10.0))
-                        .color(TEXT_MUTED),
-                );
-            },
+        let col_gap = 10.0_f32;
+
+        // Row 1 (`16px`): ALL-CAPS `LAST SNAPSHOT`
+        let (r1, _) = ui.allocate_exact_size(Vec2::new(inner_w, 16.0), egui::Sense::hover());
+        ui.painter().with_clip_rect(r1).text(
+            egui::pos2(r1.left(), r1.center().y),
+            egui::Align2::LEFT_CENTER,
+            "LAST SNAPSHOT",
+            PoeWealthApp::font_semibold(10.0),
+            TEXT_MUTED,
         );
         ui.add_space(8.0);
-        ui.allocate_ui_with_layout(
-            Vec2::new(inner_w, 28.0),
-            egui::Layout::right_to_left(egui::Align::Center),
-            |ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new("0.00 div/hr")
-                            .font(PoeWealthApp::font_mono_bold(11.5))
-                            .color(TEXT_SECONDARY),
-                    )
-                    .sense(egui::Sense::hover()),
-                )
-                .on_hover_text("Session farming rate: 0.00 div/hr (0 ex/hr, normalized 1h)");
-                ui.add_space(6.0);
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new("+0.00 div")
-                                .font(PoeWealthApp::font_mono_bold(21.0))
-                                .color(TEXT_PRIMARY),
-                        )
-                        .truncate(),
-                    );
-                });
-            },
+
+        // Row 2 (`28px`): symmetric `font_mono_bold` scaling matching NET WORTH & PoE 1 LAST SNAPSHOT
+        let (r2, _) = ui.allocate_exact_size(Vec2::new(inner_w, 28.0), egui::Sense::hover());
+        let p = ui.painter();
+        let left_val = "+0.00 div";
+        let right_val = "0.00 div/hr";
+        let mut val_font_sz = 21.0_f32;
+        for &sz in &[21.0_f32, 19.0, 17.5, 16.0, 14.5, 13.0] {
+            let f = PoeWealthApp::font_mono_bold(sz);
+            let lw = p
+                .layout_no_wrap(left_val.to_string(), f.clone(), TEXT_PRIMARY)
+                .size()
+                .x
+                .ceil();
+            let rw = p
+                .layout_no_wrap(right_val.to_string(), f, TEXT_PRIMARY)
+                .size()
+                .x
+                .ceil();
+            val_font_sz = sz;
+            if lw + rw + col_gap <= inner_w {
+                break;
+            }
+        }
+        let val_font = PoeWealthApp::font_mono_bold(val_font_sz);
+        p.with_clip_rect(r2).text(
+            egui::pos2(r2.left(), r2.center().y),
+            egui::Align2::LEFT_CENTER,
+            left_val,
+            val_font.clone(),
+            TEXT_PRIMARY,
         );
+        p.with_clip_rect(r2).text(
+            egui::pos2(r2.right(), r2.center().y),
+            egui::Align2::RIGHT_CENTER,
+            right_val,
+            val_font,
+            TEXT_PRIMARY,
+        );
+
         ui.add_space(6.0);
-        ui.allocate_ui_with_layout(
-            Vec2::new(inner_w, 16.0),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new("No snapshots yet")
-                            .font(FontId::proportional(11.0))
-                            .color(TEXT_SECONDARY),
-                    )
-                    .truncate(),
-                );
-            },
+
+        // Row 3 (`16px`): Subtitle aligned directly on `r3.center().y`
+        let (r3, _) = ui.allocate_exact_size(Vec2::new(inner_w, 16.0), egui::Sense::hover());
+        ui.painter().with_clip_rect(r3).text(
+            egui::pos2(r3.left(), r3.center().y),
+            egui::Align2::LEFT_CENTER,
+            "No snapshots yet",
+            FontId::proportional(11.0),
+            TEXT_SECONDARY,
         );
     });
 }
 
-/// Renders the PoE 2 `CURRENCY RATES` KPI card (exact 104px 3-column layout matching PoE 1).
+/// Renders the PoE 2 `CURRENCY RATES` KPI card (exact 104px 3-column layout matching PoE 1,
+/// without hover highlight boxes or redundant tooltips).
 fn render_poe2_currency_rates_kpi_card(
     ui: &mut egui::Ui,
     width: f32,
@@ -227,7 +238,7 @@ fn render_poe2_currency_rates_kpi_card(
         ui.spacing_mut().item_spacing.y = 0.0;
         let inner_w = ui.available_width();
 
-        // Row 1 (16px): CURRENCY RATES | Edit
+        // Row 1 (16px): CURRENCY RATES | EDIT (ALL-CAPS 10pt semibold matching sibling headers)
         ui.allocate_ui_with_layout(
             Vec2::new(inner_w, 16.0),
             egui::Layout::left_to_right(egui::Align::Center),
@@ -238,10 +249,10 @@ fn render_poe2_currency_rates_kpi_card(
                         .color(TEXT_MUTED),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let font = FontId::proportional(10.5);
+                    let font = PoeWealthApp::font_semibold(10.0);
                     let galley = ui
                         .painter()
-                        .layout_no_wrap("Edit".to_string(), font.clone(), TEXT_MUTED);
+                        .layout_no_wrap("EDIT".to_string(), font.clone(), TEXT_MUTED);
                     let (r, resp) = ui.allocate_exact_size(
                         Vec2::new(galley.size().x + 4.0, 16.0),
                         egui::Sense::click(),
@@ -249,7 +260,7 @@ fn render_poe2_currency_rates_kpi_card(
                     let hov = resp.hovered();
                     let col = if hov { POE2_ACCENT } else { TEXT_MUTED };
                     ui.painter()
-                        .text(r.center(), egui::Align2::CENTER_CENTER, "Edit", font, col);
+                        .text(r.center(), egui::Align2::CENTER_CENTER, "EDIT", font, col);
                     if hov {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         ui.painter().line_segment(
@@ -263,7 +274,6 @@ fn render_poe2_currency_rates_kpi_card(
                     if resp.clicked() {
                         edit_clicked = true;
                     }
-                    resp.on_hover_text("Configure PoE 2 currency conversion pairs in Settings");
                 });
             },
         );
@@ -306,21 +316,9 @@ fn render_poe2_currency_rates_kpi_card(
                         );
                     }
 
-                    let (slot, resp) =
+                    let (slot, _) =
                         ui.allocate_exact_size(Vec2::new(slot_w, slot_h), egui::Sense::hover());
                     let p = ui.painter_at(slot);
-                    if resp.hovered() {
-                        p.rect_filled(
-                            slot.shrink2(Vec2::new(1.0, 1.0)),
-                            CornerRadius::same(4),
-                            Color32::from_rgba_unmultiplied(
-                                POE2_ACCENT.r(),
-                                POE2_ACCENT.g(),
-                                POE2_ACCENT.b(),
-                                18,
-                            ),
-                        );
-                    }
 
                     let icon_y = slot.top() + badge_sz * 0.5 + 2.0;
                     let total_ic_w = badge_sz * 2.0 + arrow_w;
@@ -343,14 +341,9 @@ fn render_poe2_currency_rates_kpi_card(
                         );
                     }
 
-                    // Crisp vector right-arrow matching PoE 1 Currency Rates card
                     let ax = start_x + badge_sz + arrow_w * 0.5;
                     let half_len = (arrow_w * 0.28).clamp(2.0, 3.8);
-                    let arr_col = if resp.hovered() {
-                        POE2_ACCENT
-                    } else {
-                        TEXT_MUTED
-                    };
+                    let arr_col = TEXT_MUTED;
                     p.line_segment(
                         [
                             egui::pos2(ax - half_len, icon_y),
@@ -373,7 +366,6 @@ fn render_poe2_currency_rates_kpi_card(
                         Stroke::new(1.2_f32, arr_col),
                     );
 
-                    // Value row (`--` until PoE 2 pricing feed connects)
                     let val_y = slot.bottom() - 10.5;
                     p.text(
                         egui::pos2(slot.center().x, val_y),
@@ -382,11 +374,6 @@ fn render_poe2_currency_rates_kpi_card(
                         PoeWealthApp::font_mono_bold(val_font_sz),
                         TEXT_MUTED,
                     );
-
-                    resp.on_hover_text(format!(
-                        "1 {} -> {} (awaiting PoE 2 live pricing)",
-                        pair.base, pair.quote
-                    ));
                 }
             },
         );
