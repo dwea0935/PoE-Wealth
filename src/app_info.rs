@@ -23,24 +23,39 @@ pub struct ChangelogEntry {
     pub version: &'static str,
     pub date: &'static str,
     pub title: &'static str,
-    /// Player-facing release notes written in plain English: what was broken, what we fixed, and what's new.
+    /// Practical summary of what changed, what was fixed, and new features.
     pub changes: &'static [&'static str],
-    /// Human-oriented engineering breakdown for readers who want to see how the update works under the hood.
+    /// Under-the-hood architecture, trade-offs, and implementation notes for the release.
     pub technical_review: &'static [&'static str],
 }
 
 pub const CHANGELOG: &[ChangelogEntry] = &[
     ChangelogEntry {
-        version: "1.2.9",
+        version: "1.2.10",
         date: "2026-12-08",
-        title: "Human-Readable Changelogs & Technical Review Sub-Tab",
+        title: "Overview Chart Shading, Currency Rate Icons & Character Layout Margin",
         changes: &[
-            "Rewrote every changelog from 1.0.0 onward in plain English so you can immediately see what was broken, why it happened, and what changed for you — without wading through database jargon or internal code names.",
-            "Added a Technical Review sub-tab to the Changelog view (both inside the app and on poewealth.cc/changelog) for players and developers who want the under-the-hood engineering story behind each release.",
+            "Replaced the uneven shaded fill under the Net Worth History and Goal charts with a clean, uniform integral fill so steep slopes and closely spaced snapshots no longer cast diagonal bright and dark bands across the graph.",
+            "Restored larger, balanced currency icons inside the Overview Currency Rates card so conversion pairs stay crisp and readable across both normal and maximized window sizes.",
+            "Fixed the right outer margin on the Character tab where the Inventory panel sat only 1–2 pixels from the window border instead of matching the left, top, and bottom spacing.",
         ],
         technical_review: &[
-            "Structured each release entry into two distinct views: a player-first summary focused on real gameplay impact, and an engineering review written for human developers rather than automated commit logs.",
-            "Updated the CI release manifest pipeline and poewealth.cc backend so both views stay synchronized from a single source of truth whenever a new version tag is published.",
+            "Uniform integral area mesh: Previously, each chart trapezoid assigned full top opacity to both curve endpoints regardless of their Y height and split quads along a single diagonal, producing Gouraud triangle creases and sharp brightness walls at steep jumps. Replaced with a shared-vertex monotonic triangle strip painted at uniform opacity and bounded by a subtle baseline stroke.",
+            "Currency Rates slot breakpoints: Lowered the multi-pair icon breakpoint in the Overview Currency Rates KPI card and matched base and quote icon dimensions so normal ~1024–1115 px windows no longer drop down to the compact 14–15 px fallback tier.",
+            "Character tab outer margin budget: Accounted for the 1 px card border strokes on both Character panels and constrained the left estimates ScrollArea within inner_w so its non-floating scrollbar gutter no longer pushes the right Inventory card 18 px into the outer window margin.",
+        ],
+    },
+    ChangelogEntry {
+        version: "1.2.9",
+        date: "2026-12-08",
+        title: "Release Notes Overhaul & Technical Review Tab",
+        changes: &[
+            "Rewrote every release entry from 1.0.0 onward to focus directly on what was broken, why it happened, and what changed in the tracker instead of raw database or code terms.",
+            "Added a Technical Review tab alongside the main Changelog (both inside the app and on poewealth.cc/changelog) covering how each update works under the hood.",
+        ],
+        technical_review: &[
+            "Split release metadata into two views: a concise summary of practical changes and an under-the-hood breakdown of the design decisions and trade-offs behind each patch.",
+            "Extended the release manifest generator and poewealth.cc backend so both views stay synchronized from a single source of truth on every tagged build.",
         ],
     },
     ChangelogEntry {
@@ -463,18 +478,19 @@ mod tests {
         assert_eq!(APP_NAME, "PoE Wealth");
         assert_eq!(APP_DEVELOPER, "Dwea");
         assert_eq!(APP_ID, "local.poe.wealth");
-        assert_eq!(APP_VERSION, "1.2.9");
+        assert_eq!(APP_VERSION, "1.2.10");
         assert!(APP_REPO_URL.contains("PoE-Wealth"));
         assert!(APP_PRIVACY_URL.ends_with("/PRIVACY.md"));
         assert!(APP_CODE_SIGNING_URL.ends_with("/CODE_SIGNING.md"));
         assert!(!CHANGELOG.is_empty());
         assert_eq!(CHANGELOG[0].version, APP_VERSION);
+        assert!(CHANGELOG.iter().any(|c| c.version == "1.2.9"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.8"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.7"));
         for entry in CHANGELOG {
             assert!(
                 !entry.changes.is_empty() && !entry.technical_review.is_empty(),
-                "Every changelog version ({}) must have both human release notes and a technical review",
+                "Every changelog version ({}) must have both release notes and a technical review",
                 entry.version
             );
         }
