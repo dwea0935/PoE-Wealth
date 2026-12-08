@@ -250,6 +250,59 @@ fn clamp_three_to_one_ladder<const N: usize>(
     }
 }
 
+/// Parses deterministic `<currencyitem>{[Kx ]CurrencyName}` Divination Card metadata from GGG's
+/// item tooltip (`Stack Size: cur/set_size` + single-line `card_reward_raw`).
+/// Returns `Some((set_size, reward_qty, reward_currency_name))`.
+fn parse_divination_card_currency_turn_in(item: &NormalizedItem) -> Option<(u32, u32, String)> {
+    if item.frame_type != 6 || item.tooltip.card_reward_raw.len() != 1 {
+        return None;
+    }
+    let raw = item.tooltip.card_reward_raw[0].trim();
+    let inner = raw
+        .strip_prefix("<currencyitem>{")?
+        .strip_suffix('}')?
+        .trim();
+    if inner.is_empty() || inner.contains('{') || inner.contains('}') || inner.contains('<') {
+        return None;
+    }
+
+    let mut set_size: Option<u32> = None;
+    for prop in &item.tooltip.properties {
+        let trimmed = prop.trim();
+        if trimmed.len() >= 11 && trimmed[..11].eq_ignore_ascii_case("stack size:") {
+            if let Some((_, max_part)) = trimmed[11..].split_once('/') {
+                let digits: String = max_part
+                    .trim()
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if let Ok(n) = digits.parse::<u32>() {
+                    if n >= 1 {
+                        set_size = Some(n);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let set_size = set_size?;
+
+    let (reward_qty, reward_name) = if let Some((num_s, rest)) = inner.split_once("x ") {
+        if !num_s.is_empty() && num_s.bytes().all(|b| b.is_ascii_digit()) {
+            let q = num_s.parse::<u32>().ok()?.max(1);
+            (q, rest.trim().to_string())
+        } else {
+            (1, inner.to_string())
+        }
+    } else {
+        (1, inner.to_string())
+    };
+    if reward_name.is_empty() {
+        return None;
+    }
+    Some((set_size, reward_qty, reward_name))
+}
+
 impl Default for PriceTable {
     fn default() -> Self {
         Self {
@@ -535,6 +588,116 @@ impl PriceTable {
         Some(b / q)
     }
 
+    fn deterministic_stackable_reward_chaos(&self, reward_name: &str) -> Option<f64> {
+        let key = reward_name.trim().to_ascii_lowercase();
+        if key == "chaos orb" {
+            return Some(1.0);
+        }
+        if key == "divine orb" {
+            return Some(self.divine_chaos.max(1.0));
+        }
+        let rows = self.by_name.get(&key)?;
+        let horizon = self.league_graph_horizon();
+        let div = self.divine_chaos.max(20.0);
+        rows.iter()
+            .find(|e| {
+                matches!(
+                    e.category.as_str(),
+                    "Currency"
+                        | "Fragment"
+                        | "Oil"
+                        | "Essence"
+                        | "Scarab"
+                        | "DeliriumOrb"
+                        | "Fossil"
+                        | "Resonator"
+                        | "Omen"
+                        | "Tattoo"
+                ) && e.variant.is_empty()
+                    && e.chaos.is_finite()
+                    && e.chaos > 0.0
+                    && !(horizon >= 4 && e.sparkline.len() <= 2 && e.chaos >= div * 2.0)
+            })
+            .map(|e| e.chaos)
+    }
+
+    /// For Divination Cards (`frame_type == 6`) whose single turn-in reward is a concrete
+    /// `<currencyitem>{K× CurrencyName}` across a set of `N` cards (`Stack Size: cur/N`),
+    /// returns `(intrinsic_card_chaos, max_sane_card_chaos)` so RMT wash-trades on cheap
+    /// currency cards (like `Lucky Connections`: `20x Orb of Fusing / 7`) are clamped silently.
+    pub fn divination_card_currency_ceiling(&self, item: &NormalizedItem) -> Option<(f64, f64)> {
+        let (set_size, reward_qty, reward_name) = parse_divination_card_currency_turn_in(item)?;
+        let reward_unit = self.deterministic_stackable_reward_chaos(&reward_name)?;
+        let intrinsic = ((reward_qty as f64) * reward_unit / (set_size as f64)).max(0.01);
+        let max_sane = (intrinsic * 3.0).max(intrinsic + 15.0);
+        Some((intrinsic, max_sane))
+    }
+
+    /// Returns a deterministic game-mechanic upper bound (`max_sane_unit_chaos`) for items
+    /// governed by 3:1 vendor upgrade ladders (standard Essence tiers `Whispering..Shrieking`
+    /// and Blight Oil tiers `Clear..Silver`) or deterministic `<currencyitem>` Divination Card
+    /// turn-in sets. Used to auto-repair historical RMT spikes already recorded in SQLite.
+    pub fn deterministic_item_ceiling_chaos(
+        &self,
+        name: &str,
+        sample_card: Option<&NormalizedItem>,
+    ) -> Option<f64> {
+        if let Some(card) = sample_card {
+            if let Some((_intrinsic, max_sane)) = self.divination_card_currency_ceiling(card) {
+                return Some(max_sane);
+            }
+        }
+        let lower = name.trim().to_ascii_lowercase();
+        let horizon = self.league_graph_horizon();
+        let div = self.divine_chaos.max(20.0);
+
+        if let Some((prefix, kind_raw)) = lower.split_once(" essence of ") {
+            let kind = kind_raw.trim();
+            if let Some(ti) = ESSENCE_VENDOR_TIERS[..6]
+                .iter()
+                .position(|&p| p == prefix.trim())
+            {
+                for (hi, upper_prefix) in ESSENCE_VENDOR_TIERS.iter().enumerate().skip(ti + 1) {
+                    let upper_key = format!("{upper_prefix} essence of {kind}");
+                    if let Some(rows) = self.by_name.get(&upper_key) {
+                        if let Some(e) = rows.iter().find(|r| {
+                            r.category == "Essence"
+                                && r.chaos.is_finite()
+                                && r.chaos > 0.0
+                                && !(horizon >= 4 && r.sparkline.len() <= 2 && r.chaos >= div * 2.0)
+                        }) {
+                            let steps = (hi - ti) as i32;
+                            let equiv = (e.chaos / 3.0_f64.powi(steps)).max(0.01);
+                            return Some((equiv * 9.0).max(e.chaos * 3.0).max(15.0));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(ti) = OIL_VENDOR_TIERS[..12]
+            .iter()
+            .position(|&o| o == lower.as_str())
+        {
+            for (hi, upper_oil) in OIL_VENDOR_TIERS.iter().enumerate().skip(ti + 1) {
+                if let Some(rows) = self.by_name.get(*upper_oil) {
+                    if let Some(e) = rows.iter().find(|r| {
+                        r.category == "Oil"
+                            && r.chaos.is_finite()
+                            && r.chaos > 0.0
+                            && !(horizon >= 4 && r.sparkline.len() <= 2 && r.chaos >= div * 2.0)
+                    }) {
+                        let steps = (hi - ti) as i32;
+                        let equiv = (e.chaos / 3.0_f64.powi(steps)).max(0.01);
+                        return Some((equiv * 9.0).max(e.chaos * 3.0).max(15.0));
+                    }
+                }
+            }
+        }
+
+        None
+    }
+
     /// Resolves the official `web.poecdn.com` icon URL for any currency, with built-in fallbacks
     /// for major Path of Exile currencies so icons render cleanly even before a fresh cache refresh.
     pub fn currency_icon_url(&self, name: &str) -> String {
@@ -615,8 +778,17 @@ impl PriceTable {
                 .find(|e| e.category != "BaseType")
                 .or_else(|| candidates.first())
             {
+                let mut unit_chaos = best.chaos;
+                if item.frame_type == 6 {
+                    if let Some((intrinsic, max_sane)) = self.divination_card_currency_ceiling(item)
+                    {
+                        if unit_chaos > max_sane {
+                            unit_chaos = intrinsic;
+                        }
+                    }
+                }
                 return Some(PricedMatch {
-                    unit_chaos: best.chaos,
+                    unit_chaos,
                     category: friendly_category(&best.category),
                     change_7d_pct: best.change_7d_pct,
                     sparkline: best.sparkline.clone(),
@@ -2388,5 +2560,103 @@ mod tests {
         assert_eq!(slots.len(), 7);
         assert_eq!(slots.iter().filter(|s| s.is_some()).count(), 1);
         assert!((table.by_name["shrieking essence of scorn"][0].chaos - 3.6).abs() < 0.01);
+    }
+
+    #[test]
+    fn divination_card_currency_turn_in_ceilings_clamp_lucky_connections_without_touching_normal_cards() {
+        let raw_json = r#"{
+            "currencyOverviews": [
+                {
+                    "type": "Currency",
+                    "lines": [
+                        { "name": "Divine Orb", "chaos": 205.4, "graph": [0.0, 2.0, 4.0, 8.0, 12.0, 15.0, 18.0] },
+                        { "name": "Mirror of Kalandra", "chaos": 315000.0, "graph": [5.0, 8.0, 10.0, 12.0, 14.0, 18.0, 22.0] },
+                        { "name": "Orb of Fusing", "chaos": 0.28, "graph": [0.0, 0.0, -2.0, -4.0, -5.0, -6.0, -7.0] }
+                    ]
+                }
+            ],
+            "itemOverviews": [
+                {
+                    "type": "DivinationCard",
+                    "lines": [
+                        { "name": "Lucky Connections", "chaos": 20540.0, "graph": [null, null, null, null, null, null, 0.0] },
+                        { "name": "House of Mirrors", "chaos": 35500.0, "graph": [2.0, 4.0, 6.0, 8.0, 10.0, 14.0, 18.0] },
+                        { "name": "Emperor's Luck", "chaos": 2.5, "graph": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] },
+                        { "name": "Toxic Tidings", "chaos": 420.0, "graph": [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0] }
+                    ]
+                }
+            ]
+        }"#;
+        let root: DenseOverviewsRoot = serde_json::from_str(raw_json).unwrap();
+        let table = PriceTable::from_dense_root("Covens", root);
+
+        let mk_card = |name: &str, props: &[&str], raw_rewards: &[&str]| -> NormalizedItem {
+            NormalizedItem {
+                id: format!("uid:{name}"),
+                display_name: name.to_string(),
+                base_type: name.to_string(),
+                stack_size: 5,
+                frame_type: 6,
+                ilvl: 0,
+                corrupted: false,
+                identified: true,
+                links: 0,
+                gem_level: None,
+                gem_quality: None,
+                map_tier: None,
+                map_hint: None,
+                flask_count_hint: None,
+                inventory_id: "Stash1".to_string(),
+                source_tab: "Cards".to_string(),
+                tab_id: "cards_tab".to_string(),
+                icon: String::new(),
+                tooltip: crate::poe_api::ItemTooltipData {
+                    properties: props.iter().map(|s| s.to_string()).collect(),
+                    card_reward_raw: raw_rewards.iter().map(|s| s.to_string()).collect(),
+                    ..Default::default()
+                },
+            }
+        };
+
+        // 1. Lucky Connections (`5/7`, `20x Orb of Fusing` = `5.6c / 7 = 0.80c`) wash-traded at 100 div (`20,540c`)
+        //    must clamp deterministically to `0.80c`!
+        let lucky = mk_card(
+            "Lucky Connections",
+            &["Stack Size: 5/7"],
+            &["<currencyitem>{20x Orb of Fusing}"],
+        );
+        let pm_lucky = table.price_item(&lucky).expect("Lucky Connections priced");
+        assert!(
+            (pm_lucky.unit_chaos - 0.80).abs() < 0.01,
+            "Expected Lucky Connections clamped to 0.80c; got {}",
+            pm_lucky.unit_chaos
+        );
+        let ceil_lucky = table
+            .deterministic_item_ceiling_chaos("Lucky Connections", Some(&lucky))
+            .expect("deterministic ceiling present");
+        assert!(ceil_lucky < 20.0);
+
+        // 2. House of Mirrors (`1/9`, `Mirror of Kalandra` = `35,000c` intrinsic) trading organically at `35,500c` stays untouched!
+        let hom = mk_card(
+            "House of Mirrors",
+            &["Stack Size: 1/9"],
+            &["<currencyitem>{Mirror of Kalandra}"],
+        );
+        let pm_hom = table.price_item(&hom).expect("House of Mirrors priced");
+        assert!((pm_hom.unit_chaos - 35500.0).abs() < 0.01);
+
+        // 3. Generic random currency card (`Emperor's Luck`: `5x Currency`) and double-corrupted unique card (`Toxic Tidings`) stay untouched!
+        let emp = mk_card(
+            "Emperor's Luck",
+            &["Stack Size: 5/5"],
+            &["<currencyitem>{5x Currency}"],
+        );
+        assert!(table.divination_card_currency_ceiling(&emp).is_none());
+        let toxic = mk_card(
+            "Toxic Tidings",
+            &["Stack Size: 1/5"],
+            &["<uniqueitem>{Dendrobate}", "<corrupted>{Twice Corrupted}"],
+        );
+        assert!(table.divination_card_currency_ceiling(&toxic).is_none());
     }
 }

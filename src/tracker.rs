@@ -572,6 +572,12 @@ pub enum TrackerCommand {
         item_key: String,
         confirm_organic: bool,
     },
+    /// Retroactively scrubs a recorded price spike excursion starting at `(snapshot_id, item_name)`
+    /// across SQLite snapshots, rolling baselines, and live spike guards.
+    RevertSnapshotPriceSpike {
+        snapshot_id: i64,
+        item_name: String,
+    },
     /// Revokes local POESESSID, clears SQLite tables & saved config, and resets back to default state.
     DisconnectAccount,
 }
@@ -1883,6 +1889,7 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
     };
 
     if !stash_items.is_empty() {
+        let _ = auto_repair_historical_ceiling_spikes(&mut init_state, &db, &stash_items);
         let existing_base = db
             .load_snapshot_baseline(&init_state.config.league)
             .unwrap_or_default();
@@ -2084,6 +2091,129 @@ fn merge_previous_estimates(
     }
 }
 
+fn refresh_snapshots_state_from_db(g: &mut TrackerState, db: &WealthDb) {
+    let snaps = db
+        .load_economy_snapshots(&g.config.league, MAX_LOADED_SNAPSHOT_HEADERS)
+        .unwrap_or_default();
+    let nw: Vec<NetWorthPoint> = snaps.iter().map(EconomySnapshot::to_net_worth_point).collect();
+    g.snapshots = Arc::new(snaps);
+    g.net_worth_history = Arc::new(nw);
+    g.archived_detail_cache = Arc::new(SnapshotArchiveLru::default());
+    if g.snapshots.is_empty() {
+        g.session_baseline_chaos = g.total_chaos;
+        g.session_profit_chaos = 0.0;
+        g.hourly_rate_chaos = 0.0;
+    } else {
+        recompute_session_from_snapshots(g);
+    }
+}
+
+/// Automatically detects and scrubs historical RMT price spikes already saved in SQLite
+/// `economy_snapshots` / `snapshot_baseline_items` whenever an item violates a deterministic
+/// game-mechanic ceiling (3:1 Essence / Blight Oil vendor ladders or `<currencyitem>` Divination
+/// Card turn-in reward sets, such as `Wailing Essence of Loathing -> 373 div` or
+/// `Lucky Connections -> 100 div`). Respects any item the user explicitly `"confirmed"`.
+pub(crate) fn auto_repair_historical_ceiling_spikes(
+    g: &mut TrackerState,
+    db: &WealthDb,
+    stash_items: &[NormalizedItem],
+) -> usize {
+    if g.prices.total_entries == 0 {
+        return 0;
+    }
+    let league = g.config.league.clone();
+    let min_jump = g.divine_chaos().max(20.0) * SPIKE_MIN_STACK_DIVINES;
+
+    let mut cards_by_name: HashMap<String, NormalizedItem> = HashMap::new();
+    for it in stash_items {
+        if it.frame_type == 6 {
+            cards_by_name
+                .entry(it.display_name.trim().to_ascii_lowercase())
+                .or_insert_with(|| it.clone());
+        }
+    }
+    let mut loaded_all_cards = false;
+    let ensure_card_lookup = |name_lc: &str,
+                              cards: &mut HashMap<String, NormalizedItem>,
+                              loaded_all: &mut bool| {
+        if !cards.contains_key(name_lc) && !*loaded_all {
+            *loaded_all = true;
+            if let Ok(all_items) = db.load_stash_items_for_tabs(&league, None) {
+                for it in all_items {
+                    if it.frame_type == 6 {
+                        cards
+                            .entry(it.display_name.trim().to_ascii_lowercase())
+                            .or_insert(it);
+                    }
+                }
+            }
+        }
+    };
+
+    let is_user_confirmed = |name_lc: &str, guards: &HashMap<String, PriceSpikeGuardRow>| -> bool {
+        guards.values().any(|gr| {
+            gr.decision == "confirmed" && gr.item_name.trim().eq_ignore_ascii_case(name_lc)
+        })
+    };
+
+    let mut repaired = 0usize;
+    if let Ok(candidates) = db.find_historical_price_spike_candidates(&league, min_jump) {
+        for (snap_id, name, _prev_u, curr_u) in candidates {
+            let name_lc = name.trim().to_ascii_lowercase();
+            if is_user_confirmed(&name_lc, &g.price_spike_guards) {
+                continue;
+            }
+            ensure_card_lookup(&name_lc, &mut cards_by_name, &mut loaded_all_cards);
+            let sample_card = cards_by_name.get(&name_lc);
+            if let Some(max_sane) = g.prices.deterministic_item_ceiling_chaos(&name, sample_card) {
+                if curr_u > max_sane {
+                    if let Ok(Some(_)) =
+                        db.revert_historical_price_spike(&league, snap_id, &name, Some(max_sane))
+                    {
+                        repaired += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // Also scrub any poisoned rolling baseline entry exceeding a deterministic vendor/card ceiling
+    if let Ok(base_map) = db.load_snapshot_baseline(&league) {
+        for bs in base_map.values() {
+            if bs.unit_chaos <= 15.0 {
+                continue;
+            }
+            let name_lc = bs.name.trim().to_ascii_lowercase();
+            if is_user_confirmed(&name_lc, &g.price_spike_guards) {
+                continue;
+            }
+            ensure_card_lookup(&name_lc, &mut cards_by_name, &mut loaded_all_cards);
+            let sample_card = cards_by_name.get(&name_lc);
+            if let Some(max_sane) =
+                g.prices.deterministic_item_ceiling_chaos(&bs.name, sample_card)
+            {
+                if bs.unit_chaos > max_sane {
+                    let clamped = sample_card
+                        .and_then(|it| g.prices.price_item(it))
+                        .map(|m| m.unit_chaos)
+                        .unwrap_or(0.0);
+                    if db
+                        .clamp_poisoned_baseline_item(&league, &bs.name, max_sane, clamped)
+                        .unwrap_or(false)
+                    {
+                        repaired += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if repaired > 0 {
+        refresh_snapshots_state_from_db(g, db);
+    }
+    repaired
+}
+
 fn reload_valuation_from_db(g: &mut TrackerState, db: &WealthDb) {
     // Valuate strictly the user-selected (checked) stash tabs so Overview, Stash,
     // and Snapshots all reflect the exact queried stash set (zero character inventory calls).
@@ -2095,6 +2225,7 @@ fn reload_valuation_from_db(g: &mut TrackerState, db: &WealthDb) {
     let stash = db
         .load_stash_items_for_tabs(&g.config.league, Some(&allowed))
         .unwrap_or_default();
+    let _ = auto_repair_historical_ceiling_spikes(g, db, &stash);
     let existing_base = db
         .load_snapshot_baseline(&g.config.league)
         .unwrap_or_default();
@@ -3986,6 +4117,82 @@ async fn run_tracker_loop(
                                         format_chaos_or_div(spiked_c, div_rate)
                                     )
                                 };
+                            }
+                        }
+                        handle.request_repaint();
+                    }
+                    TrackerCommand::RevertSnapshotPriceSpike {
+                        snapshot_id,
+                        item_name,
+                    } => {
+                        {
+                            let mut g = handle.state.lock();
+                            let league = g.config.league.clone();
+                            let div_rate = g.divine_chaos();
+                            let allowed: HashSet<String> =
+                                g.config.tracked_tab_ids.iter().cloned().collect();
+                            let stash = db
+                                .load_stash_items_for_tabs(&league, Some(&allowed))
+                                .unwrap_or_default();
+                            let mut sample_card = stash.iter().find(|it| {
+                                it.frame_type == 6
+                                    && it.display_name.trim().eq_ignore_ascii_case(&item_name)
+                            });
+                            let all_stash_fallback;
+                            if sample_card.is_none() {
+                                all_stash_fallback = db
+                                    .load_stash_items_for_tabs(&league, None)
+                                    .unwrap_or_default();
+                                sample_card = all_stash_fallback.iter().find(|it| {
+                                    it.frame_type == 6
+                                        && it.display_name.trim().eq_ignore_ascii_case(&item_name)
+                                });
+                            }
+                            let ceiling_opt = g
+                                .prices
+                                .deterministic_item_ceiling_chaos(&item_name, sample_card);
+
+                            if let Ok(Some((anchor_c, spiked_c, cat))) = db
+                                .revert_historical_price_spike(
+                                    &league,
+                                    snapshot_id,
+                                    &item_name,
+                                    ceiling_opt,
+                                )
+                            {
+                                // Lock any matching held stash item variants to `"rejected"` so an active
+                                // live spike cannot re-inflate Net Worth or the next snapshot.
+                                let matching_keys: Vec<(String, String)> = stash
+                                    .iter()
+                                    .filter(|it| {
+                                        it.display_name.trim().eq_ignore_ascii_case(&item_name)
+                                    })
+                                    .map(raw_baseline_identity_and_label)
+                                    .collect();
+                                let mut seen_k = HashSet::new();
+                                for (k, _) in matching_keys {
+                                    if seen_k.insert(k.clone()) {
+                                        let guard_row = PriceSpikeGuardRow {
+                                            item_key: k.clone(),
+                                            item_name: item_name.clone(),
+                                            category: cat.clone(),
+                                            safe_unit_chaos: anchor_c,
+                                            decision: "rejected".to_string(),
+                                            decided_chaos: spiked_c,
+                                            updated_at: Utc::now(),
+                                        };
+                                        let _ = db.set_price_spike_decision(&league, &guard_row);
+                                        Arc::make_mut(&mut g.price_spike_guards)
+                                            .insert(k, guard_row);
+                                    }
+                                }
+                                refresh_snapshots_state_from_db(&mut g, &db);
+                                reload_valuation_from_db(&mut g, &db);
+                                g.status_banner = format!(
+                                    "Reverted {} price spike on {item_name} (restored to {}).",
+                                    format_chaos_or_div(spiked_c, div_rate),
+                                    format_chaos_or_div(anchor_c, div_rate)
+                                );
                             }
                         }
                         handle.request_repaint();
