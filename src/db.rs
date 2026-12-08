@@ -35,6 +35,64 @@ pub struct GearQueryPrefs {
     pub mods: Vec<GearModPref>,
 }
 
+/// User-created virtual PoE 2 stash tab populated via opt-in screenshot import or manual entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Poe2VirtualTab {
+    pub id: String,
+    pub league: String,
+    pub name: String,
+    pub tab_kind: String,
+    pub sort_order: i64,
+    pub included: bool,
+    pub last_scanned_at: Option<DateTime<Utc>>,
+}
+
+/// Item row persisted inside a user-created PoE 2 virtual stash tab.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Poe2VirtualItem {
+    pub id: i64,
+    pub tab_id: String,
+    pub league: String,
+    pub name: String,
+    pub category: String,
+    pub quantity: u32,
+    pub icon: String,
+    pub confidence: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Poe2SnapshotItemEntry {
+    pub name: String,
+    pub category: String,
+    pub quantity: u32,
+    pub unit_exalted: f64,
+    pub icon: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Poe2SnapshotItemFlow {
+    pub name: String,
+    pub category: String,
+    pub icon: String,
+    pub qty_delta: i64,
+    pub unit_exalted: f64,
+    pub value_delta_exalted: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Poe2Snapshot {
+    pub id: i64,
+    pub league: String,
+    pub timestamp: DateTime<Utc>,
+    pub total_exalted: f64,
+    pub divine_exalted: f64,
+    pub delta_exalted: f64,
+    pub item_count: usize,
+    pub trigger_kind: String,
+    pub items: Vec<Poe2SnapshotItemEntry>,
+    pub flows: Vec<Poe2SnapshotItemFlow>,
+}
+
 /// Persistent SQLite record tracking historic safe baseline prices and user confirmation/rejection
 /// decisions for the Suspicious Price Spike Quarantine Gate.
 #[derive(Debug, Clone)]
@@ -870,6 +928,45 @@ impl WealthDb {
                 PRIMARY KEY (league, name)
             );
 
+            CREATE TABLE IF NOT EXISTS poe2_stash_tabs (
+                id              TEXT PRIMARY KEY,
+                league          TEXT NOT NULL,
+                name            TEXT NOT NULL,
+                tab_kind        TEXT NOT NULL DEFAULT 'Currency',
+                sort_order      INTEGER NOT NULL DEFAULT 0,
+                included        INTEGER NOT NULL DEFAULT 1,
+                last_scanned_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_poe2_tabs_league
+                ON poe2_stash_tabs (league, sort_order);
+
+            CREATE TABLE IF NOT EXISTS poe2_stash_items (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                tab_id      TEXT NOT NULL REFERENCES poe2_stash_tabs(id) ON DELETE CASCADE,
+                league      TEXT NOT NULL,
+                name        TEXT NOT NULL,
+                category    TEXT NOT NULL DEFAULT 'Currency',
+                quantity    INTEGER NOT NULL DEFAULT 1,
+                icon        TEXT NOT NULL DEFAULT '',
+                confidence  REAL NOT NULL DEFAULT 1.0
+            );
+            CREATE INDEX IF NOT EXISTS idx_poe2_items_league_tab
+                ON poe2_stash_items (league, tab_id);
+
+            CREATE TABLE IF NOT EXISTS poe2_snapshots (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                league          TEXT NOT NULL,
+                timestamp       TEXT NOT NULL,
+                total_exalted   REAL NOT NULL,
+                divine_exalted  REAL NOT NULL,
+                delta_exalted   REAL NOT NULL DEFAULT 0.0,
+                item_count      INTEGER NOT NULL DEFAULT 0,
+                trigger_kind    TEXT NOT NULL DEFAULT 'manual',
+                items_json      TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE INDEX IF NOT EXISTS idx_poe2_snapshots_league
+                ON poe2_snapshots (league, id DESC);
+
             CREATE TABLE IF NOT EXISTS snapshot_filtered_spikes (
                 id              INTEGER PRIMARY KEY AUTOINCREMENT,
                 snapshot_id     INTEGER NOT NULL REFERENCES economy_snapshots(id) ON DELETE CASCADE,
@@ -1094,6 +1191,403 @@ impl WealthDb {
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn load_poe2_tabs(&self, league: &str) -> Result<Vec<Poe2VirtualTab>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, league, name, tab_kind, sort_order, included, last_scanned_at
+             FROM poe2_stash_tabs
+             WHERE league = ?1
+             ORDER BY sort_order ASC, id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![league], |r| {
+                let ts_opt: Option<String> = r.get(6)?;
+                let last_scanned_at = ts_opt
+                    .as_deref()
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|d| d.with_timezone(&Utc));
+                Ok(Poe2VirtualTab {
+                    id: r.get(0)?,
+                    league: r.get(1)?,
+                    name: r.get(2)?,
+                    tab_kind: r.get(3)?,
+                    sort_order: r.get(4)?,
+                    included: r.get::<_, i64>(5)? != 0,
+                    last_scanned_at,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn create_poe2_tab(&self, league: &str, name: &str, tab_kind: &str) -> Result<Poe2VirtualTab> {
+        let clean_name = name.trim();
+        let final_name = if clean_name.is_empty() {
+            "Stash Tab"
+        } else {
+            clean_name
+        };
+        let kind = if tab_kind.trim().is_empty() {
+            "Currency"
+        } else {
+            tab_kind.trim()
+        };
+        let conn = self.conn.lock();
+        let next_order: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(sort_order) + 1, 0) FROM poe2_stash_tabs WHERE league = ?1",
+                params![league],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let id = format!(
+            "p2tab_{}_{}",
+            Utc::now().timestamp_millis(),
+            next_order
+        );
+        conn.execute(
+            "INSERT INTO poe2_stash_tabs (id, league, name, tab_kind, sort_order, included, last_scanned_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, NULL)",
+            params![id, league, final_name, kind, next_order],
+        )?;
+        Ok(Poe2VirtualTab {
+            id,
+            league: league.to_string(),
+            name: final_name.to_string(),
+            tab_kind: kind.to_string(),
+            sort_order: next_order,
+            included: true,
+            last_scanned_at: None,
+        })
+    }
+
+    pub fn set_poe2_tab_included(&self, tab_id: &str, included: bool) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE poe2_stash_tabs SET included = ?1 WHERE id = ?2",
+            params![if included { 1i64 } else { 0i64 }, tab_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_poe2_tab_meta(&self, tab_id: &str, name: &str, tab_kind: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE poe2_stash_tabs SET name = ?1, tab_kind = ?2 WHERE id = ?3",
+            params![name.trim(), tab_kind.trim(), tab_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_poe2_tab(&self, tab_id: &str) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM poe2_stash_items WHERE tab_id = ?1", params![tab_id])?;
+        tx.execute("DELETE FROM poe2_stash_tabs WHERE id = ?1", params![tab_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_poe2_items(&self, league: &str) -> Result<Vec<Poe2VirtualItem>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, tab_id, league, name, category, quantity, icon, confidence
+             FROM poe2_stash_items
+             WHERE league = ?1
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![league], |r| {
+                Ok(Poe2VirtualItem {
+                    id: r.get(0)?,
+                    tab_id: r.get(1)?,
+                    league: r.get(2)?,
+                    name: r.get(3)?,
+                    category: r.get(4)?,
+                    quantity: r.get::<_, i64>(5)?.max(0) as u32,
+                    icon: r.get(6)?,
+                    confidence: r.get::<_, f64>(7)? as f32,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Replaces all items inside one virtual PoE 2 stash tab atomically (aggregating duplicates by name).
+    pub fn replace_poe2_tab_items(
+        &self,
+        tab_id: &str,
+        league: &str,
+        items: &[Poe2VirtualItem],
+    ) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM poe2_stash_items WHERE tab_id = ?1", params![tab_id])?;
+
+        // Merge duplicate item names cleanly inside the same tab
+        let mut merged: Vec<(String, String, u32, String, f32)> = Vec::new();
+        for it in items {
+            let nm = it.name.trim();
+            if nm.is_empty() || it.quantity == 0 {
+                continue;
+            }
+            if let Some(existing) = merged
+                .iter_mut()
+                .find(|(n, _, _, _, _)| n.eq_ignore_ascii_case(nm))
+            {
+                existing.2 = existing.2.saturating_add(it.quantity);
+                existing.4 = existing.4.min(it.confidence);
+            } else {
+                merged.push((
+                    nm.to_string(),
+                    it.category.clone(),
+                    it.quantity,
+                    it.icon.clone(),
+                    it.confidence,
+                ));
+            }
+        }
+
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO poe2_stash_items (tab_id, league, name, category, quantity, icon, confidence)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for (name, cat, qty, icon, conf) in &merged {
+                stmt.execute(params![
+                    tab_id,
+                    league,
+                    name,
+                    cat,
+                    *qty as i64,
+                    icon,
+                    *conf as f64
+                ])?;
+            }
+        }
+
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "UPDATE poe2_stash_tabs SET last_scanned_at = ?1 WHERE id = ?2",
+            params![now, tab_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn upsert_poe2_tab_item(
+        &self,
+        tab_id: &str,
+        league: &str,
+        name: &str,
+        category: &str,
+        quantity: u32,
+        icon: &str,
+    ) -> Result<()> {
+        let clean = name.trim();
+        if clean.is_empty() || quantity == 0 {
+            return Ok(());
+        }
+        let conn = self.conn.lock();
+        let existing: Option<(i64, i64)> = conn
+            .query_row(
+                "SELECT id, quantity FROM poe2_stash_items
+                 WHERE tab_id = ?1 AND lower(name) = lower(?2) LIMIT 1",
+                params![tab_id, clean],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        if let Some((eid, prev_q)) = existing {
+            conn.execute(
+                "UPDATE poe2_stash_items SET quantity = ?1, category = ?2, icon = CASE WHEN ?3 != '' THEN ?3 ELSE icon END WHERE id = ?4",
+                params![prev_q.saturating_add(quantity as i64), category, icon, eid],
+            )?;
+        } else {
+            conn.execute(
+                "INSERT INTO poe2_stash_items (tab_id, league, name, category, quantity, icon, confidence)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1.0)",
+                params![tab_id, league, clean, category, quantity as i64, icon],
+            )?;
+        }
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE poe2_stash_tabs SET last_scanned_at = ?1 WHERE id = ?2",
+            params![now, tab_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_poe2_item(&self, item_id: i64) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM poe2_stash_items WHERE id = ?1", params![item_id])?;
+        Ok(())
+    }
+
+    pub fn insert_poe2_snapshot(
+        &self,
+        league: &str,
+        total_exalted: f64,
+        divine_exalted: f64,
+        trigger_kind: &str,
+        items: &[Poe2SnapshotItemEntry],
+    ) -> Result<i64> {
+        let conn = self.conn.lock();
+        let prev_total: Option<f64> = conn
+            .query_row(
+                "SELECT total_exalted FROM poe2_snapshots WHERE league = ?1 ORDER BY id DESC LIMIT 1",
+                params![league],
+                |r| r.get(0),
+            )
+            .ok();
+        let delta_exalted = prev_total.map(|p| total_exalted - p).unwrap_or(0.0);
+        let items_json = serde_json::to_string(items).unwrap_or_else(|_| "[]".to_string());
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO poe2_snapshots
+             (league, timestamp, total_exalted, divine_exalted, delta_exalted, item_count, trigger_kind, items_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                league,
+                now,
+                total_exalted,
+                divine_exalted,
+                delta_exalted,
+                items.len() as i64,
+                trigger_kind,
+                items_json,
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn load_poe2_snapshots(&self, league: &str) -> Result<Vec<Poe2Snapshot>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, league, timestamp, total_exalted, divine_exalted, delta_exalted, item_count, trigger_kind, items_json
+             FROM poe2_snapshots
+             WHERE league = ?1
+             ORDER BY id ASC",
+        )?;
+        let mut raw: Vec<Poe2Snapshot> = stmt
+            .query_map(params![league], |r| {
+                let ts_s: String = r.get(2)?;
+                let timestamp = DateTime::parse_from_rfc3339(&ts_s)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now());
+                let items_json: String = r.get(8)?;
+                let items: Vec<Poe2SnapshotItemEntry> =
+                    serde_json::from_str(&items_json).unwrap_or_default();
+                Ok(Poe2Snapshot {
+                    id: r.get(0)?,
+                    league: r.get(1)?,
+                    timestamp,
+                    total_exalted: r.get(3)?,
+                    divine_exalted: r.get(4)?,
+                    delta_exalted: r.get(5)?,
+                    item_count: r.get::<_, i64>(6)?.max(0) as usize,
+                    trigger_kind: r.get(7)?,
+                    items,
+                    flows: Vec::new(),
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        // Compute chronological Item Flow diffs against the immediately preceding snapshot
+        for i in 0..raw.len() {
+            if i == 0 {
+                raw[i].delta_exalted = 0.0;
+                continue;
+            }
+            raw[i].delta_exalted = raw[i].total_exalted - raw[i - 1].total_exalted;
+            let mut prev_map: std::collections::HashMap<String, (i64, f64, String, String)> =
+                std::collections::HashMap::new();
+            for it in &raw[i - 1].items {
+                let key = it.name.to_ascii_lowercase();
+                let e = prev_map.entry(key).or_insert((
+                    0,
+                    it.unit_exalted,
+                    it.category.clone(),
+                    it.icon.clone(),
+                ));
+                e.0 += it.quantity as i64;
+            }
+            let mut curr_map: std::collections::HashMap<
+                String,
+                (String, i64, f64, String, String),
+            > = std::collections::HashMap::new();
+            for it in &raw[i].items {
+                let key = it.name.to_ascii_lowercase();
+                let e = curr_map.entry(key).or_insert((
+                    it.name.clone(),
+                    0,
+                    it.unit_exalted,
+                    it.category.clone(),
+                    it.icon.clone(),
+                ));
+                e.1 += it.quantity as i64;
+                if it.unit_exalted > 0.0 {
+                    e.2 = it.unit_exalted;
+                }
+            }
+            let mut flows = Vec::new();
+            let mut all_keys: std::collections::HashSet<String> =
+                prev_map.keys().cloned().collect();
+            all_keys.extend(curr_map.keys().cloned());
+            for key in all_keys {
+                let prev = prev_map.get(&key);
+                let curr = curr_map.get(&key);
+                let prev_q = prev.map(|p| p.0).unwrap_or(0);
+                let curr_q = curr.map(|c| c.1).unwrap_or(0);
+                let dq = curr_q - prev_q;
+                if dq == 0 {
+                    continue;
+                }
+                let unit = curr
+                    .map(|c| c.2)
+                    .filter(|&v| v > 0.0)
+                    .or_else(|| prev.map(|p| p.1))
+                    .unwrap_or(0.0);
+                let (name, cat, icon) = if let Some(c) = curr {
+                    (c.0.clone(), c.3.clone(), c.4.clone())
+                } else {
+                    let p = prev.unwrap();
+                    let orig_name = raw[i - 1]
+                        .items
+                        .iter()
+                        .find(|x| x.name.eq_ignore_ascii_case(&key))
+                        .map(|x| x.name.clone())
+                        .unwrap_or_else(|| key.clone());
+                    (orig_name, p.2.clone(), p.3.clone())
+                };
+                flows.push(Poe2SnapshotItemFlow {
+                    name,
+                    category: cat,
+                    icon,
+                    qty_delta: dq,
+                    unit_exalted: unit,
+                    value_delta_exalted: dq as f64 * unit,
+                });
+            }
+            flows.sort_by(|a, b| {
+                b.value_delta_exalted
+                    .abs()
+                    .total_cmp(&a.value_delta_exalted.abs())
+            });
+            raw[i].flows = flows;
+        }
+        raw.reverse(); // Newest first
+        Ok(raw)
+    }
+
+    pub fn delete_poe2_snapshot(&self, snapshot_id: i64) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM poe2_snapshots WHERE id = ?1",
+            params![snapshot_id],
+        )?;
+        Ok(())
     }
 
     pub fn replace_stash_tabs(&self, league: &str, tabs: &[StashTabMeta]) -> Result<()> {
@@ -2015,6 +2509,9 @@ impl WealthDb {
                 "stash_tabs",
                 "characters",
                 "poe2_characters",
+                "poe2_stash_items",
+                "poe2_stash_tabs",
+                "poe2_snapshots",
                 "tracked_goals",
                 "character_gear_events",
                 "character_gear_items",
@@ -5587,6 +6084,98 @@ mod tests {
             .unwrap();
         assert_eq!(after_rm.len(), 1);
         assert_eq!(after_rm[0].inventory_id, "VisceraLeg");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn poe2_virtual_tabs_items_and_snapshots_persist_and_compute_flows() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-wealth-p2stash-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = WealthDb::open(&dir.join("test.db")).unwrap();
+
+        let tab = db.create_poe2_tab("Standard", "Currency", "Currency").unwrap();
+        assert_eq!(tab.name, "Currency");
+        assert!(tab.included);
+
+        db.replace_poe2_tab_items(
+            &tab.id,
+            "Standard",
+            &[
+                Poe2VirtualItem {
+                    id: 0,
+                    tab_id: tab.id.clone(),
+                    league: "Standard".to_string(),
+                    name: "Divine Orb".to_string(),
+                    category: "Currency".to_string(),
+                    quantity: 3,
+                    icon: String::new(),
+                    confidence: 0.94,
+                },
+                Poe2VirtualItem {
+                    id: 0,
+                    tab_id: tab.id.clone(),
+                    league: "Standard".to_string(),
+                    name: "Divine Orb".to_string(),
+                    category: "Currency".to_string(),
+                    quantity: 2,
+                    icon: String::new(),
+                    confidence: 0.91,
+                },
+            ],
+        )
+        .unwrap();
+        let items = db.load_poe2_items("Standard").unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].quantity, 5);
+
+        let s1 = db
+            .insert_poe2_snapshot(
+                "Standard",
+                6040.0,
+                1208.0,
+                "screenshot",
+                &[Poe2SnapshotItemEntry {
+                    name: "Divine Orb".to_string(),
+                    category: "Currency".to_string(),
+                    quantity: 5,
+                    unit_exalted: 1208.0,
+                    icon: String::new(),
+                }],
+            )
+            .unwrap();
+        let s2 = db
+            .insert_poe2_snapshot(
+                "Standard",
+                8456.0,
+                1208.0,
+                "screenshot",
+                &[Poe2SnapshotItemEntry {
+                    name: "Divine Orb".to_string(),
+                    category: "Currency".to_string(),
+                    quantity: 7,
+                    unit_exalted: 1208.0,
+                    icon: String::new(),
+                }],
+            )
+            .unwrap();
+        assert!(s2 > s1);
+
+        let snaps = db.load_poe2_snapshots("Standard").unwrap();
+        assert_eq!(snaps.len(), 2);
+        assert!((snaps[0].delta_exalted - 2416.0).abs() < 0.01);
+        assert_eq!(snaps[0].flows.len(), 1);
+        assert_eq!(snaps[0].flows[0].qty_delta, 2);
+
+        db.delete_poe2_tab(&tab.id).unwrap();
+        assert!(db.load_poe2_tabs("Standard").unwrap().is_empty());
+        assert!(db.load_poe2_items("Standard").unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

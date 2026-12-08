@@ -199,6 +199,75 @@ pub fn oauth_tokens_path() -> PathBuf {
     app_data_dir().join("oauth-tokens.json")
 }
 
+pub fn screenshot_consent_path() -> PathBuf {
+    app_data_dir().join("screenshot-consent.json")
+}
+
+pub const SCREENSHOT_CONSENT_PHRASE: &str =
+    "I agree to allow PoE Wealth to read screenshots I provide";
+
+/// Checks whether the user typed the required screenshot consent phrase (case-insensitive,
+/// tolerating leading/trailing whitespace and an optional trailing period).
+pub fn screenshot_consent_matches(typed: &str) -> bool {
+    let normalized = typed
+        .trim()
+        .trim_end_matches('.')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    normalized.eq_ignore_ascii_case(SCREENSHOT_CONSENT_PHRASE)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenshotConsent {
+    pub schema_version: u32,
+    pub accepted: bool,
+    pub statement: String,
+    pub accepted_at: String,
+    pub app_version: String,
+    pub scope: String,
+}
+
+/// Loads the user's persisted offline screenshot-import consent artifact from the config directory.
+pub fn load_screenshot_consent() -> Option<ScreenshotConsent> {
+    let raw = std::fs::read_to_string(screenshot_consent_path()).ok()?;
+    let consent: ScreenshotConsent = serde_json::from_str(&raw).ok()?;
+    if consent.accepted && screenshot_consent_matches(&consent.statement) {
+        Some(consent)
+    } else {
+        None
+    }
+}
+
+/// Persists the user's explicit screenshot-import consent artifact atomically alongside
+/// `session.key` and `poe-wealth.db` with owner-only (`0o600`) permissions.
+pub fn save_screenshot_consent(typed_statement: &str) -> Result<ScreenshotConsent> {
+    if !screenshot_consent_matches(typed_statement) {
+        anyhow::bail!("Please type the exact consent phrase to enable screenshot import.");
+    }
+    let consent = ScreenshotConsent {
+        schema_version: 1,
+        accepted: true,
+        statement: SCREENSHOT_CONSENT_PHRASE.to_string(),
+        accepted_at: chrono::Utc::now().to_rfc3339(),
+        app_version: crate::app_info::APP_VERSION.to_string(),
+        scope: "user_provided_screenshots_only_offline_local_processing".to_string(),
+    };
+    let json = serde_json::to_string_pretty(&consent)?;
+    atomic_write_bytes(&screenshot_consent_path(), json.as_bytes(), true)?;
+    Ok(consent)
+}
+
+/// Revokes screenshot import consent by removing `screenshot-consent.json` from disk.
+pub fn revoke_screenshot_consent() -> Result<()> {
+    let path = screenshot_consent_path();
+    if path.exists() {
+        std::fs::remove_file(&path)?;
+    }
+    Ok(())
+}
+
 pub fn database_path() -> PathBuf {
     app_data_dir().join("poe-wealth.db")
 }
@@ -920,5 +989,12 @@ mod tests {
         assert!(!migrated3);
         assert_eq!(cfg3.currency_rate_pairs, cfg.currency_rate_pairs);
         assert_eq!(cfg3.poe2_currency_rate_pairs, cfg.poe2_currency_rate_pairs);
+
+        // 4. Screenshot consent phrase validation
+        assert!(screenshot_consent_matches(SCREENSHOT_CONSENT_PHRASE));
+        assert!(screenshot_consent_matches(
+            "  i agree to allow poe wealth to read screenshots i provide. "
+        ));
+        assert!(!screenshot_consent_matches("I agree"));
     }
 }

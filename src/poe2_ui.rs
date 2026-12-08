@@ -17,14 +17,49 @@ pub(super) enum Poe2CharEstimatesTab {
 pub(super) const POE2_STASH_CATEGORIES: &[&str] = &[
     "All",
     "Currency",
-    "Skill & Spirit Gems",
-    "Waystones & Tablets",
-    "Runes & Soul Cores",
-    "Charms",
-    "Uniques",
-    "Jewels",
-    "Gear",
+    "Essence",
+    "Delirium",
+    "Rune",
+    "Soul Core",
+    "Expedition",
+    "Breach",
+    "Ritual",
+    "Fragment",
+    "Unique",
+    "Gem",
 ];
+
+fn poe2_category_matches_filter(item_cat: &str, filter: &str) -> bool {
+    if filter == "All" {
+        return true;
+    }
+    let ic = item_cat.trim().to_ascii_lowercase();
+    let fl = filter.trim().to_ascii_lowercase();
+    match fl.as_str() {
+        "unique" => ic.contains("unique"),
+        "gem" => ic.contains("gem") || ic.contains("support"),
+        "soul core" => ic.contains("soul") || ic.contains("idol"),
+        _ => ic == fl || ic.contains(&fl),
+    }
+}
+
+fn format_exalted_or_div(exalted: f64, div_ex: f64) -> String {
+    let div_rate = div_ex.max(1.0);
+    if exalted.abs() >= div_rate * 0.95 {
+        format!("{:.2} div", exalted / div_rate)
+    } else if exalted.abs() >= 100.0 {
+        format!("{} ex", crate::tracker::format_grouped_int(exalted))
+    } else if (exalted - exalted.round()).abs() < 0.05 {
+        format!("{:.0} ex", exalted)
+    } else {
+        format!("{exalted:.1} ex")
+    }
+}
+
+fn format_signed_exalted_or_div(exalted: f64, div_ex: f64) -> String {
+    let sign = if exalted > 0.0 { "+" } else { "" };
+    format!("{sign}{}", format_exalted_or_div(exalted, div_ex))
+}
 
 pub(super) const POE2_CURRENCY_NAMES: &[&str] = &[
     "Divine Orb",
@@ -56,20 +91,53 @@ fn poe2_currency_short_badge(name: &str) -> (&'static str, Color32) {
 }
 
 #[derive(Debug, Clone)]
+pub(super) struct Poe2ReviewRow {
+    pub name: String,
+    pub category: String,
+    pub icon: String,
+    pub quantity: u32,
+    pub unit_exalted: f64,
+    pub confidence: f32,
+    pub qty_uncertain: bool,
+    pub norm_rect: [f32; 4],
+}
+
+#[derive(Clone)]
 pub(super) struct Poe2UiState {
     pub chart_unit: Poe2CurrencyUnit,
     pub table_unit: Poe2CurrencyUnit,
     pub stash_search: String,
     pub stash_category: String,
     pub snapshot_diff_tab: SnapshotDiffTab,
-    pub price_changes_show_filtered: bool,
-    pub gear_upgrades_all_history: bool,
     pub weapon_set_two: bool,
     pub char_tab: Poe2CharEstimatesTab,
     pub draft_min_exalted: f64,
     pub draft_auto_snapshot_mins: u32,
     pub draft_auto_price_mins: u32,
     pub draft_include_gear: bool,
+    pub consent_input: String,
+    pub new_tab_open: bool,
+    pub new_tab_name: String,
+    pub new_tab_kind: String,
+    pub selected_tab_id: Option<String>,
+    pub filter_to_selected_tab: bool,
+    pub manual_add_open: bool,
+    pub manual_item_query: String,
+    pub manual_item_qty: u32,
+    pub review_seq: u64,
+    pub review_tab_id: String,
+    pub review_tab_kind: String,
+    pub review_source: String,
+    pub review_detected_slots: usize,
+    pub review_template_count: usize,
+    pub review_elapsed_ms: u64,
+    pub review_rows: Vec<Poe2ReviewRow>,
+    pub review_take_snapshot: bool,
+    pub review_preview_tex: Option<egui::TextureHandle>,
+    pub review_hovered_idx: Option<usize>,
+    pub review_add_query: String,
+    pub review_add_qty: u32,
+    pub selected_snapshot_id: Option<i64>,
 }
 
 impl Default for Poe2UiState {
@@ -80,14 +148,35 @@ impl Default for Poe2UiState {
             stash_search: String::new(),
             stash_category: "All".to_string(),
             snapshot_diff_tab: SnapshotDiffTab::ItemFlow,
-            price_changes_show_filtered: false,
-            gear_upgrades_all_history: false,
             weapon_set_two: false,
             char_tab: Poe2CharEstimatesTab::Gear,
             draft_min_exalted: 1.0,
             draft_auto_snapshot_mins: 30,
             draft_auto_price_mins: 5,
             draft_include_gear: false,
+            consent_input: String::new(),
+            new_tab_open: false,
+            new_tab_name: String::new(),
+            new_tab_kind: "Currency".to_string(),
+            selected_tab_id: None,
+            filter_to_selected_tab: false,
+            manual_add_open: false,
+            manual_item_query: String::new(),
+            manual_item_qty: 1,
+            review_seq: 0,
+            review_tab_id: String::new(),
+            review_tab_kind: String::new(),
+            review_source: String::new(),
+            review_detected_slots: 0,
+            review_template_count: 0,
+            review_elapsed_ms: 0,
+            review_rows: Vec::new(),
+            review_take_snapshot: true,
+            review_preview_tex: None,
+            review_hovered_idx: None,
+            review_add_query: String::new(),
+            review_add_qty: 1,
+            selected_snapshot_id: None,
         }
     }
 }
@@ -113,8 +202,41 @@ fn poe2_subtab_button(ui: &mut egui::Ui, label: &str, active: bool, height: f32)
 }
 
 /// Renders the PoE 2 `LAST SNAPSHOT` KPI card (exact 104px layout matching PoE 1,
-/// uniting `+0.00 div` delta and `0.00 div/hr` farming rate with symmetric `font_mono_bold` scaling).
-fn render_poe2_last_snapshot_kpi_card(ui: &mut egui::Ui, width: f32) {
+/// uniting delta and `div/hr` farming rate with symmetric `font_mono_bold` scaling).
+fn render_poe2_last_snapshot_kpi_card(ui: &mut egui::Ui, state: &TrackerState, width: f32) {
+    let div_rate = state.poe2_divine_exalted();
+    let latest_snap = state.poe2_snapshots.first();
+    let (left_val, left_col, sub_txt) = if let Some(snap) = latest_snap {
+        let delta_div = snap.delta_exalted / div_rate;
+        let sign = if delta_div >= 0.0 { "+" } else { "" };
+        let col = if snap.delta_exalted > 0.5 {
+            ACCENT_GREEN
+        } else if snap.delta_exalted < -0.5 {
+            ACCENT_RED
+        } else {
+            TEXT_PRIMARY
+        };
+        let ts = snap.timestamp.with_timezone(&Local).format("%H:%M");
+        (
+            format!("{sign}{delta_div:.2} div"),
+            col,
+            format!("Last: {ts}  |  {} snapshots", state.poe2_snapshots.len()),
+        )
+    } else {
+        (
+            "+0.00 div".to_string(),
+            TEXT_PRIMARY,
+            "No snapshots yet".to_string(),
+        )
+    };
+    let rate_div_hr = state.poe2_session_div_per_hour();
+    let right_val = format!("{rate_div_hr:.2} div/hr");
+    let right_col = if rate_div_hr > 0.05 {
+        POE2_ACCENT
+    } else {
+        TEXT_PRIMARY
+    };
+
     column_card(ui, width, 104.0, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         let inner_w = ui.available_width();
@@ -142,12 +264,10 @@ fn render_poe2_last_snapshot_kpi_card(ui: &mut egui::Ui, width: f32) {
         // Row 2 (`28px`): symmetric `font_mono_bold` scaling matching NET WORTH & PoE 1 LAST SNAPSHOT
         let (r2, _) = ui.allocate_exact_size(Vec2::new(inner_w, 28.0), egui::Sense::hover());
         let p = ui.painter();
-        let left_val = "+0.00 div";
-        let right_val = "0.00 div/hr";
         let (val_font_sz, left_val_w, right_val_w) = fit_paired_font_size(
             p,
-            left_val,
-            right_val,
+            &left_val,
+            &right_val,
             col_gap,
             inner_w,
             PoeWealthApp::font_mono_bold,
@@ -165,9 +285,9 @@ fn render_poe2_last_snapshot_kpi_card(ui: &mut egui::Ui, width: f32) {
             .text(
                 egui::pos2(r2.left(), r2.center().y),
                 egui::Align2::LEFT_CENTER,
-                left_val,
+                &left_val,
                 val_font.clone(),
-                TEXT_PRIMARY,
+                left_col,
             );
         let r2_right = egui::Rect::from_min_max(
             egui::pos2((r2.right() - right_w).max(r2.left() + left_w), r2.top()),
@@ -176,9 +296,9 @@ fn render_poe2_last_snapshot_kpi_card(ui: &mut egui::Ui, width: f32) {
         p.with_clip_rect(r2_right).text(
             egui::pos2(r2.right(), r2.center().y),
             egui::Align2::RIGHT_CENTER,
-            right_val,
+            &right_val,
             val_font,
-            TEXT_PRIMARY,
+            right_col,
         );
 
         ui.add_space(6.0);
@@ -187,7 +307,7 @@ fn render_poe2_last_snapshot_kpi_card(ui: &mut egui::Ui, width: f32) {
         let (r3, _) = ui.allocate_exact_size(Vec2::new(inner_w, 16.0), egui::Sense::hover());
         let (sub_sz, _) = fit_single_font_size(
             ui.painter(),
-            "No snapshots yet",
+            &sub_txt,
             FontId::proportional,
             inner_w,
             11.0,
@@ -196,7 +316,7 @@ fn render_poe2_last_snapshot_kpi_card(ui: &mut egui::Ui, width: f32) {
         ui.painter().with_clip_rect(r3).text(
             egui::pos2(r3.left(), r3.center().y),
             egui::Align2::LEFT_CENTER,
-            "No snapshots yet",
+            &sub_txt,
             FontId::proportional(sub_sz),
             TEXT_SECONDARY,
         );
@@ -683,7 +803,16 @@ impl PoeWealthApp {
         let outer_avail_w = ui.available_width().max(320.0);
         let outer_avail_h = ui.available_height();
         let mut jump_to_stash = false;
-        let nw_sub = if state.poe2_prices.divine_exalted > 0.0 {
+        let mut jump_to_snapshot_id: Option<i64> = None;
+        let div_rate = state.poe2_divine_exalted();
+        let nw_val = format!("{:.2} div", state.poe2_total_exalted / div_rate);
+        let nw_sub = if !state.poe2_priced_items.is_empty() {
+            format!(
+                "{} ex  |  {} valued stacks",
+                crate::tracker::format_grouped_int(state.poe2_total_exalted),
+                state.poe2_priced_items.len()
+            )
+        } else if state.poe2_prices.divine_exalted > 0.0 {
             format!(
                 "0 ex  |  1 div = {} ex",
                 crate::poe2_pricing::format_poe2_rate(state.poe2_prices.divine_exalted)
@@ -692,7 +821,6 @@ impl PoeWealthApp {
             "0 ex  |  0 valued stacks".to_string()
         };
 
-        let div_rate = state.poe2_divine_exalted();
         let active_goal = state
             .poe2_goals
             .iter()
@@ -707,26 +835,58 @@ impl PoeWealthApp {
                 .or_else(|| goal.history.last().map(|p| p.chaos_value))
                 .unwrap_or(0.0);
             let target_ex = unit_ex * goal.target_qty.max(1) as f64;
-            let header_right = price_entry
-                .and_then(|e| e.change_7d_pct)
-                .filter(|p| p.abs() >= 0.5)
-                .map(|p| {
-                    let sign = if p > 0.0 { "+" } else { "" };
-                    format!("7D {sign}{p:.0}%")
-                })
-                .unwrap_or_default();
-            let pct_label = "0% done".to_string();
+            let cur_ex = state.poe2_total_exalted;
+            let eta = estimate_goal_eta(
+                target_ex,
+                cur_ex,
+                &state.poe2_net_worth_history,
+                state.poe2_session_exalted_per_hour(),
+            );
+            let progress = if target_ex > 0.0 {
+                (cur_ex / target_ex).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            let affordable = target_ex > 0.0 && cur_ex >= target_ex;
+            let header_right = if affordable {
+                "AFFORDABLE".to_string()
+            } else if let Some(h) = eta.eta_hours {
+                format!("ETA {}", format_eta_hours(h))
+            } else {
+                price_entry
+                    .and_then(|e| e.change_7d_pct)
+                    .filter(|p| p.abs() >= 0.5)
+                    .map(|p| {
+                        let sign = if p > 0.0 { "+" } else { "" };
+                        format!("7D {sign}{p:.0}%")
+                    })
+                    .unwrap_or_default()
+            };
+            let pct_label = if affordable {
+                "100% done".to_string()
+            } else {
+                format!("{:.0}% done", (progress * 100.0).min(99.0))
+            };
             let ratio_label = if target_ex <= 0.0 {
                 "--".to_string()
             } else if target_ex >= div_rate * 0.95 {
+                let cur_d = cur_ex / div_rate;
                 let tgt_d = target_ex / div_rate;
                 if tgt_d >= 100.0 {
-                    format!("0 / {} div", crate::tracker::format_grouped_int(tgt_d))
+                    format!(
+                        "{} / {} div",
+                        crate::tracker::format_grouped_int(cur_d),
+                        crate::tracker::format_grouped_int(tgt_d)
+                    )
                 } else {
-                    format!("0.0 / {tgt_d:.1} div")
+                    format!("{cur_d:.1} / {tgt_d:.1} div")
                 }
             } else {
-                format!("0 / {} ex", crate::tracker::format_grouped_int(target_ex))
+                format!(
+                    "{} / {} ex",
+                    crate::tracker::format_grouped_int(cur_ex),
+                    crate::tracker::format_grouped_int(target_ex)
+                )
             };
             let (rarity_col, _, _) = poe_rarity_palette(goal.effective_item_class());
             let name_display = if goal.target_qty > 1 {
@@ -741,8 +901,8 @@ impl PoeWealthApp {
                 header_right,
                 pct_label,
                 ratio_label,
-                progress: 0.0,
-                affordable: false,
+                progress,
+                affordable,
             }
         });
 
@@ -756,8 +916,8 @@ impl PoeWealthApp {
                 let card_w = ((avail_w - gap * 3.0) / 4.0).floor();
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
-                    render_net_worth_kpi_card(ui, card_w, "0.00 div", &nw_sub, None);
-                    render_poe2_last_snapshot_kpi_card(ui, card_w);
+                    render_net_worth_kpi_card(ui, card_w, &nw_val, &nw_sub, None);
+                    render_poe2_last_snapshot_kpi_card(ui, state, card_w);
                     render_active_goal_kpi_card(
                         ui,
                         Some(&mut self.icons),
@@ -771,8 +931,8 @@ impl PoeWealthApp {
                 let card_w = ((avail_w - gap) / 2.0).floor();
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
-                    render_net_worth_kpi_card(ui, card_w, "0.00 div", &nw_sub, None);
-                    render_poe2_last_snapshot_kpi_card(ui, card_w);
+                    render_net_worth_kpi_card(ui, card_w, &nw_val, &nw_sub, None);
+                    render_poe2_last_snapshot_kpi_card(ui, state, card_w);
                 });
                 ui.add_space(gap);
                 ui.horizontal_top(|ui| {
@@ -793,7 +953,11 @@ impl PoeWealthApp {
             // Row 2: Equal 50/50 split (`NET WORTH HISTORY` + `ASSET ALLOCATION`, exact 318px height)
             let mid_card_h = 318.0_f32;
             let split_gap = 14.0_f32;
-            let render_chart_card = |ui: &mut egui::Ui, w: f32, unit: &mut Poe2CurrencyUnit| {
+            let mut clicked_chart_dot: Option<usize> = None;
+            let render_chart_card = |ui: &mut egui::Ui,
+                                     w: f32,
+                                     unit: &mut Poe2CurrencyUnit,
+                                     clicked_dot_slot: &mut Option<usize>| {
                 column_card(ui, w, mid_card_h, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.horizontal(|ui| {
@@ -824,15 +988,27 @@ impl PoeWealthApp {
                         });
                     });
                     ui.add_space(10.0);
-                    ui.add_space(96.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new(
-                                "No stash snapshots recorded yet. Click Sync Stash to begin tracking.",
-                            )
-                            .color(TEXT_MUTED),
-                        );
-                    });
+                    if state.poe2_net_worth_history.is_empty() {
+                        ui.add_space(96.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new(
+                                    "No PoE 2 snapshots recorded yet. Import a stash screenshot or record a snapshot to begin tracking.",
+                                )
+                                .color(TEXT_MUTED),
+                            );
+                        });
+                    } else if let Some(dot_idx) = render_net_worth_chart_styled(
+                        ui,
+                        &state.poe2_net_worth_history,
+                        *unit == Poe2CurrencyUnit::Divine,
+                        "ex",
+                        POE2_ACCENT,
+                        POE2_ACCENT_DIM,
+                        252.0,
+                    ) {
+                        *clicked_dot_slot = Some(dot_idx);
+                    }
                 });
             };
             let render_alloc_card = |ui: &mut egui::Ui, w: f32| {
@@ -847,13 +1023,76 @@ impl PoeWealthApp {
                         );
                     });
                     ui.add_space(10.0);
-                    ui.add_space(96.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new("Category breakdown appears after your first sync.")
+                    if state.poe2_category_totals.is_empty() {
+                        ui.add_space(96.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new(
+                                    "Category breakdown appears after you populate a PoE 2 stash tab.",
+                                )
                                 .color(TEXT_MUTED),
-                        );
-                    });
+                            );
+                        });
+                    } else {
+                        let denom = state.poe2_total_exalted.max(1.0);
+                        let rows: Vec<_> = state.poe2_category_totals.iter().take(7).collect();
+                        for (idx, (cat, ex_val)) in rows.iter().enumerate() {
+                            let share = (*ex_val / denom).clamp(0.0, 1.0);
+                            ui.horizontal(|ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{:.0}%", share * 100.0))
+                                                .font(Self::font_mono(11.0))
+                                                .color(TEXT_MUTED),
+                                        );
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            RichText::new(format_exalted_or_div(*ex_val, div_rate))
+                                                .font(Self::font_mono(11.5))
+                                                .color(POE2_ACCENT),
+                                        );
+                                        ui.add_space(8.0);
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(cat)
+                                                            .font(FontId::proportional(12.0))
+                                                            .color(TEXT_PRIMARY),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            });
+                            ui.add_space(4.0);
+                            let (bar_r, _) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), 4.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(
+                                bar_r,
+                                CornerRadius::same(2),
+                                BORDER_SUBTLE,
+                            );
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_size(
+                                    bar_r.min,
+                                    Vec2::new((bar_r.width() * share as f32).max(2.0), 4.0),
+                                ),
+                                CornerRadius::same(2),
+                                category_color(cat),
+                            );
+                            if idx + 1 < rows.len() {
+                                ui.add_space(10.0);
+                            }
+                        }
+                    }
                 });
             };
 
@@ -862,24 +1101,45 @@ impl PoeWealthApp {
                 let right_half_w = (avail_w - split_gap - half_w).floor();
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = split_gap;
-                    render_chart_card(ui, half_w, &mut self.poe2_ui.chart_unit);
+                    render_chart_card(
+                        ui,
+                        half_w,
+                        &mut self.poe2_ui.chart_unit,
+                        &mut clicked_chart_dot,
+                    );
                     render_alloc_card(ui, right_half_w);
                 });
             } else {
-                render_chart_card(ui, avail_w, &mut self.poe2_ui.chart_unit);
+                render_chart_card(
+                    ui,
+                    avail_w,
+                    &mut self.poe2_ui.chart_unit,
+                    &mut clicked_chart_dot,
+                );
                 ui.add_space(14.0);
                 render_alloc_card(ui, avail_w);
+            }
+            if let Some(dot_idx) = clicked_chart_dot {
+                // `poe2_net_worth_history` is oldest-first while `poe2_snapshots` is newest-first
+                let rev_idx = state
+                    .poe2_snapshots
+                    .len()
+                    .saturating_sub(1)
+                    .saturating_sub(dot_idx);
+                if let Some(snap) = state.poe2_snapshots.get(rev_idx) {
+                    jump_to_snapshot_id = Some(snap.id);
+                }
             }
 
             ui.add_space(16.0);
 
-            // Row 3: Full-width `TOP HOLDINGS (0)` stretching to fill remaining window height (exact PoE 1 parity)
+            // Row 3: Full-width `TOP HOLDINGS (N)` stretching to fill remaining window height
             let used_above_h = (ui.cursor().top() - content_top_y).max(0.0);
             let remaining_h = (outer_avail_h - used_above_h).floor().max(180.0);
             column_card(ui, avail_w, remaining_h, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("TOP HOLDINGS (0)")
+                        RichText::new(format!("TOP HOLDINGS ({})", state.poe2_priced_items.len()))
                             .font(Self::font_semibold(10.5))
                             .color(TEXT_MUTED),
                     );
@@ -897,58 +1157,714 @@ impl PoeWealthApp {
                     });
                 });
                 ui.add_space(8.0);
-                ui.label(RichText::new("No priced items loaded yet.").color(TEXT_MUTED));
+                if state.poe2_priced_items.is_empty() {
+                    ui.label(RichText::new("No priced items loaded yet.").color(TEXT_MUTED));
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("poe2_top_holdings_scroll")
+                        .auto_shrink([false, false])
+                        .max_height((remaining_h - 62.0).max(96.0))
+                        .show(ui, |ui| {
+                            for (idx, row) in state.poe2_priced_items.iter().take(18).enumerate() {
+                                let row_bg = if idx % 2 == 1 {
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 4)
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                egui::Frame::new()
+                                    .fill(row_bg)
+                                    .corner_radius(CornerRadius::same(2))
+                                    .inner_margin(Margin::symmetric(6, 4))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            let (ir, _) = ui.allocate_exact_size(
+                                                Vec2::splat(22.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            if !row.icon.is_empty() {
+                                                let _ = self.icons.get_or_request(&row.icon);
+                                                self.icons.paint_icon_in_rect(
+                                                    ui.painter(),
+                                                    ir,
+                                                    &row.icon,
+                                                );
+                                            }
+                                            ui.label(
+                                                RichText::new(&row.name)
+                                                    .font(Self::font_semibold(12.0))
+                                                    .color(TEXT_PRIMARY),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{}  ·  {}",
+                                                    row.category, row.tab_name
+                                                ))
+                                                .font(FontId::proportional(10.5))
+                                                .color(TEXT_MUTED),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 16.0;
+                                                    ui.label(
+                                                        RichText::new(format_exalted_or_div(
+                                                            row.total_exalted,
+                                                            div_rate,
+                                                        ))
+                                                        .font(Self::font_mono_bold(11.5))
+                                                        .color(POE2_ACCENT),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(format!("x{}", row.quantity))
+                                                            .font(Self::font_mono(11.0))
+                                                            .color(TEXT_SECONDARY),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                    });
+                            }
+                        });
+                }
             });
         });
 
-        if jump_to_stash {
+        if let Some(sid) = jump_to_snapshot_id {
+            self.poe2_ui.selected_snapshot_id = Some(sid);
+            self.switch_tab(NavTab::Snapshots);
+        } else if jump_to_stash {
             self.switch_tab(NavTab::Inventory);
         }
     }
 
-    /// Stash tab in PoE 2 mode (1:1 structural parity with PoE 1 `render_inventory`:
-    /// left `Queried tabs (0/0)` rail + right top filter strip + full-height valuation table).
-    pub(super) fn render_poe2_inventory(&mut self, ui: &mut egui::Ui) {
+    fn active_poe2_target_tab<'a>(&self, state: &'a TrackerState) -> Option<&'a crate::db::Poe2VirtualTab> {
+        if let Some(ref sel) = self.poe2_ui.selected_tab_id {
+            if let Some(found) = state.poe2_tabs.iter().find(|t| &t.id == sel) {
+                return Some(found);
+            }
+        }
+        state.poe2_tabs.first()
+    }
+
+    fn spawn_poe2_file_picker_for_tab(&self, tab_id: String, tab_kind: String) {
+        let tx = self.handle.cmd_tx.clone();
+        std::thread::spawn(move || {
+            let Some(path) = crate::poe2_screenshot::pick_screenshot_file_dialog() else {
+                return;
+            };
+            let source_label = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let _ = tx.send(TrackerCommand::ParsePoe2ScreenshotBytes {
+                        tab_id,
+                        tab_kind,
+                        source_label,
+                        bytes,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(TrackerCommand::Poe2ScreenshotParsed(Err(format!(
+                        "Could not read {}: {err}",
+                        path.display()
+                    ))));
+                }
+            }
+        });
+    }
+
+    fn spawn_poe2_clipboard_paste_for_tab(&self, tab_id: String, tab_kind: String) {
+        let tx = self.handle.cmd_tx.clone();
+        std::thread::spawn(move || match crate::poe2_screenshot::read_clipboard_image_bytes() {
+            Ok(bytes) => {
+                let _ = tx.send(TrackerCommand::ParsePoe2ScreenshotBytes {
+                    tab_id,
+                    tab_kind,
+                    source_label: "Clipboard screenshot".to_string(),
+                    bytes,
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(TrackerCommand::Poe2ScreenshotParsed(Err(format!("{err:#}"))));
+            }
+        });
+    }
+
+    /// Handles explicit user drag-and-drop image files and `Ctrl+V` paste while viewing PoE 2 Stash
+    /// (only invoked after opt-in screenshot consent is accepted and persisted).
+    pub(super) fn handle_poe2_stash_drop_and_paste(
+        &mut self,
+        ctx: &egui::Context,
+        state: &TrackerState,
+    ) {
+        let Some(target) = self.active_poe2_target_tab(state).cloned() else {
+            return;
+        };
+
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        for file in dropped {
+            if let Some(bytes) = file.bytes {
+                let label = if file.name.trim().is_empty() {
+                    "Dropped screenshot".to_string()
+                } else {
+                    file.name
+                };
+                self.handle.send(TrackerCommand::ParsePoe2ScreenshotBytes {
+                    tab_id: target.id.clone(),
+                    tab_kind: target.tab_kind.clone(),
+                    source_label: label,
+                    bytes: bytes.to_vec(),
+                });
+                return;
+            }
+            if let Some(path) = file.path {
+                let label = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        self.handle.send(TrackerCommand::ParsePoe2ScreenshotBytes {
+                            tab_id: target.id.clone(),
+                            tab_kind: target.tab_kind.clone(),
+                            source_label: label,
+                            bytes,
+                        });
+                    }
+                    Err(err) => {
+                        self.handle.send(TrackerCommand::Poe2ScreenshotParsed(Err(format!(
+                            "Could not read dropped file {}: {err}",
+                            path.display()
+                        ))));
+                    }
+                }
+                return;
+            }
+        }
+
+        if !ctx.wants_keyboard_input() {
+            let paste_pressed = ctx.input(|i| {
+                i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Paste(_)
+                            | egui::Event::Key {
+                                key: egui::Key::V,
+                                pressed: true,
+                                modifiers: egui::Modifiers { command: true, .. },
+                                ..
+                            }
+                    )
+                })
+            });
+            if paste_pressed {
+                self.spawn_poe2_clipboard_paste_for_tab(target.id, target.tab_kind);
+            }
+        }
+    }
+
+    fn sync_poe2_pending_parse_to_draft(&mut self, ctx: &egui::Context, state: &TrackerState) {
+        if let Some(ref parsed) = state.poe2_pending_parse {
+            if self.poe2_ui.review_seq != state.poe2_parse_seq {
+                self.poe2_ui.review_seq = state.poe2_parse_seq;
+                self.poe2_ui.review_tab_id = parsed.tab_id.clone();
+                self.poe2_ui.review_tab_kind = parsed.tab_kind.clone();
+                self.poe2_ui.review_source = parsed.source_label.clone();
+                self.poe2_ui.review_detected_slots = parsed.detected_slot_count;
+                self.poe2_ui.review_template_count = parsed.template_count;
+                self.poe2_ui.review_elapsed_ms = parsed.elapsed_ms;
+                self.poe2_ui.review_rows = parsed
+                    .slots
+                    .iter()
+                    .map(|s| Poe2ReviewRow {
+                        name: s.name.clone(),
+                        category: s.category.clone(),
+                        icon: s.icon.clone(),
+                        quantity: s.quantity,
+                        unit_exalted: s.unit_exalted,
+                        confidence: s.match_confidence,
+                        qty_uncertain: s.qty_uncertain,
+                        norm_rect: s.norm_rect,
+                    })
+                    .collect();
+                self.poe2_ui.review_hovered_idx = None;
+                self.poe2_ui.review_preview_tex = Some(ctx.load_texture(
+                    format!("poe2_screenshot_preview_{}", state.poe2_parse_seq),
+                    parsed.preview_image.clone(),
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+        } else if !self.poe2_ui.review_tab_id.is_empty()
+            || self.poe2_ui.review_preview_tex.is_some()
+        {
+            self.poe2_ui.review_tab_id.clear();
+            self.poe2_ui.review_tab_kind.clear();
+            self.poe2_ui.review_source.clear();
+            self.poe2_ui.review_rows.clear();
+            self.poe2_ui.review_preview_tex = None;
+            self.poe2_ui.review_hovered_idx = None;
+        }
+    }
+
+    /// Stash tab in PoE 2 mode:
+    /// - Before explicit typed consent: explains that GGG does not yet provide a PoE 2 Stash API
+    ///   and presents the offline user-provided screenshot import consent gate (`screenshot-consent.json`).
+    /// - After consent: full virtual PoE 2 stash tab manager, offline screenshot import (file picker,
+    ///   drag-and-drop, Ctrl+V paste), interactive bounding-box verification review, manual item entry,
+    ///   and live Exalted/Divine valuation table.
+    pub(super) fn render_poe2_inventory(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
         let avail_w = ui.available_width().max(320.0);
         let avail_h = ui.available_height().max(380.0);
         let gap = 14.0_f32;
-        let left_w = 248.0_f32.min((avail_w * 0.34).floor()).max(210.0);
-        let right_w = (avail_w - left_w - gap).floor().max(300.0);
+        let left_w = 264.0_f32.min((avail_w * 0.34).floor()).max(220.0);
+        let right_w = (avail_w - left_w - gap).floor().max(320.0);
+        let div_rate = state.poe2_divine_exalted();
+
+        if state.screenshot_consent.is_none() {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+
+                // Left Rail: Explains virtual tabs unlock after opt-in consent
+                column_card(ui, left_w, avail_h, |ui| {
+                    ui.label(
+                        RichText::new("Virtual tabs (0/0)")
+                            .font(Self::font_semibold(11.5))
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Grinding Gear Games does not yet provide a Path of Exile 2 Stash API endpoint.",
+                            )
+                            .font(FontId::proportional(11.5))
+                            .color(TEXT_MUTED),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Enable opt-in offline screenshot import on the right to create your own virtual PoE 2 stash tabs and refresh each tab whenever you provide a screenshot.",
+                            )
+                            .font(FontId::proportional(11.0))
+                            .color(TEXT_SECONDARY),
+                        )
+                        .wrap(),
+                    );
+                });
+
+                // Right Card: Explicit Typed Opt-In Consent Gate
+                column_card(ui, right_w, avail_h, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("poe2_consent_gate_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("POE 2 STASH API NOT YET AVAILABLE")
+                                    .font(Self::font_semibold(10.5))
+                                    .color(POE2_ACCENT),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("Opt-In Offline Screenshot Stash Import")
+                                    .font(Self::font_semibold(16.0))
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.add_space(8.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "Path of Exile 2 does not yet expose an official stash tab API. Until GGG adds stash endpoints, PoE Wealth can parse screenshots that you explicitly point it to (via file picker, drag-and-drop, or paste) so you can create virtual stash tabs, value your items live, and record economy snapshots.",
+                                    )
+                                    .font(FontId::proportional(12.0))
+                                    .color(TEXT_SECONDARY),
+                                )
+                                .wrap(),
+                            );
+
+                            ui.add_space(14.0);
+                            egui::Frame::new()
+                                .fill(BG_CARD_ALT)
+                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(14, 12))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new("LOCAL PRIVACY GUARANTEES")
+                                            .font(Self::font_semibold(10.0))
+                                            .color(TEXT_MUTED),
+                                    );
+                                    ui.add_space(6.0);
+                                    for bullet in [
+                                        "Zero background screen capture, window watching, or game-client hooks.",
+                                        "Reads only the exact screenshot file or pasted image you provide.",
+                                        "100% local offline parsing against cached PoE 2 icons; screenshots are never uploaded.",
+                                        "Saves a local consent file next to session.key and poe-wealth.db; revoke and delete anytime in PoE 2 Settings.",
+                                    ] {
+                                        ui.horizontal_top(|ui| {
+                                            ui.label(
+                                                RichText::new("·")
+                                                    .font(Self::font_semibold(13.0))
+                                                    .color(POE2_ACCENT),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(bullet)
+                                                        .font(FontId::proportional(11.5))
+                                                        .color(TEXT_PRIMARY),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                        ui.add_space(3.0);
+                                    }
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Consent artifact path: {}",
+                                            crate::config::screenshot_consent_path().display()
+                                        ))
+                                        .font(Self::font_mono(10.5))
+                                        .color(TEXT_MUTED),
+                                    );
+                                });
+
+                            ui.add_space(16.0);
+                            ui.label(
+                                RichText::new("Type the exact line below to enable offline screenshot import:")
+                                    .font(Self::font_semibold(12.0))
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.add_space(6.0);
+                            egui::Frame::new()
+                                .fill(Color32::from_rgb(24, 19, 17))
+                                .stroke(Stroke::new(1.0_f32, POE2_ACCENT_DIM))
+                                .corner_radius(CornerRadius::same(3))
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new(crate::config::SCREENSHOT_CONSENT_PHRASE)
+                                            .font(Self::font_mono_bold(12.0))
+                                            .color(POE2_ACCENT),
+                                    );
+                                });
+
+                            ui.add_space(10.0);
+                            let input_w = ui.available_width().min(560.0);
+                            let input_resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.poe2_ui.consent_input)
+                                    .desired_width(input_w),
+                            );
+                            paint_faded_input_hint(
+                                ui,
+                                &input_resp,
+                                self.poe2_ui.consent_input.is_empty(),
+                                crate::config::SCREENSHOT_CONSENT_PHRASE,
+                                12.0,
+                                6.0,
+                            );
+
+                            let matched = crate::config::screenshot_consent_matches(
+                                &self.poe2_ui.consent_input,
+                            );
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                let enable_btn = egui::Button::new(
+                                    RichText::new("Enable Screenshot Import")
+                                        .font(Self::font_semibold(12.0))
+                                        .color(if matched {
+                                            Color32::from_rgb(16, 18, 24)
+                                        } else {
+                                            TEXT_MUTED
+                                        }),
+                                )
+                                .fill(if matched { POE2_ACCENT } else { BG_CARD_ALT })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if matched {
+                                        Color32::from_rgb(244, 186, 134)
+                                    } else {
+                                        BORDER_SUBTLE
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(3))
+                                .min_size(Vec2::new(196.0, 32.0));
+
+                                let submitted = ui.add_enabled(matched, enable_btn).clicked()
+                                    || (matched
+                                        && input_resp.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                                if submitted {
+                                    let phrase = self.poe2_ui.consent_input.clone();
+                                    self.poe2_ui.consent_input.clear();
+                                    self.handle
+                                        .send(TrackerCommand::AcceptScreenshotConsent(phrase));
+                                }
+
+                                if !self.poe2_ui.consent_input.is_empty() && !matched {
+                                    ui.label(
+                                        RichText::new("Type the exact phrase above to unlock.")
+                                            .font(FontId::proportional(11.0))
+                                            .color(TEXT_MUTED),
+                                    );
+                                }
+                            });
+
+                            if let Some(ref err) = state.poe2_parse_error {
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new(err)
+                                        .font(FontId::proportional(11.5))
+                                        .color(ACCENT_RED),
+                                );
+                            }
+                        });
+                });
+            });
+            return;
+        }
+
+        // Consent granted: sync any newly completed screenshot parse into editable review state
+        self.sync_poe2_pending_parse_to_draft(ui.ctx(), state);
+
+        // Keep selected_tab_id pointing to an existing virtual tab
+        if self
+            .poe2_ui
+            .selected_tab_id
+            .as_ref()
+            .is_none_or(|id| !state.poe2_tabs.iter().any(|t| &t.id == id))
+        {
+            self.poe2_ui.selected_tab_id = state.poe2_tabs.first().map(|t| t.id.clone());
+        }
+
+        let included_cnt = state.poe2_tabs.iter().filter(|t| t.included).count();
+        let total_tabs = state.poe2_tabs.len();
+        let active_target = self.active_poe2_target_tab(state).cloned();
+        let hovering_drop = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
 
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
 
-            // Left Card: `Queried tabs (0/0)` rail matching PoE 1
+            // Left Card: Virtual PoE 2 Stash Tabs Rail
             column_card(ui, left_w, avail_h, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Queried tabs (0/0)")
+                        RichText::new(format!("Virtual tabs ({included_cnt}/{total_tabs})"))
                             .font(Self::font_semibold(11.5))
                             .color(TEXT_PRIMARY),
                     );
-                });
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.add_enabled(false, egui::Button::new("All").small())
-                        .on_disabled_hover_text("PoE 2 stash API integration pending");
-                    ui.add_enabled(false, egui::Button::new("None").small())
-                        .on_disabled_hover_text("PoE 2 stash API integration pending");
-                });
-                ui.add_space(6.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(
-                            "Sign in with Path of Exile 2 in Settings to load your stash tabs.",
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let new_btn = egui::Button::new(
+                            RichText::new(if self.poe2_ui.new_tab_open { "Close" } else { "+ New" })
+                                .font(Self::font_semibold(10.5))
+                                .color(POE2_ACCENT),
                         )
-                        .font(FontId::proportional(11.5))
-                        .color(TEXT_MUTED),
-                    )
-                    .wrap(),
-                );
+                        .fill(BG_CARD_ALT)
+                        .stroke(Stroke::new(1.0_f32, POE2_ACCENT_DIM))
+                        .min_size(Vec2::new(54.0, 22.0));
+                        if ui.add(new_btn).clicked() {
+                            self.poe2_ui.new_tab_open = !self.poe2_ui.new_tab_open;
+                        }
+                    });
+                });
+
+                // Inline virtual tab creator (also shown automatically when 0 tabs exist)
+                if self.poe2_ui.new_tab_open || state.poe2_tabs.is_empty() {
+                    ui.add_space(8.0);
+                    egui::Frame::new()
+                        .fill(BG_CARD_ALT)
+                        .stroke(Stroke::new(1.0_f32, POE2_ACCENT_DIM))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(8, 8))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(
+                                RichText::new("NEW VIRTUAL TAB")
+                                    .font(Self::font_semibold(9.5))
+                                    .color(TEXT_MUTED),
+                            );
+                            ui.add_space(4.0);
+                            let nr = ui.add(
+                                egui::TextEdit::singleline(&mut self.poe2_ui.new_tab_name)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            paint_faded_input_hint(
+                                ui,
+                                &nr,
+                                self.poe2_ui.new_tab_name.is_empty(),
+                                "e.g. Currency, Ritual, Dump",
+                                11.5,
+                                5.0,
+                            );
+                            ui.add_space(6.0);
+                            egui::ComboBox::from_id_salt("poe2_new_tab_kind_cb")
+                                .selected_text(format!("Layout: {}", self.poe2_ui.new_tab_kind))
+                                .width(ui.available_width())
+                                .show_ui(ui, |ui| {
+                                    for &k in crate::poe2_screenshot::POE2_TAB_KINDS {
+                                        ui.selectable_value(
+                                            &mut self.poe2_ui.new_tab_kind,
+                                            k.to_string(),
+                                            k,
+                                        );
+                                    }
+                                });
+                            ui.add_space(6.0);
+                            let create_btn = egui::Button::new(
+                                RichText::new("Create Tab")
+                                    .font(Self::font_semibold(11.0))
+                                    .color(Color32::from_rgb(16, 18, 24)),
+                            )
+                            .fill(POE2_ACCENT)
+                            .min_size(Vec2::new(ui.available_width(), 24.0));
+                            if ui.add(create_btn).clicked() {
+                                let nm = if self.poe2_ui.new_tab_name.trim().is_empty() {
+                                    self.poe2_ui.new_tab_kind.clone()
+                                } else {
+                                    self.poe2_ui.new_tab_name.trim().to_string()
+                                };
+                                self.handle.send(TrackerCommand::CreatePoe2Tab {
+                                    name: nm,
+                                    tab_kind: self.poe2_ui.new_tab_kind.clone(),
+                                });
+                                self.poe2_ui.new_tab_name.clear();
+                                self.poe2_ui.new_tab_open = false;
+                            }
+                        });
+                }
+
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("poe2_virtual_tabs_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for tab in state.poe2_tabs.iter() {
+                            let is_sel = self
+                                .poe2_ui
+                                .selected_tab_id
+                                .as_deref()
+                                == Some(tab.id.as_str());
+                            let item_cnt = state
+                                .poe2_raw_items
+                                .iter()
+                                .filter(|i| i.tab_id == tab.id)
+                                .count();
+                            let card_bg = if is_sel {
+                                Color32::from_rgb(31, 24, 21)
+                            } else {
+                                BG_CARD_ALT
+                            };
+                            let border = if is_sel { POE2_ACCENT_DIM } else { BORDER_SUBTLE };
+
+                            egui::Frame::new()
+                                .fill(card_bg)
+                                .stroke(Stroke::new(1.0_f32, border))
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(8, 6))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        let mut inc = tab.included;
+                                        if ui.checkbox(&mut inc, "").changed() {
+                                            self.handle.send(
+                                                TrackerCommand::TogglePoe2TabIncluded {
+                                                    tab_id: tab.id.clone(),
+                                                    included: inc,
+                                                },
+                                            );
+                                        }
+                                        let lbl_resp = ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&tab.name)
+                                                    .font(Self::font_semibold(12.0))
+                                                    .color(if is_sel {
+                                                        POE2_ACCENT
+                                                    } else {
+                                                        TEXT_PRIMARY
+                                                    }),
+                                            )
+                                            .sense(egui::Sense::click())
+                                            .truncate(),
+                                        );
+                                        if lbl_resp.clicked() {
+                                            self.poe2_ui.selected_tab_id = Some(tab.id.clone());
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .small_button(
+                                                        RichText::new("x")
+                                                            .font(Self::font_mono(10.0))
+                                                            .color(TEXT_MUTED),
+                                                    )
+                                                    .on_hover_text("Delete virtual tab")
+                                                    .clicked()
+                                                {
+                                                    self.handle.send(
+                                                        TrackerCommand::DeletePoe2Tab(
+                                                            tab.id.clone(),
+                                                        ),
+                                                    );
+                                                }
+                                                if ui
+                                                    .add_enabled(
+                                                        !state.poe2_parsing_screenshot,
+                                                        egui::Button::new(
+                                                            RichText::new("Scan")
+                                                                .font(Self::font_semibold(10.0))
+                                                                .color(POE2_ACCENT),
+                                                        )
+                                                        .small(),
+                                                    )
+                                                    .on_hover_text(
+                                                        "Select a screenshot file to update this tab",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.poe2_ui.selected_tab_id =
+                                                        Some(tab.id.clone());
+                                                    self.spawn_poe2_file_picker_for_tab(
+                                                        tab.id.clone(),
+                                                        tab.tab_kind.clone(),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.horizontal(|ui| {
+                                        let scan_meta = tab
+                                            .last_scanned_at
+                                            .map(|ts| {
+                                                format!(
+                                                    "Updated {}",
+                                                    ts.with_timezone(&Local).format("%H:%M")
+                                                )
+                                            })
+                                            .unwrap_or_else(|| "Not scanned".to_string());
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}  ·  {} items  ·  {}",
+                                                tab.tab_kind, item_cnt, scan_meta
+                                            ))
+                                            .font(FontId::proportional(10.0))
+                                            .color(TEXT_MUTED),
+                                        );
+                                    });
+                                });
+                            ui.add_space(6.0);
+                        }
+                    });
             });
 
-            // Right Column: Top filter strip card + full-height table card (exact PoE 1 structure)
+            // Right Column: Import Toolbar + Optional Review Panel or Valuation Table
             ui.allocate_ui_with_layout(
                 Vec2::new(right_w, avail_h),
                 egui::Layout::top_down(egui::Align::LEFT),
@@ -956,188 +1872,979 @@ impl PoeWealthApp {
                     ui.set_min_width(right_w);
                     ui.set_max_width(right_w);
 
+                    // Top Toolbar Card
                     column_card(ui, right_w, 0.0, |ui| {
-                        let inner_w = ui.available_width();
-                        let wide_bar = inner_w >= 640.0;
-                        let search_w = if wide_bar {
-                            ((inner_w - 430.0).clamp(220.0, 390.0))
-                                .min((inner_w * 0.42).max(196.0))
-                        } else {
-                            (inner_w * 0.38).clamp(172.0, 250.0)
-                        };
-                        let bar_h = 28.0_f32;
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(inner_w, bar_h),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.spacing_mut().interact_size.y = bar_h;
-                                ui.spacing_mut().item_spacing.x = 8.0;
+                        let has_target = active_target.is_some();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
 
-                                render_search_input_with_actions(
-                                    ui,
-                                    "poe2_stash_search_input",
-                                    &mut self.poe2_ui.stash_search,
-                                    "Filter item, skill gem, or Rune...",
-                                    search_w,
-                                    bar_h,
+                            if let Some(ref tgt) = active_target {
+                                ui.label(
+                                    RichText::new(format!("Tab: {}", tgt.name))
+                                        .font(Self::font_semibold(11.5))
+                                        .color(POE2_ACCENT),
                                 );
-
-                                egui::ComboBox::from_id_salt("poe2_filter_cat_cb")
-                                    .selected_text(format!(
-                                        "Category: {}",
-                                        self.poe2_ui.stash_category
-                                    ))
-                                    .width(148.0)
+                                let mut cur_kind = tgt.tab_kind.clone();
+                                egui::ComboBox::from_id_salt("poe2_active_tab_kind_cb")
+                                    .selected_text(cur_kind.as_str())
+                                    .width(106.0)
                                     .show_ui(ui, |ui| {
-                                        for &c in POE2_STASH_CATEGORIES {
-                                            ui.selectable_value(
-                                                &mut self.poe2_ui.stash_category,
-                                                c.to_string(),
-                                                c,
-                                            );
+                                        for &k in crate::poe2_screenshot::POE2_TAB_KINDS {
+                                            if ui
+                                                .selectable_value(&mut cur_kind, k.to_string(), k)
+                                                .changed()
+                                            {
+                                                self.handle.send(
+                                                    TrackerCommand::UpdatePoe2TabMeta {
+                                                        tab_id: tgt.id.clone(),
+                                                        name: tgt.name.clone(),
+                                                        tab_kind: cur_kind.clone(),
+                                                    },
+                                                );
+                                            }
                                         }
                                     });
+                            } else {
+                                ui.label(
+                                    RichText::new("Create a virtual tab on the left to begin")
+                                        .font(FontId::proportional(11.5))
+                                        .color(TEXT_MUTED),
+                                );
+                            }
 
+                            let import_btn = egui::Button::new(
+                                RichText::new("Import Screenshot")
+                                    .font(Self::font_semibold(11.5))
+                                    .color(if has_target && !state.poe2_parsing_screenshot {
+                                        Color32::from_rgb(16, 18, 24)
+                                    } else {
+                                        TEXT_MUTED
+                                    }),
+                            )
+                            .fill(if has_target && !state.poe2_parsing_screenshot {
+                                POE2_ACCENT
+                            } else {
+                                BG_CARD_ALT
+                            })
+                            .min_size(Vec2::new(124.0, 26.0));
+                            if ui
+                                .add_enabled(has_target && !state.poe2_parsing_screenshot, import_btn)
+                                .on_hover_text("Choose a PoE 2 stash screenshot PNG/JPG to parse offline")
+                                .clicked()
+                            {
+                                if let Some(ref tgt) = active_target {
+                                    self.spawn_poe2_file_picker_for_tab(
+                                        tgt.id.clone(),
+                                        tgt.tab_kind.clone(),
+                                    );
+                                }
+                            }
+
+                            if ui
+                                .add_enabled(
+                                    has_target && !state.poe2_parsing_screenshot,
+                                    egui::Button::new("Paste (Ctrl+V)")
+                                        .min_size(Vec2::new(98.0, 26.0)),
+                                )
+                                .on_hover_text("Parse a screenshot currently copied to your clipboard")
+                                .clicked()
+                            {
+                                if let Some(ref tgt) = active_target {
+                                    self.spawn_poe2_clipboard_paste_for_tab(
+                                        tgt.id.clone(),
+                                        tgt.tab_kind.clone(),
+                                    );
+                                }
+                            }
+
+                            if ui
+                                .add_enabled(
+                                    has_target,
+                                    egui::Button::new(if self.poe2_ui.manual_add_open {
+                                        "Hide Add Item"
+                                    } else {
+                                        "+ Add Item"
+                                    })
+                                    .min_size(Vec2::new(88.0, 26.0)),
+                                )
+                                .clicked()
+                            {
+                                self.poe2_ui.manual_add_open = !self.poe2_ui.manual_add_open;
+                            }
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let can_snap = !state.poe2_priced_items.is_empty();
+                                let snap_btn = egui::Button::new(
+                                    RichText::new("Take Snapshot")
+                                        .font(Self::font_semibold(11.0))
+                                        .color(if can_snap { POE2_ACCENT } else { TEXT_MUTED }),
+                                )
+                                .fill(BG_CARD_ALT)
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if can_snap { POE2_ACCENT_DIM } else { BORDER_SUBTLE },
+                                ))
+                                .min_size(Vec2::new(102.0, 26.0));
+                                if ui.add_enabled(can_snap, snap_btn).clicked() {
+                                    self.handle.send(TrackerCommand::TakePoe2Snapshot);
+                                }
+                            });
+                        });
+
+                        if self.poe2_ui.manual_add_open {
+                            if let Some(ref tgt) = active_target {
+                                ui.add_space(8.0);
+                                ui.separator();
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                                    ui.label(
+                                        RichText::new(format!("Add to \"{}\":", tgt.name))
+                                            .font(Self::font_semibold(11.0))
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                    let qr = ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut self.poe2_ui.manual_item_query,
+                                        )
+                                        .desired_width(220.0),
+                                    );
+                                    paint_faded_input_hint(
+                                        ui,
+                                        &qr,
+                                        self.poe2_ui.manual_item_query.is_empty(),
+                                        "Divine Orb, Exalted Orb, Soul Core...",
+                                        11.5,
+                                        5.0,
+                                    );
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.poe2_ui.manual_item_qty)
+                                            .range(1..=999_999)
+                                            .prefix("Qty "),
+                                    );
+                                    let can_add = !self.poe2_ui.manual_item_query.trim().is_empty();
+                                    if ui
+                                        .add_enabled(can_add, egui::Button::new("Add"))
+                                        .clicked()
+                                    {
+                                        self.handle.send(TrackerCommand::AddPoe2ManualItem {
+                                            tab_id: tgt.id.clone(),
+                                            name: self.poe2_ui.manual_item_query.trim().to_string(),
+                                            quantity: self.poe2_ui.manual_item_qty.max(1),
+                                        });
+                                        self.poe2_ui.manual_item_query.clear();
+                                        self.poe2_ui.manual_item_qty = 1;
+                                    }
+                                });
+                                let q_low = self.poe2_ui.manual_item_query.trim().to_ascii_lowercase();
+                                if q_low.len() >= 2 {
+                                    let mut suggestions: Vec<(&str, f64)> = state
+                                        .poe2_prices
+                                        .by_name
+                                        .values()
+                                        .filter(|e| e.name.to_ascii_lowercase().contains(&q_low))
+                                        .map(|e| (e.name.as_str(), e.exalted_value))
+                                        .collect();
+                                    suggestions.sort_by(|a, b| b.1.total_cmp(&a.1));
+                                    suggestions.truncate(6);
+                                    if !suggestions.is_empty() {
+                                        ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                            for (nm, ex) in suggestions {
+                                                if ui
+                                                    .small_button(format!(
+                                                        "{nm} ({})",
+                                                        format_exalted_or_div(ex, div_rate)
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    self.poe2_ui.manual_item_query = nm.to_string();
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                        }
+
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+
+                        // Filter & unit strip
+                        let inner_w = ui.available_width();
+                        let search_w = (inner_w * 0.34).clamp(150.0, 290.0);
+                        let bar_h = 26.0_f32;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                            render_search_input_with_actions(
+                                ui,
+                                "poe2_stash_search_input",
+                                &mut self.poe2_ui.stash_search,
+                                "Filter item, rune, essence...",
+                                search_w,
+                                bar_h,
+                            );
+                            egui::ComboBox::from_id_salt("poe2_filter_cat_cb")
+                                .selected_text(format!("Category: {}", self.poe2_ui.stash_category))
+                                .width(138.0)
+                                .show_ui(ui, |ui| {
+                                    for &c in POE2_STASH_CATEGORIES {
+                                        ui.selectable_value(
+                                            &mut self.poe2_ui.stash_category,
+                                            c.to_string(),
+                                            c,
+                                        );
+                                    }
+                                });
+                            ui.checkbox(
+                                &mut self.poe2_ui.filter_to_selected_tab,
+                                RichText::new("Selected tab only")
+                                    .font(FontId::proportional(11.0))
+                                    .color(TEXT_SECONDARY),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .selectable_label(
+                                        self.poe2_ui.table_unit == Poe2CurrencyUnit::Exalted,
+                                        RichText::new("Exalted").font(Self::font_mono(11.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.poe2_ui.table_unit = Poe2CurrencyUnit::Exalted;
+                                }
+                                if ui
+                                    .selectable_label(
+                                        self.poe2_ui.table_unit == Poe2CurrencyUnit::Divine,
+                                        RichText::new("Divine").font(Self::font_mono(11.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.poe2_ui.table_unit = Poe2CurrencyUnit::Divine;
+                                }
+                            });
+                        });
+                    });
+
+                    if hovering_drop {
+                        if let Some(ref tgt) = active_target {
+                            ui.add_space(8.0);
+                            egui::Frame::new()
+                                .fill(Color32::from_rgb(36, 26, 20))
+                                .stroke(Stroke::new(1.0_f32, POE2_ACCENT))
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Drop screenshot to scan offline into \"{}\" ({})",
+                                            tgt.name, tgt.tab_kind
+                                        ))
+                                        .font(Self::font_semibold(12.0))
+                                        .color(POE2_ACCENT),
+                                    );
+                                });
+                        }
+                    }
+
+                    if state.poe2_parsing_screenshot {
+                        ui.add_space(8.0);
+                        egui::Frame::new()
+                            .fill(Color32::from_rgb(30, 23, 19))
+                            .stroke(Stroke::new(1.0_f32, POE2_ACCENT_DIM))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(
+                                        "Parsing screenshot offline against cached PoE 2 icons...",
+                                    )
+                                    .font(Self::font_semibold(11.5))
+                                    .color(POE2_ACCENT),
+                                );
+                            });
+                    } else if let Some(ref err) = state.poe2_parse_error {
+                        ui.add_space(8.0);
+                        egui::Frame::new()
+                            .fill(Color32::from_rgb(38, 20, 22))
+                            .stroke(Stroke::new(1.0_f32, ACCENT_RED))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(err)
+                                        .font(FontId::proportional(11.5))
+                                        .color(ACCENT_RED),
+                                );
+                            });
+                    }
+
+                    ui.add_space(12.0);
+                    let main_card_h = ui.available_height().max(220.0);
+
+                    // Interactive Screenshot Verification & Apply Panel
+                    if self.poe2_ui.review_preview_tex.is_some()
+                        || !self.poe2_ui.review_tab_id.is_empty()
+                    {
+                        column_card(ui, right_w, main_card_h, |ui| {
+                            let target_tab_name = state
+                                .poe2_tabs
+                                .iter()
+                                .find(|t| t.id == self.poe2_ui.review_tab_id)
+                                .map(|t| t.name.clone())
+                                .unwrap_or_else(|| "Selected Tab".to_string());
+
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "VERIFY SCREENSHOT -> {}",
+                                        target_tab_name
+                                    ))
+                                    .font(Self::font_semibold(11.0))
+                                    .color(POE2_ACCENT),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}  ·  {} occupied slots  ·  {} matched ({} icons, {}ms)",
+                                        self.poe2_ui.review_source,
+                                        self.poe2_ui.review_detected_slots,
+                                        self.poe2_ui.review_rows.len(),
+                                        self.poe2_ui.review_template_count,
+                                        self.poe2_ui.review_elapsed_ms
+                                    ))
+                                    .font(Self::font_mono(10.5))
+                                    .color(TEXT_MUTED),
+                                );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        ui.label(
-                                            RichText::new("0 Items Selected")
-                                                .font(Self::font_mono(11.0))
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        let apply_btn = egui::Button::new(
+                                            RichText::new("Apply to Tab")
+                                                .font(Self::font_semibold(11.5))
+                                                .color(Color32::from_rgb(16, 18, 24)),
+                                        )
+                                        .fill(POE2_ACCENT)
+                                        .min_size(Vec2::new(104.0, 26.0));
+                                        if ui.add(apply_btn).clicked() {
+                                            let items: Vec<crate::db::Poe2VirtualItem> = self
+                                                .poe2_ui
+                                                .review_rows
+                                                .iter()
+                                                .filter(|r| !r.name.trim().is_empty() && r.quantity > 0)
+                                                .map(|r| {
+                                                    let key = r.name.trim().to_ascii_lowercase();
+                                                    let entry = state.poe2_prices.by_name.get(&key);
+                                                    let icon = state
+                                                        .poe2_prices
+                                                        .icon_for(&r.name)
+                                                        .map(str::to_string)
+                                                        .unwrap_or_else(|| r.icon.clone());
+                                                    let cat = entry
+                                                        .map(|e| e.category.clone())
+                                                        .filter(|c| !c.is_empty())
+                                                        .unwrap_or_else(|| r.category.clone());
+                                                    crate::db::Poe2VirtualItem {
+                                                        id: 0,
+                                                        tab_id: self.poe2_ui.review_tab_id.clone(),
+                                                        league: state.config.poe2_league.clone(),
+                                                        name: entry
+                                                            .map(|e| e.name.clone())
+                                                            .unwrap_or_else(|| {
+                                                                r.name.trim().to_string()
+                                                            }),
+                                                        category: cat,
+                                                        quantity: r.quantity,
+                                                        icon,
+                                                        confidence: r.confidence,
+                                                    }
+                                                })
+                                                .collect();
+                                            self.handle.send(TrackerCommand::ApplyPoe2ParsedTab {
+                                                tab_id: self.poe2_ui.review_tab_id.clone(),
+                                                items,
+                                                take_snapshot: self.poe2_ui.review_take_snapshot,
+                                            });
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::Button::new("Discard")
+                                                    .min_size(Vec2::new(68.0, 26.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.handle
+                                                .send(TrackerCommand::DismissPoe2ScreenshotPreview);
+                                        }
+                                        ui.checkbox(
+                                            &mut self.poe2_ui.review_take_snapshot,
+                                            RichText::new("Record snapshot")
+                                                .font(FontId::proportional(11.0))
                                                 .color(TEXT_SECONDARY),
                                         );
-                                        if wide_bar {
-                                            ui.add_space(6.0);
-                                            if ui
-                                                .selectable_label(
-                                                    self.poe2_ui.table_unit
-                                                        == Poe2CurrencyUnit::Exalted,
-                                                    RichText::new("Exalted")
-                                                        .font(Self::font_mono(11.5)),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.poe2_ui.table_unit = Poe2CurrencyUnit::Exalted;
-                                            }
-                                            if ui
-                                                .selectable_label(
-                                                    self.poe2_ui.table_unit
-                                                        == Poe2CurrencyUnit::Divine,
-                                                    RichText::new("Divine")
-                                                        .font(Self::font_mono(11.5)),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.poe2_ui.table_unit = Poe2CurrencyUnit::Divine;
-                                            }
-                                        }
                                     },
                                 );
-                            },
-                        );
-                    });
+                            });
 
-                    ui.add_space(12.0);
+                            ui.add_space(8.0);
+                            let body_w = ui.available_width();
+                            let body_h = ui.available_height().max(160.0);
+                            let preview_side = if body_w >= 680.0 {
+                                232.0_f32.min(body_h - 8.0).max(160.0)
+                            } else {
+                                0.0
+                            };
+                            let table_w = if preview_side > 0.0 {
+                                (body_w - preview_side - 14.0).max(260.0)
+                            } else {
+                                body_w
+                            };
 
-                    let table_card_h = ui.available_height().max(220.0);
-                    column_card(ui, right_w, table_card_h, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("STASH ITEMS")
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 14.0;
+
+                                // Left: Cropped stash preview with live detected slot boxes
+                                if preview_side > 0.0 {
+                                    if let Some(ref tex) = self.poe2_ui.review_preview_tex {
+                                        let (img_rect, _) = ui.allocate_exact_size(
+                                            Vec2::splat(preview_side),
+                                            egui::Sense::hover(),
+                                        );
+                                        let p = ui.painter();
+                                        p.image(
+                                            tex.id(),
+                                            img_rect,
+                                            egui::Rect::from_min_max(
+                                                egui::pos2(0.0, 0.0),
+                                                egui::pos2(1.0, 1.0),
+                                            ),
+                                            Color32::WHITE,
+                                        );
+                                        p.rect_stroke(
+                                            img_rect,
+                                            CornerRadius::same(2),
+                                            Stroke::new(1.0_f32, BORDER_STRONG),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        for (idx, row) in self.poe2_ui.review_rows.iter().enumerate()
+                                        {
+                                            let [nx0, ny0, nx1, ny1] = row.norm_rect;
+                                            if nx1 <= nx0 || ny1 <= ny0 {
+                                                continue;
+                                            }
+                                            let r = egui::Rect::from_min_max(
+                                                egui::pos2(
+                                                    img_rect.left() + nx0 * img_rect.width(),
+                                                    img_rect.top() + ny0 * img_rect.height(),
+                                                ),
+                                                egui::pos2(
+                                                    img_rect.left() + nx1 * img_rect.width(),
+                                                    img_rect.top() + ny1 * img_rect.height(),
+                                                ),
+                                            );
+                                            let is_hov =
+                                                self.poe2_ui.review_hovered_idx == Some(idx);
+                                            let col = if is_hov {
+                                                Color32::from_rgb(255, 224, 150)
+                                            } else if row.confidence < 0.55 || row.qty_uncertain {
+                                                ACCENT_AMBER
+                                            } else {
+                                                POE2_ACCENT
+                                            };
+                                            p.rect_stroke(
+                                                r,
+                                                CornerRadius::same(1),
+                                                Stroke::new(if is_hov { 2.0_f32 } else { 1.1_f32 }, col),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        }
+                                    }
+                                }
+
+                                // Right: Editable detected items list + quick add missed item
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(table_w, body_h),
+                                    egui::Layout::top_down(egui::Align::LEFT),
+                                    |ui| {
+                                        let mut remove_idx: Option<usize> = None;
+                                        let mut hovered_now: Option<usize> = None;
+                                        let scroll_h = (body_h - 42.0).max(110.0);
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("poe2_review_rows_scroll")
+                                            .auto_shrink([false, false])
+                                            .max_height(scroll_h)
+                                            .show(ui, |ui| {
+                                                if self.poe2_ui.review_rows.is_empty() {
+                                                    ui.label(
+                                                        RichText::new(
+                                                            "No items matched automatically. Add items manually below or try another layout kind for this tab.",
+                                                        )
+                                                        .font(FontId::proportional(11.5))
+                                                        .color(TEXT_MUTED),
+                                                    );
+                                                }
+                                                for (idx, row) in
+                                                    self.poe2_ui.review_rows.iter_mut().enumerate()
+                                                {
+                                                    let unit_ex = state
+                                                        .poe2_prices
+                                                        .by_name
+                                                        .get(&row.name.trim().to_ascii_lowercase())
+                                                        .map(|e| e.exalted_value)
+                                                        .unwrap_or_else(|| {
+                                                            if row.name.eq_ignore_ascii_case("Exalted Orb") {
+                                                                1.0
+                                                            } else if row.name.eq_ignore_ascii_case("Divine Orb") {
+                                                                div_rate
+                                                            } else {
+                                                                row.unit_exalted
+                                                            }
+                                                        });
+                                                    let total_ex = unit_ex * row.quantity as f64;
+                                                    let row_resp = egui::Frame::new()
+                                                        .fill(if idx % 2 == 1 {
+                                                            Color32::from_rgba_unmultiplied(
+                                                                255, 255, 255, 4,
+                                                            )
+                                                        } else {
+                                                            Color32::TRANSPARENT
+                                                        })
+                                                        .inner_margin(Margin::symmetric(4, 3))
+                                                        .show(ui, |ui| {
+                                                            ui.set_min_width(ui.available_width());
+                                                            ui.horizontal(|ui| {
+                                                                let (ir, _) = ui.allocate_exact_size(
+                                                                    Vec2::splat(20.0),
+                                                                    egui::Sense::hover(),
+                                                                );
+                                                                let ic_url = state
+                                                                    .poe2_prices
+                                                                    .icon_for(&row.name)
+                                                                    .unwrap_or(&row.icon);
+                                                                if !ic_url.is_empty() {
+                                                                    let _ = self
+                                                                        .icons
+                                                                        .get_or_request(ic_url);
+                                                                    self.icons.paint_icon_in_rect(
+                                                                        ui.painter(),
+                                                                        ir,
+                                                                        ic_url,
+                                                                    );
+                                                                }
+                                                                let name_w =
+                                                                    (table_w - 256.0).clamp(110.0, 240.0);
+                                                                ui.add(
+                                                                    egui::TextEdit::singleline(
+                                                                        &mut row.name,
+                                                                    )
+                                                                    .desired_width(name_w),
+                                                                );
+                                                                ui.add(
+                                                                    egui::DragValue::new(
+                                                                        &mut row.quantity,
+                                                                    )
+                                                                    .range(1..=999_999)
+                                                                    .prefix("x"),
+                                                                );
+                                                                ui.label(
+                                                                    RichText::new(
+                                                                        format_exalted_or_div(
+                                                                            total_ex, div_rate,
+                                                                        ),
+                                                                    )
+                                                                    .font(Self::font_mono(10.5))
+                                                                    .color(POE2_ACCENT),
+                                                                );
+                                                                let conf_col = if row.confidence
+                                                                    >= 0.72
+                                                                    && !row.qty_uncertain
+                                                                {
+                                                                    ACCENT_GREEN
+                                                                } else if row.confidence >= 0.50 {
+                                                                    ACCENT_AMBER
+                                                                } else {
+                                                                    ACCENT_RED
+                                                                };
+                                                                let conf_lbl = if row.qty_uncertain {
+                                                                    format!(
+                                                                        "{:.0}%?",
+                                                                        row.confidence * 100.0
+                                                                    )
+                                                                } else {
+                                                                    format!(
+                                                                        "{:.0}%",
+                                                                        row.confidence * 100.0
+                                                                    )
+                                                                };
+                                                                ui.label(
+                                                                    RichText::new(conf_lbl)
+                                                                        .font(Self::font_mono(10.0))
+                                                                        .color(conf_col),
+                                                                );
+                                                                ui.with_layout(
+                                                                    egui::Layout::right_to_left(
+                                                                        egui::Align::Center,
+                                                                    ),
+                                                                    |ui| {
+                                                                        if ui
+                                                                            .small_button("x")
+                                                                            .clicked()
+                                                                        {
+                                                                            remove_idx = Some(idx);
+                                                                        }
+                                                                    },
+                                                                );
+                                                            });
+                                                        })
+                                                        .response;
+                                                    if row_resp.hovered() {
+                                                        hovered_now = Some(idx);
+                                                    }
+                                                }
+                                            });
+                                        self.poe2_ui.review_hovered_idx = hovered_now;
+                                        if let Some(ri) = remove_idx {
+                                            self.poe2_ui.review_rows.remove(ri);
+                                        }
+
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            let ar = ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.poe2_ui.review_add_query,
+                                                )
+                                                .desired_width(180.0),
+                                            );
+                                            paint_faded_input_hint(
+                                                ui,
+                                                &ar,
+                                                self.poe2_ui.review_add_query.is_empty(),
+                                                "Add missed item...",
+                                                11.0,
+                                                5.0,
+                                            );
+                                            ui.add(
+                                                egui::DragValue::new(
+                                                    &mut self.poe2_ui.review_add_qty,
+                                                )
+                                                .range(1..=999_999)
+                                                .prefix("x"),
+                                            );
+                                            if ui
+                                                .add_enabled(
+                                                    !self.poe2_ui.review_add_query.trim().is_empty(),
+                                                    egui::Button::new("+ Add Row"),
+                                                )
+                                                .clicked()
+                                            {
+                                                let nm = self
+                                                    .poe2_ui
+                                                    .review_add_query
+                                                    .trim()
+                                                    .to_string();
+                                                let entry = state
+                                                    .poe2_prices
+                                                    .by_name
+                                                    .get(&nm.to_ascii_lowercase());
+                                                self.poe2_ui.review_rows.push(Poe2ReviewRow {
+                                                    name: entry
+                                                        .map(|e| e.name.clone())
+                                                        .unwrap_or(nm),
+                                                    category: entry
+                                                        .map(|e| e.category.clone())
+                                                        .unwrap_or_else(|| "Currency".to_string()),
+                                                    icon: entry
+                                                        .map(|e| e.icon.clone())
+                                                        .unwrap_or_default(),
+                                                    quantity: self.poe2_ui.review_add_qty.max(1),
+                                                    unit_exalted: entry
+                                                        .map(|e| e.exalted_value)
+                                                        .unwrap_or(0.0),
+                                                    confidence: 1.0,
+                                                    qty_uncertain: false,
+                                                    norm_rect: [0.0; 4],
+                                                });
+                                                self.poe2_ui.review_add_query.clear();
+                                                self.poe2_ui.review_add_qty = 1;
+                                            }
+                                        });
+                                    },
+                                );
+                            });
+                        });
+                    } else {
+                        // Live PoE 2 Stash Valuation Table
+                        let q_low = self.poe2_ui.stash_search.trim().to_ascii_lowercase();
+                        let filtered_rows: Vec<&crate::tracker::Poe2PricedRow> = state
+                            .poe2_priced_items
+                            .iter()
+                            .filter(|r| {
+                                if self.poe2_ui.filter_to_selected_tab {
+                                    if let Some(ref sid) = self.poe2_ui.selected_tab_id {
+                                        if &r.tab_id != sid {
+                                            return false;
+                                        }
+                                    }
+                                }
+                                if !poe2_category_matches_filter(
+                                    &r.category,
+                                    &self.poe2_ui.stash_category,
+                                ) {
+                                    return false;
+                                }
+                                if !q_low.is_empty()
+                                    && !r.name.to_ascii_lowercase().contains(&q_low)
+                                    && !r.category.to_ascii_lowercase().contains(&q_low)
+                                    && !r.tab_name.to_ascii_lowercase().contains(&q_low)
+                                {
+                                    return false;
+                                }
+                                true
+                            })
+                            .collect();
+                        let filtered_total_ex: f64 =
+                            filtered_rows.iter().map(|r| r.total_exalted).sum();
+
+                        column_card(ui, right_w, main_card_h, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "STASH ITEMS ({})",
+                                        filtered_rows.len()
+                                    ))
                                     .font(Self::font_semibold(10.5))
                                     .color(TEXT_MUTED),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let sum_txt = match self.poe2_ui.table_unit {
-                                        Poe2CurrencyUnit::Divine => "Total: 0.00 div",
-                                        Poe2CurrencyUnit::Exalted => "Total: 0 ex",
-                                    };
-                                    ui.label(
-                                        RichText::new(sum_txt)
-                                            .font(Self::font_mono_bold(11.5))
-                                            .color(POE2_ACCENT),
-                                    );
-                                },
-                            );
-                        });
-                        ui.add_space(8.0);
-                        // Header row matching PoE 1 table columns
-                        egui::Frame::new()
-                            .fill(BG_CARD_ALT)
-                            .corner_radius(CornerRadius::same(2))
-                            .inner_margin(Margin::symmetric(8, 5))
-                            .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new("ITEM")
-                                            .font(Self::font_semibold(10.0))
-                                            .color(TEXT_MUTED),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.spacing_mut().item_spacing.x = 26.0;
-                                            for col in [
-                                                "LAST 7 DAYS",
-                                                "TOTAL",
-                                                "UNIT",
-                                                "QTY",
-                                                "SOURCE",
-                                                "CATEGORY",
-                                            ] {
-                                                ui.label(
-                                                    RichText::new(col)
-                                                        .font(Self::font_semibold(10.0))
-                                                        .color(TEXT_MUTED),
-                                                );
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let sum_txt = match self.poe2_ui.table_unit {
+                                            Poe2CurrencyUnit::Divine => {
+                                                format!("Total: {:.2} div", filtered_total_ex / div_rate)
                                             }
-                                        },
-                                    );
-                                });
+                                            Poe2CurrencyUnit::Exalted => format!(
+                                                "Total: {} ex",
+                                                crate::tracker::format_grouped_int(filtered_total_ex)
+                                            ),
+                                        };
+                                        ui.label(
+                                            RichText::new(sum_txt)
+                                                .font(Self::font_mono_bold(11.5))
+                                                .color(POE2_ACCENT),
+                                        );
+                                    },
+                                );
                             });
-                        ui.add_space(48.0);
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new(
-                                    "No priced items loaded yet. Select tabs and run Sync Stash once PoE 2 APIs are connected.",
-                                )
-                                .color(TEXT_MUTED),
-                            );
+                            ui.add_space(8.0);
+                            egui::Frame::new()
+                                .fill(BG_CARD_ALT)
+                                .corner_radius(CornerRadius::same(2))
+                                .inner_margin(Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("ITEM")
+                                                .font(Self::font_semibold(10.0))
+                                                .color(TEXT_MUTED),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 24.0;
+                                                for col in [
+                                                    "DEL", "TOTAL", "UNIT", "QTY", "TAB", "CATEGORY",
+                                                ] {
+                                                    ui.label(
+                                                        RichText::new(col)
+                                                            .font(Self::font_semibold(10.0))
+                                                            .color(TEXT_MUTED),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+
+                            if filtered_rows.is_empty() {
+                                ui.add_space(40.0);
+                                ui.vertical_centered(|ui| {
+                                    let hint = if let Some(ref tgt) = active_target {
+                                        format!(
+                                            "Drop a PoE 2 stash screenshot here, click Import Screenshot, or press Ctrl+V to scan into \"{}\".",
+                                            tgt.name
+                                        )
+                                    } else {
+                                        "Create a virtual tab on the left, then import or paste a PoE 2 stash screenshot.".to_string()
+                                    };
+                                    ui.label(RichText::new(hint).color(TEXT_MUTED));
+                                });
+                            } else {
+                                ui.add_space(4.0);
+                                let scroll_h = ui.available_height().max(120.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("poe2_stash_table_scroll")
+                                    .auto_shrink([false, false])
+                                    .max_height(scroll_h)
+                                    .show(ui, |ui| {
+                                        for (idx, row) in filtered_rows.iter().enumerate() {
+                                            let bg = if idx % 2 == 1 {
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 4)
+                                            } else {
+                                                Color32::TRANSPARENT
+                                            };
+                                            let unit_str = match self.poe2_ui.table_unit {
+                                                Poe2CurrencyUnit::Divine => {
+                                                    format_exalted_or_div(row.unit_exalted, div_rate)
+                                                }
+                                                Poe2CurrencyUnit::Exalted => {
+                                                    format!("{:.1} ex", row.unit_exalted)
+                                                }
+                                            };
+                                            let tot_str = match self.poe2_ui.table_unit {
+                                                Poe2CurrencyUnit::Divine => {
+                                                    format_exalted_or_div(row.total_exalted, div_rate)
+                                                }
+                                                Poe2CurrencyUnit::Exalted => format!(
+                                                    "{} ex",
+                                                    crate::tracker::format_grouped_int(
+                                                        row.total_exalted
+                                                    )
+                                                ),
+                                            };
+                                            egui::Frame::new()
+                                                .fill(bg)
+                                                .corner_radius(CornerRadius::same(2))
+                                                .inner_margin(Margin::symmetric(8, 4))
+                                                .show(ui, |ui| {
+                                                    ui.set_min_width(ui.available_width());
+                                                    ui.horizontal(|ui| {
+                                                        let (ir, _) = ui.allocate_exact_size(
+                                                            Vec2::splat(22.0),
+                                                            egui::Sense::hover(),
+                                                        );
+                                                        if !row.icon.is_empty() {
+                                                            let _ =
+                                                                self.icons.get_or_request(&row.icon);
+                                                            self.icons.paint_icon_in_rect(
+                                                                ui.painter(),
+                                                                ir,
+                                                                &row.icon,
+                                                            );
+                                                        }
+                                                        ui.label(
+                                                            RichText::new(&row.name)
+                                                                .font(Self::font_semibold(12.0))
+                                                                .color(TEXT_PRIMARY),
+                                                        );
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                ui.spacing_mut().item_spacing.x =
+                                                                    18.0;
+                                                                if ui
+                                                                    .small_button(
+                                                                        RichText::new("x")
+                                                                            .font(Self::font_mono(
+                                                                                10.0,
+                                                                            ))
+                                                                            .color(TEXT_MUTED),
+                                                                    )
+                                                                    .on_hover_text(
+                                                                        "Remove item from tab",
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    self.handle.send(
+                                                                        TrackerCommand::DeletePoe2Item(
+                                                                            row.id,
+                                                                        ),
+                                                                    );
+                                                                }
+                                                                ui.label(
+                                                                    RichText::new(tot_str)
+                                                                        .font(Self::font_mono_bold(
+                                                                            11.5,
+                                                                        ))
+                                                                        .color(POE2_ACCENT),
+                                                                );
+                                                                ui.label(
+                                                                    RichText::new(unit_str)
+                                                                        .font(Self::font_mono(11.0))
+                                                                        .color(TEXT_SECONDARY),
+                                                                );
+                                                                ui.label(
+                                                                    RichText::new(format!(
+                                                                        "x{}",
+                                                                        row.quantity
+                                                                    ))
+                                                                    .font(Self::font_mono(11.0))
+                                                                    .color(TEXT_PRIMARY),
+                                                                );
+                                                                ui.label(
+                                                                    RichText::new(&row.tab_name)
+                                                                        .font(FontId::proportional(
+                                                                            11.0,
+                                                                        ))
+                                                                        .color(TEXT_MUTED),
+                                                                );
+                                                                ui.label(
+                                                                    RichText::new(&row.category)
+                                                                        .font(FontId::proportional(
+                                                                            11.0,
+                                                                        ))
+                                                                        .color(TEXT_MUTED),
+                                                                );
+                                                            },
+                                                        );
+                                                    });
+                                                });
+                                        }
+                                    });
+                            }
                         });
-                    });
+                    }
                 },
             );
         });
     }
 
-    /// Snapshots tab in PoE 2 mode (1:1 structural parity with PoE 1 `render_snapshots`).
-    pub(super) fn render_poe2_snapshots(&mut self, ui: &mut egui::Ui) {
+    /// Snapshots tab in PoE 2 mode: live snapshot recording from virtual tabs, chronological list,
+    /// and interactive Item Flow & Held Items breakdown.
+    pub(super) fn render_poe2_snapshots(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
         let avail_w = (ui.available_width() - 2.0).max(320.0);
         let snap_btn_size = Vec2::new(112.0, 24.0);
-        let btn_font = Self::font_semibold(11.5);
+        let div_rate = state.poe2_divine_exalted();
+        let can_take_snap = !state.poe2_priced_items.is_empty();
 
-        let paint_disabled_snap_btn = |ui: &mut egui::Ui, label: &str, tip: &str| {
-            let (rect, resp) = ui.allocate_exact_size(snap_btn_size, egui::Sense::hover());
-            let p = ui.painter();
-            p.rect(
-                rect,
-                CornerRadius::same(4),
-                BG_CARD_ALT,
-                Stroke::new(1.0_f32, BORDER_SUBTLE),
-                egui::StrokeKind::Inside,
-            );
-            let galley = p.layout_no_wrap(label.to_string(), btn_font.clone(), TEXT_MUTED);
-            let gx = (rect.center().x - galley.size().x * 0.5).round();
-            let gy = (rect.center().y - galley.size().y * 0.5).round();
-            p.galley(egui::pos2(gx, gy), galley, TEXT_MUTED);
-            resp.on_hover_text(tip);
-        };
+        // Keep selected snapshot pointing at an existing PoE 2 snapshot (default: newest)
+        if self
+            .poe2_ui
+            .selected_snapshot_id
+            .is_none_or(|sid| !state.poe2_snapshots.iter().any(|s| s.id == sid))
+        {
+            self.poe2_ui.selected_snapshot_id = state.poe2_snapshots.first().map(|s| s.id);
+        }
 
-        // Top Summary & Control Strip matching PoE 1 pixel-for-pixel
+        let latest_delta_div = state
+            .poe2_snapshots
+            .first()
+            .map(|s| s.delta_exalted / div_rate)
+            .unwrap_or(0.0);
+        let best_gain_div = state
+            .poe2_snapshots
+            .iter()
+            .map(|s| s.delta_exalted / div_rate)
+            .fold(0.0_f64, f64::max);
+        let rate_div_hr = state.poe2_session_div_per_hour();
+
+        // Top Summary & Control Strip
         column_card(ui, avail_w, 0.0, |ui| {
             ui.allocate_ui_with_layout(
                 Vec2::new(ui.available_width(), snap_btn_size.y),
@@ -1150,38 +2857,40 @@ impl PoeWealthApp {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        paint_disabled_snap_btn(
-                            ui,
-                            "Take Snapshot",
-                            "PoE 2 snapshot recording pending API wiring",
-                        );
-                        paint_disabled_snap_btn(
-                            ui,
-                            "Reset Session",
-                            "PoE 2 session baseline pending API wiring",
-                        );
-                        paint_disabled_snap_btn(
-                            ui,
-                            "Compact DB",
-                            "Isolated PoE 2 SQLite database pending",
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new("SQLite DB: 0.00 MB")
-                                .font(Self::font_mono(10.5))
-                                .color(TEXT_MUTED),
+                        let snap_btn = egui::Button::new(
+                            RichText::new("Take Snapshot")
+                                .font(Self::font_semibold(11.5))
+                                .color(if can_take_snap { POE2_ACCENT } else { TEXT_MUTED }),
                         )
-                        .on_hover_text(
-                            "PoE 2 snapshots will store in an isolated namespace separate from Path of Exile 1 history.",
-                        );
+                        .fill(BG_CARD_ALT)
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if can_take_snap {
+                                POE2_ACCENT_DIM
+                            } else {
+                                BORDER_SUBTLE
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(4))
+                        .min_size(snap_btn_size);
+                        if ui
+                            .add_enabled(can_take_snap, snap_btn)
+                            .on_disabled_hover_text(
+                                "Populate at least one virtual PoE 2 stash tab first",
+                            )
+                            .clicked()
+                        {
+                            self.handle.send(TrackerCommand::TakePoe2Snapshot);
+                        }
                     });
                 },
             );
             ui.add_space(8.0);
+            let last_sign = if latest_delta_div >= 0.0 { "+" } else { "" };
             ui.label(
                 RichText::new(format!(
-                    "Snapshots: 0   |   Last: +0.00 div   |   Best Gain: +0.00 div   |   Rate: 0.00 div/hr   |   Auto: every {}m",
-                    self.poe2_ui.draft_auto_snapshot_mins
+                    "Snapshots: {}   |   Last: {last_sign}{latest_delta_div:.2} div   |   Best Gain: +{best_gain_div:.2} div   |   Rate: {rate_div_hr:.2} div/hr",
+                    state.poe2_snapshots.len()
                 ))
                 .font(Self::font_mono(11.0))
                 .color(TEXT_SECONDARY),
@@ -1192,8 +2901,12 @@ impl PoeWealthApp {
 
         let split_gap = 14.0_f32;
         let list_h = ui.available_height().max(240.0);
-        let left_w = ((avail_w - split_gap) * 0.5).floor().max(260.0);
-        let right_w = (avail_w - split_gap - left_w).floor().max(260.0);
+        let left_w = ((avail_w - split_gap) * 0.44).floor().max(260.0);
+        let right_w = (avail_w - split_gap - left_w).floor().max(280.0);
+        let selected_snap = self
+            .poe2_ui
+            .selected_snapshot_id
+            .and_then(|sid| state.poe2_snapshots.iter().find(|s| s.id == sid));
 
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = split_gap;
@@ -1208,26 +2921,166 @@ impl PoeWealthApp {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            RichText::new("<7d hot · 7d / 30d / 180d archives")
+                            RichText::new(format!("League: {}", state.config.poe2_league))
                                 .font(FontId::proportional(10.0))
                                 .color(TEXT_MUTED),
                         );
                     });
                 });
-                ui.add_space(32.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new(
-                            "No snapshots recorded yet. Run Sync Stash once PoE 2 APIs are connected.",
-                        )
-                        .font(FontId::proportional(11.5))
-                        .color(TEXT_MUTED),
-                    );
-                });
+                ui.add_space(8.0);
+                if state.poe2_snapshots.is_empty() {
+                    ui.add_space(28.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new(
+                                "No PoE 2 snapshots recorded yet. Import a stash screenshot or click Take Snapshot.",
+                            )
+                            .font(FontId::proportional(11.5))
+                            .color(TEXT_MUTED),
+                        );
+                    });
+                } else {
+                    let sh = ui.available_height().max(140.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("poe2_snapshots_list_scroll")
+                        .auto_shrink([false, false])
+                        .max_height(sh)
+                        .show(ui, |ui| {
+                            for snap in state.poe2_snapshots.iter() {
+                                let is_sel = self.poe2_ui.selected_snapshot_id == Some(snap.id);
+                                let d_div = snap.delta_exalted / snap.divine_exalted.max(1.0);
+                                let d_col = if snap.delta_exalted > 0.5 {
+                                    ACCENT_GREEN
+                                } else if snap.delta_exalted < -0.5 {
+                                    ACCENT_RED
+                                } else {
+                                    TEXT_MUTED
+                                };
+                                let sign = if d_div >= 0.0 { "+" } else { "" };
+                                let tot_div = snap.total_exalted / snap.divine_exalted.max(1.0);
+                                let ts_str = snap
+                                    .timestamp
+                                    .with_timezone(&Local)
+                                    .format("%b %d  %H:%M")
+                                    .to_string();
+
+                                let card_resp = egui::Frame::new()
+                                    .fill(if is_sel {
+                                        Color32::from_rgb(31, 24, 21)
+                                    } else {
+                                        BG_CARD_ALT
+                                    })
+                                    .stroke(Stroke::new(
+                                        1.0_f32,
+                                        if is_sel { POE2_ACCENT_DIM } else { BORDER_SUBTLE },
+                                    ))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .inner_margin(Margin::symmetric(10, 7))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(ts_str)
+                                                    .font(Self::font_mono_bold(11.0))
+                                                    .color(TEXT_PRIMARY),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!("[{}]", snap.trigger_kind))
+                                                    .font(Self::font_mono(10.0))
+                                                    .color(TEXT_MUTED),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .small_button(
+                                                            RichText::new("x")
+                                                                .font(Self::font_mono(10.0))
+                                                                .color(TEXT_MUTED),
+                                                        )
+                                                        .on_hover_text("Delete snapshot")
+                                                        .clicked()
+                                                    {
+                                                        self.handle.send(
+                                                            TrackerCommand::DeletePoe2Snapshot(
+                                                                snap.id,
+                                                            ),
+                                                        );
+                                                    }
+                                                    ui.label(
+                                                        RichText::new(format!("{sign}{d_div:.2} div"))
+                                                            .font(Self::font_mono_bold(11.5))
+                                                            .color(d_col),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{tot_div:.2} div ({} ex)  ·  {} stacks  ·  {} changes",
+                                                    crate::tracker::format_grouped_int(
+                                                        snap.total_exalted
+                                                    ),
+                                                    snap.item_count,
+                                                    snap.flows.len()
+                                                ))
+                                                .font(Self::font_mono(10.5))
+                                                .color(TEXT_SECONDARY),
+                                            );
+                                        });
+                                    })
+                                    .response;
+                                if card_resp.interact(egui::Sense::click()).clicked() {
+                                    self.poe2_ui.selected_snapshot_id = Some(snap.id);
+                                }
+                                ui.add_space(6.0);
+                            }
+                        });
+                }
             });
 
-            // Right Card: Economy Diff Breakdown (matching PoE 1 sub-tabs & clean empty states)
+            // Right Card: Economy Diff Breakdown (Item Flow + Snapshot Holdings)
             column_card(ui, right_w, list_h, |ui| {
+                let (delta_str, delta_col, sub_line, flow_cnt, item_cnt) =
+                    if let Some(snap) = selected_snap {
+                        let d_div = snap.delta_exalted / snap.divine_exalted.max(1.0);
+                        let sign = if d_div >= 0.0 { "+" } else { "" };
+                        let col = if snap.delta_exalted > 0.5 {
+                            ACCENT_GREEN
+                        } else if snap.delta_exalted < -0.5 {
+                            ACCENT_RED
+                        } else {
+                            TEXT_MUTED
+                        };
+                        let ts = snap
+                            .timestamp
+                            .with_timezone(&Local)
+                            .format("%b %d, %H:%M");
+                        (
+                            format!("{sign}{d_div:.2} div"),
+                            col,
+                            format!(
+                                "{ts}  ·  {}  |  Net Worth: {:.2} div ({} ex)  |  {} item changes",
+                                snap.league,
+                                snap.total_exalted / snap.divine_exalted.max(1.0),
+                                crate::tracker::format_grouped_int(snap.total_exalted),
+                                snap.flows.len()
+                            ),
+                            snap.flows.len(),
+                            snap.items.len(),
+                        )
+                    } else {
+                        (
+                            "+0.00 div".to_string(),
+                            TEXT_MUTED,
+                            "No snapshot selected  |  Net Worth: 0 ex  |  0 item changes"
+                                .to_string(),
+                            0,
+                            0,
+                        )
+                    };
+
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("ECONOMY DIFF BREAKDOWN")
@@ -1236,15 +3089,15 @@ impl PoeWealthApp {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            RichText::new("+0.00 div")
+                            RichText::new(delta_str)
                                 .font(Self::font_mono_bold(13.0))
-                                .color(TEXT_MUTED),
+                                .color(delta_col),
                         );
                     });
                 });
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("No snapshot selected  |  Net Worth: 0 ex  |  0 item changes")
+                    RichText::new(sub_line)
                         .font(Self::font_mono(11.0))
                         .color(TEXT_SECONDARY),
                 );
@@ -1254,7 +3107,7 @@ impl PoeWealthApp {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if poe2_subtab_button(
                         ui,
-                        "Item Flow (0)",
+                        &format!("Item Flow ({flow_cnt})"),
                         self.poe2_ui.snapshot_diff_tab == SnapshotDiffTab::ItemFlow,
                         24.0,
                     ) {
@@ -1262,142 +3115,200 @@ impl PoeWealthApp {
                     }
                     if poe2_subtab_button(
                         ui,
-                        "Price Changes (0)",
+                        &format!("Snapshot Items ({item_cnt})"),
                         self.poe2_ui.snapshot_diff_tab == SnapshotDiffTab::PriceChanges,
                         24.0,
                     ) {
                         self.poe2_ui.snapshot_diff_tab = SnapshotDiffTab::PriceChanges;
                     }
-                    if poe2_subtab_button(
-                        ui,
-                        "Gear Upgrades (0)",
-                        self.poe2_ui.snapshot_diff_tab == SnapshotDiffTab::GearUpgrades,
-                        24.0,
-                    ) {
-                        self.poe2_ui.snapshot_diff_tab = SnapshotDiffTab::GearUpgrades;
-                    }
                 });
                 ui.add_space(10.0);
 
+                let detail_h = ui.available_height().max(120.0);
                 match self.poe2_ui.snapshot_diff_tab {
                     SnapshotDiffTab::ItemFlow => {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(
-                                    "No item stack quantity changes recorded yet. Take two snapshots to compare physical Exalted, Divine, Waystone, and Unique gains.",
-                                )
-                                .font(FontId::proportional(11.5))
-                                .color(TEXT_MUTED),
-                            )
-                            .wrap(),
-                        );
-                    }
-                    SnapshotDiffTab::PriceChanges => {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            if poe2_subtab_button(
-                                ui,
-                                "Market Shifts (0)",
-                                !self.poe2_ui.price_changes_show_filtered,
-                                22.0,
-                            ) {
-                                self.poe2_ui.price_changes_show_filtered = false;
-                            }
-                            if poe2_subtab_button(
-                                ui,
-                                "Filtered Spikes (0)",
-                                self.poe2_ui.price_changes_show_filtered,
-                                22.0,
-                            ) {
-                                self.poe2_ui.price_changes_show_filtered = true;
-                            }
-                        });
-                        ui.add_space(10.0);
-                        let msg = if self.poe2_ui.price_changes_show_filtered {
-                            "No speculative price spikes were filtered in this snapshot."
+                        if let Some(snap) = selected_snap.filter(|s| !s.flows.is_empty()) {
+                            let s_div = snap.divine_exalted.max(1.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("poe2_snap_flows_scroll")
+                                .auto_shrink([false, false])
+                                .max_height(detail_h)
+                                .show(ui, |ui| {
+                                    for (idx, fl) in snap.flows.iter().enumerate() {
+                                        let bg = if idx % 2 == 1 {
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 4)
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        };
+                                        let col = if fl.qty_delta > 0 {
+                                            ACCENT_GREEN
+                                        } else {
+                                            ACCENT_RED
+                                        };
+                                        let q_sign = if fl.qty_delta > 0 { "+" } else { "" };
+                                        egui::Frame::new()
+                                            .fill(bg)
+                                            .inner_margin(Margin::symmetric(6, 4))
+                                            .show(ui, |ui| {
+                                                ui.set_min_width(ui.available_width());
+                                                ui.horizontal(|ui| {
+                                                    let (ir, _) = ui.allocate_exact_size(
+                                                        Vec2::splat(20.0),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    let ic_url = state
+                                                        .poe2_prices
+                                                        .icon_for(&fl.name)
+                                                        .unwrap_or(&fl.icon);
+                                                    if !ic_url.is_empty() {
+                                                        let _ = self.icons.get_or_request(ic_url);
+                                                        self.icons.paint_icon_in_rect(
+                                                            ui.painter(),
+                                                            ir,
+                                                            ic_url,
+                                                        );
+                                                    }
+                                                    ui.label(
+                                                        RichText::new(&fl.name)
+                                                            .font(Self::font_semibold(11.5))
+                                                            .color(TEXT_PRIMARY),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(&fl.category)
+                                                            .font(FontId::proportional(10.0))
+                                                            .color(TEXT_MUTED),
+                                                    );
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.spacing_mut().item_spacing.x = 14.0;
+                                                            ui.label(
+                                                                RichText::new(
+                                                                    format_signed_exalted_or_div(
+                                                                        fl.value_delta_exalted,
+                                                                        s_div,
+                                                                    ),
+                                                                )
+                                                                .font(Self::font_mono_bold(11.0))
+                                                                .color(col),
+                                                            );
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "{q_sign}{}",
+                                                                    fl.qty_delta
+                                                                ))
+                                                                .font(Self::font_mono(11.0))
+                                                                .color(col),
+                                                            )
+                                                            .on_hover_text(format!(
+                                                                "Unit: {}",
+                                                                format_exalted_or_div(
+                                                                    fl.unit_exalted,
+                                                                    s_div
+                                                                )
+                                                            ));
+                                                        },
+                                                    );
+                                                });
+                                            });
+                                    }
+                                });
                         } else {
-                            "No market price shifts recorded for held items yet."
-                        };
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(msg)
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "No item stack quantity changes recorded yet. Take two snapshots after updating your virtual PoE 2 tabs to compare gained and spent currency.",
+                                    )
                                     .font(FontId::proportional(11.5))
                                     .color(TEXT_MUTED),
-                            )
-                            .wrap(),
-                        );
-                    }
-                    SnapshotDiffTab::GearUpgrades => {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            if poe2_subtab_button(
-                                ui,
-                                "This Snapshot (0)",
-                                !self.poe2_ui.gear_upgrades_all_history,
-                                22.0,
-                            ) {
-                                self.poe2_ui.gear_upgrades_all_history = false;
-                            }
-                            if poe2_subtab_button(
-                                ui,
-                                "All History (0)",
-                                self.poe2_ui.gear_upgrades_all_history,
-                                22.0,
-                            ) {
-                                self.poe2_ui.gear_upgrades_all_history = true;
-                            }
-                        });
-                        ui.add_space(6.0);
-                        egui::Frame::new()
-                            .fill(BG_CARD_ALT)
-                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                            .corner_radius(CornerRadius::same(3))
-                            .inner_margin(Margin::symmetric(10, 6))
-                            .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    let p2_ch = if self.draft_cfg.poe2_character_name.trim().is_empty()
-                                    {
-                                        "PoE 2 Character"
-                                    } else {
-                                        self.draft_cfg.poe2_character_name.as_str()
-                                    };
-                                    ui.label(
-                                        RichText::new(p2_ch)
-                                            .font(Self::font_semibold(11.0))
-                                            .color(TEXT_PRIMARY),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "·  {}",
-                                            self.draft_cfg.poe2_league
-                                        ))
-                                        .font(FontId::proportional(10.5))
-                                        .color(TEXT_MUTED),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new("Gear ~0 ex · Skills ~0 ex")
-                                                    .font(Self::font_mono(10.0))
-                                                    .color(TEXT_MUTED),
-                                            );
-                                        },
-                                    );
-                                });
-                            });
-                        ui.add_space(8.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(
-                                    "No gear or skill gem upgrades recorded for this snapshot yet.",
                                 )
-                                .font(FontId::proportional(11.5))
-                                .color(TEXT_MUTED),
-                            )
-                            .wrap(),
-                        );
+                                .wrap(),
+                            );
+                        }
+                    }
+                    SnapshotDiffTab::PriceChanges | SnapshotDiffTab::GearUpgrades => {
+                        if let Some(snap) = selected_snap.filter(|s| !s.items.is_empty()) {
+                            let s_div = snap.divine_exalted.max(1.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("poe2_snap_items_scroll")
+                                .auto_shrink([false, false])
+                                .max_height(detail_h)
+                                .show(ui, |ui| {
+                                    for (idx, it) in snap.items.iter().enumerate() {
+                                        let bg = if idx % 2 == 1 {
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 4)
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        };
+                                        let tot = it.unit_exalted * it.quantity as f64;
+                                        egui::Frame::new()
+                                            .fill(bg)
+                                            .inner_margin(Margin::symmetric(6, 4))
+                                            .show(ui, |ui| {
+                                                ui.set_min_width(ui.available_width());
+                                                ui.horizontal(|ui| {
+                                                    let (ir, _) = ui.allocate_exact_size(
+                                                        Vec2::splat(20.0),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    let ic_url = state
+                                                        .poe2_prices
+                                                        .icon_for(&it.name)
+                                                        .unwrap_or(&it.icon);
+                                                    if !ic_url.is_empty() {
+                                                        let _ = self.icons.get_or_request(ic_url);
+                                                        self.icons.paint_icon_in_rect(
+                                                            ui.painter(),
+                                                            ir,
+                                                            ic_url,
+                                                        );
+                                                    }
+                                                    ui.label(
+                                                        RichText::new(&it.name)
+                                                            .font(Self::font_semibold(11.5))
+                                                            .color(TEXT_PRIMARY),
+                                                    );
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.spacing_mut().item_spacing.x = 14.0;
+                                                            ui.label(
+                                                                RichText::new(
+                                                                    format_exalted_or_div(
+                                                                        tot, s_div,
+                                                                    ),
+                                                                )
+                                                                .font(Self::font_mono_bold(11.0))
+                                                                .color(POE2_ACCENT),
+                                                            );
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "x{}",
+                                                                    it.quantity
+                                                                ))
+                                                                .font(Self::font_mono(11.0))
+                                                                .color(TEXT_SECONDARY),
+                                                            );
+                                                        },
+                                                    );
+                                                });
+                                            });
+                                    }
+                                });
+                        } else {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("No items recorded in this snapshot.")
+                                        .font(FontId::proportional(11.5))
+                                        .color(TEXT_MUTED),
+                                )
+                                .wrap(),
+                            );
+                        }
                     }
                 }
             });
@@ -2474,6 +4385,9 @@ impl PoeWealthApp {
     ) {
         let (mut rate_pairs, cur_names) = Self::collect_poe2_rate_pairs_and_names(state);
         let mut rates_changed = false;
+        let mut revoke_consent = false;
+        let inc_tabs = state.poe2_tabs.iter().filter(|t| t.included).count();
+        let tot_tabs = state.poe2_tabs.len();
         let p2 = &mut self.poe2_ui;
         column_card(ui, col_w, min_h, |ui| {
             ui.label(
@@ -2485,9 +4399,11 @@ impl PoeWealthApp {
 
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Queried stash tabs (0 / 0 selected)")
-                        .font(FontId::proportional(12.0))
-                        .color(TEXT_SECONDARY),
+                    RichText::new(format!(
+                        "Virtual stash tabs ({inc_tabs} / {tot_tabs} included)"
+                    ))
+                    .font(FontId::proportional(12.0))
+                    .color(TEXT_SECONDARY),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
@@ -2599,11 +4515,95 @@ impl PoeWealthApp {
             ) {
                 rates_changed = true;
             }
+
+            ui.add_space(14.0);
+            ui.separator();
+            ui.add_space(10.0);
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("OFFLINE SCREENSHOT IMPORT CONSENT")
+                        .font(Self::font_semibold(10.0))
+                        .color(TEXT_MUTED),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (b_txt, b_col) = if state.screenshot_consent.is_some() {
+                        ("ENABLED", ACCENT_GREEN)
+                    } else {
+                        ("NOT ENABLED", TEXT_MUTED)
+                    };
+                    ui.label(
+                        RichText::new(b_txt)
+                            .font(Self::font_mono_bold(10.0))
+                            .color(b_col),
+                    );
+                });
+            });
+            ui.add_space(6.0);
+            if let Some(ref consent) = state.screenshot_consent {
+                ui.label(
+                    RichText::new(format!(
+                        "Artifact: {}",
+                        crate::config::screenshot_consent_path().display()
+                    ))
+                    .font(Self::font_mono(10.0))
+                    .color(TEXT_MUTED),
+                );
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Accepted: {}", consent.accepted_at))
+                            .font(FontId::proportional(10.5))
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let rev_btn = egui::Button::new(
+                            RichText::new("Revoke & Delete Consent")
+                                .font(Self::font_semibold(11.0))
+                                .color(ACCENT_RED),
+                        )
+                        .fill(BG_CARD_ALT)
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(224, 108, 117, 130),
+                        ))
+                        .min_size(Vec2::new(152.0, 24.0));
+                        if ui.add(rev_btn).clicked() {
+                            revoke_consent = true;
+                        }
+                    });
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(
+                            "Disabled until you type the agreement line in the PoE 2 Stash tab.",
+                        )
+                        .font(FontId::proportional(11.0))
+                        .color(TEXT_MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button(
+                                RichText::new("Open Stash")
+                                    .font(FontId::proportional(11.0))
+                                    .color(POE2_ACCENT),
+                            )
+                            .clicked()
+                        {
+                            *go_stash = true;
+                        }
+                    });
+                });
+            }
         });
         if rates_changed {
             self.draft_cfg.poe2_currency_rate_pairs = rate_pairs.clone();
             self.handle
                 .send(TrackerCommand::UpdatePoe2CurrencyRatePairs(rate_pairs));
+        }
+        if revoke_consent {
+            self.handle.send(TrackerCommand::RevokeScreenshotConsent);
         }
     }
 }
@@ -2730,9 +4730,9 @@ mod tests {
                         GameMode::Poe1 => app.render_overview(ui, &state),
                         GameMode::Poe2 => match app.active_tab {
                             NavTab::Overview => app.render_poe2_overview(ui, &state),
-                            NavTab::Inventory => app.render_poe2_inventory(ui),
+                            NavTab::Inventory => app.render_poe2_inventory(ui, &state),
                             NavTab::Goals => app.render_goals(ui, &state),
-                            NavTab::Snapshots => app.render_poe2_snapshots(ui),
+                            NavTab::Snapshots => app.render_poe2_snapshots(ui, &state),
                             NavTab::Character => app.render_poe2_character(ui),
                             NavTab::Settings => app.render_poe2_settings(ui, &state),
                         },
@@ -2822,14 +4822,18 @@ mod tests {
             other => panic!("Unexpected command: {other:?}"),
         }
 
-        // 4. All remaining 5 PoE 2 tabs match PoE 1 structure cleanly
+        // 4. All remaining 5 PoE 2 tabs render cleanly (PoE 2 Stash shows opt-in consent gate when unconsented)
         app.active_tab = NavTab::Inventory;
         let stash_texts = collect_texts(&run_frame(&mut app, Vec::new()).shapes);
         assert!(
-            stash_texts.iter().any(|s| s == "Queried tabs (0/0)")
-                && stash_texts.iter().any(|s| s == "0 Items Selected")
-                && stash_texts.iter().any(|s| s == "Exalted"),
-            "PoE 2 Stash must mirror PoE 1 layout; saw: {stash_texts:?}"
+            stash_texts.iter().any(|s| s == "Virtual tabs (0/0)")
+                && stash_texts
+                    .iter()
+                    .any(|s| s == "POE 2 STASH API NOT YET AVAILABLE")
+                && stash_texts
+                    .iter()
+                    .any(|s| s == "Opt-In Offline Screenshot Stash Import"),
+            "PoE 2 Stash must show opt-in screenshot consent gate before consent; saw: {stash_texts:?}"
         );
 
         app.active_tab = NavTab::Goals;
@@ -3375,5 +5379,259 @@ mod tests {
             p1_widths.iter().filter(|&&w| w >= 33.0).count() >= 6,
             "Expected all 6 PoE 1 Currency Rates icons at 1360px to be >= 34px, got: {p1_widths:?}"
         );
+    }
+
+    #[test]
+    fn poe2_screenshot_consent_gate_review_apply_live_overview_and_snapshots_work() {
+        let ctx = egui::Context::default();
+        install_crisp_fonts(&ctx);
+        apply_obsidian_theme(&ctx);
+
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = make_test_app();
+        app.handle.cmd_tx = cmd_tx;
+        app.set_game_mode(GameMode::Poe2);
+        app.active_tab = NavTab::Inventory;
+
+        let mut state = app.handle.state.lock().clone();
+        let sz = Vec2::new(1360.0, 860.0);
+
+        let run_frame = |app: &mut PoeWealthApp, st: &TrackerState, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, sz)),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| match app.active_tab {
+                        NavTab::Overview => app.render_poe2_overview(ui, st),
+                        NavTab::Inventory => app.render_poe2_inventory(ui, st),
+                        NavTab::Snapshots => app.render_poe2_snapshots(ui, st),
+                        NavTab::Settings => app.render_poe2_settings(ui, st),
+                        _ => {}
+                    });
+                },
+            )
+        };
+        let click_at = |app: &mut PoeWealthApp, st: &TrackerState, pos: egui::Pos2| {
+            let _ = run_frame(app, st, vec![egui::Event::PointerMoved(pos)]);
+            let _ = run_frame(
+                app,
+                st,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            run_frame(
+                app,
+                st,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            )
+        };
+
+        // 1. Partial consent phrase keeps Enable button disabled and emits zero commands
+        app.poe2_ui.consent_input = "I agree".to_string();
+        let f_partial = run_frame(&mut app, &state, Vec::new());
+        let enable_pos = find_text_center(&f_partial.shapes, "Enable Screenshot Import")
+            .expect("Enable Screenshot Import button must render");
+        let _ = click_at(&mut app, &state, enable_pos);
+        assert!(cmd_rx.try_recv().is_err());
+
+        // 2. Exact consent phrase enables button and dispatches AcceptScreenshotConsent
+        app.poe2_ui.consent_input = crate::config::SCREENSHOT_CONSENT_PHRASE.to_string();
+        let f_exact = run_frame(&mut app, &state, Vec::new());
+        let enable_pos2 = find_text_center(&f_exact.shapes, "Enable Screenshot Import")
+            .expect("Enable Screenshot Import button must render");
+        let _ = click_at(&mut app, &state, enable_pos2);
+        match cmd_rx.try_recv().expect("AcceptScreenshotConsent expected") {
+            TrackerCommand::AcceptScreenshotConsent(phrase) => {
+                assert!(crate::config::screenshot_consent_matches(&phrase));
+            }
+            other => panic!("Unexpected command: {other:?}"),
+        }
+
+        // 3. Consented state with virtual tab + pending screenshot review renders preview & dispatches ApplyPoe2ParsedTab
+        let now = Utc::now();
+        state.screenshot_consent = Some(crate::config::ScreenshotConsent {
+            schema_version: 1,
+            accepted: true,
+            statement: crate::config::SCREENSHOT_CONSENT_PHRASE.to_string(),
+            accepted_at: now.to_rfc3339(),
+            app_version: crate::app_info::APP_VERSION.to_string(),
+            scope: "user_provided_screenshots_only_offline_local_processing".to_string(),
+        });
+        state.poe2_tabs = std::sync::Arc::new(vec![crate::db::Poe2VirtualTab {
+            id: "p2_curr".to_string(),
+            league: "Standard".to_string(),
+            name: "Currency".to_string(),
+            tab_kind: "Currency".to_string(),
+            sort_order: 0,
+            included: true,
+            last_scanned_at: None,
+        }]);
+        state.poe2_parse_seq = 1;
+        state.poe2_pending_parse = Some(std::sync::Arc::new(
+            crate::poe2_screenshot::ScreenshotParseResult {
+                tab_id: "p2_curr".to_string(),
+                tab_kind: "Currency".to_string(),
+                source_label: "currency_tab.png".to_string(),
+                preview_image: egui::ColorImage::new([64, 64], Color32::from_rgb(18, 20, 26)),
+                slots: vec![
+                    crate::poe2_screenshot::ParsedScreenshotSlot {
+                        name: "Divine Orb".to_string(),
+                        category: "Currency".to_string(),
+                        icon: String::new(),
+                        quantity: 12,
+                        unit_exalted: 1208.0,
+                        match_confidence: 0.91,
+                        qty_uncertain: false,
+                        norm_rect: [0.1, 0.1, 0.25, 0.25],
+                    },
+                    crate::poe2_screenshot::ParsedScreenshotSlot {
+                        name: "Exalted Orb".to_string(),
+                        category: "Currency".to_string(),
+                        icon: String::new(),
+                        quantity: 350,
+                        unit_exalted: 1.0,
+                        match_confidence: 0.88,
+                        qty_uncertain: false,
+                        norm_rect: [0.3, 0.1, 0.45, 0.25],
+                    },
+                ],
+                detected_slot_count: 2,
+                template_count: 24,
+                elapsed_ms: 42,
+            },
+        ));
+        let f_review = run_frame(&mut app, &state, Vec::new());
+        let review_texts = collect_texts(&f_review.shapes);
+        assert!(
+            review_texts.iter().any(|s| s == "VERIFY SCREENSHOT -> Currency")
+                && review_texts.iter().any(|s| s == "Apply to Tab"),
+            "Pending screenshot parse must render verification panel; saw: {review_texts:?}"
+        );
+        let apply_pos = find_text_center(&f_review.shapes, "Apply to Tab")
+            .expect("Apply to Tab button must render");
+        let _ = click_at(&mut app, &state, apply_pos);
+        match cmd_rx.try_recv().expect("ApplyPoe2ParsedTab expected") {
+            TrackerCommand::ApplyPoe2ParsedTab {
+                tab_id,
+                items,
+                take_snapshot,
+            } => {
+                assert_eq!(tab_id, "p2_curr");
+                assert_eq!(items.len(), 2);
+                assert!(take_snapshot);
+            }
+            other => panic!("Unexpected command: {other:?}"),
+        }
+
+        // 4. Applied virtual items + snapshots power live PoE 2 Overview, Snapshots, and Settings consent revocation
+        state.poe2_pending_parse = None;
+        state.poe2_raw_items = std::sync::Arc::new(vec![
+            crate::db::Poe2VirtualItem {
+                id: 1,
+                tab_id: "p2_curr".to_string(),
+                league: "Standard".to_string(),
+                name: "Divine Orb".to_string(),
+                category: "Currency".to_string(),
+                quantity: 12,
+                icon: String::new(),
+                confidence: 0.91,
+            },
+            crate::db::Poe2VirtualItem {
+                id: 2,
+                tab_id: "p2_curr".to_string(),
+                league: "Standard".to_string(),
+                name: "Exalted Orb".to_string(),
+                category: "Currency".to_string(),
+                quantity: 350,
+                icon: String::new(),
+                confidence: 0.88,
+            },
+        ]);
+        state.poe2_snapshots = std::sync::Arc::new(vec![
+            crate::db::Poe2Snapshot {
+                id: 2,
+                league: "Standard".to_string(),
+                timestamp: now,
+                total_exalted: 12.0 * 1208.0 + 350.0,
+                divine_exalted: 1208.0,
+                delta_exalted: 2.0 * 1208.0,
+                item_count: 2,
+                trigger_kind: "screenshot".to_string(),
+                items: vec![crate::db::Poe2SnapshotItemEntry {
+                    name: "Divine Orb".to_string(),
+                    category: "Currency".to_string(),
+                    quantity: 12,
+                    unit_exalted: 1208.0,
+                    icon: String::new(),
+                }],
+                flows: vec![crate::db::Poe2SnapshotItemFlow {
+                    name: "Divine Orb".to_string(),
+                    category: "Currency".to_string(),
+                    icon: String::new(),
+                    qty_delta: 2,
+                    unit_exalted: 1208.0,
+                    value_delta_exalted: 2416.0,
+                }],
+            },
+            crate::db::Poe2Snapshot {
+                id: 1,
+                league: "Standard".to_string(),
+                timestamp: now - chrono::Duration::minutes(30),
+                total_exalted: 10.0 * 1208.0 + 350.0,
+                divine_exalted: 1208.0,
+                delta_exalted: 0.0,
+                item_count: 2,
+                trigger_kind: "screenshot".to_string(),
+                items: Vec::new(),
+                flows: Vec::new(),
+            },
+        ]);
+        state.recompute_poe2_valuation();
+
+        app.active_tab = NavTab::Overview;
+        let ov_texts = collect_texts(&run_frame(&mut app, &state, Vec::new()).shapes);
+        assert!(
+            ov_texts.iter().any(|s| s == "TOP HOLDINGS (2)")
+                && ov_texts.iter().any(|s| s == "Divine Orb")
+                && ov_texts.iter().any(|s| s == "+2.00 div"),
+            "Live PoE 2 Overview must display valued holdings and snapshot delta; saw: {ov_texts:?}"
+        );
+
+        app.active_tab = NavTab::Snapshots;
+        let sn_texts = collect_texts(&run_frame(&mut app, &state, Vec::new()).shapes);
+        assert!(
+            sn_texts.iter().any(|s| s == "Item Flow (1)")
+                && sn_texts.iter().any(|s| s == "Divine Orb")
+                && sn_texts.iter().any(|s| s == "+2"),
+            "Live PoE 2 Snapshots must display Item Flow diff; saw: {sn_texts:?}"
+        );
+
+        app.active_tab = NavTab::Settings;
+        let set_frame = run_frame(&mut app, &state, Vec::new());
+        let rev_pos = find_text_center(&set_frame.shapes, "Revoke & Delete Consent")
+            .expect("Revoke & Delete Consent button must render in PoE 2 Settings");
+        let _ = click_at(&mut app, &state, rev_pos);
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(TrackerCommand::RevokeScreenshotConsent)
+        ));
     }
 }

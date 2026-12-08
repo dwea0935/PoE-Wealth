@@ -11,11 +11,16 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::client_log::{spawn_client_log_watcher, ZoneEvent};
 use crate::config::{
-    database_path, history_path, load_config, load_oauth_tokens, load_poesessid, save_config,
-    save_oauth_tokens, save_poesessid, AppConfig, CurrencyRatePair,
+    database_path, history_path, load_config, load_oauth_tokens, load_poesessid,
+    load_screenshot_consent, revoke_screenshot_consent, save_config, save_oauth_tokens,
+    save_poesessid, save_screenshot_consent, AppConfig, CurrencyRatePair, ScreenshotConsent,
 };
 use crate::db::{
-    CharacterGearEvent, PendingGearUpgrade, PriceSpikeGuardRow, SnapshotFilteredSpike, WealthDb,
+    CharacterGearEvent, PendingGearUpgrade, Poe2Snapshot, Poe2SnapshotItemEntry, Poe2VirtualItem,
+    Poe2VirtualTab, PriceSpikeGuardRow, SnapshotFilteredSpike, WealthDb,
+};
+use crate::poe2_screenshot::{
+    parse_poe2_stash_screenshot_bytes, warm_poe2_icons_for_tab_kind, ScreenshotParseResult,
 };
 use crate::goals::{
     build_history_from_sparkline, poe2_goal_db_league_key, send_goal_reached_notification,
@@ -113,6 +118,24 @@ impl PricedItemRow {
             _ => 5,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Poe2PricedRow {
+    pub id: i64,
+    pub tab_id: String,
+    pub tab_name: String,
+    pub name: String,
+    pub category: String,
+    pub quantity: u32,
+    pub unit_exalted: f64,
+    pub total_exalted: f64,
+    pub change_7d_pct: Option<f64>,
+    #[serde(default)]
+    pub sparkline: Vec<f32>,
+    #[serde(default)]
+    pub icon: String,
+    pub confidence: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -649,6 +672,30 @@ pub struct TrackerState {
     pub poe2_in_safe_zone: bool,
     /// Live status banner shown in the top command bar and Settings while in PoE 2 mode.
     pub poe2_status_banner: String,
+    /// Explicit local opt-in consent artifact (`screenshot-consent.json`) for offline screenshot import.
+    pub screenshot_consent: Option<ScreenshotConsent>,
+    /// User-created virtual PoE 2 stash tabs for the active PoE 2 league.
+    pub poe2_tabs: Arc<Vec<Poe2VirtualTab>>,
+    /// Raw persisted items across all virtual PoE 2 stash tabs for the active PoE 2 league.
+    pub poe2_raw_items: Arc<Vec<Poe2VirtualItem>>,
+    /// Live priced PoE 2 items across all included virtual tabs, sorted descending by total value.
+    pub poe2_priced_items: Arc<Vec<Poe2PricedRow>>,
+    /// Aggregate Exalted Orb value across all included PoE 2 virtual tabs.
+    pub poe2_total_exalted: f64,
+    /// Category breakdown `(category, exalted)` for PoE 2 Asset Allocation.
+    pub poe2_category_totals: Arc<Vec<(String, f64)>>,
+    /// Recorded PoE 2 economy snapshots for the active PoE 2 league (newest first).
+    pub poe2_snapshots: Arc<Vec<Poe2Snapshot>>,
+    /// Chronological PoE 2 net worth history (`total_chaos = total_exalted`, `divine_chaos = divine_exalted`).
+    pub poe2_net_worth_history: Arc<Vec<NetWorthPoint>>,
+    /// True while parsing a user-provided PoE 2 stash screenshot offline.
+    pub poe2_parsing_screenshot: bool,
+    /// Latest parsed screenshot awaiting user review & verification before applying to a tab.
+    pub poe2_pending_parse: Option<Arc<ScreenshotParseResult>>,
+    /// Monotonic counter incremented each time a new screenshot parse result arrives.
+    pub poe2_parse_seq: u64,
+    /// Latest inline screenshot import error message.
+    pub poe2_parse_error: Option<String>,
 }
 
 impl TrackerState {
@@ -677,6 +724,146 @@ impl TrackerState {
 
     pub fn poe2_divine_exalted(&self) -> f64 {
         self.poe2_prices.divine_exalted.max(1.0)
+    }
+
+    pub fn poe2_session_exalted_per_hour(&self) -> f64 {
+        let Some(latest) = self.poe2_snapshots.first() else {
+            return 0.0;
+        };
+        if self.poe2_snapshots.len() < 2 {
+            return 0.0;
+        }
+        let cutoff = latest.timestamp - chrono::Duration::minutes(60);
+        let mut net_exalted = 0.0_f64;
+        let mut earliest_ts = latest.timestamp;
+        for snap in self.poe2_snapshots.iter() {
+            if snap.timestamp < cutoff {
+                break;
+            }
+            earliest_ts = snap.timestamp;
+            if !snap.flows.is_empty() {
+                let flow_sum: f64 = snap.flows.iter().map(|f| f.value_delta_exalted).sum();
+                net_exalted += flow_sum;
+            } else {
+                net_exalted += snap.delta_exalted;
+            }
+        }
+        let elapsed_secs = latest
+            .timestamp
+            .signed_duration_since(earliest_ts)
+            .num_seconds()
+            .max(3600) as f64;
+        let hours = elapsed_secs / 3600.0;
+        (net_exalted / hours).max(0.0)
+    }
+
+    pub fn poe2_session_div_per_hour(&self) -> f64 {
+        self.poe2_session_exalted_per_hour() / self.poe2_divine_exalted()
+    }
+
+    /// Recomputes live PoE 2 valuation across all `included` virtual tabs using `self.poe2_prices`
+    /// and synchronizes chronological `poe2_net_worth_history` from `self.poe2_snapshots`.
+    pub fn recompute_poe2_valuation(&mut self) {
+        let div_ex = self.poe2_divine_exalted();
+        let tab_map: HashMap<&str, (&str, bool)> = self
+            .poe2_tabs
+            .iter()
+            .map(|t| (t.id.as_str(), (t.name.as_str(), t.included)))
+            .collect();
+
+        let mut rows: Vec<Poe2PricedRow> = Vec::with_capacity(self.poe2_raw_items.len());
+        let mut total_ex = 0.0_f64;
+        let mut by_cat: HashMap<String, f64> = HashMap::new();
+
+        for it in self.poe2_raw_items.iter() {
+            let Some(&(tab_name, included)) = tab_map.get(it.tab_id.as_str()) else {
+                continue;
+            };
+            if !included || it.quantity == 0 {
+                continue;
+            }
+            let key = it.name.trim().to_ascii_lowercase();
+            let price_entry = self.poe2_prices.by_name.get(&key);
+            let unit_ex = if key == "exalted orb" {
+                1.0
+            } else if key == "divine orb" {
+                div_ex
+            } else {
+                price_entry.map(|e| e.exalted_value).unwrap_or(0.0)
+            };
+            let row_total = unit_ex * it.quantity as f64;
+            let category = price_entry
+                .map(|e| e.category.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if it.category.trim().is_empty() {
+                        "Currency"
+                    } else {
+                        it.category.trim()
+                    }
+                })
+                .to_string();
+            let icon = self
+                .poe2_prices
+                .icon_for(&it.name)
+                .map(str::to_string)
+                .or_else(|| {
+                    price_entry
+                        .map(|e| e.icon.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| it.icon.clone());
+
+            total_ex += row_total;
+            if row_total > 0.0 {
+                *by_cat.entry(category.clone()).or_insert(0.0) += row_total;
+            }
+
+            rows.push(Poe2PricedRow {
+                id: it.id,
+                tab_id: it.tab_id.clone(),
+                tab_name: tab_name.to_string(),
+                name: it.name.clone(),
+                category,
+                quantity: it.quantity,
+                unit_exalted: unit_ex,
+                total_exalted: row_total,
+                change_7d_pct: price_entry.and_then(|e| e.change_7d_pct),
+                sparkline: price_entry
+                    .map(|e| e.sparkline.clone())
+                    .unwrap_or_default(),
+                icon,
+                confidence: it.confidence,
+            });
+        }
+
+        rows.sort_by(|a, b| {
+            b.total_exalted
+                .total_cmp(&a.total_exalted)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+
+        let mut cat_totals: Vec<(String, f64)> = by_cat.into_iter().collect();
+        cat_totals.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        let history: Vec<NetWorthPoint> = self
+            .poe2_snapshots
+            .iter()
+            .rev()
+            .map(|s| NetWorthPoint {
+                timestamp: s.timestamp,
+                total_chaos: s.total_exalted,
+                divine_chaos: s.divine_exalted.max(1.0),
+                stash_chaos: s.total_exalted,
+                backpack_chaos: 0.0,
+                item_count: s.item_count,
+            })
+            .collect();
+
+        self.poe2_priced_items = Arc::new(rows);
+        self.poe2_total_exalted = total_ex;
+        self.poe2_category_totals = Arc::new(cat_totals);
+        self.poe2_net_worth_history = Arc::new(history);
     }
 
     pub fn lookup_poe2_goal_price(
@@ -926,6 +1113,57 @@ pub enum TrackerCommand {
         id: i64,
         payload: GoalDetailsPayload,
     },
+    /// Saves local `screenshot-consent.json` after verifying the exact user-typed agreement line.
+    AcceptScreenshotConsent(String),
+    /// Deletes `screenshot-consent.json` and disables offline screenshot import immediately.
+    RevokeScreenshotConsent,
+    /// Creates a new user-managed virtual PoE 2 stash tab in SQLite.
+    CreatePoe2Tab {
+        name: String,
+        tab_kind: String,
+    },
+    /// Updates a virtual PoE 2 stash tab's name and specialty layout kind.
+    UpdatePoe2TabMeta {
+        tab_id: String,
+        name: String,
+        tab_kind: String,
+    },
+    /// Toggles whether a virtual PoE 2 stash tab contributes to live Net Worth & Snapshots.
+    TogglePoe2TabIncluded {
+        tab_id: String,
+        included: bool,
+    },
+    /// Deletes a virtual PoE 2 stash tab and all its items.
+    DeletePoe2Tab(String),
+    /// Parses a user-supplied screenshot (file picker, drag-and-drop, or explicit clipboard paste) offline.
+    ParsePoe2ScreenshotBytes {
+        tab_id: String,
+        tab_kind: String,
+        source_label: String,
+        bytes: Vec<u8>,
+    },
+    /// Internal async completion of offline screenshot parsing.
+    Poe2ScreenshotParsed(Result<Box<ScreenshotParseResult>, String>),
+    /// Dismisses the pending screenshot review preview without modifying any tab.
+    DismissPoe2ScreenshotPreview,
+    /// Applies user-verified items from a screenshot review to a virtual PoE 2 stash tab.
+    ApplyPoe2ParsedTab {
+        tab_id: String,
+        items: Vec<Poe2VirtualItem>,
+        take_snapshot: bool,
+    },
+    /// Manually adds or increments an item stack inside a virtual PoE 2 stash tab.
+    AddPoe2ManualItem {
+        tab_id: String,
+        name: String,
+        quantity: u32,
+    },
+    /// Removes one item row from a virtual PoE 2 stash tab.
+    DeletePoe2Item(i64),
+    /// Records a PoE 2 economy snapshot from all currently included virtual stash tabs.
+    TakePoe2Snapshot,
+    /// Deletes one recorded PoE 2 economy snapshot.
+    DeletePoe2Snapshot(i64),
 }
 
 #[derive(Clone)]
@@ -1663,6 +1901,18 @@ impl TrackerHandle {
             poe2_in_safe_zone: true,
             poe2_status_banner: "PoE 2 ready. Open Settings to link your Path of Exile account."
                 .to_string(),
+            screenshot_consent: None,
+            poe2_tabs: Arc::new(Vec::new()),
+            poe2_raw_items: Arc::new(Vec::new()),
+            poe2_priced_items: Arc::new(Vec::new()),
+            poe2_total_exalted: 0.0,
+            poe2_category_totals: Arc::new(Vec::new()),
+            poe2_snapshots: Arc::new(Vec::new()),
+            poe2_net_worth_history: Arc::new(Vec::new()),
+            poe2_parsing_screenshot: false,
+            poe2_pending_parse: None,
+            poe2_parse_seq: 0,
+            poe2_parse_error: None,
         };
         Self {
             state: Arc::new(Mutex::new(state)),
@@ -2307,6 +2557,12 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
     let poe2_goals = db
         .load_goals(&poe2_goal_db_league_key(&config.poe2_league))
         .unwrap_or_default();
+    let init_screenshot_consent = load_screenshot_consent();
+    let init_poe2_tabs = db.load_poe2_tabs(&config.poe2_league).unwrap_or_default();
+    let init_poe2_items = db.load_poe2_items(&config.poe2_league).unwrap_or_default();
+    let init_poe2_snapshots = db
+        .load_poe2_snapshots(&config.poe2_league)
+        .unwrap_or_default();
     let stale_poe2_goal_ids: Vec<i64> = poe2_goals
         .iter()
         .filter(|g| crate::goals::goal_needs_refresh(g))
@@ -2447,8 +2703,21 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         poe2_current_zone: "Waiting for PoE 2 Client.txt...".to_string(),
         poe2_in_safe_zone: true,
         poe2_status_banner: init_poe2_banner,
+        screenshot_consent: init_screenshot_consent,
+        poe2_tabs: Arc::new(init_poe2_tabs),
+        poe2_raw_items: Arc::new(init_poe2_items),
+        poe2_priced_items: Arc::new(Vec::new()),
+        poe2_total_exalted: 0.0,
+        poe2_category_totals: Arc::new(Vec::new()),
+        poe2_snapshots: Arc::new(init_poe2_snapshots),
+        poe2_net_worth_history: Arc::new(Vec::new()),
+        poe2_parsing_screenshot: false,
+        poe2_pending_parse: None,
+        poe2_parse_seq: 0,
+        poe2_parse_error: None,
         config,
     };
+    init_state.recompute_poe2_valuation();
 
     if !stash_items.is_empty() {
         let _ = auto_repair_historical_ceiling_spikes(&mut init_state, &db, &stash_items);
@@ -2552,6 +2821,42 @@ fn rebuild_poe2_available_leagues(g: &mut TrackerState) {
         &g.poe2_account_leagues,
         &g.config.poe2_league,
     );
+}
+
+fn reload_poe2_stash_from_db(g: &mut TrackerState, db: &WealthDb) {
+    let lg = g.config.poe2_league.clone();
+    g.poe2_tabs = Arc::new(db.load_poe2_tabs(&lg).unwrap_or_default());
+    g.poe2_raw_items = Arc::new(db.load_poe2_items(&lg).unwrap_or_default());
+    g.poe2_snapshots = Arc::new(db.load_poe2_snapshots(&lg).unwrap_or_default());
+    g.recompute_poe2_valuation();
+}
+
+fn build_poe2_snapshot_entries(g: &TrackerState) -> Vec<Poe2SnapshotItemEntry> {
+    let mut agg: HashMap<String, Poe2SnapshotItemEntry> = HashMap::new();
+    for row in g.poe2_priced_items.iter() {
+        let key = row.name.trim().to_ascii_lowercase();
+        let entry = agg.entry(key).or_insert_with(|| Poe2SnapshotItemEntry {
+            name: row.name.clone(),
+            category: row.category.clone(),
+            quantity: 0,
+            unit_exalted: row.unit_exalted,
+            icon: row.icon.clone(),
+        });
+        entry.quantity = entry.quantity.saturating_add(row.quantity);
+        if row.unit_exalted > 0.0 {
+            entry.unit_exalted = row.unit_exalted;
+        }
+        if entry.icon.is_empty() && !row.icon.is_empty() {
+            entry.icon = row.icon.clone();
+        }
+    }
+    let mut out: Vec<Poe2SnapshotItemEntry> = agg.into_values().collect();
+    out.sort_by(|a, b| {
+        (b.unit_exalted * b.quantity as f64)
+            .total_cmp(&(a.unit_exalted * a.quantity as f64))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    out
 }
 
 fn pick_default_poe2_character(
@@ -5552,6 +5857,16 @@ async fn run_tracker_loop(
                             g.poe2_characters = Arc::new(Vec::new());
                             g.poe2_characters_loading = false;
                             g.poe2_goals = Arc::new(Vec::new());
+                            g.poe2_tabs = Arc::new(Vec::new());
+                            g.poe2_raw_items = Arc::new(Vec::new());
+                            g.poe2_priced_items = Arc::new(Vec::new());
+                            g.poe2_total_exalted = 0.0;
+                            g.poe2_category_totals = Arc::new(Vec::new());
+                            g.poe2_snapshots = Arc::new(Vec::new());
+                            g.poe2_net_worth_history = Arc::new(Vec::new());
+                            g.poe2_parsing_screenshot = false;
+                            g.poe2_pending_parse = None;
+                            g.poe2_parse_error = None;
                             g.characters = Arc::new(Vec::new());
                             g.character_gear = None;
                             g.character_gear_loading = false;
@@ -5736,6 +6051,7 @@ async fn run_tracker_loop(
                                         db.load_goals(&poe2_goal_db_league_key(&g.config.poe2_league))
                                             .unwrap_or_default(),
                                     );
+                                    reload_poe2_stash_from_db(&mut g, &db);
                                     switched_poe2_league = true;
                                 }
                             }
@@ -5898,6 +6214,7 @@ async fn run_tracker_loop(
                                             .any(|c| c.league.eq_ignore_ascii_case(l))
                                     }) {
                                         g.config.poe2_league = best_lg.clone();
+                                        reload_poe2_stash_from_db(&mut g, &db);
                                     }
                                 }
                                 g.config.poe2_character_name = pick_default_poe2_character(
@@ -5941,6 +6258,7 @@ async fn run_tracker_loop(
                                 db.load_goals(&poe2_goal_db_league_key(&lg))
                                     .unwrap_or_default(),
                             );
+                            reload_poe2_stash_from_db(&mut g, &db);
                             rebuild_poe2_available_leagues(&mut g);
                             let _ = save_config(&g.config);
                             g.poe2_status_banner = if g.config.poe2_character_name.is_empty() {
@@ -5971,6 +6289,7 @@ async fn run_tracker_loop(
                                 g.config.poe2_character_name = found.name.clone();
                                 if !found.league.trim().is_empty() {
                                     g.config.poe2_league = found.league.clone();
+                                    reload_poe2_stash_from_db(&mut g, &db);
                                 }
                                 rebuild_poe2_available_leagues(&mut g);
                                 let _ = save_config(&g.config);
@@ -6018,6 +6337,7 @@ async fn run_tracker_loop(
                                 db.load_goals(&poe2_goal_db_league_key(&g.config.poe2_league))
                                     .unwrap_or_default(),
                             );
+                            reload_poe2_stash_from_db(&mut g, &db);
                             if g.config.poe2_client_log_path != prev_p2_log {
                                 if let Some(stop) = poe2_watcher_stop.take() {
                                     let _ = stop.send(());
@@ -6071,6 +6391,7 @@ async fn run_tracker_loop(
                                     cached.icons_by_name.len()
                                 );
                                 g.poe2_prices = Arc::new(cached);
+                                g.recompute_poe2_valuation();
                                 drop(g);
                                 handle.request_repaint();
                                 continue;
@@ -6141,6 +6462,7 @@ async fn run_tracker_loop(
                                         )
                                     };
                                     g.poe2_prices = Arc::new(table);
+                                    g.recompute_poe2_valuation();
                                 } else {
                                     g.poe2_status_banner = format!(
                                         "No poe.ninja/poe2 prices returned for {requested_league}."
@@ -6346,6 +6668,319 @@ async fn run_tracker_loop(
                                 goal.name,
                                 goal.history.len()
                             );
+                        }
+                        drop(g);
+                        handle.request_repaint();
+                    }
+                    TrackerCommand::AcceptScreenshotConsent(typed) => {
+                        let mut g = handle.state.lock();
+                        match save_screenshot_consent(&typed) {
+                            Ok(consent) => {
+                                g.screenshot_consent = Some(consent);
+                                g.poe2_parse_error = None;
+                                // Seed a default Currency tab if the active PoE 2 league has no virtual tabs yet
+                                if g.poe2_tabs.is_empty() {
+                                    let lg = g.config.poe2_league.clone();
+                                    let _ = db.create_poe2_tab(&lg, "Currency", "Currency");
+                                    reload_poe2_stash_from_db(&mut g, &db);
+                                }
+                                g.poe2_status_banner = format!(
+                                    "Offline screenshot import enabled (saved {}).",
+                                    crate::config::screenshot_consent_path().display()
+                                );
+                            }
+                            Err(err) => {
+                                g.poe2_parse_error = Some(format!("{err:#}"));
+                            }
+                        }
+                        drop(g);
+                        handle.request_repaint();
+                    }
+                    TrackerCommand::RevokeScreenshotConsent => {
+                        let _ = revoke_screenshot_consent();
+                        let mut g = handle.state.lock();
+                        g.screenshot_consent = None;
+                        g.poe2_pending_parse = None;
+                        g.poe2_parsing_screenshot = false;
+                        g.poe2_parse_error = None;
+                        g.poe2_status_banner =
+                            "Screenshot import consent revoked and consent file deleted."
+                                .to_string();
+                        drop(g);
+                        handle.request_repaint();
+                    }
+                    TrackerCommand::CreatePoe2Tab { name, tab_kind } => {
+                        let mut g = handle.state.lock();
+                        let lg = g.config.poe2_league.clone();
+                        match db.create_poe2_tab(&lg, &name, &tab_kind) {
+                            Ok(tab) => {
+                                reload_poe2_stash_from_db(&mut g, &db);
+                                g.poe2_status_banner = format!(
+                                    "Created PoE 2 virtual tab \"{}\" ({}).",
+                                    tab.name, tab.tab_kind
+                                );
+                            }
+                            Err(err) => {
+                                g.poe2_parse_error = Some(format!("Failed creating tab: {err:#}"));
+                            }
+                        }
+                        drop(g);
+                        handle.request_repaint();
+                    }
+                    TrackerCommand::UpdatePoe2TabMeta {
+                        tab_id,
+                        name,
+                        tab_kind,
+                    } => {
+                        let mut g = handle.state.lock();
+                        if db.update_poe2_tab_meta(&tab_id, &name, &tab_kind).is_ok() {
+                            reload_poe2_stash_from_db(&mut g, &db);
+                            g.poe2_status_banner =
+                                format!("Updated tab \"{}\" ({}).", name.trim(), tab_kind.trim());
+                        }
+                        drop(g);
+                        handle.request_repaint();
+                    }
+                    TrackerCommand::TogglePoe2TabIncluded { tab_id, included } => {
+                        let mut g = handle.state.lock();
+                        if db.set_poe2_tab_included(&tab_id, included).is_ok() {
+                            reload_poe2_stash_from_db(&mut g, &db);
+                        }
+                        drop(g);
+                        handle.request_repaint();
+                    }
+                    TrackerCommand::DeletePoe2Tab(tab_id) => {
+                        let mut g = handle.state.lock();
+                        if db.delete_poe2_tab(&tab_id).is_ok() {
+                            if g.poe2_pending_parse
+                                .as_ref()
+                                .is_some_and(|p| p.tab_id == tab_id)
+                            {
+                                g.poe2_pending_parse = None;
+                            }
+                            reload_poe2_stash_from_db(&mut g, &db);
+                            g.poe2_status_banner = "Deleted PoE 2 virtual tab.".to_string();
+                        }
+                        drop(g);
+                        handle.request_repaint();
+                    }
+                    TrackerCommand::ParsePoe2ScreenshotBytes {
+                        tab_id,
+                        tab_kind,
+                        source_label,
+                        bytes,
+                    } => {
+                        let (consent_ok, prices_arc) = {
+                            let mut g = handle.state.lock();
+                            if g.screenshot_consent.is_none() {
+                                g.poe2_parse_error = Some(
+                                    "Please accept offline screenshot import consent before importing."
+                                        .to_string(),
+                                );
+                                (false, g.poe2_prices.clone())
+                            } else {
+                                g.poe2_parsing_screenshot = true;
+                                g.poe2_parse_error = None;
+                                g.poe2_status_banner = format!(
+                                    "Parsing \"{source_label}\" offline against cached PoE 2 icons..."
+                                );
+                                (true, g.poe2_prices.clone())
+                            }
+                        };
+                        handle.request_repaint();
+                        if !consent_ok {
+                            continue;
+                        }
+                        let http_c = http_pool.clone();
+                        let tx = handle.cmd_tx.clone();
+                        tokio::spawn(async move {
+                            // Ensure local icon cache is warm for this specialty tab kind (only fetches missing icons)
+                            warm_poe2_icons_for_tab_kind(&http_c, &prices_arc, &tab_kind).await;
+                            let res = tokio::task::spawn_blocking(move || {
+                                parse_poe2_stash_screenshot_bytes(
+                                    &bytes,
+                                    &tab_id,
+                                    &tab_kind,
+                                    &source_label,
+                                    &prices_arc,
+                                )
+                            })
+                            .await
+                            .map_err(|e| format!("Screenshot worker failed: {e}"))
+                            .and_then(|r| r.map_err(|e| format!("{e:#}")))
+                            .map(Box::new);
+                            let _ = tx.send(TrackerCommand::Poe2ScreenshotParsed(res));
+                        });
+                    }
+                    TrackerCommand::Poe2ScreenshotParsed(res) => {
+                        let mut g = handle.state.lock();
+                        g.poe2_parsing_screenshot = false;
+                        match res {
+                            Ok(parsed_box) => {
+                                let parsed = *parsed_box;
+                                let matched = parsed.slots.len();
+                                let detected = parsed.detected_slot_count;
+                                let ms = parsed.elapsed_ms;
+                                g.poe2_pending_parse = Some(Arc::new(parsed));
+                                g.poe2_parse_seq = g.poe2_parse_seq.saturating_add(1);
+                                g.poe2_parse_error = None;
+                                g.poe2_status_banner = format!(
+                                    "Parsed {matched} item(s) across {detected} occupied slot(s) in {ms}ms. Review and click Apply to Tab."
+                                );
+                            }
+                            Err(err) => {
+                                g.poe2_parse_error = Some(err.clone());
+                                g.poe2_status_banner =
+                                    format!("Screenshot parse failed: {err}");
+                            }
+                        }
+                        drop(g);
+                        handle.request_repaint();
+                    }
+                    TrackerCommand::DismissPoe2ScreenshotPreview => {
+                        let mut g = handle.state.lock();
+                        g.poe2_pending_parse = None;
+                        g.poe2_parse_error = None;
+                        drop(g);
+                        handle.request_repaint();
+                    }
+                    TrackerCommand::ApplyPoe2ParsedTab {
+                        tab_id,
+                        items,
+                        take_snapshot,
+                    } => {
+                        let mut g = handle.state.lock();
+                        let lg = g.config.poe2_league.clone();
+                        match db.replace_poe2_tab_items(&tab_id, &lg, &items) {
+                            Ok(()) => {
+                                g.poe2_pending_parse = None;
+                                g.poe2_parse_error = None;
+                                reload_poe2_stash_from_db(&mut g, &db);
+                                if take_snapshot {
+                                    let snap_items = build_poe2_snapshot_entries(&g);
+                                    let _ = db.insert_poe2_snapshot(
+                                        &lg,
+                                        g.poe2_total_exalted,
+                                        g.poe2_divine_exalted(),
+                                        "screenshot",
+                                        &snap_items,
+                                    );
+                                    reload_poe2_stash_from_db(&mut g, &db);
+                                }
+                                let tab_name = g
+                                    .poe2_tabs
+                                    .iter()
+                                    .find(|t| t.id == tab_id)
+                                    .map(|t| t.name.clone())
+                                    .unwrap_or_else(|| "tab".to_string());
+                                g.poe2_status_banner = if take_snapshot {
+                                    format!(
+                                        "Updated \"{tab_name}\" ({} stack(s)) and recorded PoE 2 snapshot.",
+                                        items.len()
+                                    )
+                                } else {
+                                    format!(
+                                        "Updated \"{tab_name}\" ({} stack(s)).",
+                                        items.len()
+                                    )
+                                };
+                            }
+                            Err(err) => {
+                                g.poe2_parse_error =
+                                    Some(format!("Failed saving parsed items: {err:#}"));
+                            }
+                        }
+                        drop(g);
+                        handle.request_repaint();
+                    }
+                    TrackerCommand::AddPoe2ManualItem {
+                        tab_id,
+                        name,
+                        quantity,
+                    } => {
+                        let mut g = handle.state.lock();
+                        let lg = g.config.poe2_league.clone();
+                        let key = name.trim().to_ascii_lowercase();
+                        let (canon_name, cat, icon) =
+                            if let Some(e) = g.poe2_prices.by_name.get(&key) {
+                                (
+                                    e.name.clone(),
+                                    e.category.clone(),
+                                    g.poe2_prices
+                                        .icon_for(&e.name)
+                                        .unwrap_or(&e.icon)
+                                        .to_string(),
+                                )
+                            } else {
+                                (
+                                    name.trim().to_string(),
+                                    "Currency".to_string(),
+                                    g.poe2_prices
+                                        .icon_for(name.trim())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                )
+                            };
+                        if !canon_name.is_empty() && quantity > 0 {
+                            if let Err(err) = db.upsert_poe2_tab_item(
+                                &tab_id,
+                                &lg,
+                                &canon_name,
+                                &cat,
+                                quantity,
+                                &icon,
+                            ) {
+                                g.poe2_parse_error = Some(format!("Failed adding item: {err:#}"));
+                            } else {
+                                reload_poe2_stash_from_db(&mut g, &db);
+                                g.poe2_status_banner =
+                                    format!("Added {quantity}x {canon_name} to PoE 2 stash.");
+                            }
+                        }
+                        drop(g);
+                        handle.request_repaint();
+                    }
+                    TrackerCommand::DeletePoe2Item(item_id) => {
+                        let mut g = handle.state.lock();
+                        if db.delete_poe2_item(item_id).is_ok() {
+                            reload_poe2_stash_from_db(&mut g, &db);
+                        }
+                        drop(g);
+                        handle.request_repaint();
+                    }
+                    TrackerCommand::TakePoe2Snapshot => {
+                        let mut g = handle.state.lock();
+                        let lg = g.config.poe2_league.clone();
+                        let snap_items = build_poe2_snapshot_entries(&g);
+                        match db.insert_poe2_snapshot(
+                            &lg,
+                            g.poe2_total_exalted,
+                            g.poe2_divine_exalted(),
+                            "manual",
+                            &snap_items,
+                        ) {
+                            Ok(_) => {
+                                reload_poe2_stash_from_db(&mut g, &db);
+                                let div_ex = g.poe2_divine_exalted();
+                                g.poe2_status_banner = format!(
+                                    "Recorded PoE 2 snapshot ({:.2} div / {} ex).",
+                                    g.poe2_total_exalted / div_ex,
+                                    format_grouped_int(g.poe2_total_exalted)
+                                );
+                            }
+                            Err(err) => {
+                                g.poe2_parse_error =
+                                    Some(format!("Failed recording PoE 2 snapshot: {err:#}"));
+                            }
+                        }
+                        drop(g);
+                        handle.request_repaint();
+                    }
+                    TrackerCommand::DeletePoe2Snapshot(snapshot_id) => {
+                        let mut g = handle.state.lock();
+                        if db.delete_poe2_snapshot(snapshot_id).is_ok() {
+                            reload_poe2_stash_from_db(&mut g, &db);
+                            g.poe2_status_banner = "Deleted PoE 2 snapshot.".to_string();
                         }
                         drop(g);
                         handle.request_repaint();

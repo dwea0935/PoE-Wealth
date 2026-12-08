@@ -1290,6 +1290,7 @@ impl eframe::App for PoeWealthApp {
             || state.oauth_in_flight
             || state.poe2_characters_loading
             || state.poe2_prices_loading
+            || state.poe2_parsing_screenshot
             || trade_active
         {
             ctx.request_repaint();
@@ -1328,13 +1329,23 @@ impl eframe::App for PoeWealthApp {
                 },
                 GameMode::Poe2 => match self.active_tab {
                     NavTab::Overview => self.render_poe2_overview(ui, &state),
-                    NavTab::Snapshots => self.render_poe2_snapshots(ui),
-                    NavTab::Inventory => self.render_poe2_inventory(ui),
+                    NavTab::Snapshots => self.render_poe2_snapshots(ui, &state),
+                    NavTab::Inventory => self.render_poe2_inventory(ui, &state),
                     NavTab::Goals => self.render_goals(ui, &state),
                     NavTab::Character => self.render_poe2_character(ui),
                     NavTab::Settings => self.render_poe2_settings(ui, &state),
                 },
             });
+
+        // Handle explicit user-initiated drag-and-drop or Ctrl+V screenshot import on PoE 2 Stash
+        // strictly after opt-in consent is saved locally.
+        if self.game_mode == GameMode::Poe2
+            && self.active_tab == NavTab::Inventory
+            && state.screenshot_consent.is_some()
+            && !state.poe2_parsing_screenshot
+        {
+            self.handle_poe2_stash_drop_and_paste(ctx, &state);
+        }
 
         // Render Goals search dropdown AFTER CentralPanel so keystrokes update anchor & matches
         // on the exact same frame with zero 1-frame lag!
@@ -10931,9 +10942,18 @@ impl PoeWealthApp {
                     let change_7d = poe2_price
                         .and_then(|e| e.change_7d_pct)
                         .or_else(|| poe1_price.and_then(|e| e.change_7d_pct));
-                    let current_budget = if is_poe2 { 0.0 } else { state.total_chaos };
+                    let current_budget = if is_poe2 {
+                        state.poe2_total_exalted
+                    } else {
+                        state.total_chaos
+                    };
                     let eta = if is_poe2 {
-                        estimate_goal_eta(target_chaos, 0.0, &[], 0.0)
+                        estimate_goal_eta(
+                            target_chaos,
+                            state.poe2_total_exalted,
+                            &state.poe2_net_worth_history,
+                            state.poe2_session_exalted_per_hour(),
+                        )
                     } else {
                         estimate_goal_eta(
                             target_chaos,
@@ -14744,6 +14764,26 @@ fn render_net_worth_chart(
     use_div: bool,
     chart_h: f32,
 ) -> Option<usize> {
+    render_net_worth_chart_styled(
+        ui,
+        history,
+        use_div,
+        "c",
+        ACCENT_GOLD,
+        ACCENT_GOLD_DIM,
+        chart_h,
+    )
+}
+
+fn render_net_worth_chart_styled(
+    ui: &mut egui::Ui,
+    history: &[NetWorthPoint],
+    use_div: bool,
+    base_unit_sfx: &str,
+    accent: Color32,
+    accent_dim: Color32,
+    chart_h: f32,
+) -> Option<usize> {
     let w = ui.available_width().max(180.0);
     let h = chart_h.max(140.0);
     let (outer, resp) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::click());
@@ -14770,11 +14810,12 @@ fn render_net_worth_chart(
         egui::StrokeKind::Inside,
     );
 
+    let min_div = if base_unit_sfx == "c" { 20.0 } else { 1.0 };
     let values: Vec<f64> = history
         .iter()
         .map(|pt| {
             if use_div {
-                pt.total_chaos / pt.divine_chaos.max(20.0)
+                pt.total_chaos / pt.divine_chaos.max(min_div)
             } else {
                 pt.total_chaos
             }
@@ -14795,7 +14836,7 @@ fn render_net_worth_chart(
     }
     let y_span = (max_v - min_v).max(0.1);
 
-    let unit_sfx = if use_div { "d" } else { "c" };
+    let unit_sfx = if use_div { "d" } else { base_unit_sfx };
     // 4 clean horizontal gridlines + crisp right-aligned Y-axis labels
     let ticks = 3usize;
     for i in 0..=ticks {
@@ -14906,15 +14947,15 @@ fn render_net_worth_chart(
         );
     }
 
-    // Solidified uniform gold integral area under the curve (zero diagonal Gouraud creases or brightness bands)
+    // Solidified uniform accent integral area under the curve (zero diagonal Gouraud creases or brightness bands)
     if screen_pts.len() >= 2 {
         let base_y = plot_rect.bottom() - 1.0;
-        paint_uniform_integral_area(&painter, &screen_pts, base_y, ACCENT_GOLD, 30);
+        paint_uniform_integral_area(&painter, &screen_pts, base_y, accent, 30);
 
         // Crisp polyline connecting all snapshots
         painter.add(egui::Shape::line(
             screen_pts.clone(),
-            Stroke::new(2.0_f32, ACCENT_GOLD),
+            Stroke::new(2.0_f32, accent),
         ));
     } else if screen_pts.len() == 1 {
         let p = screen_pts[0];
@@ -14923,7 +14964,7 @@ fn render_net_worth_chart(
                 egui::pos2(plot_rect.left() + 2.0, p.y),
                 egui::pos2(plot_rect.right() - 2.0, p.y),
             ],
-            Stroke::new(1.2_f32, ACCENT_GOLD_DIM),
+            Stroke::new(1.2_f32, accent_dim),
         );
     }
 
@@ -14975,7 +15016,7 @@ fn render_net_worth_chart(
         if snapped_idx == Some(idx) {
             continue;
         }
-        painter.circle_filled(p, dot_r, ACCENT_GOLD);
+        painter.circle_filled(p, dot_r, accent);
         painter.circle_stroke(p, dot_r + 0.45, Stroke::new(0.9_f32, BG_CARD_ALT));
     }
 
@@ -14995,23 +15036,28 @@ fn render_net_worth_chart(
             Stroke::new(1.0_f32, BORDER_STRONG),
         );
 
-        // Glowing snapped anchor ring (crisp outer gold ring when directly hovering the dot itself)
+        // Glowing snapped anchor ring (crisp outer accent ring when directly hovering the dot itself)
         painter.circle_filled(
             p,
             if is_direct_dot { 8.8 } else { 8.0 },
-            Color32::from_rgba_unmultiplied(212, 169, 91, if is_direct_dot { 80 } else { 55 }),
+            Color32::from_rgba_unmultiplied(
+                accent.r(),
+                accent.g(),
+                accent.b(),
+                if is_direct_dot { 80 } else { 55 },
+            ),
         );
         if is_direct_dot {
-            painter.circle_stroke(p, 7.2, Stroke::new(1.2_f32, ACCENT_GOLD));
+            painter.circle_stroke(p, 7.2, Stroke::new(1.2_f32, accent));
         }
-        painter.circle_filled(p, 4.6, ACCENT_GOLD);
+        painter.circle_filled(p, 4.6, accent);
         painter.circle_filled(p, 1.8, TEXT_PRIMARY);
 
         // Build clean snapshot readout
         let local_t = pt.timestamp.with_timezone(&Local);
         let ts_str = local_t.format("%b %d, %H:%M").to_string();
-        let div_v = pt.total_chaos / pt.divine_chaos.max(20.0);
-        let val_line = format!("{div_v:.2} div  |  {:.0} c", pt.total_chaos);
+        let div_v = pt.total_chaos / pt.divine_chaos.max(min_div);
+        let val_line = format!("{div_v:.2} div  |  {:.0} {base_unit_sfx}", pt.total_chaos);
         let split_line = if is_direct_dot {
             format!("{} stacks · Click dot to open", pt.item_count)
         } else {
@@ -15021,7 +15067,7 @@ fn render_net_worth_chart(
         let (delta_str, delta_col) = if idx > 0 {
             let d = val - values[idx - 1];
             if d.abs() >= 0.05 {
-                let sfx = if use_div { "d" } else { "c" };
+                let sfx = if use_div { "d" } else { base_unit_sfx };
                 let col = if d > 0.0 { ACCENT_GREEN } else { ACCENT_RED };
                 let sign = if d > 0.0 { "+" } else { "" };
                 (format!("{sign}{d:.1}{sfx}"), col)
@@ -15051,9 +15097,9 @@ fn render_net_worth_chart(
             Stroke::new(
                 1.0_f32,
                 if is_direct_dot {
-                    ACCENT_GOLD
+                    accent
                 } else {
-                    ACCENT_GOLD_DIM
+                    accent_dim
                 },
             ),
             egui::StrokeKind::Inside,
@@ -15080,7 +15126,7 @@ fn render_net_worth_chart(
             egui::Align2::LEFT_CENTER,
             val_line,
             PoeWealthApp::font_mono_bold(11.5),
-            ACCENT_GOLD,
+            accent,
         );
         painter.text(
             egui::pos2(tip_rect.min.x + 9.0, tip_rect.min.y + 44.0),

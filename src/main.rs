@@ -12,6 +12,7 @@ mod login_window;
 mod oauth;
 mod poe2_api;
 mod poe2_pricing;
+mod poe2_screenshot;
 mod poe_api;
 mod pricing;
 mod rate_limit;
