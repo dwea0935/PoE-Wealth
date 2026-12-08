@@ -31,6 +31,20 @@ pub struct ChangelogEntry {
 
 pub const CHANGELOG: &[ChangelogEntry] = &[
     ChangelogEntry {
+        version: "1.2.16",
+        date: "2026-12-08",
+        title: "Instant Card-Bounded FX Popup & Gear Upgrades Build Header",
+        changes: &[
+            "Replaced the expanding FX hover button with a static indicator pill aligned to the exact height and corner radius of the Delete button.",
+            "Made the Currency Shift scorecard appear immediately on hover, right-aligned cleanly inside the card border with comma-grouped Chaos values and aligned delta columns.",
+            "Removed the clipped Build summary suffix from the Economy Diff Breakdown header line and moved the full character name, league, and Gear/Gems totals into a dedicated bar inside the Gear Upgrades sub-tab.",
+        ],
+        technical_review: &[
+            "Static FX indicator & instant bounded popup: Replaced egui::Button with a zero-expansion hover-only pill sized directly from Delete's painted height and rendered the Currency Shift scorecard in an immediate Order::Tooltip Area clamped strictly within the enclosing card inner rect.",
+            "Gear Upgrades build context strip: Stripped build_meta from the Economy Diff Breakdown summary line to eliminate ellipsis truncation on long character names, and added a full-width character, league, and Build/Gear/Gems header strip inside SnapshotDiffTab::GearUpgrades.",
+        ],
+    },
+    ChangelogEntry {
         version: "1.2.15",
         date: "2026-12-08",
         title: "Icon-Driven FX Buying-Power Popup & Per-Character Snapshot Builds",
@@ -549,12 +563,13 @@ mod tests {
         assert_eq!(APP_NAME, "PoE Wealth");
         assert_eq!(APP_DEVELOPER, "Dwea");
         assert_eq!(APP_ID, "local.poe.wealth");
-        assert_eq!(APP_VERSION, "1.2.15");
+        assert_eq!(APP_VERSION, "1.2.16");
         assert!(APP_REPO_URL.contains("PoE-Wealth"));
         assert!(APP_PRIVACY_URL.ends_with("/PRIVACY.md"));
         assert!(APP_CODE_SIGNING_URL.ends_with("/CODE_SIGNING.md"));
         assert!(!CHANGELOG.is_empty());
         assert_eq!(CHANGELOG[0].version, APP_VERSION);
+        assert!(CHANGELOG.iter().any(|c| c.version == "1.2.15"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.14"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.13"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.12"));
