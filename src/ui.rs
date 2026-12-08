@@ -2167,20 +2167,22 @@ impl PoeWealthApp {
                 },
             );
 
-            ui.add_space(8.0);
+            ui.add_space(5.0);
 
-            // Side-by-side icon-driven conversion columns (exact 50px -> 16 + 8 + 50 = 74px inner = 104px outer!)
+            // Side-by-side icon-driven conversion columns (exact 53px -> 16 + 5 + 53 = 74px inner = 104px outer!)
             let sep_w = if count > 1 { 7.0 } else { 0.0 };
             let slot_w = ((inner_w - sep_w * (count - 1) as f32) / count as f32)
                 .floor()
                 .max(38.0);
-            let slot_h = 50.0;
+            let slot_h = 53.0;
             let (base_sz, arrow_w, quote_sz, val_font_sz) = if count == 1 {
-                (21.0_f32, 14.0_f32, 19.0_f32, 19.0_f32)
-            } else if slot_w >= 72.0 {
-                (19.0, 12.0, 17.0, 15.5)
+                (25.0_f32, 14.0_f32, 25.0_f32, 18.5_f32)
+            } else if slot_w >= 82.0 {
+                (23.0, 11.0, 23.0, 15.5)
+            } else if slot_w >= 56.0 {
+                (21.0, 9.5, 21.0, 15.0)
             } else {
-                (15.0, 9.0, 14.0, 13.0)
+                (17.5, 8.0, 17.5, 13.0)
             };
 
             ui.allocate_ui_with_layout(
@@ -2217,7 +2219,7 @@ impl PoeWealthApp {
                         }
 
                         // Row 1: [Base Icon] -> [Quote Icon]
-                        let icon_y = slot.top() + 13.0;
+                        let icon_y = slot.top() + base_sz * 0.5 + 1.5;
                         let total_ic_w = base_sz + arrow_w + quote_sz;
                         let start_x = slot.center().x - total_ic_w * 0.5;
                         let base_r = egui::Rect::from_center_size(
@@ -2287,7 +2289,7 @@ impl PoeWealthApp {
                         let val_galley = p.layout_job(job);
                         let val_pos = egui::pos2(
                             slot.center().x - val_galley.size().x * 0.5,
-                            slot.bottom() - val_galley.size().y - 3.0,
+                            slot.bottom() - val_galley.size().y - 2.0,
                         );
                         p.galley(val_pos, val_galley, val_col);
 
@@ -12723,6 +12725,77 @@ fn contrast_tab_text(bg: Color32) -> Color32 {
     }
 }
 
+/// Paints a uniform, solidified integral area fill beneath a monotonic polyline `pts` down to
+/// `base_y`, using shared vertex indices and zero-width step elision so every pixel inside the
+/// integrated region is shaded identically with zero diagonal Gouraud creases, zero vertical
+/// brightness walls at rapid snapshot steps, and zero double-blended overlaps.
+fn paint_uniform_integral_area(
+    painter: &egui::Painter,
+    pts: &[egui::Pos2],
+    base_y: f32,
+    accent: Color32,
+    fill_alpha: u8,
+) {
+    if pts.len() < 2 {
+        return;
+    }
+    let fill_col = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), fill_alpha);
+    let mut mesh = egui::Mesh::default();
+    let mut prev_x = pts[0].x;
+    let first_y = pts[0].y.min(base_y);
+    let mut prev_top = mesh.vertices.len() as u32;
+    mesh.colored_vertex(egui::pos2(prev_x, first_y), fill_col);
+    let mut prev_bot = mesh.vertices.len() as u32;
+    mesh.colored_vertex(egui::pos2(prev_x, base_y), fill_col);
+
+    for &raw_pt in &pts[1..] {
+        let cx = raw_pt.x.max(prev_x);
+        let cy = raw_pt.y.min(base_y);
+        if cx - prev_x >= 0.05 {
+            let curr_top = mesh.vertices.len() as u32;
+            mesh.colored_vertex(egui::pos2(cx, cy), fill_col);
+            let curr_bot = mesh.vertices.len() as u32;
+            mesh.colored_vertex(egui::pos2(cx, base_y), fill_col);
+            mesh.add_triangle(prev_top, curr_top, curr_bot);
+            mesh.add_triangle(prev_top, curr_bot, prev_bot);
+            prev_x = cx;
+            prev_top = curr_top;
+            prev_bot = curr_bot;
+        } else {
+            let next_top = mesh.vertices.len() as u32;
+            mesh.colored_vertex(egui::pos2(prev_x, cy), fill_col);
+            prev_top = next_top;
+        }
+    }
+
+    if !mesh.indices.is_empty() {
+        painter.add(egui::Shape::mesh(mesh));
+    }
+
+    let x_first = pts[0].x;
+    let x_last = prev_x;
+    let last_y = pts[pts.len() - 1].y.min(base_y);
+    let edge_col = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 56);
+    if (x_last - x_first) >= 0.5 {
+        painter.line_segment(
+            [egui::pos2(x_first, base_y), egui::pos2(x_last, base_y)],
+            Stroke::new(1.0_f32, edge_col),
+        );
+    }
+    if (base_y - first_y) >= 1.5 {
+        painter.line_segment(
+            [egui::pos2(x_first, first_y), egui::pos2(x_first, base_y)],
+            Stroke::new(1.0_f32, edge_col),
+        );
+    }
+    if (base_y - last_y) >= 1.5 && (x_last - x_first) >= 1.0 {
+        painter.line_segment(
+            [egui::pos2(x_last, last_y), egui::pos2(x_last, base_y)],
+            Stroke::new(1.0_f32, edge_col),
+        );
+    }
+}
+
 fn render_net_worth_chart(
     ui: &mut egui::Ui,
     history: &[NetWorthPoint],
@@ -12891,24 +12964,10 @@ fn render_net_worth_chart(
         );
     }
 
-    // Subtle translucent gold area under the curve
+    // Solidified uniform gold integral area under the curve (zero diagonal Gouraud creases or brightness bands)
     if screen_pts.len() >= 2 {
-        let mut mesh = egui::Mesh::default();
-        let top_col = Color32::from_rgba_unmultiplied(212, 169, 91, 34);
-        let bot_col = Color32::from_rgba_unmultiplied(212, 169, 91, 2);
         let base_y = plot_rect.bottom() - 1.0;
-        for pair in screen_pts.windows(2) {
-            let p0 = pair[0];
-            let p1 = pair[1];
-            let base = mesh.vertices.len() as u32;
-            mesh.colored_vertex(p0, top_col);
-            mesh.colored_vertex(p1, top_col);
-            mesh.colored_vertex(egui::pos2(p1.x, base_y), bot_col);
-            mesh.colored_vertex(egui::pos2(p0.x, base_y), bot_col);
-            mesh.add_triangle(base, base + 1, base + 2);
-            mesh.add_triangle(base, base + 2, base + 3);
-        }
-        painter.add(egui::Shape::mesh(mesh));
+        paint_uniform_integral_area(&painter, &screen_pts, base_y, ACCENT_GOLD, 30);
 
         // Crisp polyline connecting all snapshots
         painter.add(egui::Shape::line(
@@ -12942,14 +13001,14 @@ fn render_net_worth_chart(
             .map(|(i, _)| i)
     });
 
-    // Draw visible anchor dots on every snapshot
-    let dot_r = if n > 40 { 2.5_f32 } else { 3.5_f32 };
+    // Draw visible anchor dots on every snapshot without wide dark halos cutting into the integral fill
+    let dot_r = if n > 40 { 2.3_f32 } else { 3.1_f32 };
     for (idx, &p) in screen_pts.iter().enumerate() {
         if snapped_idx == Some(idx) {
             continue;
         }
-        painter.circle_filled(p, dot_r + 1.1, BG_CARD_ALT);
         painter.circle_filled(p, dot_r, ACCENT_GOLD);
+        painter.circle_stroke(p, dot_r + 0.45, Stroke::new(0.9_f32, BG_CARD_ALT));
     }
 
     // Highlight snapped anchor dot + clean floating snapshot card (no raw cursor coordinates)
@@ -14048,22 +14107,8 @@ fn render_goal_price_chart(
     }
 
     if screen_pts.len() >= 2 {
-        let mut mesh = egui::Mesh::default();
-        let top_col = Color32::from_rgba_unmultiplied(78, 184, 137, 36);
-        let bot_col = Color32::from_rgba_unmultiplied(78, 184, 137, 2);
         let base_y = plot_rect.bottom() - 1.0;
-        for pair in screen_pts.windows(2) {
-            let p0 = pair[0];
-            let p1 = pair[1];
-            let base = mesh.vertices.len() as u32;
-            mesh.colored_vertex(p0, top_col);
-            mesh.colored_vertex(p1, top_col);
-            mesh.colored_vertex(egui::pos2(p1.x, base_y), bot_col);
-            mesh.colored_vertex(egui::pos2(p0.x, base_y), bot_col);
-            mesh.add_triangle(base, base + 1, base + 2);
-            mesh.add_triangle(base, base + 2, base + 3);
-        }
-        painter.add(egui::Shape::mesh(mesh));
+        paint_uniform_integral_area(&painter, &screen_pts, base_y, ACCENT_GREEN, 30);
         painter.add(egui::Shape::line(
             screen_pts.clone(),
             Stroke::new(2.0_f32, ACCENT_GREEN),
@@ -14086,13 +14131,13 @@ fn render_goal_price_chart(
             .map(|(i, _)| i)
     });
 
-    let dot_r = if n > 45 { 2.0_f32 } else { 3.2_f32 };
+    let dot_r = if n > 45 { 2.0_f32 } else { 3.0_f32 };
     for (idx, &p) in screen_pts.iter().enumerate() {
         if snapped_idx == Some(idx) {
             continue;
         }
-        painter.circle_filled(p, dot_r + 1.0, BG_CARD_ALT);
         painter.circle_filled(p, dot_r, ACCENT_GREEN);
+        painter.circle_stroke(p, dot_r + 0.45, Stroke::new(0.9_f32, BG_CARD_ALT));
     }
 
     if let Some(idx) = snapped_idx {
@@ -18472,7 +18517,7 @@ mod tests {
         let t_tech = collect_texts(&out_tech);
         assert!(
             t_tech.iter().any(|s| s.contains("single source of truth") || s.contains("3-to-1 vendor ceiling")),
-            "Technical Review sub-tab must display human engineering review bullets; saw {t_tech:?}"
+            "Technical Review sub-tab must display engineering review bullets; saw {t_tech:?}"
         );
         app.changelog_tab = ChangelogTab::Changelog;
 
@@ -19255,5 +19300,163 @@ mod tests {
             }
             other => panic!("Expected ResolvePriceSpike, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn uniform_integral_chart_area_has_zero_shading_creases_and_larger_currency_icons() {
+        let ctx = egui::Context::default();
+        install_crisp_fonts(&ctx);
+        apply_obsidian_theme(&ctx);
+        let mut app = make_test_app();
+        let mut state = app.handle.state.lock().clone();
+        let t0 = Utc::now() - chrono::Duration::hours(6);
+        // Include flat plateaus, rapid vertical step at 12:07 (two points 1s apart), peak, and steep descent
+        state.net_worth_history = std::sync::Arc::new(vec![
+            NetWorthPoint {
+                timestamp: t0,
+                total_chaos: 72000.0,
+                stash_chaos: 72000.0,
+                backpack_chaos: 0.0,
+                divine_chaos: 200.0,
+                item_count: 400,
+            },
+            NetWorthPoint {
+                timestamp: t0 + chrono::Duration::hours(2),
+                total_chaos: 71900.0,
+                stash_chaos: 71900.0,
+                backpack_chaos: 0.0,
+                divine_chaos: 200.0,
+                item_count: 402,
+            },
+            NetWorthPoint {
+                timestamp: t0 + chrono::Duration::hours(3),
+                total_chaos: 74800.0,
+                stash_chaos: 74800.0,
+                backpack_chaos: 0.0,
+                divine_chaos: 200.0,
+                item_count: 410,
+            },
+            NetWorthPoint {
+                timestamp: t0 + chrono::Duration::hours(3) + chrono::Duration::seconds(1),
+                total_chaos: 75800.0,
+                stash_chaos: 75800.0,
+                backpack_chaos: 0.0,
+                divine_chaos: 200.0,
+                item_count: 412,
+            },
+            NetWorthPoint {
+                timestamp: t0 + chrono::Duration::hours(4),
+                total_chaos: 76000.0,
+                stash_chaos: 76000.0,
+                backpack_chaos: 0.0,
+                divine_chaos: 200.0,
+                item_count: 415,
+            },
+            NetWorthPoint {
+                timestamp: t0 + chrono::Duration::hours(6),
+                total_chaos: 73000.0,
+                stash_chaos: 73000.0,
+                backpack_chaos: 0.0,
+                divine_chaos: 200.0,
+                item_count: 390,
+            },
+        ]);
+
+        // Inject currency textures and test at normal 1024px window width (where icons previously shrank to 14-15px!)
+        for pair in default_currency_rate_pairs() {
+            let bu = state.prices.currency_icon_url(&pair.base);
+            let qu = state.prices.currency_icon_url(&pair.quote);
+            app.icons.insert_test_texture(&ctx, &bu, 64, 64);
+            app.icons.insert_test_texture(&ctx, &qu, 64, 64);
+        }
+
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1024.0, 720.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().inner_margin(Margin::symmetric(20, 16)))
+                    .show(ctx, |ui| {
+                        app.render_overview(ui, &state);
+                    });
+            },
+        );
+
+        let expected_fill = Color32::from_rgba_unmultiplied(
+            ACCENT_GOLD.r(),
+            ACCENT_GOLD.g(),
+            ACCENT_GOLD.b(),
+            30,
+        );
+        let mut found_integral_mesh = false;
+        let mut icon_widths = Vec::new();
+        fn inspect_shapes(
+            shape: &egui::Shape,
+            expected_fill: Color32,
+            found_mesh: &mut bool,
+            icon_widths: &mut Vec<f32>,
+        ) {
+            match shape {
+                egui::Shape::Mesh(m)
+                    if m.texture_id == egui::TextureId::Managed(0)
+                        && m.vertices.len() >= 6
+                        && m.vertices.iter().all(|v| v.color == expected_fill) =>
+                {
+                    *found_mesh = true;
+                    // Every triangle must have strictly non-zero positive X span (zero overlapping vertical step triangles)
+                    for i in (0..m.indices.len()).step_by(3) {
+                        let xs = [
+                            m.vertices[m.indices[i] as usize].pos.x,
+                            m.vertices[m.indices[i + 1] as usize].pos.x,
+                            m.vertices[m.indices[i + 2] as usize].pos.x,
+                        ];
+                        let min_x = xs.into_iter().fold(f32::INFINITY, f32::min);
+                        let max_x = xs.into_iter().fold(f32::NEG_INFINITY, f32::max);
+                        assert!(
+                            max_x - min_x >= 0.05,
+                            "Degenerate zero-width triangle emitted at rapid snapshot step"
+                        );
+                    }
+                }
+                egui::Shape::Mesh(m)
+                    if m.texture_id != egui::TextureId::Managed(0) && m.vertices.len() == 4 =>
+                {
+                    let min_x = m
+                        .vertices
+                        .iter()
+                        .map(|v| v.pos.x)
+                        .fold(f32::INFINITY, f32::min);
+                    let max_x = m
+                        .vertices
+                        .iter()
+                        .map(|v| v.pos.x)
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    icon_widths.push(max_x - min_x);
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        inspect_shapes(s, expected_fill, found_mesh, icon_widths);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &out.shapes {
+            inspect_shapes(&cs.shape, expected_fill, &mut found_integral_mesh, &mut icon_widths);
+        }
+        assert!(
+            found_integral_mesh,
+            "Expected Net Worth History chart to render uniform integral mesh with zero shading variance"
+        );
+        assert!(
+            icon_widths.iter().filter(|&&w| w >= 20.5).count() >= 6,
+            "Expected all 6 Currency Rates icons at 1024px window width to render at >= 21px, got widths: {:?}",
+            icon_widths
+        );
     }
 }

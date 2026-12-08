@@ -656,7 +656,7 @@ fn format_socket_summary(sockets: &[ItemSocket], links: u8) -> String {
 impl PoeWealthApp {
     pub(super) fn render_character(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
         let tab_bounds = ui.max_rect();
-        let avail_w = (ui.available_width() - 2.0).max(320.0);
+        let avail_w = ui.available_width().floor().max(320.0);
 
         // Auto-load gear once when entering the Character tab for a bound character
         let active_char = state.config.character_name.trim().to_string();
@@ -679,7 +679,7 @@ impl PoeWealthApp {
 
         // Full CentralPanel height (no redundant character header card — character name,
         // level, ascendancy, and Sync Char live cleanly in the unified top command bar!)
-        let body_h = (ui.max_rect().bottom() - ui.cursor().top() - 2.0).max(260.0);
+        let body_h = (ui.max_rect().bottom() - ui.cursor().top()).floor().max(260.0);
 
         // Unbound / loading / unloaded states
         if !state.is_account_bound() || state.config.character_name.trim().is_empty() {
@@ -735,8 +735,9 @@ impl PoeWealthApp {
         let jewel_rows = jewel_count.div_ceil(JEWELS_PER_ROW).max(1);
 
         let col_gap = 16.0_f32;
-        let frame_pad_w = 32.0_f32;
-        let frame_pad_h = 24.0_f32;
+        // Margin::symmetric(16, 12) = 32px W / 24px H + 1px stroke on each side = 34px W / 26px H chrome.
+        let frame_pad_w = 34.0_f32;
+        let frame_pad_h = 26.0_f32;
         // Scale both cards cleanly up to fullscreen (1080p / 1440p / 4K / ultrawide) with zero bottom dead space:
         // - Both GEAR ESTIMATES and INVENTORY cards always fill the full `body_h` vertical workspace.
         // - INVENTORY scales `u` dynamically with screen size while keeping >= ~48% width for GEAR ESTIMATES.
@@ -793,7 +794,7 @@ impl PoeWealthApp {
             .clamp(min_canvas_w, max_canvas_w)
             .round();
         let inv_card_w = (inner_w + frame_pad_w).min(avail_w).round();
-        let left_space_w = (avail_w - inv_card_w - col_gap).max(0.0);
+        let left_space_w = (avail_w - inv_card_w - col_gap).floor().max(0.0);
 
         let mut hovered_tooltip: Option<(CharItemRef, egui::Rect)> = None;
 
@@ -809,6 +810,8 @@ impl PoeWealthApp {
                         Vec2::new(left_space_w, body_h),
                         egui::Layout::top_down(egui::Align::LEFT),
                         |ui| {
+                            ui.set_min_width(left_space_w);
+                            ui.set_max_width(left_space_w);
                             self.render_unique_estimates_card(
                                 ui,
                                 state,
@@ -826,6 +829,8 @@ impl PoeWealthApp {
                     Vec2::new(inv_card_w, body_h),
                     egui::Layout::top_down(egui::Align::LEFT),
                     |ui| {
+                        ui.set_min_width(inv_card_w);
+                        ui.set_max_width(inv_card_w);
                         egui::Frame::new()
                             .fill(Color32::from_rgb(15, 18, 23))
                             .corner_radius(CornerRadius::same(6))
@@ -1255,7 +1260,8 @@ impl PoeWealthApp {
         let unique_count = gear_estimates.iter().filter(|e| e.is_unique()).count();
         let active_gem_count = gem_estimates.iter().filter(|e| !e.is_support_gem).count();
         let support_gem_count = gem_estimates.iter().filter(|e| e.is_support_gem).count();
-        let inner_w = (card_w - 28.0).max(200.0);
+        // Margin::symmetric(14, 12) = 28px + 1px stroke on each side = 30px horizontal chrome.
+        let inner_w = (card_w - 30.0).max(200.0);
         let inner_h = target_inner_h.max(160.0);
 
         egui::Frame::new()
@@ -1985,12 +1991,14 @@ impl PoeWealthApp {
                 };
                 egui::ScrollArea::vertical()
                     .id_salt(scroll_id)
+                    .max_width(inner_w)
                     .max_height(list_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
-                        ui.set_min_width(inner_w);
-                        let row_w = (ui.available_width().min(inner_w) - 10.0).max(180.0);
+                        let avail_row_w = ui.available_width().min(inner_w);
+                        ui.set_max_width(avail_row_w);
+                        let row_w = (avail_row_w - 4.0).min(inner_w - 10.0).max(180.0);
 
                         if is_gems_tab {
                             let active_gems: Vec<&crate::trade_pricing::CharacterItemEstimate> =
@@ -5329,6 +5337,86 @@ mod tests {
             "Expected tall Vaal gem tooltip to expand horizontally like in-game PoE, got width {}",
             app.char_ui.hover_tooltip_width
         );
+
+        // Verify exact symmetric outer margins (`left == right == 20px`, `bottom == 16px`) even
+        // when 24 gear rows overflow vertically and activate the non-floating scrollbar gutter!
+        app.char_ui.test_hover_override = None;
+        let mut many_state = state.clone();
+        let mut many_gear = (*many_state.character_unique_estimates).clone();
+        while !many_gear.is_empty() && many_gear.len() < 24 {
+            let mut extra = many_gear[many_gear.len() % 3].clone();
+            extra.item_id = format!("overflow_item_{}", many_gear.len());
+            many_gear.push(extra);
+        }
+        many_state.character_unique_estimates = std::sync::Arc::new(many_gear);
+        let card_fill = Color32::from_rgb(15, 18, 23);
+        for (win_w, win_h) in [(1719.0_f32, 999.0_f32), (1920.0, 1080.0), (1280.0, 860.0)] {
+            let mut m_shapes = Vec::new();
+            for _ in 0..2 {
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            Vec2::new(win_w, win_h),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        app.render_top_panels(ctx, &many_state);
+                        egui::CentralPanel::default()
+                            .frame(
+                                egui::Frame::new()
+                                    .fill(BG_CANVAS)
+                                    .inner_margin(Margin::symmetric(20, 16)),
+                            )
+                            .show(ctx, |ui| {
+                                app.render_character(ui, &many_state);
+                            });
+                    },
+                );
+                m_shapes = out.shapes;
+            }
+            let mut card_rects = Vec::new();
+            fn find_card_rects(shape: &egui::Shape, target: Color32, out: &mut Vec<egui::Rect>) {
+                match shape {
+                    egui::Shape::Rect(r)
+                        if r.fill == target && r.rect.width() >= 250.0 && r.rect.height() >= 250.0 =>
+                    {
+                        out.push(r.rect);
+                    }
+                    egui::Shape::Vec(v) => {
+                        for s in v {
+                            find_card_rects(s, target, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for cs in &m_shapes {
+                find_card_rects(&cs.shape, card_fill, &mut card_rects);
+            }
+            assert_eq!(
+                card_rects.len(),
+                2,
+                "Expected exactly 2 outer Character cards at {win_w}x{win_h}, got {:?}",
+                card_rects
+            );
+            card_rects.sort_by(|a, b| a.left().total_cmp(&b.left()));
+            let left_card = card_rects[0];
+            let right_card = card_rects[1];
+            let left_margin = left_card.left();
+            let right_margin = win_w - right_card.right();
+            let bottom_margin_l = win_h - left_card.bottom();
+            let bottom_margin_r = win_h - right_card.bottom();
+            assert!(
+                (left_margin - 20.0).abs() <= 1.0 && (right_margin - 20.0).abs() <= 1.0,
+                "Character outer left/right margins must both equal 20px at {win_w}x{win_h}: left={left_margin}, right={right_margin} (left_card={left_card:?}, right_card={right_card:?})"
+            );
+            assert!(
+                (bottom_margin_l - 16.0).abs() <= 1.0 && (bottom_margin_r - 16.0).abs() <= 1.0,
+                "Character outer bottom margins must both equal 16px at {win_w}x{win_h}: left_bot={bottom_margin_l}, right_bot={bottom_margin_r}"
+            );
+        }
     }
 
     #[test]
