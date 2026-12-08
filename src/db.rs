@@ -149,6 +149,23 @@ impl BuildApproxBreakdown {
     }
 }
 
+/// Persisted per-snapshot audit entry recording an anomalous or speculative API price that was
+/// capped, quarantined, rejected, or reverted so `Snapshots -> Price Changes` stays transparent.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SnapshotFilteredSpike {
+    pub name: String,
+    pub category: String,
+    pub quantity: u32,
+    pub raw_unit_chaos: f64,
+    pub safe_unit_chaos: f64,
+    pub avoided_chaos: f64,
+    /// `"vendor_cap"` | `"card_cap"` | `"quarantined"` | `"rejected"` | `"reverted"`
+    pub action_kind: String,
+    pub reason: String,
+    #[serde(default)]
+    pub icon: String,
+}
+
 const POE_CDN_ICON_PREFIX: &str = "https://web.poecdn.com/gen/image/";
 const ARCHIVE_MAGIC_V1: &[u8; 4] = b"PWA1";
 
@@ -250,9 +267,8 @@ pub fn encode_archived_payload(
         ));
     }
 
-    let mut raw = Vec::with_capacity(
-        32 + strings.len() * 24 + flow_rows.len() * 32 + price_rows.len() * 40,
-    );
+    let mut raw =
+        Vec::with_capacity(32 + strings.len() * 24 + flow_rows.len() * 32 + price_rows.len() * 40);
     raw.extend_from_slice(ARCHIVE_MAGIC_V1);
     raw.extend_from_slice(&(strings.len() as u32).to_le_bytes());
     for s in &strings {
@@ -815,6 +831,30 @@ impl WealthDb {
                 ON character_gear_events (league, character_name, new_item_id);
             CREATE INDEX IF NOT EXISTS idx_char_gear_events_snap
                 ON character_gear_events (snapshot_id);
+
+            CREATE TABLE IF NOT EXISTS character_equipment_cache (
+                league          TEXT NOT NULL,
+                character_name  TEXT NOT NULL,
+                snapshot_json   TEXT NOT NULL,
+                synced_at       TEXT NOT NULL,
+                PRIMARY KEY (league, character_name)
+            );
+
+            CREATE TABLE IF NOT EXISTS snapshot_filtered_spikes (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                snapshot_id     INTEGER NOT NULL REFERENCES economy_snapshots(id) ON DELETE CASCADE,
+                name            TEXT NOT NULL,
+                category        TEXT NOT NULL DEFAULT '',
+                quantity        INTEGER NOT NULL DEFAULT 1,
+                raw_unit_chaos  REAL NOT NULL,
+                safe_unit_chaos REAL NOT NULL,
+                avoided_chaos   REAL NOT NULL,
+                action_kind     TEXT NOT NULL DEFAULT 'clamped',
+                reason          TEXT NOT NULL DEFAULT '',
+                icon            TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_snap_filtered_spikes_sid
+                ON snapshot_filtered_spikes (snapshot_id);
             ",
         )
         .context("Failed initializing SQLite schema")?;
@@ -991,9 +1031,8 @@ impl WealthDb {
         let mut prev_sync: std::collections::HashMap<String, Option<String>> =
             std::collections::HashMap::new();
         {
-            let mut q = tx.prepare(
-                "SELECT tab_id, last_synced_at FROM stash_tabs WHERE league = ?1",
-            )?;
+            let mut q =
+                tx.prepare("SELECT tab_id, last_synced_at FROM stash_tabs WHERE league = ?1")?;
             let mut rows = q.query(params![league])?;
             while let Some(r) = rows.next()? {
                 prev_sync.insert(r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?);
@@ -1298,11 +1337,7 @@ impl WealthDb {
     /// Persists one economy snapshot together with its changed item deltas (capped to top 120),
     /// current character build valuation (`gear_chaos + gems_chaos`), and atomically binds any
     /// queued `character_gear_events` (`snapshot_id IS NULL`) in this league to the new snapshot.
-    pub fn insert_economy_snapshot(
-        &self,
-        league: &str,
-        snap: &EconomySnapshot,
-    ) -> Result<i64> {
+    pub fn insert_economy_snapshot(&self, league: &str, snap: &EconomySnapshot) -> Result<i64> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         let flow_cnt = snap.deltas.len().min(120) as i64;
@@ -1759,7 +1794,8 @@ impl WealthDb {
         }
         let mut encoded: Vec<EncodedJob> = Vec::with_capacity(jobs.len());
         for j in jobs {
-            let (blob, raw_bytes) = encode_archived_payload(&j.deltas, &j.price_deltas, j.new_tier)?;
+            let (blob, raw_bytes) =
+                encode_archived_payload(&j.deltas, &j.price_deltas, j.new_tier)?;
             encoded.push(EncodedJob {
                 snap_id: j.snap_id,
                 ts_rfc3339: j.ts_rfc3339,
@@ -1891,6 +1927,7 @@ impl WealthDb {
             let mut conn = self.conn.lock();
             let tx = conn.transaction()?;
             for table in [
+                "snapshot_filtered_spikes",
                 "snapshot_deltas",
                 "economy_snapshots",
                 "snapshot_baseline_items",
@@ -1905,6 +1942,7 @@ impl WealthDb {
                 "tracked_goals",
                 "character_gear_events",
                 "character_gear_items",
+                "character_equipment_cache",
             ] {
                 tx.execute(&format!("DELETE FROM {table}"), [])?;
             }
@@ -2058,11 +2096,7 @@ impl WealthDb {
         Ok(())
     }
 
-    pub fn set_price_spike_decision(
-        &self,
-        league: &str,
-        row: &PriceSpikeGuardRow,
-    ) -> Result<()> {
+    pub fn set_price_spike_decision(&self, league: &str, row: &PriceSpikeGuardRow) -> Result<()> {
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO price_spike_guards
@@ -2216,6 +2250,7 @@ impl WealthDb {
         start_snapshot_id: i64,
         item_name: &str,
         max_normal_unit_chaos: Option<f64>,
+        audit_note: Option<(&str, &str)>,
     ) -> Result<Option<(f64, f64, String)>> {
         #[derive(Clone)]
         struct SnapHeader {
@@ -2234,6 +2269,7 @@ impl WealthDb {
             qty: i64,
             prev_unit: f64,
             curr_unit: f64,
+            icon: String,
         }
 
         let target_lc = item_name.trim().to_ascii_lowercase();
@@ -2272,7 +2308,7 @@ impl WealthDb {
             {
                 let mut dst = conn.prepare(
                     "SELECT sd.id, sd.snapshot_id, sd.delta_kind, sd.category, sd.quantity,
-                            sd.prev_unit_chaos, sd.unit_chaos
+                            sd.prev_unit_chaos, sd.unit_chaos, sd.icon
                        FROM snapshot_deltas sd
                        JOIN economy_snapshots es ON es.id = sd.snapshot_id
                       WHERE es.league = ?1
@@ -2291,6 +2327,7 @@ impl WealthDb {
                         qty: r.get(4)?,
                         prev_unit: r.get::<_, Option<f64>>(5)?.unwrap_or(0.0),
                         curr_unit: r.get(6)?,
+                        icon: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
                     });
                 }
             }
@@ -2303,22 +2340,27 @@ impl WealthDb {
             .filter(|s| s.tier > 0)
             .map(|s| (s.id, s.tier))
             .collect();
-        let mut arch_by_snap: HashMap<i64, ArchivedSnapshotPayload> =
-            if !arch_reqs.is_empty() {
-                self.load_archived_snapshot_payloads(&arch_reqs)?
-                    .into_iter()
-                    .collect()
-            } else {
-                HashMap::new()
-            };
+        let mut arch_by_snap: HashMap<i64, ArchivedSnapshotPayload> = if !arch_reqs.is_empty() {
+            self.load_archived_snapshot_payloads(&arch_reqs)?
+                .into_iter()
+                .collect()
+        } else {
+            HashMap::new()
+        };
 
         // 3. Locate the triggering `'price'` delta in `start_snapshot_id`
         let start_snap = &tail_snaps[0];
-        let trigger_opt: Option<(f64, f64, i64, String)> = if start_snap.tier == 0 {
+        let trigger_opt: Option<(f64, f64, i64, String, String)> = if start_snap.tier == 0 {
             hot_by_snap.get(&start_snap.id).and_then(|rows| {
-                rows.iter()
-                    .find(|r| r.kind == "price")
-                    .map(|r| (r.prev_unit.max(0.0), r.curr_unit, r.qty, r.category.clone()))
+                rows.iter().find(|r| r.kind == "price").map(|r| {
+                    (
+                        r.prev_unit.max(0.0),
+                        r.curr_unit,
+                        r.qty,
+                        r.category.clone(),
+                        r.icon.clone(),
+                    )
+                })
             })
         } else {
             arch_by_snap.get(&start_snap.id).and_then(|p| {
@@ -2331,11 +2373,12 @@ impl WealthDb {
                             d.curr_unit_chaos,
                             d.quantity as i64,
                             d.category.clone(),
+                            d.icon.clone(),
                         )
                     })
             })
         };
-        let Some((anchor_unit, spiked_unit, init_qty, category)) = trigger_opt else {
+        let Some((anchor_unit, spiked_unit, init_qty, category, trigger_icon)) = trigger_opt else {
             return Ok(None);
         };
         if spiked_unit <= anchor_unit + 0.01 || init_qty <= 0 {
@@ -2413,8 +2456,7 @@ impl WealthDb {
                 } else if active_qty <= 0 {
                     excursion_open = false;
                 } else {
-                    let excess =
-                        (active_qty as f64) * (active_spiked_unit - anchor_unit).max(0.0);
+                    let excess = (active_qty as f64) * (active_spiked_unit - anchor_unit).max(0.0);
                     new_total = (new_total - excess).max(0.0);
                     new_stash = (new_stash - excess).max(0.0);
                 }
@@ -2475,8 +2517,7 @@ impl WealthDb {
                 } else if active_qty <= 0 {
                     excursion_open = false;
                 } else {
-                    let excess =
-                        (active_qty as f64) * (active_spiked_unit - anchor_unit).max(0.0);
+                    let excess = (active_qty as f64) * (active_spiked_unit - anchor_unit).max(0.0);
                     new_total = (new_total - excess).max(0.0);
                     new_stash = (new_stash - excess).max(0.0);
                 }
@@ -2493,17 +2534,10 @@ impl WealthDb {
             } else {
                 // Archived header without payload on disk: subtract open excess safely
                 if active_qty > 0 {
-                    let excess =
-                        (active_qty as f64) * (active_spiked_unit - anchor_unit).max(0.0);
+                    let excess = (active_qty as f64) * (active_spiked_unit - anchor_unit).max(0.0);
                     new_total = (new_total - excess).max(0.0);
                     new_stash = (new_stash - excess).max(0.0);
-                    snap_updates.push((
-                        snap.id,
-                        new_total,
-                        new_stash,
-                        new_flow_cnt,
-                        new_price_cnt,
-                    ));
+                    snap_updates.push((snap.id, new_total, new_stash, new_flow_cnt, new_price_cnt));
                 }
             }
         }
@@ -2548,6 +2582,34 @@ impl WealthDb {
                     params![league, target_lc, anchor_unit, normal_threshold],
                 )?;
             }
+            let (act_kind, act_reason) = audit_note.unwrap_or((
+                "reverted",
+                "Manually reverted price spike from snapshot history",
+            ));
+            let avoided = (init_qty.max(1) as f64) * (spiked_unit - anchor_unit).max(0.0);
+            tx.execute(
+                "DELETE FROM snapshot_filtered_spikes
+                  WHERE snapshot_id = ?1 AND lower(name) = ?2",
+                params![start_snapshot_id, target_lc],
+            )?;
+            tx.execute(
+                "INSERT INTO snapshot_filtered_spikes
+                    (snapshot_id, name, category, quantity, raw_unit_chaos, safe_unit_chaos,
+                     avoided_chaos, action_kind, reason, icon)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    start_snapshot_id,
+                    item_name.trim(),
+                    category,
+                    init_qty.max(1),
+                    spiked_unit,
+                    anchor_unit,
+                    avoided,
+                    act_kind,
+                    act_reason,
+                    trigger_icon,
+                ],
+            )?;
             relink_league_snapshots(&tx, league)?;
             tx.commit()?;
         }
@@ -2618,8 +2680,10 @@ impl WealthDb {
     pub fn update_goal_details(&self, id: i64, payload: &GoalDetailsPayload) -> Result<()> {
         let conn = self.conn.lock();
         let prop_json = serde_json::to_string(&payload.properties).unwrap_or_else(|_| "[]".into());
-        let imp_json = serde_json::to_string(&payload.implicit_mods).unwrap_or_else(|_| "[]".into());
-        let exp_json = serde_json::to_string(&payload.explicit_mods).unwrap_or_else(|_| "[]".into());
+        let imp_json =
+            serde_json::to_string(&payload.implicit_mods).unwrap_or_else(|_| "[]".into());
+        let exp_json =
+            serde_json::to_string(&payload.explicit_mods).unwrap_or_else(|_| "[]".into());
         let hist_json = serde_json::to_string(&payload.history).unwrap_or_else(|_| "[]".into());
         conn.execute(
             "UPDATE tracked_goals
@@ -2776,7 +2840,11 @@ impl WealthDb {
         character_name: &str,
         snap: &CharacterGearSnapshot,
         divine_chaos: f64,
-    ) -> Result<(HashMap<String, GearCostRecord>, Vec<PendingGearUpgrade>, usize)> {
+    ) -> Result<(
+        HashMap<String, GearCostRecord>,
+        Vec<PendingGearUpgrade>,
+        usize,
+    )> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         let now = Utc::now().to_rfc3339();
@@ -2866,10 +2934,8 @@ impl WealthDb {
             }
         }
 
-        let current_ids: HashSet<&str> = current_entries
-            .iter()
-            .map(|e| e.item.id.as_str())
-            .collect();
+        let current_ids: HashSet<&str> =
+            current_entries.iter().map(|e| e.item.id.as_str()).collect();
 
         // Track previously-equipped items/gems per `(item_kind, slot_id)` no longer equipped
         type RemovedSlotItems = Vec<(String, String, f64)>;
@@ -3126,7 +3192,10 @@ impl WealthDb {
                     item_id: rec.item_id.clone(),
                     item_kind: rec.item_kind.clone(),
                     slot_label: if rec.item_kind == "gem" {
-                        format!("{} · Gem", crate::trade_pricing::friendly_slot_label(&rec.slot_id))
+                        format!(
+                            "{} · Gem",
+                            crate::trade_pricing::friendly_slot_label(&rec.slot_id)
+                        )
                     } else {
                         crate::trade_pricing::friendly_slot_label(&rec.slot_id).to_string()
                     },
@@ -3394,6 +3463,138 @@ impl WealthDb {
             .max(0) as usize
     }
 
+    /// Persists the full equipped paper-doll `CharacterGearSnapshot` for `(league, character_name)`
+    /// so switching characters in the top bar or Settings restores the complete Inventory layout
+    /// and saved Gear/Gem prices instantaneously with zero GGG API calls.
+    pub fn save_character_equipment_cache(
+        &self,
+        league: &str,
+        character_name: &str,
+        snap: &crate::poe_api::CharacterGearSnapshot,
+    ) -> Result<()> {
+        let lg = league.trim();
+        let ch = character_name.trim();
+        if lg.is_empty() || ch.is_empty() {
+            return Ok(());
+        }
+        let raw_json = serde_json::to_string(snap)?;
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM character_equipment_cache
+              WHERE lower(league) = lower(?1) AND lower(character_name) = lower(?2)",
+            params![lg, ch],
+        )?;
+        tx.execute(
+            "INSERT INTO character_equipment_cache (league, character_name, snapshot_json, synced_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![lg, ch, raw_json, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Loads the cached `CharacterGearSnapshot` for `(league, character_name)` if previously synced.
+    pub fn load_character_equipment_cache(
+        &self,
+        league: &str,
+        character_name: &str,
+    ) -> Option<crate::poe_api::CharacterGearSnapshot> {
+        let lg = league.trim();
+        let ch = character_name.trim();
+        if lg.is_empty() || ch.is_empty() {
+            return None;
+        }
+        let conn = self.conn.lock();
+        let raw_json: String = conn
+            .query_row(
+                "SELECT snapshot_json
+                   FROM character_equipment_cache
+                  WHERE lower(league) = lower(?1) AND lower(character_name) = lower(?2)
+                  LIMIT 1",
+                params![lg, ch],
+                |r| r.get(0),
+            )
+            .ok()?;
+        serde_json::from_str(&raw_json).ok()
+    }
+
+    /// Persists filtered / clamped / quarantined API spike audit records for `snapshot_id`.
+    pub fn save_snapshot_filtered_spikes(
+        &self,
+        snapshot_id: i64,
+        spikes: &[SnapshotFilteredSpike],
+    ) -> Result<()> {
+        if spikes.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM snapshot_filtered_spikes WHERE snapshot_id = ?1",
+            params![snapshot_id],
+        )?;
+        {
+            let mut st = tx.prepare(
+                "INSERT INTO snapshot_filtered_spikes
+                    (snapshot_id, name, category, quantity, raw_unit_chaos, safe_unit_chaos,
+                     avoided_chaos, action_kind, reason, icon)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?;
+            for sp in spikes {
+                st.execute(params![
+                    snapshot_id,
+                    sp.name,
+                    sp.category,
+                    sp.quantity as i64,
+                    sp.raw_unit_chaos,
+                    sp.safe_unit_chaos,
+                    sp.avoided_chaos,
+                    sp.action_kind,
+                    sp.reason,
+                    sp.icon,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Batch-loads all filtered / reverted spike audit rows per `snapshot_id` for `league`.
+    pub fn load_filtered_spikes_for_league(
+        &self,
+        league: &str,
+    ) -> Result<HashMap<i64, Vec<SnapshotFilteredSpike>>> {
+        let conn = self.conn.lock();
+        let mut st = conn.prepare_cached(
+            "SELECT fs.snapshot_id, fs.name, fs.category, fs.quantity,
+                    fs.raw_unit_chaos, fs.safe_unit_chaos, fs.avoided_chaos,
+                    fs.action_kind, fs.reason, fs.icon
+               FROM snapshot_filtered_spikes fs
+               JOIN economy_snapshots es ON es.id = fs.snapshot_id
+              WHERE es.league = ?1
+              ORDER BY ABS(fs.avoided_chaos) DESC, fs.id ASC",
+        )?;
+        let mut rows = st.query(params![league])?;
+        let mut out: HashMap<i64, Vec<SnapshotFilteredSpike>> = HashMap::new();
+        while let Some(r) = rows.next()? {
+            let sid: i64 = r.get(0)?;
+            out.entry(sid).or_default().push(SnapshotFilteredSpike {
+                name: r.get(1)?,
+                category: r.get(2)?,
+                quantity: r.get::<_, i64>(3)?.max(1) as u32,
+                raw_unit_chaos: r.get(4)?,
+                safe_unit_chaos: r.get(5)?,
+                avoided_chaos: r.get(6)?,
+                action_kind: r.get(7)?,
+                reason: r.get(8)?,
+                icon: r.get::<_, Option<String>>(9)?.unwrap_or_default(),
+            });
+        }
+        Ok(out)
+    }
+
     /// One-time migration from earlier JSONL history logs into `economy_snapshots` if empty.
     pub fn migrate_legacy_jsonl(&self, league: &str, nw_jsonl: &Path) {
         let existing = self
@@ -3523,7 +3724,10 @@ fn row_to_gear_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<CharacterGearEve
         .unwrap_or_else(|| "gear".to_string());
     let slot_id: String = r.get(6)?;
     let slot_label = if item_kind == "gem" {
-        format!("{} · Gem", crate::trade_pricing::friendly_slot_label(&slot_id))
+        format!(
+            "{} · Gem",
+            crate::trade_pricing::friendly_slot_label(&slot_id)
+        )
     } else {
         crate::trade_pricing::friendly_slot_label(&slot_id).to_string()
     };
@@ -3565,7 +3769,11 @@ mod tests {
                 name: "Currency".into(),
                 index: 0,
                 tab_type: "CurrencyStash".into(),
-                colour: Some(TabColour { r: 200, g: 150, b: 80 }),
+                colour: Some(TabColour {
+                    r: 200,
+                    g: 150,
+                    b: 80,
+                }),
                 hidden: false,
             },
             StashTabMeta {
@@ -3805,7 +4013,8 @@ mod tests {
                 quantity: 10,
                 unit_chaos: 1.0,
                 total_chaos: 10.0,
-                icon: "https://web.poecdn.com/gen/image/2DItems/Currency/CurrencyRerollRare.png".into(),
+                icon: "https://web.poecdn.com/gen/image/2DItems/Currency/CurrencyRerollRare.png"
+                    .into(),
             }],
             price_deltas: vec![SnapshotPriceDelta {
                 name: "Divine Orb".into(),
@@ -3814,45 +4023,70 @@ mod tests {
                 prev_unit_chaos: 188.0,
                 curr_unit_chaos: 190.0,
                 total_chaos: 10.0,
-                icon: "https://web.poecdn.com/gen/image/2DItems/Currency/CurrencyModValues.png".into(),
+                icon: "https://web.poecdn.com/gen/image/2DItems/Currency/CurrencyModValues.png"
+                    .into(),
             }],
             gear_events: Vec::new(),
         };
         // 3 recent (<7d) -> Tier 0 Hot (deltas kept live in poe-wealth.db)
         for m in [30, 20, 10] {
-            db.insert_economy_snapshot("RetentionTest", &make_snap(now - chrono::Duration::minutes(m), 100.0))
-                .unwrap();
+            db.insert_economy_snapshot(
+                "RetentionTest",
+                &make_snap(now - chrono::Duration::minutes(m), 100.0),
+            )
+            .unwrap();
         }
         // 3 snapshots 4 days ago -> Tier 0 Hot (<7d, zero downsampling — all 3 kept!)
         let h_base = now - chrono::Duration::days(4);
         for m in [5, 25, 45] {
-            db.insert_economy_snapshot("RetentionTest", &make_snap(h_base + chrono::Duration::minutes(m), 200.0))
-                .unwrap();
+            db.insert_economy_snapshot(
+                "RetentionTest",
+                &make_snap(h_base + chrono::Duration::minutes(m), 200.0),
+            )
+            .unwrap();
         }
         // 2 snapshots 20 days ago -> Tier 1 Warm (`7-30d`)
         let d20 = now - chrono::Duration::days(20);
         for h in [3, 15] {
-            db.insert_economy_snapshot("RetentionTest", &make_snap(d20 + chrono::Duration::hours(h), 300.0))
-                .unwrap();
+            db.insert_economy_snapshot(
+                "RetentionTest",
+                &make_snap(d20 + chrono::Duration::hours(h), 300.0),
+            )
+            .unwrap();
         }
         // 1 snapshot 60 days ago -> Tier 2 Cold (`30-180d`)
-        db.insert_economy_snapshot("RetentionTest", &make_snap(now - chrono::Duration::days(60), 400.0))
-            .unwrap();
+        db.insert_economy_snapshot(
+            "RetentionTest",
+            &make_snap(now - chrono::Duration::days(60), 400.0),
+        )
+        .unwrap();
         // 1 snapshot 200 days ago -> Tier 3 Deep (`>=180d`)
-        db.insert_economy_snapshot("RetentionTest", &make_snap(now - chrono::Duration::days(200), 50.0))
-            .unwrap();
+        db.insert_economy_snapshot(
+            "RetentionTest",
+            &make_snap(now - chrono::Duration::days(200), 50.0),
+        )
+        .unwrap();
 
         let stats = db
             .maintain_snapshots("RetentionTest", now, None, false)
             .unwrap();
-        assert_eq!(stats.total_snapshots, 10, "Zero historical snapshots may ever be deleted");
-        assert_eq!(stats.archived_snapshots, 4, "20d (2) + 60d (1) + 200d (1) must archive cleanly");
+        assert_eq!(
+            stats.total_snapshots, 10,
+            "Zero historical snapshots may ever be deleted"
+        );
+        assert_eq!(
+            stats.archived_snapshots, 4,
+            "20d (2) + 60d (1) + 200d (1) must archive cleanly"
+        );
         assert_eq!(stats.promoted_snapshots, 4);
 
         let kept = db.load_economy_snapshots("RetentionTest", 50).unwrap();
         assert_eq!(kept.len(), 10);
         assert_eq!(kept[0].archive_tier, 3);
-        assert!(kept[0].deltas.is_empty(), "Archived snapshots must not bloat startup RAM with raw deltas");
+        assert!(
+            kept[0].deltas.is_empty(),
+            "Archived snapshots must not bloat startup RAM with raw deltas"
+        );
         assert_eq!(kept[0].flow_count, 1);
         assert_eq!(kept[0].price_count, 1);
         assert_eq!(kept[1].archive_tier, 2);
@@ -3938,7 +4172,10 @@ mod tests {
         db.clear_all_data().unwrap();
         assert!(db.load_characters().unwrap().is_empty());
         assert!(db.load_stash_tabs("Covens").unwrap().is_empty());
-        assert!(db.load_stash_items_for_tabs("Covens", None).unwrap().is_empty());
+        assert!(db
+            .load_stash_items_for_tabs("Covens", None)
+            .unwrap()
+            .is_empty());
         assert!(db.load_economy_snapshots("Covens", 100).unwrap().is_empty());
         assert!(db.load_goals("Covens").unwrap().is_empty());
     }
@@ -4004,7 +4241,10 @@ mod tests {
             .sync_character_gear_ledger("Covens", "ExileOne", &snap1, 190.0)
             .unwrap();
         assert_eq!(costs1.len(), 3);
-        assert!(pend1.is_empty(), "First sync must seed baseline with 0 prompts");
+        assert!(
+            pend1.is_empty(),
+            "First sync must seed baseline with 0 prompts"
+        );
         assert_eq!(q1, 0, "First sync must seed baseline with 0 upgrade events");
 
         // 2. Swapping existing rings between Ring <-> Ring2 must NOT prompt or emit events
@@ -4014,7 +4254,10 @@ mod tests {
         let (_, pend2, q2) = db
             .sync_character_gear_ledger("Covens", "ExileOne", &snap2, 190.0)
             .unwrap();
-        assert!(pend2.is_empty(), "Moving existing item IDs between slots must not prompt");
+        assert!(
+            pend2.is_empty(),
+            "Moving existing item IDs between slots must not prompt"
+        );
         assert_eq!(q2, 0);
 
         // 3. Replacing `Ashes of the Stars` (`amu_old`) with a newly bought `Ashes of the Stars` (`amu_new`)
@@ -4027,8 +4270,14 @@ mod tests {
         assert_eq!(pend3.len(), 1);
         assert_eq!(pend3[0].item_id, "amu_new");
         assert_eq!(pend3[0].name, "Ashes of the Stars");
-        assert_eq!(pend3[0].replaced_name.as_deref(), Some("Ashes of the Stars"));
-        assert_eq!(q3, 1, "Upgrading Ashes must queue 1 upgrade event for the next global snapshot");
+        assert_eq!(
+            pend3[0].replaced_name.as_deref(),
+            Some("Ashes of the Stars")
+        );
+        assert_eq!(
+            q3, 1,
+            "Upgrading Ashes must queue 1 upgrade event for the next global snapshot"
+        );
         assert_eq!(db.count_queued_character_gear_events("Covens"), 1);
 
         // 3b. First time gems appear on an existing gear-only character: MUST seed gems silently!
@@ -4058,20 +4307,37 @@ mod tests {
             .sync_character_gear_ledger("Covens", "ExileOne", &snap_gems2, 190.0)
             .unwrap();
         assert_eq!(q_gem, 1);
-        assert!(pend_g2.iter().any(|p| p.item_id == "gem_new" && p.item_kind == "gem"));
+        assert!(pend_g2
+            .iter()
+            .any(|p| p.item_id == "gem_new" && p.item_kind == "gem"));
 
         // 4. Persisting user-entered cost (`18 div` = 3420c) clears the prompt, survives reloads,
         //    and retroactively updates the queued upgrade event!
-        db.set_character_gear_cost("Covens", "ExileOne", "amu_new", Some(18.0), "divine", Some(3420.0))
-            .unwrap();
+        db.set_character_gear_cost(
+            "Covens",
+            "ExileOne",
+            "amu_new",
+            Some(18.0),
+            "divine",
+            Some(3420.0),
+        )
+        .unwrap();
         db.set_character_gear_cost("Covens", "ExileOne", "chest1", None, "self_found", None)
             .unwrap();
-        db.set_character_gear_cost("Covens", "ExileOne", "gem_new", Some(6.0), "divine", Some(1140.0))
-            .unwrap();
-        let (costs4, pend4) = db
-            .load_character_gear_costs("Covens", "ExileOne")
-            .unwrap();
-        assert!(pend4.is_empty(), "Recording paid costs must clear pending prompts");
+        db.set_character_gear_cost(
+            "Covens",
+            "ExileOne",
+            "gem_new",
+            Some(6.0),
+            "divine",
+            Some(1140.0),
+        )
+        .unwrap();
+        let (costs4, pend4) = db.load_character_gear_costs("Covens", "ExileOne").unwrap();
+        assert!(
+            pend4.is_empty(),
+            "Recording paid costs must clear pending prompts"
+        );
         assert_eq!(costs4["amu_new"].paid_amount, Some(18.0));
         assert_eq!(costs4["amu_new"].paid_currency.as_deref(), Some("divine"));
         assert_eq!(costs4["amu_new"].paid_chaos, Some(3420.0));
@@ -4165,8 +4431,12 @@ mod tests {
         db.delete_economy_snapshot(snap_id).unwrap();
         assert_eq!(db.count_queued_character_gear_events("Covens"), 0);
         let hist = db.load_all_character_gear_events("Covens", 50).unwrap();
-        assert!(hist.iter().any(|e| e.new_item_id == "amu_new" && e.snapshot_id.is_none()));
-        assert!(hist.iter().any(|e| e.new_item_id == "gem_new" && e.item_kind == "gem"));
+        assert!(hist
+            .iter()
+            .any(|e| e.new_item_id == "amu_new" && e.snapshot_id.is_none()));
+        assert!(hist
+            .iter()
+            .any(|e| e.new_item_id == "gem_new" && e.item_kind == "gem"));
 
         let snap_id_2 = db
             .insert_economy_snapshot(
@@ -4294,10 +4564,8 @@ mod tests {
 
     #[test]
     fn multi_tier_on_disk_archive_files_promote_compress_and_bound_lru_cleanly() {
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "poe-wealth-archive-test-{}",
-            std::process::id()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("poe-wealth-archive-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let main_path = tmp_dir.join("poe-wealth.db");
@@ -4318,7 +4586,9 @@ mod tests {
                 quantity: i + 1,
                 unit_chaos: 42.5,
                 total_chaos: ((i + 1) as f64) * 42.5,
-                icon: format!("https://web.poecdn.com/gen/image/2DItems/Currency/Scarabs/Scarab{i}.png"),
+                icon: format!(
+                    "https://web.poecdn.com/gen/image/2DItems/Currency/Scarabs/Scarab{i}.png"
+                ),
             });
             rich_prices.push(SnapshotPriceDelta {
                 name: format!("Awakened Gem #{i}"),
@@ -4333,7 +4603,12 @@ mod tests {
         let (b1, raw_len) = encode_archived_payload(&rich_deltas, &rich_prices, 1).unwrap();
         let (b2, _) = encode_archived_payload(&rich_deltas, &rich_prices, 2).unwrap();
         let (b3, _) = encode_archived_payload(&rich_deltas, &rich_prices, 3).unwrap();
-        assert!(b1.len() < raw_len / 2, "Tier 1 DEFLATE must shrink binary frame significantly ({} vs {})", b1.len(), raw_len);
+        assert!(
+            b1.len() < raw_len / 2,
+            "Tier 1 DEFLATE must shrink binary frame significantly ({} vs {})",
+            b1.len(),
+            raw_len
+        );
         assert!(b3.len() <= b2.len() && b2.len() <= b1.len(), "Higher archive tiers must achieve progressively tighter or equal compression ({} >= {} >= {})", b1.len(), b2.len(), b3.len());
 
         let sid = db
@@ -4365,23 +4640,43 @@ mod tests {
             .unwrap();
 
         // While <7d old, ZERO archive files exist on disk!
-        db.maintain_snapshots("Mirage", t0 + chrono::Duration::days(2), Some(&main_path), false)
-            .unwrap();
+        db.maintain_snapshots(
+            "Mirage",
+            t0 + chrono::Duration::days(2),
+            Some(&main_path),
+            false,
+        )
+        .unwrap();
         assert!(!p_7d.exists() && !p_30d.exists() && !p_180d.exists());
 
         // At +10 days -> promotes `0 -> 1` into `poe-wealth-7d.db`
-        db.maintain_snapshots("Mirage", t0 + chrono::Duration::days(10), Some(&main_path), false)
-            .unwrap();
+        db.maintain_snapshots(
+            "Mirage",
+            t0 + chrono::Duration::days(10),
+            Some(&main_path),
+            false,
+        )
+        .unwrap();
         assert!(p_7d.exists() && !p_30d.exists() && !p_180d.exists());
 
         // At +45 days -> promotes `1 -> 2` into `poe-wealth-30d.db`
-        db.maintain_snapshots("Mirage", t0 + chrono::Duration::days(45), Some(&main_path), false)
-            .unwrap();
+        db.maintain_snapshots(
+            "Mirage",
+            t0 + chrono::Duration::days(45),
+            Some(&main_path),
+            false,
+        )
+        .unwrap();
         assert!(p_30d.exists() && !p_180d.exists());
 
         // At +210 days -> promotes `2 -> 3` into `poe-wealth-180d.db`
         let st_final = db
-            .maintain_snapshots("Mirage", t0 + chrono::Duration::days(210), Some(&main_path), true)
+            .maintain_snapshots(
+                "Mirage",
+                t0 + chrono::Duration::days(210),
+                Some(&main_path),
+                true,
+            )
             .unwrap();
         assert!(p_180d.exists());
         assert!(st_final.hot_size_bytes > 0 && st_final.archive_size_bytes > 0);
@@ -4579,13 +4874,39 @@ mod tests {
 
         // Scrub both historical spikes!
         let r1 = db
-            .revert_historical_price_spike("Covens", s2, "Wailing Essence of Loathing", Some(15.0))
+            .revert_historical_price_spike(
+                "Covens",
+                s2,
+                "Wailing Essence of Loathing",
+                Some(15.0),
+                Some((
+                    "vendor_cap",
+                    "Capped via 3:1 Essence vendor upgrade rule against Screaming Essence of Loathing",
+                )),
+            )
             .unwrap();
         assert!(r1.is_some());
         let r2 = db
-            .revert_historical_price_spike("Covens", s6, "Lucky Connections", Some(15.7))
+            .revert_historical_price_spike(
+                "Covens",
+                s6,
+                "Lucky Connections",
+                Some(15.7),
+                Some((
+                    "card_cap",
+                    "Capped via Divination Card turn-in reward (20x Orb of Fusing / 7 cards)",
+                )),
+            )
             .unwrap();
         assert!(r2.is_some());
+
+        let spike_log = db.load_filtered_spikes_for_league("Covens").unwrap();
+        assert_eq!(spike_log[&s2][0].name, "Wailing Essence of Loathing");
+        assert_eq!(spike_log[&s2][0].action_kind, "vendor_cap");
+        assert!((spike_log[&s2][0].avoided_chaos - 74_131.0).abs() < 0.01);
+        assert_eq!(spike_log[&s6][0].name, "Lucky Connections");
+        assert_eq!(spike_log[&s6][0].action_kind, "card_cap");
+        assert!((spike_log[&s6][0].avoided_chaos - 102_245.0).abs() < 0.01);
 
         let repaired = db.load_economy_snapshots("Covens", 100).unwrap();
         assert_eq!(repaired.len(), 7);

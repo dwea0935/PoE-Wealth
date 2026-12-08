@@ -31,6 +31,20 @@ pub struct ChangelogEntry {
 
 pub const CHANGELOG: &[ChangelogEntry] = &[
     ChangelogEntry {
+        version: "1.2.12",
+        date: "2026-12-08",
+        title: "Filtered Price Spikes Log & Instant Per-Character Equipment Cache",
+        changes: &[
+            "Added a Market Shifts / Filtered Spikes toggle and notice banner inside Snapshots -> Price Changes so whenever PoE Wealth blocks, caps, or scrubs a speculative API price spike, you can see the raw API price that was spotted, the safe price applied, and how much fake bloat was kept out of your snapshot.",
+            "Saved each character's full equipped Inventory paper-doll, socketed skill gems, and Trade estimates locally per character, so switching characters from the top-left picker or restarting the app restores their gear and pricing immediately without waiting on another GGG API call.",
+        ],
+        technical_review: &[
+            "Per-snapshot spike audit log: Added snapshot_filtered_spikes in SQLite and vendor_clamps tracking on PriceTable (cache schema v4) to record deterministic 3:1 vendor caps, Divination Card turn-in caps, quarantined or excluded spike guards, and historical spike reverts (>= 1 Divine avoided) alongside each snapshot without altering snapshot delta accounting.",
+            "Price Changes sub-filter & notice strip: Extended Snapshots -> Price Changes with Market Shifts (M) and Filtered Spikes (N) scope pills plus a single-line notice banner summarizing spotted raw API prices and total avoided inflation.",
+            "Per-character SQLite equipment snapshot cache: Persisted CharacterGearSnapshot JSON in character_equipment_cache keyed by (league, character_name) and hydrated both the equipped paper-doll and saved character_gear_items Trade/paid overrides synchronously on startup and character switches with zero GGG network requests.",
+        ],
+    },
+    ChangelogEntry {
         version: "1.2.11",
         date: "2026-12-08",
         title: "Divination Card Turn-In Ceilings & Historical Price Spike Repair",
@@ -493,12 +507,13 @@ mod tests {
         assert_eq!(APP_NAME, "PoE Wealth");
         assert_eq!(APP_DEVELOPER, "Dwea");
         assert_eq!(APP_ID, "local.poe.wealth");
-        assert_eq!(APP_VERSION, "1.2.11");
+        assert_eq!(APP_VERSION, "1.2.12");
         assert!(APP_REPO_URL.contains("PoE-Wealth"));
         assert!(APP_PRIVACY_URL.ends_with("/PRIVACY.md"));
         assert!(APP_CODE_SIGNING_URL.ends_with("/CODE_SIGNING.md"));
         assert!(!CHANGELOG.is_empty());
         assert_eq!(CHANGELOG[0].version, APP_VERSION);
+        assert!(CHANGELOG.iter().any(|c| c.version == "1.2.11"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.10"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.9"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.8"));
