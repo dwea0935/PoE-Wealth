@@ -874,6 +874,31 @@ impl TrackerState {
         self.poe2_prices.by_name.get(&key)
     }
 
+    /// Resolves the active unit price in Exalted Orbs for a tracked PoE 2 goal.
+    /// Custom PoE 2 `Mageblood` affix combinations use their live Trade 2 roll price
+    /// (`goal.last_unit_chaos`) instead of the aggregate un-filtered `poe2scout` base price.
+    pub fn poe2_goal_unit_exalted(&self, goal: &TrackedGoal) -> f64 {
+        let is_custom_variant = !goal.variant.trim().is_empty()
+            && crate::goals::is_poe2_mageblood_goal(&goal.name);
+        if is_custom_variant {
+            if goal.last_unit_chaos > 0.0 {
+                return goal.last_unit_chaos;
+            }
+            return self
+                .lookup_poe2_goal_price(goal)
+                .map(|e| e.exalted_value)
+                .filter(|&v| v > 0.0)
+                .or_else(|| goal.history.last().map(|p| p.chaos_value))
+                .unwrap_or(0.0);
+        }
+        self.lookup_poe2_goal_price(goal)
+            .map(|e| e.exalted_value)
+            .filter(|&v| v > 0.0)
+            .or_else(|| (goal.last_unit_chaos > 0.0).then_some(goal.last_unit_chaos))
+            .or_else(|| goal.history.last().map(|p| p.chaos_value))
+            .unwrap_or(0.0)
+    }
+
     /// Normalized 1-hour farming rate in Divine/hr over the trailing 60-minute window
     /// (`[last_snapshot - 60m, last_snapshot]`), isolating physical `Item Flow` with a 1-hour
     /// minimum denominator so short snapshot intervals never spike.
@@ -1106,11 +1131,16 @@ pub enum TrackerCommand {
         id: i64,
         qty: u32,
     },
+    SetPoe2GoalVariant {
+        id: i64,
+        variant: String,
+    },
     TogglePoe2GoalNotify(i64),
     TestPoe2GoalNotification(i64),
     RefreshPoe2GoalDetails(i64),
     Poe2GoalDetailsLoaded {
         id: i64,
+        db_league_key: String,
         payload: GoalDetailsPayload,
     },
     /// Saves local `screenshot-consent.json` after verifying the exact user-typed agreement line.
@@ -2505,10 +2535,9 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
     let init_poe2_catalog = Poe2LeagueCatalog::default();
     let init_poe2_price_league =
         resolve_poe2_pricing_league(&config.poe2_league, &init_poe2_catalog);
-    let cached_poe2_prices = Poe2PriceTable::load_cached(&config.poe2_league, 60)
-        .or_else(|| Poe2PriceTable::load_cached(&init_poe2_price_league, 60))
+    let cached_poe2_prices = Poe2PriceTable::load_cached(&init_poe2_price_league, 60)
         .unwrap_or_else(|| Poe2PriceTable {
-            league: config.poe2_league.clone(),
+            league: init_poe2_price_league.clone(),
             ..Poe2PriceTable::default()
         });
     let init_poe2_available_leagues = build_poe2_sorted_league_list(
@@ -6204,6 +6233,7 @@ async fn run_tracker_loop(
                                 rebuild_poe2_available_leagues(&mut g);
 
                                 // Auto-select the highest-priority league that actually has PoE 2 characters
+                                let mut switched_league = false;
                                 let has_in_cur = g.poe2_characters.iter().any(|c| {
                                     c.league.eq_ignore_ascii_case(&g.config.poe2_league)
                                 });
@@ -6214,7 +6244,14 @@ async fn run_tracker_loop(
                                             .any(|c| c.league.eq_ignore_ascii_case(l))
                                     }) {
                                         g.config.poe2_league = best_lg.clone();
+                                        g.poe2_goals = Arc::new(
+                                            db.load_goals(&poe2_goal_db_league_key(
+                                                &g.config.poe2_league,
+                                            ))
+                                            .unwrap_or_default(),
+                                        );
                                         reload_poe2_stash_from_db(&mut g, &db);
+                                        switched_league = true;
                                     }
                                 }
                                 g.config.poe2_character_name = pick_default_poe2_character(
@@ -6233,6 +6270,14 @@ async fn run_tracker_loop(
                                         distinct_leagues.len().max(1)
                                     )
                                 };
+                                drop(g);
+                                if switched_league {
+                                    let _ = handle
+                                        .cmd_tx
+                                        .send(TrackerCommand::RefreshPoe2Prices { force: false });
+                                }
+                                handle.request_repaint();
+                                continue;
                             }
                             Err(err) => {
                                 rebuild_poe2_available_leagues(&mut g);
@@ -6278,6 +6323,7 @@ async fn run_tracker_loop(
                     }
                     TrackerCommand::SelectPoe2Character(name) => {
                         let ch = name.trim().to_string();
+                        let mut switched_league = false;
                         if !ch.is_empty() {
                             let mut g = handle.state.lock();
                             if let Some(found) = g
@@ -6287,9 +6333,16 @@ async fn run_tracker_loop(
                                 .cloned()
                             {
                                 g.config.poe2_character_name = found.name.clone();
-                                if !found.league.trim().is_empty() {
+                                if !found.league.trim().is_empty()
+                                    && !found.league.eq_ignore_ascii_case(&g.config.poe2_league)
+                                {
                                     g.config.poe2_league = found.league.clone();
+                                    g.poe2_goals = Arc::new(
+                                        db.load_goals(&poe2_goal_db_league_key(&found.league))
+                                            .unwrap_or_default(),
+                                    );
                                     reload_poe2_stash_from_db(&mut g, &db);
+                                    switched_league = true;
                                 }
                                 rebuild_poe2_available_leagues(&mut g);
                                 let _ = save_config(&g.config);
@@ -6302,6 +6355,11 @@ async fn run_tracker_loop(
                                 let _ = save_config(&g.config);
                                 g.poe2_status_banner = format!("Active PoE 2 character: {ch}.");
                             }
+                        }
+                        if switched_league {
+                            let _ = handle
+                                .cmd_tx
+                                .send(TrackerCommand::RefreshPoe2Prices { force: false });
                         }
                         handle.request_repaint();
                     }
@@ -6380,19 +6438,23 @@ async fn run_tracker_loop(
                         }
                         if !force {
                             if let Some(cached) = Poe2PriceTable::load_cached(&resolved_league, 25)
-                                .or_else(|| Poe2PriceTable::load_cached("Standard", 25))
                             {
-                                let mut g = handle.state.lock();
-                                g.poe2_status_banner = format!(
-                                    "Loaded {} {} PoE 2 prices from cache (1 div = {} ex, {} icons)",
-                                    cached.total_entries,
-                                    cached.league,
-                                    format_poe2_rate(cached.divine_exalted),
-                                    cached.icons_by_name.len()
-                                );
-                                g.poe2_prices = Arc::new(cached);
-                                g.recompute_poe2_valuation();
-                                drop(g);
+                                let stale_ids = {
+                                    let mut g = handle.state.lock();
+                                    g.poe2_status_banner = format!(
+                                        "Loaded {} {} PoE 2 prices from cache (1 div = {} ex, {} icons)",
+                                        cached.total_entries,
+                                        cached.league,
+                                        format_poe2_rate(cached.divine_exalted),
+                                        cached.icons_by_name.len()
+                                    );
+                                    g.poe2_prices = Arc::new(cached);
+                                    g.recompute_poe2_valuation();
+                                    stale_poe2_goal_ids_for_prices(&g.poe2_goals, &g.poe2_prices)
+                                };
+                                for gid in stale_ids {
+                                    spawn_poe2_goal_details_fetch(&handle, gid, &http_pool);
+                                }
                                 handle.request_repaint();
                                 continue;
                             }
@@ -6409,6 +6471,13 @@ async fn run_tracker_loop(
                         let http_c = http_pool.clone();
                         let tx = handle.cmd_tx.clone();
                         tokio::spawn(async move {
+                            let fallback_perm = if resolved_league.to_ascii_lowercase().starts_with("hc ")
+                                || resolved_league.to_ascii_lowercase().contains("hardcore")
+                            {
+                                "Hardcore"
+                            } else {
+                                "Standard"
+                            };
                             let res = match Poe2PriceTable::fetch_live_with_client(
                                 &http_c,
                                 &resolved_league,
@@ -6416,8 +6485,8 @@ async fn run_tracker_loop(
                             .await
                             {
                                 Ok(t) if t.total_entries > 0 => Ok(Box::new(t)),
-                                _ if !resolved_league.eq_ignore_ascii_case("Standard") => {
-                                    Poe2PriceTable::fetch_live_with_client(&http_c, "Standard")
+                                _ if !resolved_league.eq_ignore_ascii_case(fallback_perm) => {
+                                    Poe2PriceTable::fetch_live_with_client(&http_c, fallback_perm)
                                         .await
                                         .map(Box::new)
                                         .map_err(|e| format!("{e:#}"))
@@ -6435,45 +6504,60 @@ async fn run_tracker_loop(
                         requested_league,
                         result,
                     } => {
-                        let mut g = handle.state.lock();
-                        g.poe2_prices_loading = false;
-                        match result {
-                            Ok(table_box) => {
-                                let table = *table_box;
-                                if table.total_entries > 0 {
-                                    g.poe2_status_banner = if table
-                                        .league
-                                        .eq_ignore_ascii_case(&requested_league)
-                                    {
-                                        format!(
-                                            "Synced {} {} PoE 2 prices (1 div = {} ex, {} icons)",
-                                            table.total_entries,
-                                            table.league,
-                                            format_poe2_rate(table.divine_exalted),
-                                            table.icons_by_name.len()
-                                        )
-                                    } else {
-                                        format!(
-                                            "Synced {} {} reference PoE 2 prices for {} (1 div = {} ex)",
-                                            table.total_entries,
-                                            table.league,
-                                            requested_league,
-                                            format_poe2_rate(table.divine_exalted)
-                                        )
-                                    };
-                                    g.poe2_prices = Arc::new(table);
-                                    g.recompute_poe2_valuation();
-                                } else {
-                                    g.poe2_status_banner = format!(
-                                        "No poe.ninja/poe2 prices returned for {requested_league}."
-                                    );
+                        let stale_ids = {
+                            let mut g = handle.state.lock();
+                            g.poe2_prices_loading = false;
+                            if !requested_league.eq_ignore_ascii_case(&g.config.poe2_league) {
+                                Vec::new()
+                            } else {
+                                match result {
+                                    Ok(table_box) => {
+                                        let table = *table_box;
+                                        if table.total_entries > 0 {
+                                            g.poe2_status_banner = if table
+                                                .league
+                                                .eq_ignore_ascii_case(&requested_league)
+                                            {
+                                                format!(
+                                                    "Synced {} {} PoE 2 prices (1 div = {} ex, {} icons)",
+                                                    table.total_entries,
+                                                    table.league,
+                                                    format_poe2_rate(table.divine_exalted),
+                                                    table.icons_by_name.len()
+                                                )
+                                            } else {
+                                                format!(
+                                                    "Synced {} {} reference PoE 2 prices for {} (1 div = {} ex)",
+                                                    table.total_entries,
+                                                    table.league,
+                                                    requested_league,
+                                                    format_poe2_rate(table.divine_exalted)
+                                                )
+                                            };
+                                            g.poe2_prices = Arc::new(table);
+                                            g.recompute_poe2_valuation();
+                                            stale_poe2_goal_ids_for_prices(
+                                                &g.poe2_goals,
+                                                &g.poe2_prices,
+                                            )
+                                        } else {
+                                            g.poe2_status_banner = format!(
+                                                "No poe.ninja/poe2 prices returned for {requested_league}."
+                                            );
+                                            Vec::new()
+                                        }
+                                    }
+                                    Err(err) => {
+                                        g.poe2_status_banner =
+                                            format!("poe.ninja/poe2 error: {err}");
+                                        Vec::new()
+                                    }
                                 }
                             }
-                            Err(err) => {
-                                g.poe2_status_banner = format!("poe.ninja/poe2 error: {err}");
-                            }
+                        };
+                        for gid in stale_ids {
+                            spawn_poe2_goal_details_fetch(&handle, gid, &http_pool);
                         }
-                        drop(g);
                         handle.request_repaint();
                     }
                     TrackerCommand::UpdatePoe2CurrencyRatePairs(mut pairs) => {
@@ -6603,6 +6687,38 @@ async fn run_tracker_loop(
                         drop(g);
                         handle.request_repaint();
                     }
+                    TrackerCommand::SetPoe2GoalVariant { id, variant } => {
+                        let (db_key, goal_name) = {
+                            let g = handle.state.lock();
+                            let name = g
+                                .poe2_goals
+                                .iter()
+                                .find(|x| x.id == id)
+                                .map(|x| x.name.clone())
+                                .unwrap_or_default();
+                            (poe2_goal_db_league_key(&g.config.poe2_league), name)
+                        };
+                        let canonical_var = if crate::goals::is_poe2_mageblood_goal(&goal_name) {
+                            let slots = crate::goals::parse_poe2_mageblood_slots(&variant);
+                            crate::goals::format_poe2_mageblood_variant(&slots)
+                        } else {
+                            variant.trim().to_string()
+                        };
+                        let target_id = db.set_goal_variant(id, &canonical_var).unwrap_or(id);
+                        {
+                            let mut g = handle.state.lock();
+                            g.poe2_goals = Arc::new(db.load_goals(&db_key).unwrap_or_default());
+                            g.poe2_status_banner = if canonical_var.is_empty() {
+                                format!("Cleared {goal_name} affix filters. Refreshing base price...")
+                            } else {
+                                format!(
+                                    "Fetching live Trade 2 listings for {goal_name} ({canonical_var})..."
+                                )
+                            };
+                        }
+                        handle.request_repaint();
+                        spawn_poe2_goal_details_fetch(&handle, target_id, &http_pool);
+                    }
                     TrackerCommand::TogglePoe2GoalNotify(id) => {
                         let (db_key, next_enabled) = {
                             let g = handle.state.lock();
@@ -6634,14 +6750,7 @@ async fn run_tracker_loop(
                         let g = handle.state.lock();
                         if let Some(goal) = g.poe2_goals.iter().find(|x| x.id == id) {
                             let div_ex = g.poe2_divine_exalted();
-                            let unit_ex = g
-                                .lookup_poe2_goal_price(goal)
-                                .map(|e| e.exalted_value)
-                                .filter(|&v| v > 0.0)
-                                .or_else(|| {
-                                    (goal.last_unit_chaos > 0.0).then_some(goal.last_unit_chaos)
-                                })
-                                .unwrap_or(0.0);
+                            let unit_ex = g.poe2_goal_unit_exalted(goal);
                             let target_ex = unit_ex * goal.target_qty.max(1) as f64;
                             let target_str = if div_ex > 0.0 && target_ex >= div_ex {
                                 format!("{:.2} div", target_ex / div_ex)
@@ -6657,17 +6766,46 @@ async fn run_tracker_loop(
                     TrackerCommand::RefreshPoe2GoalDetails(id) => {
                         spawn_poe2_goal_details_fetch(&handle, id, &http_pool);
                     }
-                    TrackerCommand::Poe2GoalDetailsLoaded { id, payload } => {
-                        let db_key = poe2_goal_db_league_key(&handle.state.lock().config.poe2_league);
+                    TrackerCommand::Poe2GoalDetailsLoaded {
+                        id,
+                        db_league_key,
+                        payload,
+                    } => {
                         let _ = db.update_goal_details(id, &payload);
                         let mut g = handle.state.lock();
-                        g.poe2_goals = Arc::new(db.load_goals(&db_key).unwrap_or_default());
-                        if let Some(goal) = g.poe2_goals.iter().find(|x| x.id == id) {
-                            g.poe2_status_banner = format!(
-                                "Updated PoE 2 goal details for {} ({} historic points)",
-                                goal.name,
-                                goal.history.len()
-                            );
+                        let cur_key = poe2_goal_db_league_key(&g.config.poe2_league);
+                        if cur_key == db_league_key {
+                            g.poe2_goals = Arc::new(db.load_goals(&cur_key).unwrap_or_default());
+                            if let Some(goal) = g.poe2_goals.iter().find(|x| x.id == id) {
+                                g.poe2_status_banner = if !goal.variant.trim().is_empty()
+                                    && crate::goals::is_poe2_mageblood_goal(&goal.name)
+                                {
+                                    if goal.listing_count > 0 {
+                                        let div_ex = g.poe2_divine_exalted();
+                                        let price_s = if div_ex > 0.0 && goal.last_unit_chaos >= div_ex
+                                        {
+                                            format!("{:.1} div", goal.last_unit_chaos / div_ex)
+                                        } else {
+                                            format!("{:.0} ex", goal.last_unit_chaos)
+                                        };
+                                        format!(
+                                            "Updated {} ({}): {} ({} live Trade 2 listings)",
+                                            goal.name, goal.variant, price_s, goal.listing_count
+                                        )
+                                    } else {
+                                        format!(
+                                            "No live Trade 2 listings found for {} ({}); showing base price.",
+                                            goal.name, goal.variant
+                                        )
+                                    }
+                                } else {
+                                    format!(
+                                        "Updated PoE 2 goal details for {} ({} historic points)",
+                                        goal.name,
+                                        goal.history.len()
+                                    )
+                                };
+                            }
                         }
                         drop(g);
                         handle.request_repaint();
@@ -8651,14 +8789,47 @@ fn spawn_goal_details_fetch(handle: &TrackerHandle, goal_id: i64, http_pool: &re
     });
 }
 
+/// Identifies PoE 2 goals whose persisted tooltip/history are stale or scaled against an older
+/// or cross-league Divine/Exalted ratio so chart points always agree with live Goal Tracking.
+fn stale_poe2_goal_ids_for_prices(goals: &[TrackedGoal], prices: &Poe2PriceTable) -> Vec<i64> {
+    let mut out = Vec::new();
+    for g in goals {
+        if crate::goals::goal_needs_refresh(g) {
+            out.push(g.id);
+            continue;
+        }
+        if prices.total_entries > 0
+            && prices.divine_exalted > 0.0
+            && g.variant.trim().is_empty()
+        {
+            if let Some(entry) = prices.by_name.get(&g.name.trim().to_ascii_lowercase()) {
+                if entry.exalted_value > 0.0 {
+                    let hist_last = g.history.last().map(|p| p.chaos_value).unwrap_or(0.0);
+                    let hist_drift = hist_last > 0.0
+                        && ((hist_last - entry.exalted_value).abs() / entry.exalted_value) > 0.08;
+                    let unit_drift = g.last_unit_chaos > 0.0
+                        && ((g.last_unit_chaos - entry.exalted_value).abs() / entry.exalted_value)
+                            > 0.08;
+                    if hist_drift || unit_drift {
+                        out.push(g.id);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 fn spawn_poe2_goal_details_fetch(
     handle: &TrackerHandle,
     goal_id: i64,
     http_pool: &reqwest::Client,
 ) {
     let (
+        db_league_key,
         price_league,
         name,
+        variant,
         raw_cat,
         api_type,
         details_id,
@@ -8669,6 +8840,8 @@ fn spawn_poe2_goal_details_fetch(
         fallback_listing_count,
         fallback_exalted,
         divine_exalted,
+        divine_chaos,
+        mirror_divine,
         fallback_icon,
         fallback_sparkline,
     ) = {
@@ -8676,6 +8849,17 @@ fn spawn_poe2_goal_details_fetch(
         let Some(goal) = g.poe2_goals.iter().find(|x| x.id == goal_id) else {
             return;
         };
+        let resolved_league =
+            resolve_poe2_pricing_league(&g.config.poe2_league, &g.poe2_league_catalog);
+        // Never hydrate a goal using an empty or mismatched league's price table while a fresh
+        // league price sync is in flight (`Poe2PricesLoaded` will automatically hydrate once ready).
+        if g.poe2_prices_loading
+            && (g.poe2_prices.total_entries == 0
+                || !g.poe2_prices.league.eq_ignore_ascii_case(&resolved_league))
+        {
+            return;
+        }
+        let db_league_key = poe2_goal_db_league_key(&g.config.poe2_league);
         let entry = g.lookup_poe2_goal_price(goal);
         let api_type = entry
             .map(|e| e.api_type.clone())
@@ -8700,13 +8884,18 @@ fn spawn_poe2_goal_details_fetch(
             .unwrap_or(&goal.icon)
             .to_string();
         let fallback_sparkline = entry.map(|e| e.sparkline.clone()).unwrap_or_default();
-        let price_league = if !g.poe2_prices.league.trim().is_empty() && g.poe2_prices.total_entries > 0
-        {
-            g.poe2_prices.league.clone()
-        } else {
-            resolve_poe2_pricing_league(&g.config.poe2_league, &g.poe2_league_catalog)
-        };
+        let price_league =
+            if !g.poe2_prices.league.trim().is_empty() && g.poe2_prices.total_entries > 0 {
+                g.poe2_prices.league.clone()
+            } else {
+                resolved_league
+            };
         let divine_exalted = g.poe2_divine_exalted();
+        let divine_chaos = g.poe2_prices.divine_chaos;
+        let mirror_divine = g
+            .poe2_prices
+            .divine_value_of("Mirror of Kalandra")
+            .unwrap_or(0.0);
         let scout_league = g.poe2_prices.scout_league.clone();
         let scout_div = g.poe2_prices.scout_divine_exalted;
         let scout_exalted_scale = if scout_league.eq_ignore_ascii_case(&price_league)
@@ -8718,8 +8907,10 @@ fn spawn_poe2_goal_details_fetch(
             divine_exalted / scout_div
         };
         (
+            db_league_key,
             price_league,
             goal.name.clone(),
+            goal.variant.clone(),
             goal.raw_category.clone(),
             api_type,
             details_id,
@@ -8730,6 +8921,8 @@ fn spawn_poe2_goal_details_fetch(
             fallback_listing_count,
             fallback_exalted,
             divine_exalted,
+            divine_chaos,
+            mirror_divine,
             fallback_icon,
             fallback_sparkline,
         )
@@ -8742,6 +8935,7 @@ fn spawn_poe2_goal_details_fetch(
             &client,
             &price_league,
             &name,
+            &variant,
             &raw_cat,
             &api_type,
             &details_id,
@@ -8752,12 +8946,15 @@ fn spawn_poe2_goal_details_fetch(
             fallback_listing_count,
             fallback_exalted,
             divine_exalted,
+            divine_chaos,
+            mirror_divine,
             &fallback_icon,
             &fallback_sparkline,
         )
         .await;
         let _ = tx.send(TrackerCommand::Poe2GoalDetailsLoaded {
             id: goal_id,
+            db_league_key,
             payload,
         });
     });
@@ -10004,5 +10201,90 @@ mod tests {
             analyze_snapshot_divergence(&s_high_d, &s_cheaper_d, None).expect("Reverse inversion");
         assert!(wd_rev.is_sign_inversion);
         assert!(wd_rev.real_div_delta > 64.0 && wd_rev.nominal_div_delta < -10.0);
+    }
+
+    #[test]
+    fn poe2_goal_drift_detection_and_custom_mageblood_price_priority_work() {
+        let now = Utc::now();
+        let mut prices = Poe2PriceTable {
+            league: "Standard".to_string(),
+            divine_exalted: 1492.0,
+            scout_league: "Forbidden Rites".to_string(),
+            scout_divine_exalted: 292.7,
+            ..Poe2PriceTable::default()
+        };
+        prices.by_name.insert(
+            "mageblood".to_string(),
+            crate::poe2_pricing::Poe2PriceEntry {
+                name: "Mageblood".to_string(),
+                id: "14035".to_string(),
+                details_id: String::new(),
+                api_type: "poe2scout:accessory".to_string(),
+                category: "UniqueAccessory".to_string(),
+                divine_value: 280.0,
+                exalted_value: 280.0 * 1492.0,
+                volume_divine: 0.0,
+                change_7d_pct: Some(5.0),
+                sparkline: Vec::new(),
+                icon: String::new(),
+                base_type: "Utility Belt".to_string(),
+                scout_item_id: Some(14035),
+                listing_count: 4537,
+            },
+        );
+        prices.finalize();
+
+        // Goal 1: Base Mageblood whose persisted history drifted by > 20% (old Standard 1208 ex/div rate)
+        let drifted_goal = TrackedGoal {
+            id: 21,
+            league: poe2_goal_db_league_key("Standard"),
+            name: "Mageblood".to_string(),
+            variant: String::new(),
+            raw_category: "UniqueAccessory".to_string(),
+            target_qty: 1,
+            is_active_goal: true,
+            notify_on_reach: false,
+            notified_reached: false,
+            added_at: now,
+            icon: "https://web.poecdn.com/mb.png".to_string(),
+            base_type: "Utility Belt".to_string(),
+            level_required: Some(68),
+            item_class: 3,
+            properties: vec!["Belts".to_string()],
+            enchant_mods: Vec::new(),
+            implicit_mods: vec!["Has (1-3) Charm Slots".to_string()],
+            explicit_mods: vec!["Rolls 4 Random Mage's Legacies (duplicates stack)".to_string()],
+            mutated_mods: Vec::new(),
+            sec_descr: String::new(),
+            corrupted: false,
+            flavour_text: String::new(),
+            description: String::new(),
+            tooltip_rev: crate::goals::GOAL_TOOLTIP_REV,
+            listing_count: 4537,
+            last_unit_chaos: 338_321.0,
+            history: vec![crate::goals::GoalHistoryPoint {
+                timestamp: now,
+                chaos_value: 338_321.0,
+                listing_count: 4537,
+            }],
+        };
+
+        // Goal 2: Custom 2x Quicksilver Mageblood priced via live Trade 2 at 988 div
+        let mut custom_mb = drifted_goal.clone();
+        custom_mb.id = 22;
+        custom_mb.variant = "2x Quicksilver".to_string();
+        custom_mb.last_unit_chaos = 988.0 * 1492.0;
+        custom_mb.listing_count = 152;
+
+        // Drift detector flags the base goal for auto-healing, but NOT the custom Trade 2 variant
+        let stale = stale_poe2_goal_ids_for_prices(&[drifted_goal.clone(), custom_mb.clone()], &prices);
+        assert_eq!(stale, vec![21]);
+
+        // TrackerState::poe2_goal_unit_exalted uses live poe2scout for base goal & live Trade 2 for custom roll
+        let handle = TrackerHandle::dummy_for_test();
+        let mut st = handle.state.lock().clone();
+        st.poe2_prices = Arc::new(prices);
+        assert!((st.poe2_goal_unit_exalted(&drifted_goal) - 280.0 * 1492.0).abs() < 1.0);
+        assert!((st.poe2_goal_unit_exalted(&custom_mb) - 988.0 * 1492.0).abs() < 1.0);
     }
 }

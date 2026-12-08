@@ -4,9 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use crate::config::poe2_price_cache_path;
-use crate::poe2_api::Poe2LeagueCatalog;
+use crate::poe2_api::{is_private_poe2_league, Poe2LeagueCatalog};
 
-pub const CURRENT_POE2_PRICE_CACHE_SCHEMA_V: u8 = 2;
+pub const CURRENT_POE2_PRICE_CACHE_SCHEMA_V: u8 = 3;
 pub const GGG_TRADE2_STATIC_URL: &str = "https://www.pathofexile.com/api/trade2/data/static";
 pub const POE2SCOUT_API_BASE: &str = "https://api.poe2scout.com";
 
@@ -168,11 +168,13 @@ pub fn normalize_poecdn_url(raw: &str) -> String {
 /// Maps a PoE 2 league name (including SSF or Private League) to its closest trade economy league.
 pub fn resolve_poe2_pricing_league(league: &str, catalog: &Poe2LeagueCatalog) -> String {
     let trimmed = league.trim();
+    let active_challenge = catalog
+        .current_challenge
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty() && !is_private_poe2_league(c));
     if trimmed.is_empty() {
-        return catalog
-            .current_challenge
-            .clone()
-            .unwrap_or_else(|| "Standard".to_string());
+        return active_challenge.unwrap_or("Standard").to_string();
     }
     let lc = trimmed.to_ascii_lowercase();
     if lc == "solo self-found" || lc == "ssf standard" {
@@ -197,11 +199,20 @@ pub fn resolve_poe2_pricing_league(league: &str, catalog: &Poe2LeagueCatalog) ->
             return format!("HC {}", rest.trim());
         }
     }
-    if trimmed.contains("(PL") {
-        return catalog
-            .current_challenge
-            .clone()
-            .unwrap_or_else(|| "Standard".to_string());
+    if is_private_poe2_league(trimmed) {
+        let want_hc = is_poe2_hardcore_league(trimmed);
+        if let Some(chal) = active_challenge {
+            return if want_hc {
+                format!("HC {chal}")
+            } else {
+                chal.to_string()
+            };
+        }
+        return if want_hc {
+            "Hardcore".to_string()
+        } else {
+            "Standard".to_string()
+        };
     }
     trimmed.to_string()
 }
@@ -522,7 +533,7 @@ pub fn parse_poe2scout_uniques_page(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim();
-        if name.is_empty() {
+        if name.is_empty() || name.eq_ignore_ascii_case("INCOMPLETE") {
             continue;
         }
         let base_type = item
@@ -639,7 +650,7 @@ pub fn parse_poe2scout_all_items_uniques(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim();
-        if name.is_empty() {
+        if name.is_empty() || name.eq_ignore_ascii_case("INCOMPLETE") {
             continue;
         }
         let base_type = item
@@ -1033,6 +1044,7 @@ impl Poe2PriceTable {
             table.static_catalog = static_catalog;
         }
 
+        let mut ninja_entry_count = 0usize;
         for h in cat_handles {
             if let Ok(Some(parsed)) = h.await {
                 if let Some(ex) = parsed.divine_exalted {
@@ -1049,10 +1061,15 @@ impl Poe2PriceTable {
                     table.icons_by_name.insert(name.to_ascii_lowercase(), url);
                 }
                 for entry in parsed.entries {
+                    ninja_entry_count += 1;
                     let key = entry.name.to_ascii_lowercase();
                     table.by_name.entry(key).or_insert(entry);
                 }
             }
+        }
+
+        if ninja_entry_count == 0 && !is_poe2_permanent_league(league) {
+            anyhow::bail!("poe.ninja/poe2 has no exchange economy for league {league}");
         }
 
         if let Some((scout_league, scout_uniques)) = scout_opt {
@@ -1311,5 +1328,63 @@ mod tests {
         assert_eq!(hh.base_type, "Heavy Belt");
         assert_eq!(hh.scout_item_id, Some(22));
         assert!((hh.divine_value - 50.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn resolve_poe2_pricing_league_maps_private_leagues_safely_and_skips_incomplete_unique() {
+        let empty_cat = Poe2LeagueCatalog {
+            current_challenge: None,
+            all_leagues: vec!["Standard".into(), "Hardcore".into()],
+        };
+        assert_eq!(
+            resolve_poe2_pricing_league(
+                "PoEasy Eve of Exile Full Release (PL88735)",
+                &empty_cat
+            ),
+            "Standard"
+        );
+        assert_eq!(
+            resolve_poe2_pricing_league("HC Community Event (PL99999)", &empty_cat),
+            "Hardcore"
+        );
+        // Even if a private league somehow lingered in current_challenge, never return it
+        let tainted_cat = Poe2LeagueCatalog {
+            current_challenge: Some("PoEasy Eve of Exile Full Release (PL88735)".into()),
+            all_leagues: vec!["Standard".into()],
+        };
+        assert_eq!(
+            resolve_poe2_pricing_league(
+                "PoEasy Eve of Exile Full Release (PL88735)",
+                &tainted_cat
+            ),
+            "Standard"
+        );
+        let live_cat = Poe2LeagueCatalog {
+            current_challenge: Some("Forbidden Rites".into()),
+            all_leagues: vec!["Forbidden Rites".into(), "Standard".into()],
+        };
+        assert_eq!(
+            resolve_poe2_pricing_league(
+                "PoEasy Eve of Exile Full Release (PL88735)",
+                &live_cat
+            ),
+            "Forbidden Rites"
+        );
+        assert_eq!(
+            resolve_poe2_pricing_league("HC Community Event (PL99999)", &live_cat),
+            "HC Forbidden Rites"
+        );
+
+        let incomplete_json = r#"{
+            "CurrentPage": 1,
+            "Pages": 1,
+            "Items": [
+                {"ItemId": 243, "Name": "INCOMPLETE", "Type": "Slender Flail", "CategoryApiId": "weapon", "CurrentPrice": 367528.0},
+                {"ItemId": 14035, "Name": "Mageblood", "Type": "Utility Belt", "CategoryApiId": "accessory", "CurrentPrice": 81956.0}
+            ]
+        }"#;
+        let (_, items) = parse_poe2scout_uniques_page(incomplete_json, "weapon", 292.7).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "Mageblood");
     }
 }

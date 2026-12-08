@@ -828,12 +828,7 @@ impl PoeWealthApp {
             .or_else(|| state.poe2_goals.first());
         let active_goal_info: Option<ActiveGoalCardInfo> = active_goal.map(|goal| {
             let price_entry = state.lookup_poe2_goal_price(goal);
-            let unit_ex = price_entry
-                .map(|e| e.exalted_value)
-                .filter(|&v| v > 0.0)
-                .or_else(|| (goal.last_unit_chaos > 0.0).then_some(goal.last_unit_chaos))
-                .or_else(|| goal.history.last().map(|p| p.chaos_value))
-                .unwrap_or(0.0);
+            let unit_ex = state.poe2_goal_unit_exalted(goal);
             let target_ex = unit_ex * goal.target_qty.max(1) as f64;
             let cur_ex = state.poe2_total_exalted;
             let eta = estimate_goal_eta(
@@ -5335,6 +5330,122 @@ mod tests {
                 && ov_texts.iter().any(|s| s == "Soul Core of Azcapa")
                 && ov_texts.iter().any(|s| s == "0 / 604 ex"),
             "PoE 2 Overview ACTIVE GOAL KPI card must render active PoE 2 goal name and Exalted target; saw: {ov_texts:?}"
+        );
+    }
+
+    #[test]
+    fn poe2_mageblood_goal_renders_affix_selector_live_trade2_price_and_source_badge() {
+        let ctx = egui::Context::default();
+        install_crisp_fonts(&ctx);
+        apply_obsidian_theme(&ctx);
+
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = make_test_app();
+        app.handle.cmd_tx = cmd_tx;
+        app.set_game_mode(GameMode::Poe2);
+        app.active_tab = NavTab::Goals;
+
+        let mut state = app.handle.state.lock().clone();
+        state.config.poe2_league = "Standard".to_string();
+        let mut prices = crate::poe2_pricing::Poe2PriceTable {
+            league: "Standard".to_string(),
+            divine_exalted: 1492.0,
+            scout_league: "Forbidden Rites".to_string(),
+            scout_divine_exalted: 292.7,
+            ..Default::default()
+        };
+        prices.by_name.insert(
+            "mageblood".to_string(),
+            crate::poe2_pricing::Poe2PriceEntry {
+                name: "Mageblood".to_string(),
+                id: "14035".to_string(),
+                details_id: String::new(),
+                api_type: "poe2scout:accessory".to_string(),
+                category: "UniqueAccessory".to_string(),
+                divine_value: 280.0,
+                exalted_value: 280.0 * 1492.0,
+                volume_divine: 0.0,
+                change_7d_pct: Some(4.0),
+                sparkline: vec![0.0, 2.0, 4.0],
+                icon: String::new(),
+                base_type: "Utility Belt".to_string(),
+                scout_item_id: Some(14035),
+                listing_count: 4537,
+            },
+        );
+        prices.finalize();
+        state.poe2_prices = std::sync::Arc::new(prices);
+
+        let now = Utc::now();
+        state.poe2_goals = std::sync::Arc::new(vec![crate::goals::TrackedGoal {
+            id: 91,
+            league: crate::goals::poe2_goal_db_league_key("Standard"),
+            name: "Mageblood".to_string(),
+            variant: "2x Quicksilver, Silver".to_string(),
+            raw_category: "UniqueAccessory".to_string(),
+            base_type: "Utility Belt".to_string(),
+            item_class: 3,
+            icon: String::new(),
+            target_qty: 1,
+            is_active_goal: true,
+            notify_on_reach: false,
+            notified_reached: false,
+            last_unit_chaos: 988.0 * 1492.0,
+            listing_count: 152,
+            level_required: Some(68),
+            properties: vec!["Belts".to_string()],
+            enchant_mods: Vec::new(),
+            implicit_mods: vec!["Has (1-3) Charm Slots".to_string()],
+            explicit_mods: vec![
+                "2x Legacy of Quicksilver (30% inc. Move Speed)".to_string(),
+                "Legacy of Silver (30% inc. Skill Speed)".to_string(),
+                "All Mage's Legacies have (25-50)% increased effect per duplicate Mage's Legacy you have"
+                    .to_string(),
+            ],
+            mutated_mods: Vec::new(),
+            corrupted: false,
+            sec_descr: String::new(),
+            flavour_text: String::new(),
+            description: String::new(),
+            history: vec![
+                crate::goals::GoalHistoryPoint {
+                    timestamp: now - chrono::Duration::days(7),
+                    chaos_value: 260.0 * 1492.0,
+                    listing_count: 4200,
+                },
+                crate::goals::GoalHistoryPoint {
+                    timestamp: now,
+                    chaos_value: 280.0 * 1492.0,
+                    listing_count: 4537,
+                },
+            ],
+            tooltip_rev: crate::goals::GOAL_TOOLTIP_REV,
+            added_at: now,
+        }]);
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 820.0),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run(raw, |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                app.render_goals(ui, &state);
+            });
+        });
+        let texts = collect_texts(&out.shapes);
+        assert!(
+            texts.iter().any(|s| s == "MAGE'S LEGACY AFFIXES")
+                && texts.iter().any(|s| s == "1: Quicksilver")
+                && texts.iter().any(|s| s == "2: Quicksilver")
+                && texts.iter().any(|s| s == "3: Silver")
+                && texts.iter().any(|s| s == "4: Any")
+                && texts.iter().any(|s| s.contains("152 on Trade 2"))
+                && texts.iter().any(|s| s.contains("Roll: Trade 2 (Standard)"))
+                && texts.iter().any(|s| s.contains("988")),
+            "PoE 2 Mageblood Goals inspector must render 4-slot affix selector, Trade 2 count/price, and source badge; saw: {texts:?}"
         );
     }
 

@@ -112,6 +112,11 @@ pub fn is_permanent_poe2_league(league: &str) -> bool {
     )
 }
 
+/// Returns `true` when `league` is a player-hosted private league (e.g. `"... (PL88735)"`).
+pub fn is_private_poe2_league(league: &str) -> bool {
+    league.trim().to_ascii_lowercase().contains("(pl")
+}
+
 /// Parses GGG Trade 2 `/api/trade2/data/leagues` JSON into official active PoE 2 league IDs.
 pub fn parse_trade2_leagues_json(body: &str) -> Result<Vec<String>> {
     let root: serde_json::Value =
@@ -139,24 +144,24 @@ pub fn parse_trade2_leagues_json(body: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// Parses `poe.ninja/poe2/api/data/index-state` JSON into active PoE 2 leagues.
+/// Parses `poe.ninja/poe2/api/data/index-state` JSON into active PoE 2 economy leagues.
+/// Uses `economyLeagues` only so private/community events in `buildLeagues` never pollute the
+/// trade economy catalog or override `current_challenge`.
 pub fn parse_poe2_ninja_index_leagues(body: &str) -> Result<Vec<String>> {
     let root: serde_json::Value =
         serde_json::from_str(body).context("Invalid poe.ninja PoE 2 index-state JSON")?;
     let mut out = Vec::new();
-    for key in ["economyLeagues", "buildLeagues"] {
-        if let Some(arr) = root.get(key).and_then(|v| v.as_array()) {
-            for item in arr {
-                if let Some(name) = item
-                    .get("name")
-                    .or_else(|| item.get("displayName"))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(name)) {
-                        out.push(name.to_string());
-                    }
+    if let Some(arr) = root.get("economyLeagues").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(name) = item
+                .get("name")
+                .or_else(|| item.get("displayName"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !is_private_poe2_league(s))
+            {
+                if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(name)) {
+                    out.push(name.to_string());
                 }
             }
         }
@@ -211,7 +216,14 @@ pub async fn fetch_poe2_public_leagues() -> Result<Poe2LeagueCatalog> {
     }
     let current_challenge = all
         .iter()
-        .find(|lg| !is_permanent_poe2_league(lg) && !lg.to_ascii_lowercase().starts_with("hc "))
+        .find(|lg| {
+            let lc = lg.to_ascii_lowercase();
+            !is_permanent_poe2_league(lg)
+                && !is_private_poe2_league(lg)
+                && !lc.starts_with("hc ")
+                && !lc.starts_with("ssf ")
+                && !lc.contains("hardcore")
+        })
         .cloned();
     Ok(Poe2LeagueCatalog {
         current_challenge,
@@ -418,5 +430,25 @@ mod tests {
         assert_eq!(sorted[1], "Standard");
         assert!(sorted.contains(&"SSF Dawn of the Hunt".to_string()));
         assert!(sorted.contains(&"Hardcore".to_string()));
+    }
+
+    #[test]
+    fn poe2_ninja_index_parser_ignores_private_build_leagues() {
+        let index_json = r#"{
+            "economyLeagues": [
+                {"name": "Standard", "displayName": "Standard"},
+                {"name": "Hardcore", "displayName": "Hardcore"}
+            ],
+            "buildLeagues": [
+                {"name": "PoEasy Eve of Exile Full Release (PL88735)", "displayName": "PoEasy Eve of Exile Full Release (PL88735)"},
+                {"name": "DESAFIO DOS NOOBS (PL88716)", "displayName": "DESAFIO DOS NOOBS (PL88716)"}
+            ]
+        }"#;
+        let leagues = parse_poe2_ninja_index_leagues(index_json).unwrap();
+        assert_eq!(leagues, vec!["Standard", "Hardcore"]);
+        assert!(is_private_poe2_league(
+            "PoEasy Eve of Exile Full Release (PL88735)"
+        ));
+        assert!(!is_private_poe2_league("Forbidden Rites"));
     }
 }

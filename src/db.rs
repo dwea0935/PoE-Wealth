@@ -3334,6 +3334,42 @@ impl WealthDb {
         Ok(())
     }
 
+    /// Updates a tracked goal's variant (for example, PoE 2 Mageblood's selected `Mage's Legacy`
+    /// affixes). If another goal row already tracks the exact `(league, name, variant)` tuple,
+    /// returns that existing goal's ID cleanly instead of violating `UNIQUE(league, name, variant)`.
+    pub fn set_goal_variant(&self, id: i64, variant: &str) -> Result<i64> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let Some((league, name)) = tx
+            .query_row(
+                "SELECT league, name FROM tracked_goals WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .ok()
+        else {
+            tx.commit()?;
+            return Ok(id);
+        };
+        let clean_var = variant.trim();
+        if let Ok(existing_id) = tx.query_row(
+            "SELECT id FROM tracked_goals WHERE league = ?1 AND name = ?2 AND variant = ?3 AND id <> ?4",
+            params![league, name, clean_var, id],
+            |r| r.get::<_, i64>(0),
+        ) {
+            tx.commit()?;
+            return Ok(existing_id);
+        }
+        tx.execute(
+            "UPDATE tracked_goals
+             SET variant = ?2, last_unit_chaos = 0.0, listing_count = 0, notified_reached = 0
+             WHERE id = ?1",
+            params![id, clean_var],
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
     pub fn set_goal_notify(&self, id: i64, enabled: bool) -> Result<()> {
         let conn = self.conn.lock();
         conn.execute(
@@ -5039,6 +5075,31 @@ mod tests {
 
         db.delete_goal(g2).unwrap();
         assert_eq!(db.load_goals("Covens").unwrap().len(), 1);
+
+        // Updating a goal's variant resets cached listing/price cleanly and avoids UNIQUE conflicts
+        let mb1 = db
+            .upsert_tracked_goal("poe2:Standard", "Mageblood", "", "UniqueAccessory")
+            .unwrap();
+        let mb2 = db
+            .upsert_tracked_goal(
+                "poe2:Standard",
+                "Mageblood",
+                "2x Quicksilver",
+                "UniqueAccessory",
+            )
+            .unwrap();
+        assert_ne!(mb1, mb2);
+        // Updating mb1 to a fresh variant succeeds in place
+        let updated_id = db.set_goal_variant(mb1, "2x Silver, Gold").unwrap();
+        assert_eq!(updated_id, mb1);
+        // Updating mb1 to mb2's already-tracked variant returns mb2 cleanly without failing
+        let existing_id = db.set_goal_variant(mb1, "2x Quicksilver").unwrap();
+        assert_eq!(existing_id, mb2);
+        let p2_goals = db.load_goals("poe2:Standard").unwrap();
+        assert_eq!(p2_goals.len(), 2);
+        assert!(p2_goals
+            .iter()
+            .any(|g| g.id == mb1 && g.variant == "2x Silver, Gold"));
 
         // Full account disconnect reset clears all persisted tables cleanly
         db.clear_all_data().unwrap();

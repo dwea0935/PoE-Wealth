@@ -10595,18 +10595,19 @@ impl PoeWealthApp {
                                 for goal in goals.iter() {
                                     let is_sel = selected_effective == Some(goal.id);
                                     let live_unit = if is_poe2 {
-                                        state
-                                            .lookup_poe2_goal_price(goal)
-                                            .map(|e| e.exalted_value)
+                                        state.poe2_goal_unit_exalted(goal)
                                     } else {
-                                        state.lookup_goal_price(goal).map(|e| e.chaos)
-                                    }
-                                    .filter(|&v| v > 0.0)
-                                    .or_else(|| {
-                                        (goal.last_unit_chaos > 0.0).then_some(goal.last_unit_chaos)
-                                    })
-                                    .or_else(|| goal.history.last().map(|p| p.chaos_value))
-                                    .unwrap_or(0.0);
+                                        state
+                                            .lookup_goal_price(goal)
+                                            .map(|e| e.chaos)
+                                            .filter(|&v| v > 0.0)
+                                            .or_else(|| {
+                                                (goal.last_unit_chaos > 0.0)
+                                                    .then_some(goal.last_unit_chaos)
+                                            })
+                                            .or_else(|| goal.history.last().map(|p| p.chaos_value))
+                                            .unwrap_or(0.0)
+                                    };
                                     let live_total = live_unit * goal.target_qty.max(1) as f64;
                                     let (rarity_col, _, _) =
                                         poe_rarity_palette(goal.effective_item_class());
@@ -10931,13 +10932,20 @@ impl PoeWealthApp {
 
                     let poe1_price = (!is_poe2).then(|| state.lookup_goal_price(goal)).flatten();
                     let poe2_price = is_poe2.then(|| state.lookup_poe2_goal_price(goal)).flatten();
-                    let unit_chaos = poe2_price
-                        .map(|e| e.exalted_value)
-                        .or_else(|| poe1_price.map(|e| e.chaos))
-                        .filter(|&v| v > 0.0)
-                        .or_else(|| (goal.last_unit_chaos > 0.0).then_some(goal.last_unit_chaos))
-                        .or_else(|| goal.history.last().map(|p| p.chaos_value))
-                        .unwrap_or(0.0);
+                    let is_poe2_mageblood =
+                        is_poe2 && crate::goals::is_poe2_mageblood_goal(&goal.name);
+                    let is_custom_poe2_mageblood =
+                        is_poe2_mageblood && !goal.variant.trim().is_empty();
+                    let unit_chaos = if is_poe2 {
+                        state.poe2_goal_unit_exalted(goal)
+                    } else {
+                        poe1_price
+                            .map(|e| e.chaos)
+                            .filter(|&v| v > 0.0)
+                            .or_else(|| (goal.last_unit_chaos > 0.0).then_some(goal.last_unit_chaos))
+                            .or_else(|| goal.history.last().map(|p| p.chaos_value))
+                            .unwrap_or(0.0)
+                    };
                     let target_chaos = unit_chaos * goal.target_qty.max(1) as f64;
                     let change_7d = poe2_price
                         .and_then(|e| e.change_7d_pct)
@@ -11615,7 +11623,27 @@ impl PoeWealthApp {
                                                     Some((goal.id, Instant::now()));
                                             }
 
-                                            if goal.listing_count > 0 {
+                                            if is_custom_poe2_mageblood {
+                                                let (lbl, col, hover) = if goal.listing_count > 0 {
+                                                    (
+                                                        format!("{} on Trade 2", goal.listing_count),
+                                                        accent,
+                                                        "Live GGG Trade 2 securable listings matching your selected Mage's Legacy affixes.",
+                                                    )
+                                                } else {
+                                                    (
+                                                        "0 on Trade 2".to_string(),
+                                                        TEXT_MUTED,
+                                                        "No live GGG Trade 2 securable listings currently match this exact roll; showing base Mageblood price.",
+                                                    )
+                                                };
+                                                ui.label(
+                                                    RichText::new(lbl)
+                                                        .font(Self::font_mono(10.5))
+                                                        .color(col),
+                                                )
+                                                .on_hover_text(hover);
+                                            } else if goal.listing_count > 0 {
                                                 ui.label(
                                                     RichText::new(format!(
                                                         "{} listed",
@@ -11646,6 +11674,10 @@ impl PoeWealthApp {
                                 sa = sa.vertical_scroll_offset(off);
                             }
                             let tip_out = sa.show(ui, |ui| {
+                                if is_poe2_mageblood {
+                                    self.render_poe2_mageblood_affix_selector(ui, goal);
+                                    ui.add_space(6.0);
+                                }
                                 self.render_poe_item_tooltip(
                                     ui,
                                     goal,
@@ -11684,6 +11716,74 @@ impl PoeWealthApp {
                                     .font(Self::font_semibold(10.0))
                                     .color(TEXT_MUTED),
                             );
+                            if is_poe2 {
+                                let price_lg = if state.poe2_prices.league.trim().is_empty() {
+                                    state.config.poe2_league.as_str()
+                                } else {
+                                    state.poe2_prices.league.as_str()
+                                };
+                                let scout_lg = state.poe2_prices.scout_league.as_str();
+                                let (badge_txt, badge_tip) = if is_custom_poe2_mageblood {
+                                    let base_lg = if scout_lg.is_empty() {
+                                        price_lg
+                                    } else {
+                                        scout_lg
+                                    };
+                                    (
+                                        format!("Base: {base_lg} | Roll: Trade 2 ({price_lg})"),
+                                        format!(
+                                            "Chart plots the 90-day base Mageblood curve from poe2scout ({base_lg}); Goal Tracking uses live GGG Trade 2 listings in {price_lg} matching your selected Mage's Legacy affixes."
+                                        ),
+                                    )
+                                } else if goal.raw_category.starts_with("Unique") {
+                                    if !scout_lg.is_empty()
+                                        && !scout_lg.eq_ignore_ascii_case(price_lg)
+                                    {
+                                        (
+                                            format!("poe2scout: {scout_lg} (scaled to {price_lg})"),
+                                            format!(
+                                                "poe2scout indexes unique history in {scout_lg}. Daily prices are scaled to {price_lg}'s Divine/Exalted rate so the curve matches Goal Tracking."
+                                            ),
+                                        )
+                                    } else if !scout_lg.is_empty() {
+                                        (
+                                            format!("poe2scout: {scout_lg}"),
+                                            format!(
+                                                "90-day unique price history from poe2scout ({scout_lg})."
+                                            ),
+                                        )
+                                    } else {
+                                        (
+                                            format!("Economy: {price_lg}"),
+                                            format!("Price history for {price_lg}."),
+                                        )
+                                    }
+                                } else {
+                                    (
+                                        format!("poe.ninja: {price_lg}"),
+                                        format!(
+                                            "Exchange price history from poe.ninja/poe2 ({price_lg})."
+                                        ),
+                                    )
+                                };
+                                ui.add_space(4.0);
+                                let badge_max_w = (ui.available_width() - 122.0).max(40.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(badge_max_w, 20.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(badge_txt)
+                                                    .font(Self::font_mono(9.5))
+                                                    .color(TEXT_MUTED),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(badge_tip);
+                                    },
+                                );
+                            }
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -11739,17 +11839,28 @@ impl PoeWealthApp {
                                 }
                                 _ => "Trend 0%".to_string(),
                             };
+                            let stats_line = if is_custom_poe2_mageblood {
+                                format!(
+                                    "Base Low {}   |   Base High {}   |   Roll {}   |   Base {}",
+                                    format_goal_currency(low_c, div_rate, is_poe2),
+                                    format_goal_currency(high_c, div_rate, is_poe2),
+                                    format_goal_currency(unit_chaos, div_rate, is_poe2),
+                                    pct_str
+                                )
+                            } else {
+                                format!(
+                                    "Low {}   |   High {}   |   Current {}   |   {}",
+                                    format_goal_currency(low_c, div_rate, is_poe2),
+                                    format_goal_currency(high_c, div_rate, is_poe2),
+                                    format_goal_currency(unit_chaos, div_rate, is_poe2),
+                                    pct_str
+                                )
+                            };
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(format!(
-                                        "Low {}   |   High {}   |   Current {}   |   {}",
-                                        format_goal_currency(low_c, div_rate, is_poe2),
-                                        format_goal_currency(high_c, div_rate, is_poe2),
-                                        format_goal_currency(unit_chaos, div_rate, is_poe2),
-                                        pct_str
-                                    ))
-                                    .font(Self::font_mono(10.5))
-                                    .color(TEXT_SECONDARY),
+                                    RichText::new(stats_line)
+                                        .font(Self::font_mono(10.5))
+                                        .color(TEXT_SECONDARY),
                                 )
                                 .truncate(),
                             );
@@ -11788,6 +11899,152 @@ impl PoeWealthApp {
             self.goal_dissolve
                 .apply(ui.ctx(), ui.layer_id(), &goal_slots);
         });
+    }
+
+    /// Renders the 4-slot PoE 2 `Mage's Legacy` affix selector above the `Mageblood` tooltip,
+    /// letting players choose any combination (including duplicate stacks) and fetch live Trade 2
+    /// pricing for that exact roll.
+    fn render_poe2_mageblood_affix_selector(&mut self, ui: &mut egui::Ui, goal: &TrackedGoal) {
+        let mut slots = crate::goals::parse_poe2_mageblood_slots(&goal.variant);
+        let any_selected = slots.iter().any(|s| s.is_some());
+        let mut changed = false;
+
+        egui::Frame::new()
+            .fill(BG_CARD_ALT)
+            .corner_radius(CornerRadius::same(4))
+            .stroke(Stroke::new(1.0_f32, POE2_ACCENT_DIM))
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                let inner_w = ui.available_width().max(140.0);
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
+                ui.spacing_mut().item_spacing.y = 5.0;
+
+                // Header row: title + live Trade 2 note + optional Clear button
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("MAGE'S LEGACY AFFIXES")
+                            .font(Self::font_semibold(9.5))
+                            .color(POE2_ACCENT),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if any_selected
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Clear")
+                                            .font(FontId::proportional(10.0))
+                                            .color(TEXT_SECONDARY),
+                                    )
+                                    .fill(BG_CARD)
+                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                    .corner_radius(CornerRadius::same(3))
+                                    .min_size(Vec2::new(40.0, 18.0)),
+                                )
+                                .on_hover_text("Clear affix filters and revert to base Mageblood")
+                                .clicked()
+                        {
+                            slots = [None; 4];
+                            changed = true;
+                        }
+                        ui.label(
+                            RichText::new("Trade 2")
+                                .font(Self::font_mono(9.0))
+                                .color(TEXT_MUTED),
+                        )
+                        .on_hover_text(
+                            "Selecting any Mage's Legacy affix queries live GGG Trade 2 listings for that exact combination and stack count.",
+                        );
+                    });
+                });
+
+                // 2x2 grid of 4 affix slots
+                let col_gap = 6.0_f32;
+                let slot_w = ((inner_w - col_gap) * 0.5).floor().max(64.0);
+                for row_start in [0usize, 2usize] {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = col_gap;
+                        for offset in 0..2 {
+                            let idx = row_start + offset;
+                            let cur_label = match slots[idx] {
+                                Some(name) => format!("{}: {name}", idx + 1),
+                                None => format!("{}: Any", idx + 1),
+                            };
+                            let prev = slots[idx];
+                            let combo_resp = egui::ComboBox::from_id_salt((
+                                "poe2_mageblood_slot",
+                                goal.id,
+                                idx,
+                            ))
+                            .width(slot_w)
+                            .selected_text(
+                                RichText::new(cur_label)
+                                    .font(FontId::proportional(11.0))
+                                    .color(if prev.is_some() {
+                                        TEXT_PRIMARY
+                                    } else {
+                                        TEXT_MUTED
+                                    }),
+                            )
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut slots[idx], None, "Any (unfiltered)");
+                                for leg in crate::goals::POE2_MAGES_LEGACIES {
+                                    let opt_label = format!("{} ({})", leg.name, leg.short_effect);
+                                    ui.selectable_value(&mut slots[idx], Some(leg.name), opt_label)
+                                        .on_hover_text(format!(
+                                            "Legacy of {}: {}",
+                                            leg.name, leg.full_effect
+                                        ));
+                                }
+                            });
+                            if let Some(sel_name) = slots[idx] {
+                                if let Some(leg) = crate::goals::lookup_poe2_mages_legacy(sel_name) {
+                                    combo_resp.response.on_hover_text(format!(
+                                        "Legacy of {}: {}",
+                                        leg.name, leg.full_effect
+                                    ));
+                                }
+                            }
+                            if slots[idx] != prev {
+                                changed = true;
+                            }
+                        }
+                    });
+                }
+
+                // Duplicate-stacking summary footer
+                let dupes = crate::goals::poe2_mageblood_duplicate_count(&slots);
+                let note = if !slots.iter().any(|s| s.is_some()) {
+                    "Pick up to 4 Legacies (duplicates stack) to price exact rolls live.".to_string()
+                } else if dupes > 0 {
+                    format!(
+                        "{dupes} duplicate {} -> +{}% to +{}% effect on all Legacies",
+                        if dupes == 1 { "Legacy" } else { "Legacies" },
+                        dupes * 25,
+                        dupes * 50
+                    )
+                } else {
+                    "No duplicate Legacies selected (0% duplicate bonus).".to_string()
+                };
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(note)
+                            .font(FontId::proportional(10.0))
+                            .color(if dupes > 0 { POE2_ACCENT } else { TEXT_MUTED }),
+                    )
+                    .wrap(),
+                );
+            });
+
+        if changed {
+            let next_var = crate::goals::format_poe2_mageblood_variant(&slots);
+            self.pending_select_goal = Some((goal.name.clone(), next_var.clone()));
+            self.handle.send(TrackerCommand::SetPoe2GoalVariant {
+                id: goal.id,
+                variant: next_var,
+            });
+        }
     }
 
     fn clean_goal_variant_for_tooltip(goal: &TrackedGoal) -> String {
