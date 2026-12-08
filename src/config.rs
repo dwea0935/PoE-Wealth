@@ -29,6 +29,23 @@ pub fn default_currency_rate_pairs() -> Vec<CurrencyRatePair> {
     ]
 }
 
+pub fn default_poe2_currency_rate_pairs() -> Vec<CurrencyRatePair> {
+    vec![
+        CurrencyRatePair {
+            base: "Divine Orb".to_string(),
+            quote: "Exalted Orb".to_string(),
+        },
+        CurrencyRatePair {
+            base: "Chaos Orb".to_string(),
+            quote: "Exalted Orb".to_string(),
+        },
+        CurrencyRatePair {
+            base: "Mirror of Kalandra".to_string(),
+            quote: "Divine Orb".to_string(),
+        },
+    ]
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
@@ -74,6 +91,9 @@ pub struct AppConfig {
     /// Optional explicit path to Path of Exile 2's `Client.txt`; auto-detected when empty.
     #[serde(default)]
     pub poe2_client_log_path: String,
+    /// Configurable PoE 2 currency conversion pairs shown on the PoE 2 Overview Rates card (1 to 3 pairs).
+    #[serde(default = "default_poe2_currency_rate_pairs")]
+    pub poe2_currency_rate_pairs: Vec<CurrencyRatePair>,
 }
 
 fn default_poe2_league() -> String {
@@ -119,6 +139,7 @@ impl Default for AppConfig {
             poe2_client_log_path: guess_poe2_client_log_path()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default(),
+            poe2_currency_rate_pairs: default_poe2_currency_rate_pairs(),
         }
     }
 }
@@ -459,6 +480,14 @@ pub fn price_cache_path(league: &str) -> PathBuf {
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
     app_data_dir().join(format!("prices_{safe}.json"))
+}
+
+pub fn poe2_price_cache_path(league: &str) -> PathBuf {
+    let safe: String = league
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    app_data_dir().join(format!("poe2_prices_{safe}.json"))
 }
 
 pub fn load_config() -> AppConfig {

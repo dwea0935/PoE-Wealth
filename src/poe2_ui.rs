@@ -27,8 +27,8 @@ pub(super) const POE2_STASH_CATEGORIES: &[&str] = &[
 ];
 
 pub(super) const POE2_CURRENCY_NAMES: &[&str] = &[
-    "Exalted Orb",
     "Divine Orb",
+    "Exalted Orb",
     "Chaos Orb",
     "Mirror of Kalandra",
     "Regal Orb",
@@ -38,23 +38,6 @@ pub(super) const POE2_CURRENCY_NAMES: &[&str] = &[
     "Orb of Annulment",
     "Gemcutter's Prism",
 ];
-
-fn poe2_default_rate_pairs() -> Vec<CurrencyRatePair> {
-    vec![
-        CurrencyRatePair {
-            base: "Divine Orb".to_string(),
-            quote: "Exalted Orb".to_string(),
-        },
-        CurrencyRatePair {
-            base: "Chaos Orb".to_string(),
-            quote: "Exalted Orb".to_string(),
-        },
-        CurrencyRatePair {
-            base: "Mirror of Kalandra".to_string(),
-            quote: "Divine Orb".to_string(),
-        },
-    ]
-}
 
 fn poe2_currency_short_badge(name: &str) -> (&'static str, Color32) {
     match name {
@@ -88,7 +71,6 @@ pub(super) struct Poe2UiState {
     pub draft_auto_snapshot_mins: u32,
     pub draft_auto_price_mins: u32,
     pub draft_include_gear: bool,
-    pub rate_pairs: Vec<CurrencyRatePair>,
 }
 
 impl Default for Poe2UiState {
@@ -108,7 +90,6 @@ impl Default for Poe2UiState {
             draft_auto_snapshot_mins: 30,
             draft_auto_price_mins: 5,
             draft_include_gear: false,
-            rate_pairs: poe2_default_rate_pairs(),
         }
     }
 }
@@ -222,185 +203,6 @@ fn render_poe2_last_snapshot_kpi_card(ui: &mut egui::Ui, width: f32) {
             TEXT_SECONDARY,
         );
     });
-}
-
-/// Renders the PoE 2 `CURRENCY RATES` KPI card (exact 104px 3-column layout matching PoE 1,
-/// without hover highlight boxes or redundant tooltips).
-fn render_poe2_currency_rates_kpi_card(
-    ui: &mut egui::Ui,
-    width: f32,
-    pairs: &[CurrencyRatePair],
-) -> bool {
-    let mut edit_clicked = false;
-    let shown: Vec<&CurrencyRatePair> = pairs.iter().take(3).collect();
-    let count = shown.len().max(1);
-
-    column_card(ui, width, 104.0, |ui| {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        let inner_w = ui.available_width();
-
-        // Row 1 (16px): CURRENCY RATES | EDIT (ALL-CAPS 10pt semibold matching sibling headers)
-        let (hdr_sz, _, _) = fit_paired_font_size(
-            ui.painter(),
-            "CURRENCY RATES",
-            "EDIT",
-            8.0,
-            inner_w,
-            PoeWealthApp::font_semibold,
-            10.0,
-            8.0,
-        );
-        ui.allocate_ui_with_layout(
-            Vec2::new(inner_w, 16.0),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.label(
-                    RichText::new("CURRENCY RATES")
-                        .font(PoeWealthApp::font_semibold(hdr_sz))
-                        .color(TEXT_MUTED),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let font = PoeWealthApp::font_semibold(hdr_sz);
-                    let galley = ui
-                        .painter()
-                        .layout_no_wrap("EDIT".to_string(), font.clone(), TEXT_MUTED);
-                    let (r, resp) = ui.allocate_exact_size(
-                        Vec2::new(galley.size().x + 4.0, 16.0),
-                        egui::Sense::click(),
-                    );
-                    let hov = resp.hovered();
-                    let col = if hov { POE2_ACCENT } else { TEXT_MUTED };
-                    ui.painter()
-                        .text(r.center(), egui::Align2::CENTER_CENTER, "EDIT", font, col);
-                    if hov {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        ui.painter().line_segment(
-                            [
-                                egui::pos2(r.left() + 2.0, r.bottom() - 1.0),
-                                egui::pos2(r.right() - 2.0, r.bottom() - 1.0),
-                            ],
-                            Stroke::new(1.0_f32, col),
-                        );
-                    }
-                    if resp.clicked() {
-                        edit_clicked = true;
-                    }
-                });
-            },
-        );
-
-        ui.add_space(5.0);
-
-        // Row 2 (53px): 1..3 side-by-side conversion columns separated by 1px vertical hairlines
-        let sep_w = if count > 1 { 7.0 } else { 0.0 };
-        let slot_w = ((inner_w - sep_w * (count - 1) as f32) / count as f32)
-            .floor()
-            .max(38.0);
-        let slot_h = 53.0_f32;
-        let (raw_badge_sz, arrow_w, base_val_font_sz) = if count == 1 {
-            (24.0_f32, 14.0_f32, 18.0_f32)
-        } else if slot_w >= 82.0 {
-            (22.0, 11.0, 15.0)
-        } else if slot_w >= 56.0 {
-            (20.0, 9.5, 14.0)
-        } else {
-            (17.0, 8.0, 12.5)
-        };
-        let badge_sz = raw_badge_sz.min(((slot_w - arrow_w - 4.0) * 0.5).max(12.0));
-
-        ui.allocate_ui_with_layout(
-            Vec2::new(inner_w, slot_h),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                for (idx, pair) in shown.iter().enumerate() {
-                    if idx > 0 {
-                        let (sr, _) = ui.allocate_exact_size(
-                            Vec2::new(sep_w, slot_h),
-                            egui::Sense::hover(),
-                        );
-                        ui.painter().line_segment(
-                            [
-                                egui::pos2(sr.center().x, sr.top() + 6.0),
-                                egui::pos2(sr.center().x, sr.bottom() - 6.0),
-                            ],
-                            Stroke::new(1.0_f32, BORDER_SUBTLE),
-                        );
-                    }
-
-                    let (slot, _) =
-                        ui.allocate_exact_size(Vec2::new(slot_w, slot_h), egui::Sense::hover());
-                    let p = ui.painter_at(slot);
-
-                    let icon_y = slot.top() + badge_sz * 0.5 + 2.0;
-                    let total_ic_w = badge_sz * 2.0 + arrow_w;
-                    let start_x = slot.center().x - total_ic_w * 0.5;
-                    let base_c = egui::pos2(start_x + badge_sz * 0.5, icon_y);
-                    let quote_c = egui::pos2(start_x + badge_sz + arrow_w + badge_sz * 0.5, icon_y);
-                    let (b_txt, b_col) = poe2_currency_short_badge(&pair.base);
-                    let (q_txt, q_col) = poe2_currency_short_badge(&pair.quote);
-                    let radius = badge_sz * 0.48;
-
-                    for (center, lbl, col) in [(base_c, b_txt, b_col), (quote_c, q_txt, q_col)] {
-                        p.circle_filled(center, radius, BG_INPUT);
-                        p.circle_stroke(center, radius, Stroke::new(1.0_f32, col));
-                        p.text(
-                            center,
-                            egui::Align2::CENTER_CENTER,
-                            lbl,
-                            PoeWealthApp::font_mono_bold((badge_sz * 0.34).clamp(6.5, 8.5)),
-                            col,
-                        );
-                    }
-
-                    let ax = start_x + badge_sz + arrow_w * 0.5;
-                    let half_len = (arrow_w * 0.28).clamp(2.0, 3.8);
-                    let arr_col = TEXT_MUTED;
-                    p.line_segment(
-                        [
-                            egui::pos2(ax - half_len, icon_y),
-                            egui::pos2(ax + half_len, icon_y),
-                        ],
-                        Stroke::new(1.2_f32, arr_col),
-                    );
-                    p.line_segment(
-                        [
-                            egui::pos2(ax + half_len - 2.3, icon_y - 2.2),
-                            egui::pos2(ax + half_len, icon_y),
-                        ],
-                        Stroke::new(1.2_f32, arr_col),
-                    );
-                    p.line_segment(
-                        [
-                            egui::pos2(ax + half_len - 2.3, icon_y + 2.2),
-                            egui::pos2(ax + half_len, icon_y),
-                        ],
-                        Stroke::new(1.2_f32, arr_col),
-                    );
-
-                    let val_txt = "--";
-                    let (fitted_val_sz, _) = fit_single_font_size(
-                        &p,
-                        val_txt,
-                        PoeWealthApp::font_mono_bold,
-                        (slot_w - 4.0).max(20.0),
-                        base_val_font_sz,
-                        9.5,
-                    );
-                    let val_y = slot.bottom() - 10.5;
-                    p.text(
-                        egui::pos2(slot.center().x, val_y),
-                        egui::Align2::CENTER_CENTER,
-                        val_txt,
-                        PoeWealthApp::font_mono_bold(fitted_val_sz),
-                        TEXT_MUTED,
-                    );
-                }
-            },
-        );
-    });
-
-    edit_clicked
 }
 
 struct Poe2InventoryLayout {
@@ -586,13 +388,289 @@ fn compute_poe2_inventory_layout(origin: egui::Pos2, u: f32) -> Poe2InventoryLay
 }
 
 impl PoeWealthApp {
+    pub(super) fn collect_poe2_rate_pairs_and_names(
+        state: &TrackerState,
+    ) -> (Vec<CurrencyRatePair>, Vec<String>) {
+        let pairs: Vec<CurrencyRatePair> = if state.config.poe2_currency_rate_pairs.is_empty() {
+            crate::config::default_poe2_currency_rate_pairs()
+        } else {
+            state
+                .config
+                .poe2_currency_rate_pairs
+                .iter()
+                .take(3)
+                .cloned()
+                .collect()
+        };
+        let mut names: Vec<String> = if !state.poe2_prices.cached_currency_names.is_empty() {
+            state.poe2_prices.cached_currency_names.clone()
+        } else {
+            POE2_CURRENCY_NAMES.iter().map(|s| (*s).to_string()).collect()
+        };
+        for p in &pairs {
+            if !names.iter().any(|n| n.eq_ignore_ascii_case(&p.base)) {
+                names.push(p.base.clone());
+            }
+            if !names.iter().any(|n| n.eq_ignore_ascii_case(&p.quote)) {
+                names.push(p.quote.clone());
+            }
+        }
+        (pairs, names)
+    }
+
+    /// Renders the live PoE 2 `CURRENCY RATES` KPI card with official PoE 2 CDN orb icons,
+    /// live `poe.ninja/poe2` conversion ratios, and the floating `EDIT` configurator trigger.
+    fn render_poe2_currency_rates_kpi_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &TrackerState,
+        width: f32,
+    ) {
+        let pairs: Vec<CurrencyRatePair> = if state.config.poe2_currency_rate_pairs.is_empty() {
+            crate::config::default_poe2_currency_rate_pairs()
+        } else {
+            state
+                .config
+                .poe2_currency_rate_pairs
+                .iter()
+                .take(3)
+                .cloned()
+                .collect()
+        };
+        let count = pairs.len().clamp(1, 3);
+        let mut toggle_open = false;
+        let mut edit_rect = egui::Rect::NOTHING;
+        let mut card_right = 0.0_f32;
+        let mut card_bottom = 0.0_f32;
+
+        column_card(ui, width, 104.0, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let inner_w = ui.available_width();
+            let card_rect_approx = ui.max_rect();
+            card_right = card_rect_approx.right() + 14.0;
+            card_bottom = ui.cursor().top() + 74.0 + 16.0;
+
+            let lbl_txt = if self.rates_picker_open {
+                "DONE"
+            } else {
+                "EDIT"
+            };
+            let (hdr_sz, _, _) = fit_paired_font_size(
+                ui.painter(),
+                "CURRENCY RATES",
+                lbl_txt,
+                8.0,
+                inner_w,
+                Self::font_semibold,
+                10.0,
+                8.0,
+            );
+            ui.allocate_ui_with_layout(
+                Vec2::new(inner_w, 16.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.label(
+                        RichText::new("CURRENCY RATES")
+                            .font(Self::font_semibold(hdr_sz))
+                            .color(TEXT_MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let font = Self::font_semibold(hdr_sz);
+                        let galley = ui.painter().layout_no_wrap(
+                            lbl_txt.to_string(),
+                            font.clone(),
+                            TEXT_MUTED,
+                        );
+                        let (r, resp) = ui.allocate_exact_size(
+                            Vec2::new(galley.size().x + 4.0, 16.0),
+                            egui::Sense::click(),
+                        );
+                        let active_vis = self.rates_picker_open || resp.hovered();
+                        let col = if active_vis { POE2_ACCENT } else { TEXT_MUTED };
+                        ui.painter()
+                            .text(r.center(), egui::Align2::CENTER_CENTER, lbl_txt, font, col);
+                        if active_vis {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(r.left() + 2.0, r.bottom() - 1.0),
+                                    egui::pos2(r.right() - 2.0, r.bottom() - 1.0),
+                                ],
+                                Stroke::new(1.0_f32, col),
+                            );
+                        }
+                        edit_rect = r;
+                        if resp.clicked() {
+                            toggle_open = true;
+                        }
+                    });
+                },
+            );
+
+            ui.add_space(5.0);
+
+            let sep_w = if count > 1 { 7.0 } else { 0.0 };
+            let slot_w = ((inner_w - sep_w * (count - 1) as f32) / count as f32)
+                .floor()
+                .max(38.0);
+            let slot_h = 53.0_f32;
+            let (raw_ic_sz, arrow_w, base_val_font_sz) = if count == 1 {
+                (25.0_f32, 14.0_f32, 18.5_f32)
+            } else if slot_w >= 82.0 {
+                (23.0, 11.0, 15.5)
+            } else if slot_w >= 56.0 {
+                (21.0, 9.5, 15.0)
+            } else {
+                (17.5, 8.0, 13.0)
+            };
+            let ic_sz = raw_ic_sz.min(((slot_w - arrow_w - 4.0) * 0.5).max(12.0));
+
+            ui.allocate_ui_with_layout(
+                Vec2::new(inner_w, slot_h),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    for (idx, pair) in pairs.iter().enumerate() {
+                        if idx > 0 {
+                            let (sr, _) = ui.allocate_exact_size(
+                                Vec2::new(sep_w, slot_h),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(sr.center().x, sr.top() + 6.0),
+                                    egui::pos2(sr.center().x, sr.bottom() - 6.0),
+                                ],
+                                Stroke::new(1.0_f32, BORDER_SUBTLE),
+                            );
+                        }
+
+                        let (slot, _) =
+                            ui.allocate_exact_size(Vec2::new(slot_w, slot_h), egui::Sense::hover());
+                        let p = ui.painter_at(slot);
+
+                        let icon_y = slot.top() + ic_sz * 0.5 + 1.5;
+                        let total_ic_w = ic_sz * 2.0 + arrow_w;
+                        let start_x = slot.center().x - total_ic_w * 0.5;
+                        let base_r = egui::Rect::from_center_size(
+                            egui::pos2(start_x + ic_sz * 0.5, icon_y),
+                            Vec2::splat(ic_sz),
+                        );
+                        let quote_r = egui::Rect::from_center_size(
+                            egui::pos2(start_x + ic_sz + arrow_w + ic_sz * 0.5, icon_y),
+                            Vec2::splat(ic_sz),
+                        );
+
+                        for (rect, currency_name) in [(base_r, &pair.base), (quote_r, &pair.quote)]
+                        {
+                            let url = state.poe2_prices.icon_for(currency_name).unwrap_or("");
+                            if !url.is_empty() && self.icons.get_or_request(url).is_some() {
+                                self.icons.paint_icon_in_rect(&p, rect, url);
+                            } else {
+                                let (lbl, col) = poe2_currency_short_badge(currency_name);
+                                let radius = ic_sz * 0.46;
+                                p.circle_filled(rect.center(), radius, BG_INPUT);
+                                p.circle_stroke(rect.center(), radius, Stroke::new(1.0_f32, col));
+                                p.text(
+                                    rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    lbl,
+                                    Self::font_mono_bold((ic_sz * 0.34).clamp(6.5, 8.5)),
+                                    col,
+                                );
+                            }
+                        }
+
+                        let ax = start_x + ic_sz + arrow_w * 0.5;
+                        let half_len = (arrow_w * 0.28).clamp(2.0, 3.8);
+                        let arr_col = TEXT_MUTED;
+                        p.line_segment(
+                            [
+                                egui::pos2(ax - half_len, icon_y),
+                                egui::pos2(ax + half_len, icon_y),
+                            ],
+                            Stroke::new(1.2_f32, arr_col),
+                        );
+                        p.line_segment(
+                            [
+                                egui::pos2(ax + half_len - 2.3, icon_y - 2.2),
+                                egui::pos2(ax + half_len, icon_y),
+                            ],
+                            Stroke::new(1.2_f32, arr_col),
+                        );
+                        p.line_segment(
+                            [
+                                egui::pos2(ax + half_len - 2.3, icon_y + 2.2),
+                                egui::pos2(ax + half_len, icon_y),
+                            ],
+                            Stroke::new(1.2_f32, arr_col),
+                        );
+
+                        let rate = state.poe2_prices.exchange_rate(&pair.base, &pair.quote);
+                        let val_txt = rate
+                            .map(crate::poe2_pricing::format_poe2_rate)
+                            .unwrap_or_else(|| "--".to_string());
+                        let val_col = if rate.is_some() {
+                            TEXT_PRIMARY
+                        } else {
+                            TEXT_MUTED
+                        };
+                        let val_max_w = (slot_w - 4.0).max(20.0);
+                        let (fitted_val_sz, _) = fit_single_font_size(
+                            &p,
+                            &val_txt,
+                            Self::font_mono_bold,
+                            val_max_w,
+                            base_val_font_sz,
+                            9.5,
+                        );
+                        let mut job = egui::text::LayoutJob::single_section(
+                            val_txt,
+                            egui::TextFormat {
+                                font_id: Self::font_mono_bold(fitted_val_sz),
+                                color: val_col,
+                                ..Default::default()
+                            },
+                        );
+                        job.wrap = egui::text::TextWrapping {
+                            max_width: val_max_w,
+                            max_rows: 1,
+                            break_anywhere: true,
+                            overflow_character: Some('…'),
+                        };
+                        let val_galley = p.layout_job(job);
+                        let val_pos = egui::pos2(
+                            slot.center().x - val_galley.size().x * 0.5,
+                            slot.bottom() - val_galley.size().y - 2.0,
+                        );
+                        p.galley(val_pos, val_galley, val_col);
+                    }
+                },
+            );
+        });
+
+        self.rates_trigger_rect = edit_rect;
+        let popup_w = 436.0_f32;
+        self.rates_picker_anchor = egui::pos2((card_right - popup_w).max(16.0), card_bottom + 4.0);
+        if toggle_open {
+            self.rates_picker_open = !self.rates_picker_open;
+        }
+    }
+
     /// Overview tab in PoE 2 mode (1:1 structural parity with PoE 1 Overview:
     /// 4 equal KPI cards -> 50/50 Net Worth History & Asset Allocation -> full-width Top Holdings).
-    pub(super) fn render_poe2_overview(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn render_poe2_overview(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
         let outer_avail_w = ui.available_width().max(320.0);
         let outer_avail_h = ui.available_height();
-        let mut jump_to_settings = false;
         let mut jump_to_stash = false;
+        let nw_sub = if state.poe2_prices.divine_exalted > 0.0 {
+            format!(
+                "0 ex  |  1 div = {} ex",
+                crate::poe2_pricing::format_poe2_rate(state.poe2_prices.divine_exalted)
+            )
+        } else {
+            "0 ex  |  0 valued stacks".to_string()
+        };
 
         ui.vertical(|ui| {
             let content_top_y = ui.cursor().top();
@@ -604,39 +682,23 @@ impl PoeWealthApp {
                 let card_w = ((avail_w - gap * 3.0) / 4.0).floor();
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
-                    render_net_worth_kpi_card(
-                        ui,
-                        card_w,
-                        "0.00 div",
-                        "0 ex  |  0 valued stacks",
-                        None,
-                    );
+                    render_net_worth_kpi_card(ui, card_w, "0.00 div", &nw_sub, None);
                     render_poe2_last_snapshot_kpi_card(ui, card_w);
                     render_active_goal_kpi_card(ui, None, card_w, None, POE2_ACCENT);
-                    if render_poe2_currency_rates_kpi_card(ui, card_w, &self.poe2_ui.rate_pairs) {
-                        jump_to_settings = true;
-                    }
+                    self.render_poe2_currency_rates_kpi_card(ui, state, card_w);
                 });
             } else {
                 let card_w = ((avail_w - gap) / 2.0).floor();
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
-                    render_net_worth_kpi_card(
-                        ui,
-                        card_w,
-                        "0.00 div",
-                        "0 ex  |  0 valued stacks",
-                        None,
-                    );
+                    render_net_worth_kpi_card(ui, card_w, "0.00 div", &nw_sub, None);
                     render_poe2_last_snapshot_kpi_card(ui, card_w);
                 });
                 ui.add_space(gap);
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
                     render_active_goal_kpi_card(ui, None, card_w, None, POE2_ACCENT);
-                    if render_poe2_currency_rates_kpi_card(ui, card_w, &self.poe2_ui.rate_pairs) {
-                        jump_to_settings = true;
-                    }
+                    self.render_poe2_currency_rates_kpi_card(ui, state, card_w);
                 });
             }
 
@@ -753,9 +815,7 @@ impl PoeWealthApp {
             });
         });
 
-        if jump_to_settings {
-            self.switch_tab(NavTab::Settings);
-        } else if jump_to_stash {
+        if jump_to_stash {
             self.switch_tab(NavTab::Inventory);
         }
     }
@@ -2003,6 +2063,7 @@ impl PoeWealthApp {
                         self.render_poe2_settings_auth_card(ui, state, col_w, 420.0);
                         self.render_poe2_settings_tracking_card(
                             ui,
+                            state,
                             col_w,
                             420.0,
                             &mut jump_to_stash,
@@ -2011,7 +2072,13 @@ impl PoeWealthApp {
                 } else {
                     self.render_poe2_settings_auth_card(ui, state, col_w, 0.0);
                     ui.add_space(gap);
-                    self.render_poe2_settings_tracking_card(ui, col_w, 0.0, &mut jump_to_stash);
+                    self.render_poe2_settings_tracking_card(
+                        ui,
+                        state,
+                        col_w,
+                        0.0,
+                        &mut jump_to_stash,
+                    );
                 }
 
                 ui.add_space(14.0);
@@ -2418,10 +2485,13 @@ impl PoeWealthApp {
     fn render_poe2_settings_tracking_card(
         &mut self,
         ui: &mut egui::Ui,
+        state: &TrackerState,
         col_w: f32,
         min_h: f32,
         go_stash: &mut bool,
     ) {
+        let (mut rate_pairs, cur_names) = Self::collect_poe2_rate_pairs_and_names(state);
+        let mut rates_changed = false;
         let p2 = &mut self.poe2_ui;
         column_card(ui, col_w, min_h, |ui| {
             ui.label(
@@ -2509,36 +2579,34 @@ impl PoeWealthApp {
             ui.separator();
             ui.add_space(10.0);
 
-            let cur_names: Vec<String> = POE2_CURRENCY_NAMES
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect();
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!(
                         "OVERVIEW CURRENCY RATES ({}/3 PAIRS)",
-                        p2.rate_pairs.len()
+                        rate_pairs.len()
                     ))
                     .font(Self::font_semibold(10.0))
                     .color(TEXT_MUTED),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("Reset").clicked() {
-                        p2.rate_pairs = poe2_default_rate_pairs();
+                        rate_pairs = crate::config::default_poe2_currency_rate_pairs();
+                        rates_changed = true;
                     }
-                    if p2.rate_pairs.len() < 3 && ui.small_button("+ Add").clicked() {
-                        p2.rate_pairs.push(CurrencyRatePair {
+                    if rate_pairs.len() < 3 && ui.small_button("+ Add").clicked() {
+                        rate_pairs.push(CurrencyRatePair {
                             base: "Mirror of Kalandra".to_string(),
                             quote: "Divine Orb".to_string(),
                         });
+                        rates_changed = true;
                     }
                 });
             });
             ui.add_space(6.0);
             let row_w = ui.available_width();
-            let _ = Self::render_currency_rate_pair_rows(
+            if Self::render_currency_rate_pair_rows(
                 ui,
-                &mut p2.rate_pairs,
+                &mut rate_pairs,
                 &cur_names,
                 "poe2_set_rate",
                 row_w,
@@ -2546,8 +2614,15 @@ impl PoeWealthApp {
                 28.0,
                 18.0,
                 4.0,
-            );
+            ) {
+                rates_changed = true;
+            }
         });
+        if rates_changed {
+            self.draft_cfg.poe2_currency_rate_pairs = rate_pairs.clone();
+            self.handle
+                .send(TrackerCommand::UpdatePoe2CurrencyRatePairs(rate_pairs));
+        }
     }
 }
 
@@ -2672,7 +2747,7 @@ mod tests {
                     egui::CentralPanel::default().show(ctx, |ui| match app.game_mode {
                         GameMode::Poe1 => app.render_overview(ui, &state),
                         GameMode::Poe2 => match app.active_tab {
-                            NavTab::Overview => app.render_poe2_overview(ui),
+                            NavTab::Overview => app.render_poe2_overview(ui, &state),
                             NavTab::Inventory => app.render_poe2_inventory(ui),
                             NavTab::Goals => app.render_poe2_goals(ui),
                             NavTab::Snapshots => app.render_poe2_snapshots(ui),
@@ -2740,17 +2815,30 @@ mod tests {
                 && p2_texts.iter().any(|s| s == "ACTIVE GOAL")
                 && p2_texts.iter().any(|s| s == "ASSET ALLOCATION")
                 && p2_texts.iter().any(|s| s == "TOP HOLDINGS (0)")
+                && p2_texts.iter().any(|s| s == "1,208")
+                && p2_texts.iter().any(|s| s == "650")
                 && !p2_texts.iter().any(|s| s == "RECENT SNAPSHOTS"),
-            "PoE 2 Overview must mirror PoE 1 layout (Active Goal, Asset Allocation, Top Holdings, no Recent Snapshots); saw: {p2_texts:?}"
+            "PoE 2 Overview must render live exchange rates (1,208 / 650), Active Goal, Asset Allocation, Top Holdings; saw: {p2_texts:?}"
         );
 
-        // 3. Clicking disabled header action buttons in PoE 2 mode must emit ZERO commands
-        for btn_lbl in ["Sync Stash", "Sync Char", "Update Prices"] {
+        // 3. Disabled PoE 2 header buttons emit ZERO commands; enabled `Update Prices` emits RefreshPoe2Prices
+        for btn_lbl in ["Sync Stash", "Sync Char"] {
             let pos = find_text_center(&after_p2.shapes, btn_lbl)
                 .unwrap_or_else(|| panic!("Header button {btn_lbl} missing in PoE 2 mode"));
             let _ = click_at(&mut app, pos);
         }
         assert!(cmd_rx.try_recv().is_err());
+
+        let price_pos = find_text_center(&after_p2.shapes, "Update Prices")
+            .expect("Update Prices button must render in PoE 2 mode");
+        let _ = click_at(&mut app, price_pos);
+        match cmd_rx
+            .try_recv()
+            .expect("Update Prices must dispatch RefreshPoe2Prices")
+        {
+            TrackerCommand::RefreshPoe2Prices { force } => assert!(force),
+            other => panic!("Unexpected command: {other:?}"),
+        }
 
         // 4. All remaining 5 PoE 2 tabs match PoE 1 structure cleanly
         app.active_tab = NavTab::Inventory;

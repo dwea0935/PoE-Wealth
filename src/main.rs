@@ -11,6 +11,7 @@ mod linux_webview;
 mod login_window;
 mod oauth;
 mod poe2_api;
+mod poe2_pricing;
 mod poe_api;
 mod pricing;
 mod rate_limit;

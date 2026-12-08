@@ -1289,6 +1289,7 @@ impl eframe::App for PoeWealthApp {
             || state.character_gear_loading
             || state.oauth_in_flight
             || state.poe2_characters_loading
+            || state.poe2_prices_loading
             || trade_active
         {
             ctx.request_repaint();
@@ -1326,7 +1327,7 @@ impl eframe::App for PoeWealthApp {
                     NavTab::Settings => self.render_settings(ui, &state),
                 },
                 GameMode::Poe2 => match self.active_tab {
-                    NavTab::Overview => self.render_poe2_overview(ui),
+                    NavTab::Overview => self.render_poe2_overview(ui, &state),
                     NavTab::Snapshots => self.render_poe2_snapshots(ui),
                     NavTab::Inventory => self.render_poe2_inventory(ui),
                     NavTab::Goals => self.render_poe2_goals(ui),
@@ -1504,12 +1505,9 @@ impl PoeWealthApp {
         if self.char_picker_open {
             self.render_char_picker_popup(ctx, state);
         }
-        if self.game_mode == GameMode::Poe1
-            && self.rates_picker_open
-            && self.active_tab == NavTab::Overview
-        {
+        if self.rates_picker_open && self.active_tab == NavTab::Overview {
             self.render_currency_rates_popup(ctx, state);
-        } else if self.game_mode != GameMode::Poe1 || self.active_tab != NavTab::Overview {
+        } else if self.active_tab != NavTab::Overview {
             self.rates_picker_open = false;
         }
     }
@@ -2637,7 +2635,12 @@ impl PoeWealthApp {
             return;
         }
 
-        let (mut pairs, currency_names) = Self::collect_rate_pairs_and_names(state);
+        let is_poe2 = self.game_mode == GameMode::Poe2;
+        let (mut pairs, currency_names) = if is_poe2 {
+            Self::collect_poe2_rate_pairs_and_names(state)
+        } else {
+            Self::collect_rate_pairs_and_names(state)
+        };
 
         let popup_w = 436.0_f32;
         let inner_w = popup_w - 24.0;
@@ -2647,6 +2650,7 @@ impl PoeWealthApp {
         let area_resp = egui::Area::new(egui::Id::new("currency_rates_floating_popup"))
             .order(egui::Order::Foreground)
             .fixed_pos(self.rates_picker_anchor)
+            .fade_in(false)
             .interactable(true)
             .show(ctx, |ui| {
                 egui::Frame::new()
@@ -2685,7 +2689,7 @@ impl PoeWealthApp {
                             ui,
                             &mut pairs,
                             &currency_names,
-                            "rate_pop",
+                            if is_poe2 { "poe2_rate_pop" } else { "rate_pop" },
                             inner_w,
                             6.0,
                             32.0,
@@ -2698,7 +2702,20 @@ impl PoeWealthApp {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             if pairs.len() < 3 && ui.small_button("+ Add Pair").clicked() {
-                                let next = Self::next_default_currency_pair(pairs.len());
+                                let next = if is_poe2 {
+                                    match pairs.len() {
+                                        1 => CurrencyRatePair {
+                                            base: "Chaos Orb".to_string(),
+                                            quote: "Exalted Orb".to_string(),
+                                        },
+                                        _ => CurrencyRatePair {
+                                            base: "Mirror of Kalandra".to_string(),
+                                            quote: "Divine Orb".to_string(),
+                                        },
+                                    }
+                                } else {
+                                    Self::next_default_currency_pair(pairs.len())
+                                };
                                 pairs.push(next);
                                 changed = true;
                             }
@@ -2706,7 +2723,11 @@ impl PoeWealthApp {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if ui.small_button("Reset Defaults").clicked() {
-                                        pairs = default_currency_rate_pairs();
+                                        pairs = if is_poe2 {
+                                            crate::config::default_poe2_currency_rate_pairs()
+                                        } else {
+                                            default_currency_rate_pairs()
+                                        };
                                         changed = true;
                                     }
                                 },
@@ -2716,9 +2737,15 @@ impl PoeWealthApp {
             });
 
         if changed {
-            self.draft_cfg.currency_rate_pairs = pairs.clone();
-            self.handle
-                .send(TrackerCommand::UpdateCurrencyRatePairs(pairs));
+            if is_poe2 {
+                self.draft_cfg.poe2_currency_rate_pairs = pairs.clone();
+                self.handle
+                    .send(TrackerCommand::UpdatePoe2CurrencyRatePairs(pairs));
+            } else {
+                self.draft_cfg.currency_rate_pairs = pairs.clone();
+                self.handle
+                    .send(TrackerCommand::UpdateCurrencyRatePairs(pairs));
+            }
         }
         if close_now {
             self.rates_picker_open = false;
@@ -3894,15 +3921,24 @@ impl PoeWealthApp {
                                             Some("PoE 2 character API integration pending"),
                                         );
                                         ui.add_space(BTN_GAP);
-                                        let _ = render_action_btn(
+                                        let p2_price_lbl = if state.poe2_prices_loading {
+                                            "Updating..."
+                                        } else {
+                                            "Update Prices"
+                                        };
+                                        if render_action_btn(
                                             ui,
-                                            "Update Prices",
+                                            p2_price_lbl,
                                             108.0,
-                                            false,
+                                            !state.poe2_prices_loading,
                                             POE2_ACCENT,
                                             POE2_ACCENT_DIM,
-                                            Some("PoE 2 pricing API integration pending"),
-                                        );
+                                            Some("Fetch latest poe.ninja/poe2 prices and official PoE 2 icons"),
+                                        ) {
+                                            self.handle.send(TrackerCommand::RefreshPoe2Prices {
+                                                force: true,
+                                            });
+                                        }
                                     } else {
                                     // 4. Sync Stash button
                                     if sync_running {
@@ -4182,6 +4218,11 @@ impl PoeWealthApp {
                                     (
                                         "Fetching PoE 2 profile, leagues, and characters..."
                                             .to_string(),
+                                        POE2_ACCENT,
+                                    )
+                                } else if state.poe2_prices_loading {
+                                    (
+                                        "Fetching poe.ninja/poe2 prices and icons...".to_string(),
                                         POE2_ACCENT,
                                     )
                                 } else if let Some(ref err) = state.oauth_error {
