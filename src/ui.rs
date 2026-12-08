@@ -2400,26 +2400,35 @@ impl PoeWealthApp {
                 },
             );
 
-            ui.add_space(5.0);
+            ui.add_space(4.0);
 
-            // Side-by-side icon-driven conversion columns (exact 53px -> 16 + 5 + 53 = 74px inner = 104px outer!)
-            let sep_w = if count > 1 { 7.0 } else { 0.0 };
+            // Side-by-side icon-driven conversion columns (54px -> 16 + 4 + 54 = 74px inner = 104px outer):
+            // - Icon band (`y = 20..56`, center `38.0`): large anti-aliased orb icons aligned on Row 2 midline
+            // - Rate row (`y = 58..74`, center `66.0`): exact Row 3 baseline & 11pt `TEXT_SECONDARY` typography
+            //   matching `NET WORTH`, `LAST SNAPSHOT`, and `ACTIVE GOAL` bottom captions.
+            let sep_w = if count > 1 {
+                if inner_w >= 230.0 { 6.0 } else { 5.0 }
+            } else {
+                0.0
+            };
             let slot_w = ((inner_w - sep_w * (count - 1) as f32) / count as f32)
                 .floor()
                 .max(38.0);
-            let slot_h = 53.0;
-            let (raw_base_sz, arrow_w, raw_quote_sz, base_val_font_sz) = if count == 1 {
-                (25.0_f32, 14.0_f32, 25.0_f32, 18.5_f32)
-            } else if slot_w >= 82.0 {
-                (23.0, 11.0, 23.0, 15.5)
-            } else if slot_w >= 56.0 {
-                (21.0, 9.5, 21.0, 15.0)
+            let slot_h = 54.0_f32;
+            let (raw_ic_sz, arrow_w) = if count == 1 {
+                (36.0_f32, 15.0_f32)
+            } else if count == 2 {
+                (36.0, 13.0)
+            } else if slot_w >= 84.0 {
+                (34.0, 11.0)
+            } else if slot_w >= 64.0 {
+                (30.0, 9.0)
             } else {
-                (17.5, 8.0, 17.5, 13.0)
+                (26.0, 7.5)
             };
-            let max_ic_sz = ((slot_w - arrow_w - 4.0) * 0.5).max(12.0);
-            let base_sz = raw_base_sz.min(max_ic_sz);
-            let quote_sz = raw_quote_sz.min(max_ic_sz);
+            let ic_sz = raw_ic_sz
+                .min(((slot_w - arrow_w - 3.0) * 0.5).floor())
+                .clamp(16.0, 36.0);
 
             ui.allocate_ui_with_layout(
                 Vec2::new(inner_w, slot_h),
@@ -2434,8 +2443,8 @@ impl PoeWealthApp {
                             );
                             ui.painter().line_segment(
                                 [
-                                    egui::pos2(sr.center().x, sr.top() + 6.0),
-                                    egui::pos2(sr.center().x, sr.bottom() - 6.0),
+                                    egui::pos2(sr.center().x, sr.top() + 4.0),
+                                    egui::pos2(sr.center().x, sr.bottom() - 2.0),
                                 ],
                                 Stroke::new(1.0_f32, BORDER_SUBTLE),
                             );
@@ -2445,17 +2454,17 @@ impl PoeWealthApp {
                             ui.allocate_exact_size(Vec2::new(slot_w, slot_h), egui::Sense::hover());
                         let p = ui.painter_at(slot);
 
-                        // Row 1: [Base Icon] -> [Quote Icon]
-                        let icon_y = slot.top() + base_sz * 0.5 + 1.5;
-                        let total_ic_w = base_sz + arrow_w + quote_sz;
+                        // Row 2 band (`slot.top()..slot.top() + 36`, center = `inner_top + 38`)
+                        let icon_y = slot.top() + 18.0;
+                        let total_ic_w = ic_sz * 2.0 + arrow_w;
                         let start_x = slot.center().x - total_ic_w * 0.5;
                         let base_r = egui::Rect::from_center_size(
-                            egui::pos2(start_x + base_sz * 0.5, icon_y),
-                            Vec2::splat(base_sz),
+                            egui::pos2(start_x + ic_sz * 0.5, icon_y),
+                            Vec2::splat(ic_sz),
                         );
                         let quote_r = egui::Rect::from_center_size(
-                            egui::pos2(start_x + base_sz + arrow_w + quote_sz * 0.5, icon_y),
-                            Vec2::splat(quote_sz),
+                            egui::pos2(start_x + ic_sz + arrow_w + ic_sz * 0.5, icon_y),
+                            Vec2::splat(ic_sz),
                         );
 
                         let base_url = state.prices.currency_icon_url(&pair.base);
@@ -2464,50 +2473,55 @@ impl PoeWealthApp {
                         self.icons.paint_icon_in_rect(&p, quote_r, &quote_url);
 
                         // Crisp vector right-arrow between currency icons
-                        let ax = start_x + base_sz + arrow_w * 0.5;
-                        let half_len = (arrow_w * 0.28).clamp(2.0, 3.8);
+                        let ax = start_x + ic_sz + arrow_w * 0.5;
+                        let half_len = (arrow_w * 0.28).clamp(2.2, 4.2);
                         let arr_col = TEXT_MUTED;
                         p.line_segment(
                             [
                                 egui::pos2(ax - half_len, icon_y),
                                 egui::pos2(ax + half_len, icon_y),
                             ],
-                            Stroke::new(1.2_f32, arr_col),
+                            Stroke::new(1.25_f32, arr_col),
                         );
                         p.line_segment(
                             [
-                                egui::pos2(ax + half_len - 2.3, icon_y - 2.2),
+                                egui::pos2(ax + half_len - 2.5, icon_y - 2.4),
                                 egui::pos2(ax + half_len, icon_y),
                             ],
-                            Stroke::new(1.2_f32, arr_col),
+                            Stroke::new(1.25_f32, arr_col),
                         );
                         p.line_segment(
                             [
-                                egui::pos2(ax + half_len - 2.3, icon_y + 2.2),
+                                egui::pos2(ax + half_len - 2.5, icon_y + 2.4),
                                 egui::pos2(ax + half_len, icon_y),
                             ],
-                            Stroke::new(1.2_f32, arr_col),
+                            Stroke::new(1.25_f32, arr_col),
                         );
 
-                        // Row 2: Crisp formatted conversion value (scales down cleanly for wide rates)
+                        // Row 3 (`slot.top() + 38..slot.top() + 54`, center = `inner_top + 66`):
+                        // matches the bottom subtitle baseline & `11pt` `TEXT_SECONDARY` typography of peer KPI cards.
                         let rate = state.prices.convert_currency(&pair.base, &pair.quote);
                         let val_txt = rate
                             .map(format_rate_value)
                             .unwrap_or_else(|| "--".to_string());
-                        let val_col = TEXT_PRIMARY;
+                        let val_col = if rate.is_some() {
+                            TEXT_SECONDARY
+                        } else {
+                            TEXT_MUTED
+                        };
                         let val_max_w = (slot_w - 4.0).max(20.0);
                         let (fitted_val_sz, _) = fit_single_font_size(
                             &p,
                             &val_txt,
-                            Self::font_mono_bold,
+                            FontId::proportional,
                             val_max_w,
-                            base_val_font_sz,
-                            9.5,
+                            11.0,
+                            9.0,
                         );
                         let mut job = egui::text::LayoutJob::single_section(
-                            val_txt.clone(),
+                            val_txt,
                             egui::TextFormat {
-                                font_id: Self::font_mono_bold(fitted_val_sz),
+                                font_id: FontId::proportional(fitted_val_sz),
                                 color: val_col,
                                 ..Default::default()
                             },
@@ -2519,9 +2533,10 @@ impl PoeWealthApp {
                             overflow_character: Some('…'),
                         };
                         let val_galley = p.layout_job(job);
+                        let r3_cy = slot.top() + 38.0 + 8.0;
                         let val_pos = egui::pos2(
-                            slot.center().x - val_galley.size().x * 0.5,
-                            slot.bottom() - val_galley.size().y - 2.0,
+                            (slot.center().x - val_galley.size().x * 0.5).round(),
+                            (r3_cy - val_galley.size().y * 0.5).round(),
                         );
                         p.galley(val_pos, val_galley, val_col);
                     }

@@ -1,4 +1,6 @@
-use eframe::egui::{self, Color32, ColorImage, CornerRadius, Rect, TextureHandle, TextureOptions, Vec2};
+use eframe::egui::{
+    self, Color32, ColorImage, CornerRadius, Rect, TextureFilter, TextureHandle, TextureOptions, Vec2,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,9 +9,21 @@ use tokio::sync::{mpsc, Semaphore};
 
 use crate::config::icons_cache_dir;
 
+struct DecodedIconImages {
+    full: ColorImage,
+    mip64: Option<ColorImage>,
+    mip36: Option<ColorImage>,
+}
+
 struct DecodedIcon {
     url: String,
-    image: Option<ColorImage>,
+    images: Option<DecodedIconImages>,
+}
+
+struct CachedIconTextures {
+    full: TextureHandle,
+    mip64: Option<TextureHandle>,
+    mip36: Option<TextureHandle>,
 }
 
 /// Non-blocking, disk-cached Path of Exile item/currency/UI icon loader.
@@ -17,9 +31,11 @@ struct DecodedIcon {
 /// - Caches raw bytes permanently in `~/.config/poe-wealth/icons/<fnv64>.img` so restarts
 ///   render every icon from local disk in <1ms with zero network traffic.
 /// - Downloads missing icons concurrently from `web.poecdn.com` / `cdn.poedb.tw` and uploads
-///   them to GPU textures on demand with true RGBA alpha transparency.
+///   them with hardware trilinear mipmaps plus linear-light premultiplied Mitchell-Netravali
+///   CPU mip tiers (`64px` and `36px`) so high-res PoE 1 & PoE 2 icons render smoothly at
+///   small sizes on both Linux (OpenGL) and Windows (DirectX 12 / wgpu).
 pub struct IconCache {
-    textures: HashMap<String, TextureHandle>,
+    textures: HashMap<String, CachedIconTextures>,
     failed_until: HashMap<String, Instant>,
     in_flight: HashSet<String>,
     req_tx: mpsc::UnboundedSender<String>,
@@ -59,8 +75,8 @@ impl IconCache {
 
                     tokio::spawn(async move {
                         let _permit = permit;
-                        let image = load_or_fetch_icon(&http_c, &dir_c, &url).await;
-                        let _ = tx_c.send(DecodedIcon { url, image });
+                        let images = load_or_fetch_icon(&http_c, &dir_c, &url).await;
+                        let _ = tx_c.send(DecodedIcon { url, images });
                         if let Some(ctx) = ctx_c.lock().as_ref() {
                             ctx.request_repaint();
                         }
@@ -89,14 +105,26 @@ impl IconCache {
         let now = Instant::now();
         while let Ok(decoded) = self.res_rx.try_recv() {
             self.in_flight.remove(&decoded.url);
-            if let Some(img) = decoded.image {
+            if let Some(imgs) = decoded.images {
                 self.failed_until.remove(&decoded.url);
-                let handle = ctx.load_texture(
-                    format!("icon:{}", icon_cache_key(&decoded.url)),
-                    img,
-                    TextureOptions::LINEAR,
+                let key = icon_cache_key(&decoded.url);
+                // Sprite sheets (`socket.png`) must skip mipmaps to prevent bleeding across cells.
+                let tex_opts = if decoded.url == POE_SOCKET_SPRITE_URL {
+                    TextureOptions::LINEAR
+                } else {
+                    TextureOptions::LINEAR.with_mipmap_mode(Some(TextureFilter::Linear))
+                };
+                let full = ctx.load_texture(format!("icon:{key}"), imgs.full, tex_opts);
+                let mip64 = imgs
+                    .mip64
+                    .map(|m| ctx.load_texture(format!("icon:{key}:m64"), m, tex_opts));
+                let mip36 = imgs
+                    .mip36
+                    .map(|m| ctx.load_texture(format!("icon:{key}:m36"), m, tex_opts));
+                self.textures.insert(
+                    decoded.url,
+                    CachedIconTextures { full, mip64, mip36 },
                 );
-                self.textures.insert(decoded.url, handle);
             } else {
                 self.failed_until
                     .insert(decoded.url, now + Duration::from_secs(15));
@@ -104,8 +132,7 @@ impl IconCache {
         }
     }
 
-    /// Returns a GPU texture handle for `url` if ready, or schedules an async disk/CDN load.
-    pub fn get_or_request(&mut self, url: &str) -> Option<&TextureHandle> {
+    fn get_or_request_entry(&mut self, url: &str) -> Option<&CachedIconTextures> {
         let trimmed = url.trim();
         if trimmed.is_empty() || (!trimmed.starts_with("https://") && !trimmed.starts_with("http://"))
         {
@@ -126,11 +153,24 @@ impl IconCache {
         None
     }
 
+    /// Returns a GPU texture handle for `url` if ready, or schedules an async disk/CDN load.
+    pub fn get_or_request(&mut self, url: &str) -> Option<&TextureHandle> {
+        self.get_or_request_entry(url).map(|e| &e.full)
+    }
+
     #[cfg(test)]
     pub fn insert_test_texture(&mut self, ctx: &egui::Context, url: &str, w: usize, h: usize) {
         let img = ColorImage::new([w, h], Color32::from_rgb(90, 120, 160));
-        let handle = ctx.load_texture(format!("test:{url}"), img, TextureOptions::LINEAR);
-        self.textures.insert(url.to_string(), handle);
+        let tex_opts = TextureOptions::LINEAR.with_mipmap_mode(Some(TextureFilter::Linear));
+        let full = ctx.load_texture(format!("test:{url}"), img, tex_opts);
+        self.textures.insert(
+            url.to_string(),
+            CachedIconTextures {
+                full,
+                mip64: None,
+                mip36: None,
+            },
+        );
     }
 
     /// Paints a fixed `box_size x box_size` item/currency icon preserving original aspect ratio
@@ -140,14 +180,34 @@ impl IconCache {
         self.paint_icon_in_rect(ui.painter(), rect, url);
     }
 
-    /// Paints an aspect-ratio-preserving transparent icon directly inside `rect` using `painter`.
+    /// Paints an aspect-ratio-preserving transparent icon directly inside `rect` using `painter`,
+    /// picking the closest pre-filtered Mitchell-Netravali mip tier for smooth anti-aliasing.
     pub fn paint_icon_in_rect(&mut self, painter: &egui::Painter, rect: Rect, url: &str) {
-        if let Some(tex) = self.get_or_request(url) {
-            let tex_sz = tex.size_vec2();
+        if let Some(entry) = self.get_or_request_entry(url) {
+            let tex_sz = entry.full.size_vec2();
             if tex_sz.x > 0.0 && tex_sz.y > 0.0 {
                 let scale = (rect.width() / tex_sz.x).min(rect.height() / tex_sz.y);
                 let draw_sz = tex_sz * scale;
-                let draw_rect = Rect::from_center_size(rect.center(), draw_sz);
+                let ppp = painter.ctx().pixels_per_point().max(1.0);
+                let phys_max = draw_sz.x.max(draw_sz.y) * ppp;
+                let tex = if phys_max <= 38.0 {
+                    entry
+                        .mip36
+                        .as_ref()
+                        .or(entry.mip64.as_ref())
+                        .unwrap_or(&entry.full)
+                } else if phys_max <= 68.0 {
+                    entry.mip64.as_ref().unwrap_or(&entry.full)
+                } else {
+                    &entry.full
+                };
+                let raw_rect = Rect::from_center_size(rect.center(), draw_sz);
+                // Snap min/max to physical pixel grid for crisp, consistent subpixel alignment
+                let snap = |v: f32| (v * ppp).round() / ppp;
+                let draw_rect = Rect::from_min_max(
+                    egui::pos2(snap(raw_rect.min.x), snap(raw_rect.min.y)),
+                    egui::pos2(snap(raw_rect.max.x), snap(raw_rect.max.y)),
+                );
                 painter.image(
                     tex.id(),
                     draw_rect,
@@ -376,12 +436,18 @@ fn sprite_uv(tex_size: Vec2, x: f32, y: f32, w: f32, h: f32) -> Rect {
     )
 }
 
-async fn load_or_fetch_icon(http: &reqwest::Client, dir: &Path, url: &str) -> Option<ColorImage> {
+async fn load_or_fetch_icon(
+    http: &reqwest::Client,
+    dir: &Path,
+    url: &str,
+) -> Option<DecodedIconImages> {
+    let is_atlas = url == POE_SOCKET_SPRITE_URL;
     let path = cache_file_path(dir, url);
     if let Ok(bytes) = tokio::fs::read(&path).await {
-        if let Ok(Some(img)) = tokio::task::spawn_blocking(move || decode_image_bytes(&bytes)).await
+        if let Ok(Some(imgs)) =
+            tokio::task::spawn_blocking(move || decode_icon_with_mips(&bytes, !is_atlas)).await
         {
-            return Some(img);
+            return Some(imgs);
         }
     }
 
@@ -391,7 +457,7 @@ async fn load_or_fetch_icon(http: &reqwest::Client, dir: &Path, url: &str) -> Op
     }
     let bytes = resp.bytes().await.ok()?;
     let decode_bytes = bytes.clone();
-    let img = tokio::task::spawn_blocking(move || decode_image_bytes(&decode_bytes))
+    let imgs = tokio::task::spawn_blocking(move || decode_icon_with_mips(&decode_bytes, !is_atlas))
         .await
         .ok()??;
 
@@ -399,14 +465,201 @@ async fn load_or_fetch_icon(http: &reqwest::Client, dir: &Path, url: &str) -> Op
     if tokio::fs::write(&tmp, &bytes).await.is_ok() {
         let _ = tokio::fs::rename(&tmp, &path).await;
     }
-    Some(img)
+    Some(imgs)
 }
 
-fn decode_image_bytes(bytes: &[u8]) -> Option<ColorImage> {
+#[inline]
+fn srgb_u8_to_linear(v: u8) -> f32 {
+    let s = v as f32 / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn linear_to_srgb_u8(v: f32) -> u8 {
+    let c = v.clamp(0.0, 1.0);
+    let s = if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+}
+
+/// Mitchell-Netravali cubic reconstruction filter (`B = 1/3`, `C = 1/3`): eliminates moire and
+/// jagged aliasing while preserving fine orb/item highlights without Lanczos ringing halos.
+#[inline]
+fn mitchell_weight(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax < 1.0 {
+        ((7.0 * ax - 12.0) * ax * ax + (16.0 / 3.0)) / 6.0
+    } else if ax < 2.0 {
+        ((((-7.0 / 3.0) * ax + 12.0) * ax - 20.0) * ax + (32.0 / 3.0)) / 6.0
+    } else {
+        0.0
+    }
+}
+
+/// Separable 2-pass linear-light premultiplied-alpha Mitchell-Netravali downsampler.
+/// Filtering in premultiplied linear light prevents dark fringes around glowing transparent edges
+/// and preserves highlight luminance across high downscale ratios (e.g. `128x128` -> `36x36`).
+fn downsample_rgba_mitchell_linear(
+    src_rgba: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+) -> ColorImage {
+    let mut srgb_lut = [0.0_f32; 256];
+    for (i, slot) in srgb_lut.iter_mut().enumerate() {
+        *slot = srgb_u8_to_linear(i as u8);
+    }
+
+    // Pass 0: decode sRGB u8 -> linear premultiplied RGBA f32
+    let mut src_lin = vec![[0.0_f32; 4]; src_w * src_h];
+    for (px, dst) in src_rgba.as_chunks::<4>().0.iter().zip(src_lin.iter_mut()) {
+        let a = px[3] as f32 / 255.0;
+        *dst = [
+            srgb_lut[px[0] as usize] * a,
+            srgb_lut[px[1] as usize] * a,
+            srgb_lut[px[2] as usize] * a,
+            a,
+        ];
+    }
+
+    // Pass 1: horizontal Mitchell filter (`src_w x src_h` -> `dst_w x src_h`)
+    let scale_x = (src_w as f32 / dst_w as f32).max(1.0);
+    let support_x = 2.0 * scale_x;
+    let mut tmp = vec![[0.0_f32; 4]; dst_w * src_h];
+    for dx in 0..dst_w {
+        let center = (dx as f32 + 0.5) * scale_x - 0.5;
+        let left = (center - support_x).floor().max(0.0) as usize;
+        let right = (center + support_x).ceil().min((src_w - 1) as f32) as usize;
+        let mut weights = Vec::with_capacity(right - left + 1);
+        let mut w_sum = 0.0_f32;
+        for sx in left..=right {
+            let w = mitchell_weight((sx as f32 - center) / scale_x);
+            weights.push(w);
+            w_sum += w;
+        }
+        let inv_w = if w_sum.abs() > 1e-6 { 1.0 / w_sum } else { 1.0 };
+        for sy in 0..src_h {
+            let row_off = sy * src_w;
+            let mut acc = [0.0_f32; 4];
+            for (i, &w) in weights.iter().enumerate() {
+                let p = src_lin[row_off + left + i];
+                acc[0] += p[0] * w;
+                acc[1] += p[1] * w;
+                acc[2] += p[2] * w;
+                acc[3] += p[3] * w;
+            }
+            tmp[sy * dst_w + dx] = [
+                acc[0] * inv_w,
+                acc[1] * inv_w,
+                acc[2] * inv_w,
+                acc[3] * inv_w,
+            ];
+        }
+    }
+
+    // Pass 2: vertical Mitchell filter (`dst_w x src_h` -> `dst_w x dst_h`) + unpremultiply -> sRGB
+    let scale_y = (src_h as f32 / dst_h as f32).max(1.0);
+    let support_y = 2.0 * scale_y;
+    let mut out_bytes = vec![0u8; dst_w * dst_h * 4];
+    for dy in 0..dst_h {
+        let center = (dy as f32 + 0.5) * scale_y - 0.5;
+        let top = (center - support_y).floor().max(0.0) as usize;
+        let bottom = (center + support_y).ceil().min((src_h - 1) as f32) as usize;
+        let mut weights = Vec::with_capacity(bottom - top + 1);
+        let mut w_sum = 0.0_f32;
+        for sy in top..=bottom {
+            let w = mitchell_weight((sy as f32 - center) / scale_y);
+            weights.push(w);
+            w_sum += w;
+        }
+        let inv_w = if w_sum.abs() > 1e-6 { 1.0 / w_sum } else { 1.0 };
+        for dx in 0..dst_w {
+            let mut acc = [0.0_f32; 4];
+            for (i, &w) in weights.iter().enumerate() {
+                let p = tmp[(top + i) * dst_w + dx];
+                acc[0] += p[0] * w;
+                acc[1] += p[1] * w;
+                acc[2] += p[2] * w;
+                acc[3] += p[3] * w;
+            }
+            let a = (acc[3] * inv_w).clamp(0.0, 1.0);
+            let out_idx = (dy * dst_w + dx) * 4;
+            if a <= 1e-4 {
+                out_bytes[out_idx..out_idx + 4].copy_from_slice(&[0, 0, 0, 0]);
+            } else {
+                let r = (acc[0] * inv_w).clamp(0.0, a) / a;
+                let g = (acc[1] * inv_w).clamp(0.0, a) / a;
+                let b = (acc[2] * inv_w).clamp(0.0, a) / a;
+                out_bytes[out_idx] = linear_to_srgb_u8(r);
+                out_bytes[out_idx + 1] = linear_to_srgb_u8(g);
+                out_bytes[out_idx + 2] = linear_to_srgb_u8(b);
+                out_bytes[out_idx + 3] = (a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    ColorImage::from_rgba_unmultiplied([dst_w, dst_h], &out_bytes)
+}
+
+fn mip_dimensions_for_max_edge(w: usize, h: usize, max_edge: usize) -> (usize, usize) {
+    if w >= h {
+        let dw = max_edge.min(w).max(1);
+        let dh = ((h as f32 * dw as f32) / w.max(1) as f32)
+            .round()
+            .max(1.0) as usize;
+        (dw, dh)
+    } else {
+        let dh = max_edge.min(h).max(1);
+        let dw = ((w as f32 * dh as f32) / h.max(1) as f32)
+            .round()
+            .max(1.0) as usize;
+        (dw, dh)
+    }
+}
+
+fn decode_icon_with_mips(bytes: &[u8], generate_mips: bool) -> Option<DecodedIconImages> {
     let dyn_img = image::load_from_memory(bytes).ok()?;
     let rgba = dyn_img.to_rgba8();
-    let size = [rgba.width() as usize, rgba.height() as usize];
-    Some(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+    let w = rgba.width() as usize;
+    let h = rgba.height() as usize;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let raw = rgba.as_raw();
+    let full = ColorImage::from_rgba_unmultiplied([w, h], raw);
+
+    let max_dim = w.max(h);
+    let min_dim = w.min(h).max(1);
+    let aspect = max_dim as f32 / min_dim as f32;
+    let allow_mips = generate_mips && aspect <= 4.0 && max_dim <= 420;
+
+    let mip64 = if allow_mips && max_dim > 72 {
+        let (dw, dh) = mip_dimensions_for_max_edge(w, h, 64);
+        Some(downsample_rgba_mitchell_linear(raw, w, h, dw, dh))
+    } else {
+        None
+    };
+    let mip36 = if allow_mips && max_dim > 40 {
+        let (dw, dh) = mip_dimensions_for_max_edge(w, h, 36);
+        Some(downsample_rgba_mitchell_linear(raw, w, h, dw, dh))
+    } else {
+        None
+    };
+
+    Some(DecodedIconImages { full, mip64, mip36 })
+}
+
+#[cfg(test)]
+fn decode_image_bytes(bytes: &[u8]) -> Option<ColorImage> {
+    decode_icon_with_mips(bytes, false).map(|imgs| imgs.full)
 }
 
 fn cache_file_path(dir: &Path, url: &str) -> PathBuf {
@@ -545,5 +798,45 @@ mod tests {
             .insert(url.to_string(), Instant::now() - Duration::from_millis(10));
         assert!(cache.get_or_request(url).is_none());
         assert!(cache.in_flight.contains(url));
+    }
+
+    #[test]
+    fn mitchell_linear_mip_pipeline_generates_smooth_fringe_free_tiers() {
+        // High-res 94x94 PoE 2 orb: bright golden center disk on transparent background
+        let mut rgba = image::RgbaImage::from_pixel(94, 94, image::Rgba([0, 0, 0, 0]));
+        for y in 0..94u32 {
+            for x in 0..94u32 {
+                let dx = x as f32 - 46.5;
+                let dy = y as f32 - 46.5;
+                if dx * dx + dy * dy <= 34.0 * 34.0 {
+                    rgba.put_pixel(x, y, image::Rgba([232, 186, 98, 255]));
+                }
+            }
+        }
+        let mut png = Vec::new();
+        rgba.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+
+        let decoded = decode_icon_with_mips(&png, true).expect("decode 94x94 with mips");
+        assert_eq!(decoded.full.size, [94, 94]);
+        let m64 = decoded.mip64.expect("94x94 icon must generate 64px mip");
+        let m36 = decoded.mip36.expect("94x94 icon must generate 36px mip");
+        assert_eq!(m64.size, [64, 64]);
+        assert_eq!(m36.size, [36, 36]);
+
+        // Center pixel of 36x36 mip must remain exact golden color (no gamma darkening)
+        let center = m36[(18, 18)];
+        assert!(
+            (center.r() as i32 - 232).abs() <= 2
+                && (center.g() as i32 - 186).abs() <= 2
+                && (center.b() as i32 - 98).abs() <= 2
+                && center.a() == 255,
+            "Center pixel drifted under linear Mitchell downsample: {center:?}"
+        );
+        // Corner pixel must remain fully transparent
+        assert_eq!(m36[(0, 0)].a(), 0);
+        // Edge must have smooth semi-transparent anti-aliased pixels (0 < alpha < 255)
+        let has_aa_edge = m36.pixels.iter().any(|p| p.a() > 10 && p.a() < 245);
+        assert!(has_aa_edge, "Expected smooth anti-aliased alpha ramp along orb edge");
     }
 }

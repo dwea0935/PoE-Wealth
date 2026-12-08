@@ -505,23 +505,35 @@ impl PoeWealthApp {
                 },
             );
 
-            ui.add_space(5.0);
+            ui.add_space(4.0);
 
-            let sep_w = if count > 1 { 7.0 } else { 0.0 };
+            // Side-by-side icon-driven conversion columns (54px -> 16 + 4 + 54 = 74px inner = 104px outer):
+            // - Icon band (`y = 20..56`, center `38.0`): large anti-aliased PoE 2 orb icons on Row 2 midline
+            // - Rate row (`y = 58..74`, center `66.0`): exact Row 3 baseline & 11pt `TEXT_SECONDARY` typography
+            //   matching `NET WORTH`, `LAST SNAPSHOT`, and `ACTIVE GOAL` bottom captions.
+            let sep_w = if count > 1 {
+                if inner_w >= 230.0 { 6.0 } else { 5.0 }
+            } else {
+                0.0
+            };
             let slot_w = ((inner_w - sep_w * (count - 1) as f32) / count as f32)
                 .floor()
                 .max(38.0);
-            let slot_h = 53.0_f32;
-            let (raw_ic_sz, arrow_w, base_val_font_sz) = if count == 1 {
-                (25.0_f32, 14.0_f32, 18.5_f32)
-            } else if slot_w >= 82.0 {
-                (23.0, 11.0, 15.5)
-            } else if slot_w >= 56.0 {
-                (21.0, 9.5, 15.0)
+            let slot_h = 54.0_f32;
+            let (raw_ic_sz, arrow_w) = if count == 1 {
+                (36.0_f32, 15.0_f32)
+            } else if count == 2 {
+                (36.0, 13.0)
+            } else if slot_w >= 84.0 {
+                (34.0, 11.0)
+            } else if slot_w >= 64.0 {
+                (30.0, 9.0)
             } else {
-                (17.5, 8.0, 13.0)
+                (26.0, 7.5)
             };
-            let ic_sz = raw_ic_sz.min(((slot_w - arrow_w - 4.0) * 0.5).max(12.0));
+            let ic_sz = raw_ic_sz
+                .min(((slot_w - arrow_w - 3.0) * 0.5).floor())
+                .clamp(16.0, 36.0);
 
             ui.allocate_ui_with_layout(
                 Vec2::new(inner_w, slot_h),
@@ -536,8 +548,8 @@ impl PoeWealthApp {
                             );
                             ui.painter().line_segment(
                                 [
-                                    egui::pos2(sr.center().x, sr.top() + 6.0),
-                                    egui::pos2(sr.center().x, sr.bottom() - 6.0),
+                                    egui::pos2(sr.center().x, sr.top() + 4.0),
+                                    egui::pos2(sr.center().x, sr.bottom() - 2.0),
                                 ],
                                 Stroke::new(1.0_f32, BORDER_SUBTLE),
                             );
@@ -547,7 +559,7 @@ impl PoeWealthApp {
                             ui.allocate_exact_size(Vec2::new(slot_w, slot_h), egui::Sense::hover());
                         let p = ui.painter_at(slot);
 
-                        let icon_y = slot.top() + ic_sz * 0.5 + 1.5;
+                        let icon_y = slot.top() + 18.0;
                         let total_ic_w = ic_sz * 2.0 + arrow_w;
                         let start_x = slot.center().x - total_ic_w * 0.5;
                         let base_r = egui::Rect::from_center_size(
@@ -566,42 +578,42 @@ impl PoeWealthApp {
                                 self.icons.paint_icon_in_rect(&p, rect, url);
                             } else {
                                 let (lbl, col) = poe2_currency_short_badge(currency_name);
-                                let radius = ic_sz * 0.46;
+                                let radius = ic_sz * 0.44;
                                 p.circle_filled(rect.center(), radius, BG_INPUT);
                                 p.circle_stroke(rect.center(), radius, Stroke::new(1.0_f32, col));
                                 p.text(
                                     rect.center(),
                                     egui::Align2::CENTER_CENTER,
                                     lbl,
-                                    Self::font_mono_bold((ic_sz * 0.34).clamp(6.5, 8.5)),
+                                    Self::font_mono_bold((ic_sz * 0.30).clamp(7.0, 9.5)),
                                     col,
                                 );
                             }
                         }
 
                         let ax = start_x + ic_sz + arrow_w * 0.5;
-                        let half_len = (arrow_w * 0.28).clamp(2.0, 3.8);
+                        let half_len = (arrow_w * 0.28).clamp(2.2, 4.2);
                         let arr_col = TEXT_MUTED;
                         p.line_segment(
                             [
                                 egui::pos2(ax - half_len, icon_y),
                                 egui::pos2(ax + half_len, icon_y),
                             ],
-                            Stroke::new(1.2_f32, arr_col),
+                            Stroke::new(1.25_f32, arr_col),
                         );
                         p.line_segment(
                             [
-                                egui::pos2(ax + half_len - 2.3, icon_y - 2.2),
+                                egui::pos2(ax + half_len - 2.5, icon_y - 2.4),
                                 egui::pos2(ax + half_len, icon_y),
                             ],
-                            Stroke::new(1.2_f32, arr_col),
+                            Stroke::new(1.25_f32, arr_col),
                         );
                         p.line_segment(
                             [
-                                egui::pos2(ax + half_len - 2.3, icon_y + 2.2),
+                                egui::pos2(ax + half_len - 2.5, icon_y + 2.4),
                                 egui::pos2(ax + half_len, icon_y),
                             ],
-                            Stroke::new(1.2_f32, arr_col),
+                            Stroke::new(1.25_f32, arr_col),
                         );
 
                         let rate = state.poe2_prices.exchange_rate(&pair.base, &pair.quote);
@@ -609,7 +621,7 @@ impl PoeWealthApp {
                             .map(crate::poe2_pricing::format_poe2_rate)
                             .unwrap_or_else(|| "--".to_string());
                         let val_col = if rate.is_some() {
-                            TEXT_PRIMARY
+                            TEXT_SECONDARY
                         } else {
                             TEXT_MUTED
                         };
@@ -617,15 +629,15 @@ impl PoeWealthApp {
                         let (fitted_val_sz, _) = fit_single_font_size(
                             &p,
                             &val_txt,
-                            Self::font_mono_bold,
+                            FontId::proportional,
                             val_max_w,
-                            base_val_font_sz,
-                            9.5,
+                            11.0,
+                            9.0,
                         );
                         let mut job = egui::text::LayoutJob::single_section(
                             val_txt,
                             egui::TextFormat {
-                                font_id: Self::font_mono_bold(fitted_val_sz),
+                                font_id: FontId::proportional(fitted_val_sz),
                                 color: val_col,
                                 ..Default::default()
                             },
@@ -637,9 +649,10 @@ impl PoeWealthApp {
                             overflow_character: Some('…'),
                         };
                         let val_galley = p.layout_job(job);
+                        let r3_cy = slot.top() + 38.0 + 8.0;
                         let val_pos = egui::pos2(
-                            slot.center().x - val_galley.size().x * 0.5,
-                            slot.bottom() - val_galley.size().y - 2.0,
+                            (slot.center().x - val_galley.size().x * 0.5).round(),
+                            (r3_cy - val_galley.size().y * 0.5).round(),
                         );
                         p.galley(val_pos, val_galley, val_col);
                     }
@@ -3220,6 +3233,138 @@ mod tests {
                 && ov_texts.iter().any(|s| s == "Soul Core of Azcapa")
                 && ov_texts.iter().any(|s| s == "0 / 604 ex"),
             "PoE 2 Overview ACTIVE GOAL KPI card must render active PoE 2 goal name and Exalted target; saw: {ov_texts:?}"
+        );
+    }
+
+    #[test]
+    fn currency_rates_icons_are_enlarged_and_prices_align_with_peer_kpi_row3_in_both_games() {
+        let ctx = egui::Context::default();
+        install_crisp_fonts(&ctx);
+        apply_obsidian_theme(&ctx);
+
+        let mut app = make_test_app();
+        let state = app.handle.state.lock().clone();
+        // Seed test textures for PoE 2 currency icons so icon meshes emit
+        for name in ["Divine Orb", "Exalted Orb", "Chaos Orb", "Mirror of Kalandra"] {
+            if let Some(url) = state.poe2_prices.icon_for(name) {
+                app.icons.insert_test_texture(&ctx, url, 94, 94);
+            }
+        }
+        // Seed test textures for PoE 1 currency icons too
+        for pair in &state.config.currency_rate_pairs {
+            let bu = state.prices.currency_icon_url(&pair.base);
+            let qu = state.prices.currency_icon_url(&pair.quote);
+            if !bu.is_empty() {
+                app.icons.insert_test_texture(&ctx, &bu, 47, 47);
+            }
+            if !qu.is_empty() {
+                app.icons.insert_test_texture(&ctx, &qu, 47, 47);
+            }
+        }
+
+        let sz = Vec2::new(1360.0, 860.0);
+        let find_y_containing = |shapes: &[egui::epaint::ClippedShape], needle: &str| -> Option<f32> {
+            fn walk(s: &egui::Shape, needle: &str) -> Option<f32> {
+                match s {
+                    egui::Shape::Text(t) if t.galley.text().contains(needle) => {
+                        Some(s.visual_bounding_rect().center().y)
+                    }
+                    egui::Shape::Vec(v) => v.iter().find_map(|ch| walk(ch, needle)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+        };
+        let collect_icon_widths = |shapes: &[egui::epaint::ClippedShape]| -> Vec<f32> {
+            fn walk(s: &egui::Shape, out: &mut Vec<f32>) {
+                match s {
+                    egui::Shape::Mesh(m)
+                        if m.texture_id != egui::TextureId::Managed(0) && m.vertices.len() == 4 =>
+                    {
+                        let min_x = m.vertices.iter().map(|v| v.pos.x).fold(f32::INFINITY, f32::min);
+                        let max_x = m
+                            .vertices
+                            .iter()
+                            .map(|v| v.pos.x)
+                            .fold(f32::NEG_INFINITY, f32::max);
+                        out.push(max_x - min_x);
+                    }
+                    egui::Shape::Vec(v) => {
+                        for ch in v {
+                            walk(ch, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for cs in shapes {
+                walk(&cs.shape, &mut out);
+            }
+            out
+        };
+
+        // 1. PoE 2 Overview at 1360px: Currency Rates icons >= 33px and rate text aligns with `No snapshots yet` (<= 1.5px delta)
+        app.set_game_mode(GameMode::Poe2);
+        app.active_tab = NavTab::Overview;
+        let p2_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, sz)),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_poe2_overview(ui, &state);
+                });
+            },
+        );
+        let p2_peer_y = find_y_containing(&p2_out.shapes, "No snapshots yet")
+            .expect("PoE 2 LAST SNAPSHOT Row 3 caption missing");
+        let p2_rate_y = find_y_containing(&p2_out.shapes, "1,208")
+            .expect("PoE 2 CURRENCY RATES rate label missing");
+        assert!(
+            (p2_peer_y - p2_rate_y).abs() <= 1.5,
+            "PoE 2 Currency Rates price Y ({p2_rate_y:.1}) must align with peer KPI Row 3 Y ({p2_peer_y:.1})"
+        );
+        let p2_widths = collect_icon_widths(&p2_out.shapes);
+        assert!(
+            p2_widths.iter().filter(|&&w| w >= 33.0).count() >= 6,
+            "Expected all 6 PoE 2 Currency Rates icons at 1360px to be >= 34px, got: {p2_widths:?}"
+        );
+
+        // 2. PoE 1 Overview at 1360px: Currency Rates icons >= 33px and rate text aligns with `valued stacks` Row 3 caption
+        app.set_game_mode(GameMode::Poe1);
+        app.active_tab = NavTab::Overview;
+        let p1_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, sz)),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_overview(ui, &state);
+                });
+            },
+        );
+        let p1_peer_y = find_y_containing(&p1_out.shapes, "valued stacks")
+            .expect("PoE 1 NET WORTH Row 3 caption missing");
+        let first_p1_rate = state
+            .config
+            .currency_rate_pairs
+            .first()
+            .and_then(|p| state.prices.convert_currency(&p.base, &p.quote))
+            .map(format_rate_value)
+            .expect("PoE 1 test state must have currency rate");
+        let p1_rate_y = find_y_containing(&p1_out.shapes, &first_p1_rate)
+            .expect("PoE 1 CURRENCY RATES rate label missing");
+        assert!(
+            (p1_peer_y - p1_rate_y).abs() <= 1.5,
+            "PoE 1 Currency Rates price Y ({p1_rate_y:.1}) must align with peer KPI Row 3 Y ({p1_peer_y:.1})"
+        );
+        let p1_widths = collect_icon_widths(&p1_out.shapes);
+        assert!(
+            p1_widths.iter().filter(|&&w| w >= 33.0).count() >= 6,
+            "Expected all 6 PoE 1 Currency Rates icons at 1360px to be >= 34px, got: {p1_widths:?}"
         );
     }
 }
