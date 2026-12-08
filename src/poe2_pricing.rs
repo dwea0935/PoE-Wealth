@@ -6,8 +6,29 @@ use std::collections::HashMap;
 use crate::config::poe2_price_cache_path;
 use crate::poe2_api::Poe2LeagueCatalog;
 
-pub const CURRENT_POE2_PRICE_CACHE_SCHEMA_V: u8 = 1;
+pub const CURRENT_POE2_PRICE_CACHE_SCHEMA_V: u8 = 2;
 pub const GGG_TRADE2_STATIC_URL: &str = "https://www.pathofexile.com/api/trade2/data/static";
+pub const POE2SCOUT_API_BASE: &str = "https://api.poe2scout.com";
+
+/// All live public `poe2scout` PoE 2 unique categories paired with canonical PoE category names
+/// (all starting with `"Unique"` so `canonical_item_class` resolves authentic Unique frame class `3`).
+pub const POE2SCOUT_UNIQUE_CATEGORIES: &[(&str, &str)] = &[
+    ("accessory", "UniqueAccessory"),
+    ("armour", "UniqueArmour"),
+    ("weapon", "UniqueWeapon"),
+    ("flask", "UniqueFlask"),
+    ("jewel", "UniqueJewel"),
+    ("map", "UniqueMap"),
+    ("sanctum", "UniqueRelic"),
+];
+
+pub fn poe2scout_unique_category(api_id: &str) -> Option<&'static str> {
+    let lc = api_id.trim().to_ascii_lowercase();
+    POE2SCOUT_UNIQUE_CATEGORIES
+        .iter()
+        .find(|&&(id, _)| id == lc)
+        .map(|&(_, cat)| cat)
+}
 
 /// All live public `poe.ninja/poe2` exchange categories paired with their display category label.
 pub const POE2_NINJA_EXCHANGE_CATEGORIES: &[(&str, &str)] = &[
@@ -51,6 +72,15 @@ pub struct Poe2PriceEntry {
     /// Official PoE 2 CDN icon URL (`https://web.poecdn.com/gen/image/...`).
     #[serde(default)]
     pub icon: String,
+    /// Item base type for PoE 2 uniques (e.g. `"Utility Belt"`, `"Heavy Belt"`, `"Silk Robe"`).
+    #[serde(default)]
+    pub base_type: String,
+    /// `api.poe2scout.com` numeric `ItemId` for unique price history lookups.
+    #[serde(default)]
+    pub scout_item_id: Option<u64>,
+    /// Active market listing count reported by `poe2scout`.
+    #[serde(default)]
+    pub listing_count: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,6 +93,12 @@ pub struct Poe2PriceTable {
     pub divine_exalted: f64,
     /// Live `1 Divine Orb = Y Chaos Orbs` rate from `poe.ninja/poe2` `core.rates.chaos`.
     pub divine_chaos: f64,
+    /// Active `api.poe2scout.com` league backing unique item prices & history.
+    #[serde(default)]
+    pub scout_league: String,
+    /// `1 Divine Orb = X Exalted Orbs` inside `scout_league` for cross-league history scaling.
+    #[serde(default)]
+    pub scout_divine_exalted: f64,
     /// Lowercased item name -> live price & sparkline row.
     pub by_name: HashMap<String, Poe2PriceEntry>,
     /// Merged official PoE 2 CDN icon catalog (`poe.ninja/poe2` + GGG `trade2/data/static`),
@@ -83,6 +119,8 @@ impl Default for Poe2PriceTable {
             fetched_at: DateTime::<Utc>::from_timestamp(0, 0).unwrap_or_else(Utc::now),
             divine_exalted: 0.0,
             divine_chaos: 0.0,
+            scout_league: String::new(),
+            scout_divine_exalted: 0.0,
             by_name: HashMap::new(),
             icons_by_name: HashMap::new(),
             total_entries: 0,
@@ -278,6 +316,9 @@ pub fn parse_exchange_overview_json(
                 change_7d_pct,
                 sparkline,
                 icon: icon.clone(),
+                base_type: String::new(),
+                scout_item_id: None,
+                listing_count: 0,
             });
         }
     }
@@ -315,6 +356,389 @@ pub fn parse_trade2_static_icons_json(body: &str) -> Result<Vec<(String, String)
         }
     }
     Ok(out)
+}
+
+#[derive(Debug, Clone)]
+pub struct Poe2ScoutLeague {
+    pub value: String,
+    pub is_current: bool,
+    pub divine_price: f64,
+}
+
+pub fn parse_poe2scout_leagues_json(body: &str) -> Result<Vec<Poe2ScoutLeague>> {
+    let arr: Vec<serde_json::Value> =
+        serde_json::from_str(body).context("Invalid poe2scout /poe2/Leagues JSON")?;
+    let mut out = Vec::with_capacity(arr.len());
+    for row in arr {
+        let value = row
+            .get("Value")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if value.is_empty() {
+            continue;
+        }
+        let is_current = row
+            .get("IsCurrent")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let divine_price = row
+            .get("DivinePrice")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
+        out.push(Poe2ScoutLeague {
+            value,
+            is_current,
+            divine_price,
+        });
+    }
+    Ok(out)
+}
+
+fn is_poe2_hardcore_league(name: &str) -> bool {
+    let lc = name.trim().to_ascii_lowercase();
+    lc == "hardcore" || lc.starts_with("hc ") || lc.contains("hardcore")
+}
+
+fn is_poe2_permanent_league(name: &str) -> bool {
+    let lc = name.trim().to_ascii_lowercase();
+    lc == "standard" || lc == "hardcore"
+}
+
+/// Resolves the best `api.poe2scout.com` league for unique item pricing.
+/// Challenge leagues match directly; permanent leagues (`Standard`/`Hardcore`), which `poe2scout`
+/// does not index unique categories for, fall back to the active challenge league with matching
+/// hardcore polarity while preserving Divine ratios.
+pub fn select_poe2scout_unique_league(
+    requested: &str,
+    leagues: &[Poe2ScoutLeague],
+) -> Option<Poe2ScoutLeague> {
+    let req = requested.trim();
+    if !req.is_empty() && !is_poe2_permanent_league(req) {
+        if let Some(exact) = leagues
+            .iter()
+            .find(|l| l.value.eq_ignore_ascii_case(req) && l.divine_price > 0.0)
+        {
+            return Some(exact.clone());
+        }
+    }
+    let want_hc = is_poe2_hardcore_league(req);
+    leagues
+        .iter()
+        .find(|l| {
+            l.is_current
+                && !is_poe2_permanent_league(&l.value)
+                && is_poe2_hardcore_league(&l.value) == want_hc
+                && l.divine_price > 0.0
+        })
+        .or_else(|| {
+            leagues.iter().find(|l| {
+                !is_poe2_permanent_league(&l.value)
+                    && is_poe2_hardcore_league(&l.value) == want_hc
+                    && l.divine_price > 0.0
+            })
+        })
+        .or_else(|| {
+            leagues
+                .iter()
+                .find(|l| !is_poe2_permanent_league(&l.value) && l.divine_price > 0.0)
+        })
+        .or_else(|| leagues.iter().find(|l| l.divine_price > 0.0))
+        .cloned()
+}
+
+/// Parses one `api.poe2scout.com/poe2/Leagues/{league}/Uniques/ByCategory` response page.
+/// Returns `(total_pages, parsed_unique_entries)`.
+pub fn parse_poe2scout_uniques_page(
+    body: &str,
+    category_api_id: &str,
+    scout_divine_exalted: f64,
+) -> Result<(u32, Vec<Poe2PriceEntry>)> {
+    let root: serde_json::Value =
+        serde_json::from_str(body).context("Invalid poe2scout Uniques/ByCategory JSON")?;
+    let total_pages = root
+        .get("Pages")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1)
+        .clamp(1, 20) as u32;
+    let display_cat = poe2scout_unique_category(category_api_id).unwrap_or("UniqueAccessory");
+    let div_rate = scout_divine_exalted.max(0.0);
+
+    let mut entries = Vec::new();
+    let Some(items) = root.get("Items").and_then(|v| v.as_array()) else {
+        return Ok((total_pages, entries));
+    };
+
+    for item in items {
+        let name = item
+            .get("Name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if name.is_empty() {
+            continue;
+        }
+        let base_type = item
+            .get("Type")
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                item.get("ItemMetadata")
+                    .and_then(|m| m.get("base_type"))
+                    .and_then(|v| v.as_str())
+            })
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let icon = normalize_poecdn_url(
+            item.get("IconUrl")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    item.get("ItemMetadata")
+                        .and_then(|m| m.get("icon"))
+                        .and_then(|v| v.as_str())
+                })
+                .unwrap_or(""),
+        );
+        let scout_item_id = item.get("ItemId").and_then(|v| v.as_u64());
+        let current_ex = item
+            .get("CurrentPrice")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
+        let divine_value = if current_ex > 0.0 && div_rate > 0.0 {
+            current_ex / div_rate
+        } else {
+            0.0
+        };
+        let listing_count = item
+            .get("CurrentQuantity")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            .min(u32::MAX as u64) as u32;
+
+        // `PriceLogs` arrives newest-first with optional nulls; sort chronologically for sparkline
+        let mut logs: Vec<(&str, f64)> = item
+            .get("PriceLogs")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|p| {
+                        let price = p
+                            .get("Price")
+                            .and_then(|v| v.as_f64())
+                            .filter(|v| v.is_finite() && *v > 0.0)?;
+                        let ts = p.get("Time").and_then(|v| v.as_str()).unwrap_or("");
+                        Some((ts, price))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        logs.sort_by(|a, b| a.0.cmp(b.0));
+
+        let (sparkline, change_7d_pct) = if logs.len() >= 2 {
+            let first = logs[0].1.max(0.0001);
+            let last = logs[logs.len() - 1].1;
+            let pts: Vec<f32> = logs
+                .iter()
+                .map(|(_, p)| (((p - first) / first) * 100.0) as f32)
+                .collect();
+            (pts, Some(((last - first) / first) * 100.0))
+        } else {
+            (Vec::new(), None)
+        };
+
+        entries.push(Poe2PriceEntry {
+            name: name.to_string(),
+            id: scout_item_id.map(|id| id.to_string()).unwrap_or_default(),
+            details_id: String::new(),
+            api_type: format!("poe2scout:{category_api_id}"),
+            category: display_cat.to_string(),
+            divine_value,
+            exalted_value: current_ex,
+            volume_divine: 0.0,
+            change_7d_pct,
+            sparkline,
+            icon,
+            base_type,
+            scout_item_id,
+            listing_count,
+        });
+    }
+
+    Ok((total_pages, entries))
+}
+
+/// Parses `/poe2/Leagues/{league}/Items` to backfill any unique items that currently have zero
+/// market listings (so 100% of PoE 2 uniques remain searchable for `poe2db.tw` tooltips & goals).
+pub fn parse_poe2scout_all_items_uniques(
+    body: &str,
+    scout_divine_exalted: f64,
+) -> Result<Vec<Poe2PriceEntry>> {
+    let arr: Vec<serde_json::Value> =
+        serde_json::from_str(body).context("Invalid poe2scout /Items JSON")?;
+    let div_rate = scout_divine_exalted.max(0.0);
+    let mut out = Vec::new();
+    for item in arr {
+        let cat_api = item
+            .get("CategoryApiId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let Some(display_cat) = poe2scout_unique_category(cat_api) else {
+            continue;
+        };
+        let name = item
+            .get("Name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if name.is_empty() {
+            continue;
+        }
+        let base_type = item
+            .get("Type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let icon = normalize_poecdn_url(
+            item.get("IconUrl")
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+        );
+        let scout_item_id = item.get("ItemId").and_then(|v| v.as_u64());
+        let current_ex = item
+            .get("CurrentPrice")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
+        let divine_value = if current_ex > 0.0 && div_rate > 0.0 {
+            current_ex / div_rate
+        } else {
+            0.0
+        };
+        out.push(Poe2PriceEntry {
+            name: name.to_string(),
+            id: scout_item_id.map(|id| id.to_string()).unwrap_or_default(),
+            details_id: String::new(),
+            api_type: format!("poe2scout:{cat_api}"),
+            category: display_cat.to_string(),
+            divine_value,
+            exalted_value: current_ex,
+            volume_divine: 0.0,
+            change_7d_pct: None,
+            sparkline: Vec::new(),
+            icon,
+            base_type,
+            scout_item_id,
+            listing_count: 0,
+        });
+    }
+    Ok(out)
+}
+
+async fn fetch_poe2scout_uniques(
+    client: &reqwest::Client,
+    requested_league: &str,
+) -> Option<(Poe2ScoutLeague, Vec<Poe2PriceEntry>)> {
+    let leagues_url = format!("{POE2SCOUT_API_BASE}/poe2/Leagues");
+    let resp = client
+        .get(&leagues_url)
+        .header("User-Agent", crate::app_info::USER_AGENT)
+        .timeout(std::time::Duration::from_secs(12))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let leagues_text = resp.text().await.ok()?;
+    let leagues = parse_poe2scout_leagues_json(&leagues_text).ok()?;
+    let chosen = select_poe2scout_unique_league(requested_league, &leagues)?;
+
+    let enc_league = urlencoding::encode(&chosen.value);
+    let scout_div = chosen.divine_price;
+
+    // Fetch all 7 unique categories (with automatic multi-page support) + full `/Items` backfill concurrently
+    let mut cat_handles = Vec::with_capacity(POE2SCOUT_UNIQUE_CATEGORIES.len());
+    for &(cat_api, _) in POE2SCOUT_UNIQUE_CATEGORIES {
+        let c = client.clone();
+        let enc_lg = enc_league.to_string();
+        cat_handles.push(tokio::spawn(async move {
+            let mut cat_entries = Vec::new();
+            let mut page: u32 = 1;
+            loop {
+                let url = format!(
+                    "{POE2SCOUT_API_BASE}/poe2/Leagues/{enc_lg}/Uniques/ByCategory?category={cat_api}&page={page}&perPage=250&referenceCurrency=exalted"
+                );
+                let Ok(r) = c
+                    .get(&url)
+                    .header("User-Agent", crate::app_info::USER_AGENT)
+                    .timeout(std::time::Duration::from_secs(15))
+                    .send()
+                    .await
+                else {
+                    break;
+                };
+                if !r.status().is_success() {
+                    break;
+                }
+                let Ok(txt) = r.text().await else {
+                    break;
+                };
+                let Ok((total_pages, batch)) = parse_poe2scout_uniques_page(&txt, cat_api, scout_div)
+                else {
+                    break;
+                };
+                let batch_empty = batch.is_empty();
+                cat_entries.extend(batch);
+                if page >= total_pages || batch_empty {
+                    break;
+                }
+                page += 1;
+            }
+            cat_entries
+        }));
+    }
+
+    let items_backfill_fut = {
+        let c = client.clone();
+        let url = format!("{POE2SCOUT_API_BASE}/poe2/Leagues/{enc_league}/Items");
+        async move {
+            let r = c
+                .get(&url)
+                .header("User-Agent", crate::app_info::USER_AGENT)
+                .timeout(std::time::Duration::from_secs(15))
+                .send()
+                .await
+                .ok()?;
+            if !r.status().is_success() {
+                return None;
+            }
+            let txt = r.text().await.ok()?;
+            parse_poe2scout_all_items_uniques(&txt, scout_div).ok()
+        }
+    };
+
+    let backfill_opt = items_backfill_fut.await;
+    let mut merged: HashMap<String, Poe2PriceEntry> = HashMap::new();
+    for h in cat_handles {
+        if let Ok(batch) = h.await {
+            for e in batch {
+                let k = e.name.to_ascii_lowercase();
+                merged.entry(k).or_insert(e);
+            }
+        }
+    }
+    if let Some(backfill) = backfill_opt {
+        for e in backfill {
+            let k = e.name.to_ascii_lowercase();
+            merged.entry(k).or_insert(e);
+        }
+    }
+    Some((chosen, merged.into_values().collect()))
 }
 
 impl Poe2PriceTable {
@@ -360,6 +784,9 @@ impl Poe2PriceTable {
                     change_7d_pct: None,
                     sparkline: Vec::new(),
                     icon: div_icon,
+                    base_type: String::new(),
+                    scout_item_id: None,
+                    listing_count: 0,
                 });
             let ex_icon = self
                 .icons_by_name
@@ -380,6 +807,9 @@ impl Poe2PriceTable {
                     change_7d_pct: None,
                     sparkline: Vec::new(),
                     icon: ex_icon,
+                    base_type: String::new(),
+                    scout_item_id: None,
+                    listing_count: 0,
                 });
         }
         if self.divine_chaos > 0.0 {
@@ -407,6 +837,9 @@ impl Poe2PriceTable {
                     change_7d_pct: None,
                     sparkline: Vec::new(),
                     icon: ch_icon,
+                    base_type: String::new(),
+                    scout_item_id: None,
+                    listing_count: 0,
                 });
         }
 
@@ -534,7 +967,9 @@ impl Poe2PriceTable {
             }));
         }
 
-        let static_icons_opt = static_fut.await;
+        let scout_fut = fetch_poe2scout_uniques(client, league);
+
+        let (static_icons_opt, scout_opt) = tokio::join!(static_fut, scout_fut);
         let mut table = Self {
             schema_v: CURRENT_POE2_PRICE_CACHE_SCHEMA_V,
             league: league.trim().to_string(),
@@ -570,6 +1005,24 @@ impl Poe2PriceTable {
                     let key = entry.name.to_ascii_lowercase();
                     table.by_name.entry(key).or_insert(entry);
                 }
+            }
+        }
+
+        if let Some((scout_league, scout_uniques)) = scout_opt {
+            table.scout_league = scout_league.value;
+            table.scout_divine_exalted = scout_league.divine_price;
+            if table.divine_exalted <= 0.0 && scout_league.divine_price > 0.0 {
+                table.divine_exalted = scout_league.divine_price;
+            }
+            for entry in scout_uniques {
+                let key = entry.name.to_ascii_lowercase();
+                if !entry.icon.trim().is_empty() {
+                    table
+                        .icons_by_name
+                        .entry(key.clone())
+                        .or_insert_with(|| entry.icon.clone());
+                }
+                table.by_name.entry(key).or_insert(entry);
             }
         }
 
@@ -720,5 +1173,83 @@ mod tests {
             resolve_poe2_pricing_league("Eve of Exile (PL88735)", &cat),
             "Dawn of the Hunt"
         );
+    }
+
+    #[test]
+    fn parses_poe2scout_leagues_uniques_sparklines_and_normalizes_standard_divine_prices() {
+        let leagues_json = r#"[
+            {"Value": "Forbidden Rites", "IsCurrent": true, "DivinePrice": 292.7},
+            {"Value": "HC Forbidden Rites", "IsCurrent": true, "DivinePrice": 222.0},
+            {"Value": "Standard", "IsCurrent": false, "DivinePrice": 1420.5},
+            {"Value": "Hardcore", "IsCurrent": false, "DivinePrice": 300.0}
+        ]"#;
+        let leagues = parse_poe2scout_leagues_json(leagues_json).unwrap();
+        let std_choice = select_poe2scout_unique_league("Standard", &leagues).unwrap();
+        assert_eq!(std_choice.value, "Forbidden Rites");
+        let hc_choice = select_poe2scout_unique_league("Hardcore", &leagues).unwrap();
+        assert_eq!(hc_choice.value, "HC Forbidden Rites");
+
+        let uniques_json = r#"{
+            "CurrentPage": 1,
+            "Pages": 1,
+            "Total": 2,
+            "Items": [
+                {
+                    "ItemId": 14035,
+                    "IconUrl": "https://web.poecdn.com/gen/image/poe2/Mageblood.png",
+                    "Name": "Mageblood",
+                    "Type": "Utility Belt",
+                    "CategoryApiId": "accessory",
+                    "CurrentPrice": 81956.0,
+                    "CurrentQuantity": 4537,
+                    "PriceLogs": [
+                        null,
+                        {"Price": 81956.0, "Time": "2026-12-07T00:00:00Z", "Quantity": 4537},
+                        {"Price": 74505.45, "Time": "2026-12-05T00:00:00Z", "Quantity": 4845}
+                    ]
+                },
+                {
+                    "ItemId": 22,
+                    "IconUrl": "https://web.poecdn.com/gen/image/poe2/Headhunter.png",
+                    "Name": "Headhunter",
+                    "Type": "Heavy Belt",
+                    "CategoryApiId": "accessory",
+                    "CurrentPrice": 14635.0,
+                    "CurrentQuantity": 1124,
+                    "PriceLogs": []
+                }
+            ]
+        }"#;
+        let (pages, uniques) =
+            parse_poe2scout_uniques_page(uniques_json, "accessory", std_choice.divine_price)
+                .unwrap();
+        assert_eq!(pages, 1);
+        assert_eq!(uniques.len(), 2);
+
+        let mut table = Poe2PriceTable {
+            league: "Standard".to_string(),
+            divine_exalted: 1208.0,
+            scout_league: std_choice.value,
+            scout_divine_exalted: std_choice.divine_price,
+            ..Poe2PriceTable::default()
+        };
+        for u in uniques {
+            table.by_name.insert(u.name.to_ascii_lowercase(), u);
+        }
+        table.finalize();
+
+        let mb = table.by_name.get("mageblood").unwrap();
+        assert_eq!(mb.category, "UniqueAccessory");
+        assert_eq!(mb.base_type, "Utility Belt");
+        assert_eq!(mb.scout_item_id, Some(14035));
+        assert_eq!(mb.listing_count, 4537);
+        assert!((mb.divine_value - 280.0).abs() < 0.1);
+        assert!((mb.exalted_value - (280.0 * 1208.0)).abs() < 150.0);
+        assert!((mb.change_7d_pct.unwrap() - 10.0).abs() < 0.2);
+
+        let hh = table.by_name.get("headhunter").unwrap();
+        assert_eq!(hh.base_type, "Heavy Belt");
+        assert_eq!(hh.scout_item_id, Some(22));
+        assert!((hh.divine_value - 50.0).abs() < 0.1);
     }
 }

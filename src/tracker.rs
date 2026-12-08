@@ -1609,6 +1609,49 @@ impl TrackerHandle {
                         change_7d_pct: Some(3.2),
                         sparkline: vec![0.0, 1.4, 3.2],
                         icon: "https://web.poecdn.com/gen/image/poe2/Mirror.png".to_string(),
+                        base_type: String::new(),
+                        scout_item_id: None,
+                        listing_count: 0,
+                    },
+                );
+                t.scout_league = "Forbidden Rites".to_string();
+                t.scout_divine_exalted = 292.7;
+                t.by_name.insert(
+                    "mageblood".to_string(),
+                    crate::poe2_pricing::Poe2PriceEntry {
+                        name: "Mageblood".to_string(),
+                        id: "14035".to_string(),
+                        details_id: String::new(),
+                        api_type: "poe2scout:accessory".to_string(),
+                        category: "UniqueAccessory".to_string(),
+                        divine_value: 280.0,
+                        exalted_value: 280.0 * 1208.0,
+                        volume_divine: 0.0,
+                        change_7d_pct: Some(4.5),
+                        sparkline: vec![0.0, 2.1, 4.5],
+                        icon: "https://web.poecdn.com/gen/image/poe2/Mageblood.png".to_string(),
+                        base_type: "Utility Belt".to_string(),
+                        scout_item_id: Some(14035),
+                        listing_count: 4537,
+                    },
+                );
+                t.by_name.insert(
+                    "headhunter".to_string(),
+                    crate::poe2_pricing::Poe2PriceEntry {
+                        name: "Headhunter".to_string(),
+                        id: "22".to_string(),
+                        details_id: String::new(),
+                        api_type: "poe2scout:accessory".to_string(),
+                        category: "UniqueAccessory".to_string(),
+                        divine_value: 48.8,
+                        exalted_value: 48.8 * 1208.0,
+                        volume_divine: 0.0,
+                        change_7d_pct: Some(-1.5),
+                        sparkline: vec![0.0, -0.8, -1.5],
+                        icon: "https://web.poecdn.com/gen/image/poe2/Headhunter.png".to_string(),
+                        base_type: "Heavy Belt".to_string(),
+                        scout_item_id: Some(22),
+                        listing_count: 1124,
                     },
                 );
                 t.finalize();
@@ -6149,13 +6192,29 @@ async fn run_tracker_loop(
                                             )
                                         })
                                         .unwrap_or_default();
+                                    let base_type = matched
+                                        .map(|e| e.base_type.clone())
+                                        .unwrap_or_default();
+                                    let listing_count = matched
+                                        .map(|e| {
+                                            if e.listing_count > 0 {
+                                                e.listing_count
+                                            } else {
+                                                e.volume_divine
+                                                    .round()
+                                                    .clamp(0.0, u32::MAX as f64)
+                                                    as u32
+                                            }
+                                        })
+                                        .unwrap_or(0);
                                     if !fallback_icon.is_empty()
                                         || !spark_hist.is_empty()
                                         || last_unit_ex > 0.0
+                                        || !base_type.is_empty()
                                     {
                                         Some(GoalDetailsPayload {
                                             icon: fallback_icon,
-                                            base_type: String::new(),
+                                            base_type,
                                             level_required: None,
                                             item_class: crate::goals::canonical_item_class(
                                                 &raw_category,
@@ -6171,14 +6230,7 @@ async fn run_tracker_loop(
                                             flavour_text: String::new(),
                                             description: String::new(),
                                             tooltip_rev: 0,
-                                            listing_count: matched
-                                                .map(|e| {
-                                                    e.volume_divine
-                                                        .round()
-                                                        .clamp(0.0, u32::MAX as f64)
-                                                        as u32
-                                                })
-                                                .unwrap_or(0),
+                                            listing_count,
                                             last_unit_chaos: last_unit_ex,
                                             history: spark_hist,
                                         })
@@ -7975,6 +8027,11 @@ fn spawn_poe2_goal_details_fetch(
         raw_cat,
         api_type,
         details_id,
+        scout_league,
+        scout_item_id,
+        scout_exalted_scale,
+        fallback_base_type,
+        fallback_listing_count,
         fallback_exalted,
         divine_exalted,
         fallback_icon,
@@ -7989,6 +8046,15 @@ fn spawn_poe2_goal_details_fetch(
             .map(|e| e.api_type.clone())
             .unwrap_or_else(|| "Currency".to_string());
         let details_id = entry.map(|e| e.details_id.clone()).unwrap_or_default();
+        let scout_item_id = entry.and_then(|e| e.scout_item_id);
+        let fallback_base_type = entry
+            .map(|e| e.base_type.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| goal.base_type.clone());
+        let fallback_listing_count = entry
+            .map(|e| e.listing_count)
+            .filter(|&c| c > 0)
+            .unwrap_or(goal.listing_count);
         let fallback_exalted = entry
             .map(|e| e.exalted_value)
             .filter(|&v| v > 0.0)
@@ -8005,14 +8071,30 @@ fn spawn_poe2_goal_details_fetch(
         } else {
             resolve_poe2_pricing_league(&g.config.poe2_league, &g.poe2_league_catalog)
         };
+        let divine_exalted = g.poe2_divine_exalted();
+        let scout_league = g.poe2_prices.scout_league.clone();
+        let scout_div = g.poe2_prices.scout_divine_exalted;
+        let scout_exalted_scale = if scout_league.eq_ignore_ascii_case(&price_league)
+            || scout_div <= 0.0
+            || divine_exalted <= 0.0
+        {
+            1.0
+        } else {
+            divine_exalted / scout_div
+        };
         (
             price_league,
             goal.name.clone(),
             goal.raw_category.clone(),
             api_type,
             details_id,
+            scout_league,
+            scout_item_id,
+            scout_exalted_scale,
+            fallback_base_type,
+            fallback_listing_count,
             fallback_exalted,
-            g.poe2_divine_exalted(),
+            divine_exalted,
             fallback_icon,
             fallback_sparkline,
         )
@@ -8028,6 +8110,11 @@ fn spawn_poe2_goal_details_fetch(
             &raw_cat,
             &api_type,
             &details_id,
+            &scout_league,
+            scout_item_id,
+            scout_exalted_scale,
+            &fallback_base_type,
+            fallback_listing_count,
             fallback_exalted,
             divine_exalted,
             &fallback_icon,

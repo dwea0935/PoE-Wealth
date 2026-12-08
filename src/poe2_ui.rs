@@ -3112,32 +3112,47 @@ mod tests {
             )
         };
 
-        // 1. Typing "Mirror" opens floating dropdown with PoE 2 exchange catalog & Exalted/Divine prices
-        app.goal_search_query = "Mirror".to_string();
+        // 1. Typing "Mage" opens floating dropdown with PoE 2 Unique catalog & base type
+        app.goal_search_query = "Mage".to_string();
         app.goal_search_open = true;
         let _ = run_frame(&mut app, &state, Vec::new());
         let search_frame = run_frame(&mut app, &state, Vec::new());
         let search_texts = collect_texts(&search_frame.shapes);
         assert!(
-            search_texts.iter().any(|s| s == "Mirror of Kalandra")
-                && search_texts.iter().any(|s| s == "650 div"),
-            "PoE 2 Goals dropdown must list Mirror of Kalandra at 650 div; saw: {search_texts:?}"
+            search_texts.iter().any(|s| s == "Mageblood")
+                && search_texts.iter().any(|s| s == "280 div")
+                && search_texts.iter().any(|s| s.contains("Utility Belt")),
+            "PoE 2 Goals dropdown must list Mageblood (Utility Belt) at 280 div; saw: {search_texts:?}"
         );
 
-        // 2. Clicking the dropdown row dispatches AddPoe2TrackedGoal
-        let mirror_pos = find_text_center(&search_frame.shapes, "Mirror of Kalandra")
-            .expect("Mirror of Kalandra row must be clickable in PoE 2 Goals dropdown");
-        let _ = click_at(&mut app, &state, mirror_pos);
+        // 2. Clicking Mageblood dispatches AddPoe2TrackedGoal with UniqueAccessory
+        let mb_pos = find_text_center(&search_frame.shapes, "Mageblood")
+            .expect("Mageblood row must be clickable in PoE 2 Goals dropdown");
+        let _ = click_at(&mut app, &state, mb_pos);
         match cmd_rx
             .try_recv()
-            .expect("Clicking PoE 2 goal match must emit AddPoe2TrackedGoal")
+            .expect("Clicking PoE 2 unique match must emit AddPoe2TrackedGoal")
         {
             TrackerCommand::AddPoe2TrackedGoal { name, raw_category } => {
-                assert_eq!(name, "Mirror of Kalandra");
-                assert_eq!(raw_category, "Currency");
+                assert_eq!(name, "Mageblood");
+                assert_eq!(raw_category, "UniqueAccessory");
             }
             other => panic!("Unexpected command: {other:?}"),
         }
+
+        // 2b. Typing "Head" also matches Headhunter immediately in the PoE 2 Unique catalog
+        app.goal_search_query = "Head".to_string();
+        app.goal_search_open = true;
+        let _ = run_frame(&mut app, &state, Vec::new());
+        let hh_frame = run_frame(&mut app, &state, Vec::new());
+        let hh_texts = collect_texts(&hh_frame.shapes);
+        assert!(
+            hh_texts.iter().any(|s| s == "Headhunter")
+                && hh_texts.iter().any(|s| s.contains("Heavy Belt")),
+            "PoE 2 Goals dropdown must list Headhunter (Heavy Belt); saw: {hh_texts:?}"
+        );
+        app.goal_search_query.clear();
+        app.goal_search_open = false;
 
         // 3. Seed an active PoE 2 tracked goal with poe2db tooltip mods + daily history
         let now = Utc::now();

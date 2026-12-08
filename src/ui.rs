@@ -1856,10 +1856,10 @@ impl PoeWealthApp {
             };
             items.push(GoalSearchItem {
                 name: e.name.clone(),
-                variant: String::new(),
+                variant: e.base_type.clone(),
                 category: e.category.clone(),
                 name_lower,
-                variant_lower: String::new(),
+                variant_lower: e.base_type.to_lowercase(),
                 icon,
                 chaos: e.exalted_value,
             });
@@ -2204,8 +2204,11 @@ impl PoeWealthApp {
                                             text_left += 24.0;
                                         }
 
-                                        let price_str =
-                                            format_goal_currency(entry.chaos, div_rate, is_poe2);
+                                        let price_str = if entry.chaos <= 0.0 {
+                                            "--".to_string()
+                                        } else {
+                                            format_goal_currency(entry.chaos, div_rate, is_poe2)
+                                        };
                                         let price_g = ui.painter().layout_no_wrap(
                                             price_str,
                                             Self::font_mono_bold(11.0),
@@ -10456,7 +10459,7 @@ impl PoeWealthApp {
 
                         let search_w = ui.available_width();
                         let search_hint = if is_poe2 {
-                            "Search PoE 2 item (e.g. Mirror, Azcapa)..."
+                            "Search PoE 2 item (e.g. Mageblood, Headhunter)..."
                         } else {
                             "Search item (e.g. Mageblood)..."
                         };
@@ -10510,11 +10513,11 @@ impl PoeWealthApp {
 
                         if goals.is_empty() {
                             ui.add_space(28.0);
-                            let empty_list_msg = if is_poe2 {
-                                "No items tracked yet. Search any PoE 2 exchange item above to add it and track live prices, daily history, and poe2db item stats."
-                            } else {
-                                "No items tracked yet. Search any item above to add it and track price history, PoE stats, and farming ETA."
-                            };
+                                let empty_list_msg = if is_poe2 {
+                                    "No items tracked yet. Search any PoE 2 unique or exchange item above to add it and track live prices, daily history, and poe2db item stats."
+                                } else {
+                                    "No items tracked yet. Search any item above to add it and track price history, PoE stats, and farming ETA."
+                                };
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(empty_list_msg)
@@ -10875,7 +10878,7 @@ impl PoeWealthApp {
                                 );
                                 ui.add_space(8.0);
                                 let empty_inspector_msg = if is_poe2 {
-                                    "Search for any Path of Exile 2 exchange item on the left to inspect its live poe.ninja/poe2 price, multi-day price curve, and poe2db item stats, then pin it as your active goal."
+                                    "Search for any Path of Exile 2 unique or exchange item on the left to inspect its live price, multi-day price curve, and poe2db item stats, then pin it as your active goal."
                                 } else {
                                     "Search for any Path of Exile item on the left to inspect its live price, historic price curve, and authentic PoE stats, then set it as your active goal to estimate remaining farming time from your SQLite snapshots."
                                 };
@@ -11437,7 +11440,7 @@ impl PoeWealthApp {
                             ui.horizontal(|ui| {
                                 ui.set_min_height(15.0);
                                 let basis_txt = if is_poe2 && eta.chaos_per_hour.is_none() {
-                                    "Live poe.ninja/poe2 market target"
+                                    "Live PoE 2 market target"
                                 } else {
                                     eta.basis_label.as_str()
                                 };
@@ -11716,7 +11719,7 @@ impl PoeWealthApp {
                             ui.vertical_centered(|ui| {
                                 ui.label(
                                     RichText::new(if is_poe2 {
-                                        "Loading poe.ninja/poe2 price history..."
+                                        "Loading PoE 2 price history..."
                                     } else {
                                         "Loading poe.ninja price history..."
                                     })

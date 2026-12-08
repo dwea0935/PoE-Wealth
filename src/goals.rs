@@ -2007,6 +2007,108 @@ pub fn parse_poe2_exchange_details_history(body: &str, divine_exalted: f64) -> V
     pts
 }
 
+/// Parses `api.poe2scout.com/poe2/Leagues/{league}/Items/{itemId}/DailyStatsHistory` JSON
+/// into chronologically sorted `GoalHistoryPoint` entries scaled to the active league's Exalted rate.
+pub fn parse_poe2scout_daily_stats_history(body: &str, price_scale: f64) -> Vec<GoalHistoryPoint> {
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(rows) = root.get("DailyStats").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let scale = if price_scale.is_finite() && price_scale > 0.0 {
+        price_scale
+    } else {
+        1.0
+    };
+    let mut pts: Vec<GoalHistoryPoint> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(day_s) = row.get("Time").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let ts = if let Ok(nd) = chrono::NaiveDate::parse_from_str(day_s.trim(), "%Y-%m-%d") {
+            let Some(ndt) = nd.and_hms_opt(0, 0, 0) else {
+                continue;
+            };
+            DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc)
+        } else if let Ok(dt) = DateTime::parse_from_rfc3339(day_s.trim()) {
+            dt.with_timezone(&Utc)
+        } else {
+            continue;
+        };
+        let Some(price) = row
+            .get("Close")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .or_else(|| {
+                row.get("Average")
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+            })
+        else {
+            continue;
+        };
+        let vol = row
+            .get("Volume")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            .min(u32::MAX as u64) as u32;
+        pts.push(GoalHistoryPoint {
+            timestamp: ts,
+            chaos_value: price * scale,
+            listing_count: vol,
+        });
+    }
+    pts.sort_by_key(|p| p.timestamp);
+    pts.dedup_by_key(|p| p.timestamp);
+    pts
+}
+
+/// Parses `api.poe2scout.com/poe2/Leagues/{league}/Items/{itemId}/History` JSON fallback
+/// into chronologically sorted `GoalHistoryPoint` entries scaled to the active league's Exalted rate.
+pub fn parse_poe2scout_item_history(body: &str, price_scale: f64) -> Vec<GoalHistoryPoint> {
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(rows) = root.get("PriceHistory").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let scale = if price_scale.is_finite() && price_scale > 0.0 {
+        price_scale
+    } else {
+        1.0
+    };
+    let mut pts: Vec<GoalHistoryPoint> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(ts_s) = row.get("Time").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Ok(dt) = DateTime::parse_from_rfc3339(ts_s.trim()) else {
+            continue;
+        };
+        let Some(price) = row
+            .get("Price")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v > 0.0)
+        else {
+            continue;
+        };
+        let qty = row
+            .get("Quantity")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            .min(u32::MAX as u64) as u32;
+        pts.push(GoalHistoryPoint {
+            timestamp: dt.with_timezone(&Utc),
+            chaos_value: price * scale,
+            listing_count: qty,
+        });
+    }
+    pts.sort_by_key(|p| p.timestamp);
+    pts.dedup_by_key(|p| p.timestamp);
+    pts
+}
+
 async fn fetch_poe2db_tooltip_by_slug(
     client: &reqwest::Client,
     slug: &str,
@@ -2029,8 +2131,8 @@ async fn fetch_poe2db_tooltip_by_slug(
         .context("No usable newItemPopup in poe2db HTML")
 }
 
-/// Fetches PoE 2 goal details concurrently from `poe.ninja/poe2` (multi-day history) and
-/// `poe2db.tw` (authentic PoE 2 item properties, mods, flavour text, and usage instructions).
+/// Fetches PoE 2 goal details concurrently from `poe2scout` (for Uniques) or `poe.ninja/poe2`
+/// (for exchange items) plus `poe2db.tw` (authentic PoE 2 item properties, mods, and flavour text).
 #[allow(clippy::too_many_arguments)]
 pub async fn fetch_poe2_goal_item_details_with_client(
     client: &reqwest::Client,
@@ -2039,12 +2141,63 @@ pub async fn fetch_poe2_goal_item_details_with_client(
     raw_category: &str,
     api_type: &str,
     details_id: &str,
+    scout_league: &str,
+    scout_item_id: Option<u64>,
+    scout_exalted_scale: f64,
+    fallback_base_type: &str,
+    fallback_listing_count: u32,
     fallback_exalted: f64,
     divine_exalted: f64,
     fallback_icon: &str,
     fallback_sparkline: &[f32],
 ) -> GoalDetailsPayload {
     let history_fut = async {
+        if let Some(item_id) = scout_item_id {
+            if !scout_league.trim().is_empty() {
+                let enc_lg = urlencoding::encode(scout_league.trim());
+                let daily_url = format!(
+                    "{}/poe2/Leagues/{enc_lg}/Items/{item_id}/DailyStatsHistory?dayCount=90",
+                    crate::poe2_pricing::POE2SCOUT_API_BASE
+                );
+                if let Ok(resp) = client
+                    .get(&daily_url)
+                    .header("User-Agent", crate::app_info::USER_AGENT)
+                    .timeout(Duration::from_secs(10))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(text) = resp.text().await {
+                            let pts = parse_poe2scout_daily_stats_history(&text, scout_exalted_scale);
+                            if !pts.is_empty() {
+                                return pts;
+                            }
+                        }
+                    }
+                }
+                let hist_url = format!(
+                    "{}/poe2/Leagues/{enc_lg}/Items/{item_id}/History?logCount=90&referenceCurrency=exalted",
+                    crate::poe2_pricing::POE2SCOUT_API_BASE
+                );
+                if let Ok(resp) = client
+                    .get(&hist_url)
+                    .header("User-Agent", crate::app_info::USER_AGENT)
+                    .timeout(Duration::from_secs(10))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(text) = resp.text().await {
+                            let pts = parse_poe2scout_item_history(&text, scout_exalted_scale);
+                            if !pts.is_empty() {
+                                return pts;
+                            }
+                        }
+                    }
+                }
+            }
+            return Vec::new();
+        }
         if api_type.trim().is_empty() || details_id.trim().is_empty() {
             return Vec::new();
         }
@@ -2098,11 +2251,15 @@ pub async fn fetch_poe2_goal_item_details_with_client(
         .map(|p| p.chaos_value)
         .filter(|&v| v > 0.0)
         .unwrap_or(fallback_exalted);
-    let listing_count = history.last().map(|p| p.listing_count).unwrap_or(0);
+    let listing_count = history
+        .last()
+        .map(|p| p.listing_count)
+        .filter(|&c| c > 0)
+        .unwrap_or(fallback_listing_count);
 
     let mut payload = GoalDetailsPayload {
         icon: fallback_icon.to_string(),
-        base_type: String::new(),
+        base_type: fallback_base_type.to_string(),
         level_required: None,
         item_class: canonical_item_class(raw_category, None),
         properties: Vec::new(),
@@ -2124,7 +2281,9 @@ pub async fn fetch_poe2_goal_item_details_with_client(
         if payload.icon.trim().is_empty() && !tip.icon.trim().is_empty() {
             payload.icon = tip.icon;
         }
-        payload.base_type = tip.base_type;
+        if !tip.base_type.trim().is_empty() {
+            payload.base_type = tip.base_type;
+        }
         payload.level_required = tip.level_required;
         payload.properties = tip.properties;
         payload.implicit_mods = tip.implicit_mods;
@@ -2501,6 +2660,30 @@ mod tests {
         assert!((pts[0].chaos_value - 400.0).abs() < 0.01);
         assert!((pts[1].chaos_value - 500.0).abs() < 0.01);
         assert_eq!(pts[1].listing_count, 42);
+
+        let scout_daily = r#"{
+            "DailyStats": [
+                {"Time": "2026-12-07", "Close": 81976.0, "Average": 81000.0, "Volume": 4537},
+                {"Time": "2026-11-08", "Close": 79232.0, "Average": 79000.0, "Volume": 7075}
+            ]
+        }"#;
+        let scout_pts = parse_poe2scout_daily_stats_history(scout_daily, 2.0);
+        assert_eq!(scout_pts.len(), 2);
+        assert!((scout_pts[0].chaos_value - 158_464.0).abs() < 0.1);
+        assert!((scout_pts[1].chaos_value - 163_952.0).abs() < 0.1);
+        assert_eq!(scout_pts[1].listing_count, 4537);
+
+        let scout_raw = r#"{
+            "PriceHistory": [
+                {"Price": 14277.0, "Time": "2026-12-07T01:27:53Z", "Quantity": 1124},
+                {"Price": 14318.0, "Time": "2026-12-06T19:27:53Z", "Quantity": 1116}
+            ]
+        }"#;
+        let raw_pts = parse_poe2scout_item_history(scout_raw, 1.0);
+        assert_eq!(raw_pts.len(), 2);
+        assert!((raw_pts[0].chaos_value - 14318.0).abs() < 0.1);
+        assert!((raw_pts[1].chaos_value - 14277.0).abs() < 0.1);
+        assert_eq!(raw_pts[1].listing_count, 1124);
 
         let poe2db_html = r#"
         <div class="newItemPopup CurrencyPopup item-popup--poe2">
