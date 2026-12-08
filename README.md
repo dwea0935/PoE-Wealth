@@ -5,6 +5,8 @@
 
 Standalone native Rust (`eframe`/`egui`) net-worth, stash valuation, economy snapshot, and goal tracker for Path of Exile on **Linux (Wayland/X11)** and **Windows (x86_64)**.
 
+*(Self-developed independent app. This product isn't affiliated with or endorsed by Grinding Gear Games in any way.)*
+
 ![PoE Wealth Overview](assets/screenshots/overview.jpg)
 
 | Character Gear Estimates & Inventory | Equipped Skill Gem Estimates |
@@ -25,6 +27,8 @@ Standalone native Rust (`eframe`/`egui`) net-worth, stash valuation, economy sna
 
 ## Download
 Download the latest `v1.2.16` build for **Windows** or **Linux** from **[poewealth.cc](https://poewealth.cc)** or [GitHub Releases](https://github.com/dwea0935/PoE-Wealth/releases/latest), extract, and run. Every release includes `SHA256SUMS.txt` and `release-manifest.json` for both archives and extracted binaries (`poe-wealth.exe` and `poe-wealth`).
+
+*(Self-developed independent app. This product isn't affiliated with or endorsed by Grinding Gear Games in any way.)*
 
 <!-- VIRUSTOTAL_START -->
 ### Integrity & VirusTotal (`v1.2.16`)
