@@ -5790,11 +5790,48 @@ impl PoeWealthApp {
                                 }
                                 let p_out = sa.show(ui, |ui| {
                                     for item in price_deltas {
+                                        let div_floor = snap.divine_chaos.max(20.0);
+                                        let can_revert_spike = !item
+                                            .name
+                                            .eq_ignore_ascii_case("Divine Orb")
+                                            && !item.name.eq_ignore_ascii_case("Chaos Orb")
+                                            && item.total_chaos >= div_floor * 1.5
+                                            && (item.prev_unit_chaos <= 0.01
+                                                || item.curr_unit_chaos
+                                                    >= item.prev_unit_chaos * 1.5);
                                         ui.horizontal(|ui| {
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
                                                     ui.add_space(2.0);
+                                                    if can_revert_spike {
+                                                        let rev_btn = egui::Button::new(
+                                                            RichText::new("Revert Spike")
+                                                                .font(Self::font_semibold(10.0))
+                                                                .color(ACCENT_GOLD),
+                                                        )
+                                                        .fill(Color32::from_rgb(28, 24, 18))
+                                                        .stroke(Stroke::new(
+                                                            1.0_f32,
+                                                            ACCENT_GOLD_DIM,
+                                                        ))
+                                                        .corner_radius(CornerRadius::same(3));
+                                                        if ui
+                                                            .add(rev_btn)
+                                                            .on_hover_text(
+                                                                "Remove this bogus price spike from this snapshot, subsequent tainted snapshots, and your rolling baseline",
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            self.handle.send(
+                                                                TrackerCommand::RevertSnapshotPriceSpike {
+                                                                    snapshot_id: snap.id,
+                                                                    item_name: item.name.clone(),
+                                                                },
+                                                            );
+                                                        }
+                                                        ui.add_space(6.0);
+                                                    }
                                                     let is_drop = item.total_chaos < 0.0;
                                                     ui.label(
                                                         RichText::new(format_signed_chaos_or_div(
@@ -19458,5 +19495,118 @@ mod tests {
             "Expected all 6 Currency Rates icons at 1024px window width to render at >= 21px, got widths: {:?}",
             icon_widths
         );
+    }
+
+    #[test]
+    fn snapshots_price_changes_revert_spike_button_dispatches_command() {
+        let ctx = egui::Context::default();
+        install_crisp_fonts(&ctx);
+        apply_obsidian_theme(&ctx);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = make_test_app();
+        app.handle.cmd_tx = cmd_tx;
+        app.snapshot_diff_tab = SnapshotDiffTab::PriceChanges;
+
+        let mut state = app.handle.state.lock().clone();
+        state.snapshots = std::sync::Arc::new(vec![crate::tracker::EconomySnapshot {
+            id: 68,
+            timestamp: Utc::now(),
+            duration_secs: 1800,
+            total_chaos: 197_601.0,
+            delta_chaos: 100_938.0,
+            divine_chaos: 204.5,
+            stash_chaos: 197_601.0,
+            backpack_chaos: 0.0,
+            item_count: 500,
+            trigger_kind: "auto".to_string(),
+            build_chaos: 0.0,
+            build_delta_chaos: 0.0,
+            gear_chaos: 0.0,
+            gems_chaos: 0.0,
+            archive_tier: 0,
+            flow_count: 0,
+            price_count: 1,
+            deltas: Vec::new(),
+            price_deltas: vec![crate::tracker::SnapshotPriceDelta {
+                name: "Lucky Connections".to_string(),
+                category: "Div Card".to_string(),
+                quantity: 5,
+                prev_unit_chaos: 0.0,
+                curr_unit_chaos: 20_449.0,
+                total_chaos: 102_245.0,
+                icon: String::new(),
+            }],
+            gear_events: Vec::new(),
+        }]);
+        app.selected_snapshot_id = Some(68);
+        app.snap_dissolve = PanelDissolve::default();
+
+        let sz = Vec2::new(1280.0, 820.0);
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, sz)),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_snapshots(ui, &state);
+                });
+            },
+        );
+        let mut btn_pos = None;
+        fn find_revert_btn(shape: &egui::Shape, found: &mut Option<egui::Pos2>) {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text().trim() == "Revert Spike" => {
+                    *found = Some(shape.visual_bounding_rect().center());
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        find_revert_btn(s, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &out.shapes {
+            find_revert_btn(&cs.shape, &mut btn_pos);
+        }
+        let pos = btn_pos.expect("Expected Revert Spike button on +500 div Lucky Connections row");
+
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, sz)),
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.render_snapshots(ui, &state);
+                    });
+                },
+            );
+        }
+
+        match cmd_rx
+            .try_recv()
+            .expect("Revert Spike click must dispatch command")
+        {
+            TrackerCommand::RevertSnapshotPriceSpike {
+                snapshot_id,
+                item_name,
+            } => {
+                assert_eq!(snapshot_id, 68);
+                assert_eq!(item_name, "Lucky Connections");
+            }
+            other => panic!("Expected RevertSnapshotPriceSpike, got {other:?}"),
+        }
     }
 }

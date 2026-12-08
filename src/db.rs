@@ -2089,6 +2089,487 @@ impl WealthDb {
         Ok(())
     }
 
+    /// Scans hot `snapshot_deltas` (and archived snapshots with large positive `delta_chaos`)
+    /// for positive `'price'` delta rows (`total_chaos >= min_jump_chaos`) in chronological order.
+    /// Returns `(snapshot_id, item_name, prev_unit_chaos, curr_unit_chaos)`.
+    pub fn find_historical_price_spike_candidates(
+        &self,
+        league: &str,
+        min_jump_chaos: f64,
+    ) -> Result<Vec<(i64, String, f64, f64)>> {
+        let mut candidates: Vec<(String, i64, String, f64, f64)> = Vec::new();
+        let archived_big_snaps: Vec<(i64, String, u8)> = {
+            let conn = self.conn.lock();
+            {
+                let mut st = conn.prepare(
+                    "SELECT es.timestamp, sd.snapshot_id, sd.name, sd.prev_unit_chaos, sd.unit_chaos
+                       FROM snapshot_deltas sd
+                       JOIN economy_snapshots es ON es.id = sd.snapshot_id
+                      WHERE es.league = ?1
+                        AND es.archive_tier = 0
+                        AND sd.delta_kind = 'price'
+                        AND sd.total_chaos >= ?2
+                      ORDER BY es.timestamp ASC, es.id ASC",
+                )?;
+                let mut rows = st.query(params![league, min_jump_chaos])?;
+                while let Some(r) = rows.next()? {
+                    candidates.push((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get::<_, Option<f64>>(3)?.unwrap_or(0.0),
+                        r.get(4)?,
+                    ));
+                }
+            }
+            let mut ast = conn.prepare(
+                "SELECT id, timestamp, archive_tier
+                   FROM economy_snapshots
+                  WHERE league = ?1
+                    AND archive_tier > 0
+                    AND price_count > 0
+                    AND delta_chaos >= ?2
+                  ORDER BY timestamp ASC, id ASC",
+            )?;
+            let mut arows = ast.query(params![league, min_jump_chaos * 0.5])?;
+            let mut out = Vec::new();
+            while let Some(r) = arows.next()? {
+                out.push((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get::<_, Option<i64>>(2)?.unwrap_or(1).clamp(1, 3) as u8,
+                ));
+            }
+            out
+        };
+
+        if !archived_big_snaps.is_empty() {
+            let reqs: Vec<(i64, u8)> = archived_big_snaps
+                .iter()
+                .map(|&(id, _, tier)| (id, tier))
+                .collect();
+            if let Ok(payloads) = self.load_archived_snapshot_payloads(&reqs) {
+                let ts_by_id: HashMap<i64, String> = archived_big_snaps
+                    .into_iter()
+                    .map(|(id, ts, _)| (id, ts))
+                    .collect();
+                for (sid, payload) in payloads {
+                    if let Some(ts) = ts_by_id.get(&sid) {
+                        for pd in payload.price_deltas {
+                            if pd.total_chaos >= min_jump_chaos {
+                                candidates.push((
+                                    ts.clone(),
+                                    sid,
+                                    pd.name,
+                                    pd.prev_unit_chaos,
+                                    pd.curr_unit_chaos,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        Ok(candidates
+            .into_iter()
+            .map(|(_, sid, name, prev_u, curr_u)| (sid, name, prev_u, curr_u))
+            .collect())
+    }
+
+    /// Clamps any poisoned `snapshot_baseline_items` entry for `item_name` exceeding
+    /// `max_normal_unit_chaos` down to `clamped_unit_chaos`.
+    pub fn clamp_poisoned_baseline_item(
+        &self,
+        league: &str,
+        item_name: &str,
+        max_normal_unit_chaos: f64,
+        clamped_unit_chaos: f64,
+    ) -> Result<bool> {
+        let conn = self.conn.lock();
+        let updated = conn.execute(
+            "UPDATE snapshot_baseline_items
+                SET unit_chaos = ?4
+              WHERE league = ?1
+                AND lower(name) = lower(?2)
+                AND unit_chaos > ?3",
+            params![
+                league,
+                item_name.trim(),
+                max_normal_unit_chaos,
+                clamped_unit_chaos.max(0.0)
+            ],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Atomically scrubs a historical price spike excursion starting at `(start_snapshot_id, item_name)`
+    /// across `economy_snapshots`, `snapshot_deltas` (and archived tier blobs if `archive_tier > 0`),
+    /// and `snapshot_baseline_items`, then relinks `delta_chaos` across the league so every snapshot
+    /// satisfies `delta_chaos[i] == total_chaos[i] - total_chaos[i - 1]`.
+    ///
+    /// Returns `Ok(Some((anchor_unit_chaos, spiked_unit_chaos, category)))` if a spike was reverted.
+    pub fn revert_historical_price_spike(
+        &self,
+        league: &str,
+        start_snapshot_id: i64,
+        item_name: &str,
+        max_normal_unit_chaos: Option<f64>,
+    ) -> Result<Option<(f64, f64, String)>> {
+        #[derive(Clone)]
+        struct SnapHeader {
+            id: i64,
+            total_chaos: f64,
+            stash_chaos: f64,
+            tier: u8,
+            flow_count: usize,
+            price_count: usize,
+        }
+        #[derive(Clone)]
+        struct HotDeltaRow {
+            row_id: i64,
+            kind: String,
+            category: String,
+            qty: i64,
+            prev_unit: f64,
+            curr_unit: f64,
+        }
+
+        let target_lc = item_name.trim().to_ascii_lowercase();
+        if target_lc.is_empty() {
+            return Ok(None);
+        }
+
+        // 1. Read chronological headers & hot deltas for `target_lc`
+        let (tail_snaps, mut hot_by_snap): (Vec<SnapHeader>, HashMap<i64, Vec<HotDeltaRow>>) = {
+            let conn = self.conn.lock();
+            let mut all = Vec::new();
+            {
+                let mut st = conn.prepare(
+                    "SELECT id, total_chaos, stash_chaos, archive_tier, flow_count, price_count
+                       FROM economy_snapshots
+                      WHERE league = ?1
+                      ORDER BY timestamp ASC, id ASC",
+                )?;
+                let mut rows = st.query(params![league])?;
+                while let Some(r) = rows.next()? {
+                    all.push(SnapHeader {
+                        id: r.get(0)?,
+                        total_chaos: r.get(1)?,
+                        stash_chaos: r.get(2)?,
+                        tier: r.get::<_, Option<i64>>(3)?.unwrap_or(0).clamp(0, 3) as u8,
+                        flow_count: r.get::<_, Option<i64>>(4)?.unwrap_or(0).max(0) as usize,
+                        price_count: r.get::<_, Option<i64>>(5)?.unwrap_or(0).max(0) as usize,
+                    });
+                }
+            }
+            let Some(start_pos) = all.iter().position(|s| s.id == start_snapshot_id) else {
+                return Ok(None);
+            };
+            let tail: Vec<SnapHeader> = all.into_iter().skip(start_pos).collect();
+            let mut map: HashMap<i64, Vec<HotDeltaRow>> = HashMap::new();
+            {
+                let mut dst = conn.prepare(
+                    "SELECT sd.id, sd.snapshot_id, sd.delta_kind, sd.category, sd.quantity,
+                            sd.prev_unit_chaos, sd.unit_chaos
+                       FROM snapshot_deltas sd
+                       JOIN economy_snapshots es ON es.id = sd.snapshot_id
+                      WHERE es.league = ?1
+                        AND es.archive_tier = 0
+                        AND lower(sd.name) = ?2",
+                )?;
+                let mut rows = dst.query(params![league, target_lc])?;
+                while let Some(r) = rows.next()? {
+                    let sid: i64 = r.get(1)?;
+                    map.entry(sid).or_default().push(HotDeltaRow {
+                        row_id: r.get(0)?,
+                        kind: r
+                            .get::<_, Option<String>>(2)?
+                            .unwrap_or_else(|| "flow".to_string()),
+                        category: r.get(3)?,
+                        qty: r.get(4)?,
+                        prev_unit: r.get::<_, Option<f64>>(5)?.unwrap_or(0.0),
+                        curr_unit: r.get(6)?,
+                    });
+                }
+            }
+            (tail, map)
+        };
+
+        // 2. Load archived payloads for any `tier > 0` snapshots in `tail_snaps`
+        let arch_reqs: Vec<(i64, u8)> = tail_snaps
+            .iter()
+            .filter(|s| s.tier > 0)
+            .map(|s| (s.id, s.tier))
+            .collect();
+        let mut arch_by_snap: HashMap<i64, ArchivedSnapshotPayload> =
+            if !arch_reqs.is_empty() {
+                self.load_archived_snapshot_payloads(&arch_reqs)?
+                    .into_iter()
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+
+        // 3. Locate the triggering `'price'` delta in `start_snapshot_id`
+        let start_snap = &tail_snaps[0];
+        let trigger_opt: Option<(f64, f64, i64, String)> = if start_snap.tier == 0 {
+            hot_by_snap.get(&start_snap.id).and_then(|rows| {
+                rows.iter()
+                    .find(|r| r.kind == "price")
+                    .map(|r| (r.prev_unit.max(0.0), r.curr_unit, r.qty, r.category.clone()))
+            })
+        } else {
+            arch_by_snap.get(&start_snap.id).and_then(|p| {
+                p.price_deltas
+                    .iter()
+                    .find(|d| d.name.trim().eq_ignore_ascii_case(&target_lc))
+                    .map(|d| {
+                        (
+                            d.prev_unit_chaos.max(0.0),
+                            d.curr_unit_chaos,
+                            d.quantity as i64,
+                            d.category.clone(),
+                        )
+                    })
+            })
+        };
+        let Some((anchor_unit, spiked_unit, init_qty, category)) = trigger_opt else {
+            return Ok(None);
+        };
+        if spiked_unit <= anchor_unit + 0.01 || init_qty <= 0 {
+            return Ok(None);
+        }
+
+        let normal_threshold = match max_normal_unit_chaos {
+            Some(ceil) => ceil.max(anchor_unit * 2.0 + 5.0),
+            None if anchor_unit > 0.0 => (anchor_unit * 2.5).max(anchor_unit + 25.0),
+            None => (spiked_unit * 0.10).clamp(5.0, 50.0),
+        };
+
+        // 4. Walk chronological excursion across `tail_snaps`
+        let mut active_qty = init_qty;
+        let mut active_spiked_unit = spiked_unit;
+        let mut excursion_open = true;
+
+        let mut hot_deletes: Vec<i64> = Vec::new();
+        let mut hot_updates: Vec<(i64, f64, f64, f64)> = Vec::new(); // (row_id, prev_u, curr_u, total_c)
+        let mut snap_updates: Vec<(i64, f64, f64, usize, usize)> = Vec::new();
+        let mut archive_rewrites: Vec<(u8, i64, usize, usize, usize, Vec<u8>)> = Vec::new();
+
+        for (idx, snap) in tail_snaps.iter().enumerate() {
+            if !excursion_open {
+                break;
+            }
+            let is_start = idx == 0;
+            let mut new_total = snap.total_chaos;
+            let mut new_stash = snap.stash_chaos;
+            let new_flow_cnt = snap.flow_count;
+            let mut new_price_cnt = snap.price_count;
+
+            if snap.tier == 0 {
+                let rows = hot_by_snap.remove(&snap.id).unwrap_or_default();
+                for r in &rows {
+                    if r.kind == "flow" {
+                        if !is_start {
+                            active_qty = (active_qty + r.qty).max(0);
+                        }
+                        if r.curr_unit > normal_threshold {
+                            let fixed_total = (r.qty as f64) * anchor_unit;
+                            hot_updates.push((r.row_id, 0.0, anchor_unit, fixed_total));
+                        }
+                    }
+                }
+                if is_start {
+                    for r in rows.iter().filter(|r| r.kind == "price") {
+                        hot_deletes.push(r.row_id);
+                        new_price_cnt = new_price_cnt.saturating_sub(1);
+                    }
+                    let excess =
+                        (active_qty.max(0) as f64) * (active_spiked_unit - anchor_unit).max(0.0);
+                    new_total = (new_total - excess).max(0.0);
+                    new_stash = (new_stash - excess).max(0.0);
+                } else if let Some(pr) = rows.iter().find(|r| r.kind == "price") {
+                    if pr.curr_unit <= normal_threshold {
+                        let net_shift = (pr.qty as f64) * (pr.curr_unit - anchor_unit);
+                        if net_shift.abs() < 0.5 {
+                            hot_deletes.push(pr.row_id);
+                            new_price_cnt = new_price_cnt.saturating_sub(1);
+                        } else {
+                            hot_updates.push((pr.row_id, anchor_unit, pr.curr_unit, net_shift));
+                        }
+                        excursion_open = false;
+                    } else {
+                        active_qty = pr.qty.max(0);
+                        active_spiked_unit = pr.curr_unit;
+                        hot_deletes.push(pr.row_id);
+                        new_price_cnt = new_price_cnt.saturating_sub(1);
+                        let excess = (active_qty.max(0) as f64)
+                            * (active_spiked_unit - anchor_unit).max(0.0);
+                        new_total = (new_total - excess).max(0.0);
+                        new_stash = (new_stash - excess).max(0.0);
+                    }
+                } else if active_qty <= 0 {
+                    excursion_open = false;
+                } else {
+                    let excess =
+                        (active_qty as f64) * (active_spiked_unit - anchor_unit).max(0.0);
+                    new_total = (new_total - excess).max(0.0);
+                    new_stash = (new_stash - excess).max(0.0);
+                }
+                snap_updates.push((snap.id, new_total, new_stash, new_flow_cnt, new_price_cnt));
+            } else if let Some(mut payload) = arch_by_snap.remove(&snap.id) {
+                let mut payload_dirty = false;
+                for fd in &mut payload.deltas {
+                    if fd.name.trim().eq_ignore_ascii_case(&target_lc) {
+                        if !is_start {
+                            active_qty = (active_qty + fd.quantity as i64).max(0);
+                        }
+                        if fd.unit_chaos > normal_threshold {
+                            fd.unit_chaos = anchor_unit;
+                            fd.total_chaos = (fd.quantity as f64) * anchor_unit;
+                            payload_dirty = true;
+                        }
+                    }
+                }
+                if is_start {
+                    let before = payload.price_deltas.len();
+                    payload
+                        .price_deltas
+                        .retain(|d| !d.name.trim().eq_ignore_ascii_case(&target_lc));
+                    if payload.price_deltas.len() != before {
+                        payload_dirty = true;
+                    }
+                    let excess =
+                        (active_qty.max(0) as f64) * (active_spiked_unit - anchor_unit).max(0.0);
+                    new_total = (new_total - excess).max(0.0);
+                    new_stash = (new_stash - excess).max(0.0);
+                } else if let Some(pos) = payload
+                    .price_deltas
+                    .iter()
+                    .position(|d| d.name.trim().eq_ignore_ascii_case(&target_lc))
+                {
+                    let curr_u = payload.price_deltas[pos].curr_unit_chaos;
+                    let qty = payload.price_deltas[pos].quantity;
+                    if curr_u <= normal_threshold {
+                        let net_shift = (qty as f64) * (curr_u - anchor_unit);
+                        if net_shift.abs() < 0.5 {
+                            payload.price_deltas.remove(pos);
+                        } else {
+                            payload.price_deltas[pos].prev_unit_chaos = anchor_unit;
+                            payload.price_deltas[pos].total_chaos = net_shift;
+                        }
+                        payload_dirty = true;
+                        excursion_open = false;
+                    } else {
+                        active_qty = qty as i64;
+                        active_spiked_unit = curr_u;
+                        payload.price_deltas.remove(pos);
+                        payload_dirty = true;
+                        let excess = (active_qty.max(0) as f64)
+                            * (active_spiked_unit - anchor_unit).max(0.0);
+                        new_total = (new_total - excess).max(0.0);
+                        new_stash = (new_stash - excess).max(0.0);
+                    }
+                } else if active_qty <= 0 {
+                    excursion_open = false;
+                } else {
+                    let excess =
+                        (active_qty as f64) * (active_spiked_unit - anchor_unit).max(0.0);
+                    new_total = (new_total - excess).max(0.0);
+                    new_stash = (new_stash - excess).max(0.0);
+                }
+                let fc = payload.deltas.len();
+                let pc = payload.price_deltas.len();
+                snap_updates.push((snap.id, new_total, new_stash, fc, pc));
+                if payload_dirty {
+                    if let Ok((blob, raw_len)) =
+                        encode_archived_payload(&payload.deltas, &payload.price_deltas, snap.tier)
+                    {
+                        archive_rewrites.push((snap.tier, snap.id, fc, pc, raw_len, blob));
+                    }
+                }
+            } else {
+                // Archived header without payload on disk: subtract open excess safely
+                if active_qty > 0 {
+                    let excess =
+                        (active_qty as f64) * (active_spiked_unit - anchor_unit).max(0.0);
+                    new_total = (new_total - excess).max(0.0);
+                    new_stash = (new_stash - excess).max(0.0);
+                    snap_updates.push((
+                        snap.id,
+                        new_total,
+                        new_stash,
+                        new_flow_cnt,
+                        new_price_cnt,
+                    ));
+                }
+            }
+        }
+
+        // 5. Commit hot SQLite updates atomically and relink all `delta_chaos` across `league`
+        {
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction()?;
+            if !hot_deletes.is_empty() {
+                let mut del_st = tx.prepare("DELETE FROM snapshot_deltas WHERE id = ?1")?;
+                for rid in hot_deletes {
+                    del_st.execute(params![rid])?;
+                }
+            }
+            if !hot_updates.is_empty() {
+                let mut upd_st = tx.prepare(
+                    "UPDATE snapshot_deltas
+                        SET prev_unit_chaos = ?2, unit_chaos = ?3, total_chaos = ?4
+                      WHERE id = ?1",
+                )?;
+                for (rid, prev_u, curr_u, tot_c) in hot_updates {
+                    upd_st.execute(params![rid, prev_u, curr_u, tot_c])?;
+                }
+            }
+            if !snap_updates.is_empty() {
+                let mut sup_st = tx.prepare(
+                    "UPDATE economy_snapshots
+                        SET total_chaos = ?2, stash_chaos = ?3, flow_count = ?4, price_count = ?5
+                      WHERE id = ?1",
+                )?;
+                for (sid, tot_c, st_c, fc, pc) in snap_updates {
+                    sup_st.execute(params![sid, tot_c, st_c, fc as i64, pc as i64])?;
+                }
+            }
+            if excursion_open {
+                tx.execute(
+                    "UPDATE snapshot_baseline_items
+                        SET unit_chaos = ?3
+                      WHERE league = ?1
+                        AND lower(name) = ?2
+                        AND unit_chaos > ?4",
+                    params![league, target_lc, anchor_unit, normal_threshold],
+                )?;
+            }
+            relink_league_snapshots(&tx, league)?;
+            tx.commit()?;
+        }
+
+        // 6. Persist any updated compressed archive blobs
+        if !archive_rewrites.is_empty() {
+            let mut arch = self.archives.lock();
+            for (tier, sid, fc, pc, raw_len, blob) in archive_rewrites {
+                if let Ok(aconn) = arch.open_for_write(tier) {
+                    let _ = aconn.execute(
+                        "UPDATE archived_snapshot_payloads
+                            SET flow_count = ?2, price_count = ?3, raw_bytes = ?4, compressed_blob = ?5
+                          WHERE snapshot_id = ?1",
+                        params![sid, fc as i64, pc as i64, raw_len as i64, blob],
+                    );
+                }
+            }
+        }
+
+        Ok(Some((anchor_unit, spiked_unit, category)))
+    }
+
     pub fn upsert_tracked_goal(
         &self,
         league: &str,
@@ -3942,5 +4423,205 @@ mod tests {
         assert_eq!(lru.len(), 32);
         assert!(!lru.contains(1) && !lru.contains(2_968));
         assert!(lru.contains(2_969) && lru.contains(3_000));
+    }
+
+    #[test]
+    fn revert_historical_price_spike_scrubs_closed_and_open_excursions_and_conserves_deltas() {
+        let db = WealthDb::open_in_memory().unwrap();
+        let t0 = Utc::now() - chrono::Duration::hours(10);
+        let mk_snap = |mins: i64,
+                       total: f64,
+                       delta: f64,
+                       price_deltas: Vec<SnapshotPriceDelta>|
+         -> EconomySnapshot {
+            EconomySnapshot {
+                id: 0,
+                timestamp: t0 + chrono::Duration::minutes(mins),
+                duration_secs: if mins == 0 { 0 } else { 1800 },
+                total_chaos: total,
+                delta_chaos: delta,
+                divine_chaos: 200.0,
+                stash_chaos: total,
+                backpack_chaos: 0.0,
+                item_count: 100,
+                trigger_kind: "auto".to_string(),
+                build_chaos: 0.0,
+                build_delta_chaos: 0.0,
+                gear_chaos: 0.0,
+                gems_chaos: 0.0,
+                archive_tier: 0,
+                flow_count: 0,
+                price_count: price_deltas.len(),
+                deltas: Vec::new(),
+                price_deltas,
+                gear_events: Vec::new(),
+            }
+        };
+
+        // 1. Clean baseline (#1: 90,230c)
+        let _s1 = db
+            .insert_economy_snapshot("Covens", &mk_snap(0, 90_230.0, 0.0, vec![]))
+            .unwrap();
+        // 2. Closed excursion: #2 spikes Wailing Essence `0 -> 74,131c` (+1,630c organic), #3 holds, #4 drifts `+144c`, #5 unwinds `74,275 -> 1.0c` (+1,451c organic)
+        let s2 = db
+            .insert_economy_snapshot(
+                "Covens",
+                &mk_snap(
+                    30,
+                    165_991.0,
+                    75_761.0,
+                    vec![SnapshotPriceDelta {
+                        name: "Wailing Essence of Loathing".into(),
+                        category: "Essence".into(),
+                        quantity: 1,
+                        prev_unit_chaos: 0.0,
+                        curr_unit_chaos: 74_131.0,
+                        total_chaos: 74_131.0,
+                        icon: String::new(),
+                    }],
+                ),
+            )
+            .unwrap();
+        let _s3 = db
+            .insert_economy_snapshot("Covens", &mk_snap(60, 166_358.0, 367.0, vec![]))
+            .unwrap();
+        let _s4 = db
+            .insert_economy_snapshot(
+                "Covens",
+                &mk_snap(
+                    90,
+                    166_708.0,
+                    350.0,
+                    vec![SnapshotPriceDelta {
+                        name: "Wailing Essence of Loathing".into(),
+                        category: "Essence".into(),
+                        quantity: 1,
+                        prev_unit_chaos: 74_131.0,
+                        curr_unit_chaos: 74_275.0,
+                        total_chaos: 144.0,
+                        icon: String::new(),
+                    }],
+                ),
+            )
+            .unwrap();
+        let _s5 = db
+            .insert_economy_snapshot(
+                "Covens",
+                &mk_snap(
+                    120,
+                    93_885.0,
+                    -72_823.0,
+                    vec![SnapshotPriceDelta {
+                        name: "Wailing Essence of Loathing".into(),
+                        category: "Essence".into(),
+                        quantity: 1,
+                        prev_unit_chaos: 74_275.0,
+                        curr_unit_chaos: 1.0,
+                        total_chaos: -74_274.0,
+                        icon: String::new(),
+                    }],
+                ),
+            )
+            .unwrap();
+
+        // 3. Open excursion: #6 spikes Lucky Connections x5 `0 -> 20,449c` (+102,245c), #7 drifts `20,449 -> 20,597c` (+740c) + poisoned baseline!
+        let s6 = db
+            .insert_economy_snapshot(
+                "Covens",
+                &mk_snap(
+                    150,
+                    195_130.0,
+                    101_245.0,
+                    vec![SnapshotPriceDelta {
+                        name: "Lucky Connections".into(),
+                        category: "Div Card".into(),
+                        quantity: 5,
+                        prev_unit_chaos: 0.0,
+                        curr_unit_chaos: 20_449.0,
+                        total_chaos: 102_245.0,
+                        icon: String::new(),
+                    }],
+                ),
+            )
+            .unwrap();
+        let _s7 = db
+            .insert_economy_snapshot(
+                "Covens",
+                &mk_snap(
+                    180,
+                    196_170.0,
+                    1_040.0,
+                    vec![SnapshotPriceDelta {
+                        name: "Lucky Connections".into(),
+                        category: "Div Card".into(),
+                        quantity: 5,
+                        prev_unit_chaos: 20_449.0,
+                        curr_unit_chaos: 20_597.0,
+                        total_chaos: 740.0,
+                        icon: String::new(),
+                    }],
+                ),
+            )
+            .unwrap();
+
+        let mut base = HashMap::new();
+        base.insert(
+            "v2|lucky connections|ft6".to_string(),
+            BaselineStack {
+                name: "Lucky Connections".to_string(),
+                category: "Div Card".to_string(),
+                quantity: 5,
+                unit_chaos: 20_597.0,
+                icon: String::new(),
+            },
+        );
+        db.replace_snapshot_baseline("Covens", &base).unwrap();
+
+        // Scrub both historical spikes!
+        let r1 = db
+            .revert_historical_price_spike("Covens", s2, "Wailing Essence of Loathing", Some(15.0))
+            .unwrap();
+        assert!(r1.is_some());
+        let r2 = db
+            .revert_historical_price_spike("Covens", s6, "Lucky Connections", Some(15.7))
+            .unwrap();
+        assert!(r2.is_some());
+
+        let repaired = db.load_economy_snapshots("Covens", 100).unwrap();
+        assert_eq!(repaired.len(), 7);
+        // Every snapshot must now live cleanly in the ~90k..94k range with exact telescoping delta conservation!
+        for (idx, s) in repaired.iter().enumerate() {
+            assert!(
+                s.total_chaos >= 90_000.0 && s.total_chaos <= 95_000.0,
+                "Snapshot #{idx} total_chaos still bloated after spike scrub: {}",
+                s.total_chaos
+            );
+            if idx == 0 {
+                assert!(s.delta_chaos.abs() < 1e-6);
+            } else {
+                let expected_delta = s.total_chaos - repaired[idx - 1].total_chaos;
+                assert!(
+                    (s.delta_chaos - expected_delta).abs() < 1e-4,
+                    "Snapshot #{idx} delta_chaos {} != telescoping diff {}",
+                    s.delta_chaos,
+                    expected_delta
+                );
+            }
+            assert!(
+                !s.price_deltas
+                    .iter()
+                    .any(|p| p.name == "Lucky Connections" || p.curr_unit_chaos > 100.0),
+                "Spiked price delta survived in snapshot #{idx}: {:?}",
+                s.price_deltas
+            );
+        }
+
+        // Open excursion must also clean `snapshot_baseline_items` so the next snapshot never suffers a -500d crash!
+        let fixed_base = db.load_snapshot_baseline("Covens").unwrap();
+        assert!(
+            fixed_base["v2|lucky connections|ft6"].unit_chaos < 1.0,
+            "Baseline must be scrubbed back to 0.0c; got {}",
+            fixed_base["v2|lucky connections|ft6"].unit_chaos
+        );
     }
 }

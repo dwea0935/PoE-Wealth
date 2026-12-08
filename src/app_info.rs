@@ -31,6 +31,21 @@ pub struct ChangelogEntry {
 
 pub const CHANGELOG: &[ChangelogEntry] = &[
     ChangelogEntry {
+        version: "1.2.11",
+        date: "2026-12-08",
+        title: "Divination Card Turn-In Ceilings & Historical Price Spike Repair",
+        changes: &[
+            "Added automatic turn-in value caps for currency-reward Divination Cards (such as Lucky Connections, which turns 7 cards into 20 Orbs of Fusing) so wash-traded listings on the Currency Exchange can never value a cheap card at 100 Divines.",
+            "Added automatic startup repair for saved snapshots and baselines that were bloated by impossible Essence, Blight Oil, or currency Divination Card price spikes before the spike filter existed.",
+            "Added a Revert Spike action on Snapshots -> Price Changes rows so you can strip any bogus market spike out of your saved snapshot history, Net Worth graph, and rolling baseline in one click.",
+        ],
+        technical_review: &[
+            "Divination Card turn-in ceilings: Parsed GGG's single-reward <currencyitem>{K× Currency} tag and Stack Size: cur/N denominator on Divination Cards to compute intrinsic per-card turn-in value ((K × currency_chaos) / N), clamping upstream prices that exceed 3× intrinsic value (+15c floor) while leaving random, corrupted, and gear-reward cards untouched.",
+            "Telescoping historical excursion scrubber: Walks forward from a spiked snapshot across hot and compressed archive tiers, subtracting active per-snapshot valuation excess, removing intermediate Divine-peg drift rows, reconciling unwind snapshots and open rolling baselines atomically, and relinking delta_chaos across the timeline.",
+            "Manual Revert Spike control: Added an inline Revert Spike trigger on multi-Divine Price Changes rows that runs the same atomic excursion scrubber and locks the item's live spike guard to rejected.",
+        ],
+    },
+    ChangelogEntry {
         version: "1.2.10",
         date: "2026-12-08",
         title: "Overview Chart Shading, Currency Rate Icons & Character Layout Margin",
@@ -478,12 +493,13 @@ mod tests {
         assert_eq!(APP_NAME, "PoE Wealth");
         assert_eq!(APP_DEVELOPER, "Dwea");
         assert_eq!(APP_ID, "local.poe.wealth");
-        assert_eq!(APP_VERSION, "1.2.10");
+        assert_eq!(APP_VERSION, "1.2.11");
         assert!(APP_REPO_URL.contains("PoE-Wealth"));
         assert!(APP_PRIVACY_URL.ends_with("/PRIVACY.md"));
         assert!(APP_CODE_SIGNING_URL.ends_with("/CODE_SIGNING.md"));
         assert!(!CHANGELOG.is_empty());
         assert_eq!(CHANGELOG[0].version, APP_VERSION);
+        assert!(CHANGELOG.iter().any(|c| c.version == "1.2.10"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.9"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.8"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.7"));
