@@ -703,7 +703,8 @@ impl WealthDb {
                 gems_chaos        REAL NOT NULL DEFAULT 0.0,
                 archive_tier      INTEGER NOT NULL DEFAULT 0,
                 flow_count        INTEGER NOT NULL DEFAULT 0,
-                price_count       INTEGER NOT NULL DEFAULT 0
+                price_count       INTEGER NOT NULL DEFAULT 0,
+                build_character   TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_econ_snap_league_ts ON economy_snapshots (league, timestamp);
 
@@ -887,6 +888,7 @@ impl WealthDb {
             "ALTER TABLE economy_snapshots ADD COLUMN archive_tier INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE economy_snapshots ADD COLUMN flow_count INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE economy_snapshots ADD COLUMN price_count INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE economy_snapshots ADD COLUMN build_character TEXT NOT NULL DEFAULT ''",
         ] {
             let _ = conn.execute(ddl, []);
         }
@@ -1347,8 +1349,8 @@ impl WealthDb {
              (league, timestamp, duration_secs, total_chaos, delta_chaos, divine_chaos,
               stash_chaos, backpack_chaos, item_count, trigger_kind,
               build_chaos, build_delta_chaos, gear_chaos, gems_chaos,
-              archive_tier, flow_count, price_count)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, ?15, ?16)",
+              archive_tier, flow_count, price_count, build_character)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, ?15, ?16, ?17)",
             params![
                 league,
                 snap.timestamp.to_rfc3339(),
@@ -1366,6 +1368,7 @@ impl WealthDb {
                 snap.gems_chaos,
                 flow_cnt,
                 price_cnt,
+                snap.build_character,
             ],
         )?;
         let snap_id = tx.last_insert_rowid();
@@ -1463,12 +1466,12 @@ impl WealthDb {
             "SELECT id, timestamp, duration_secs, total_chaos, delta_chaos, divine_chaos,
                     stash_chaos, backpack_chaos, item_count, trigger_kind,
                     build_chaos, build_delta_chaos, gear_chaos, gems_chaos,
-                    archive_tier, flow_count, price_count
+                    archive_tier, flow_count, price_count, build_character
              FROM (
                 SELECT id, timestamp, duration_secs, total_chaos, delta_chaos, divine_chaos,
                        stash_chaos, backpack_chaos, item_count, trigger_kind,
                        build_chaos, build_delta_chaos, gear_chaos, gems_chaos,
-                       archive_tier, flow_count, price_count
+                       archive_tier, flow_count, price_count, build_character
                 FROM economy_snapshots
                 WHERE league = ?1
                 ORDER BY timestamp DESC, id DESC
@@ -1488,6 +1491,7 @@ impl WealthDb {
             let archive_tier = r.get::<_, Option<i64>>(14)?.unwrap_or(0).clamp(0, 3) as u8;
             let flow_count = r.get::<_, Option<i64>>(15)?.unwrap_or(0).max(0) as usize;
             let price_count = r.get::<_, Option<i64>>(16)?.unwrap_or(0).max(0) as usize;
+            let build_character = r.get::<_, Option<String>>(17)?.unwrap_or_default();
             out.push(EconomySnapshot {
                 id,
                 timestamp,
@@ -1501,6 +1505,7 @@ impl WealthDb {
                 trigger_kind: r
                     .get::<_, Option<String>>(9)?
                     .unwrap_or_else(|| "manual".to_string()),
+                build_character,
                 build_chaos: r.get::<_, Option<f64>>(10)?.unwrap_or(0.0),
                 build_delta_chaos: r.get::<_, Option<f64>>(11)?.unwrap_or(0.0),
                 gear_chaos: r.get::<_, Option<f64>>(12)?.unwrap_or(0.0),
@@ -3669,10 +3674,11 @@ impl WealthDb {
 }
 
 fn relink_league_snapshots(tx: &rusqlite::Transaction<'_>, league: &str) -> Result<()> {
-    let surviving: Vec<(i64, String, f64, f64)> = {
+    let surviving: Vec<(i64, String, f64, f64, String)> = {
         let mut st = tx.prepare(
-            "SELECT id, timestamp, total_chaos, build_chaos FROM economy_snapshots
-             WHERE league = ?1 ORDER BY timestamp ASC, id ASC",
+            "SELECT id, timestamp, total_chaos, build_chaos, build_character
+               FROM economy_snapshots
+              WHERE league = ?1 ORDER BY timestamp ASC, id ASC",
         )?;
         let mut rows = st.query(params![league])?;
         let mut acc = Vec::new();
@@ -3682,6 +3688,7 @@ fn relink_league_snapshots(tx: &rusqlite::Transaction<'_>, league: &str) -> Resu
                 r.get(1)?,
                 r.get(2)?,
                 r.get::<_, Option<f64>>(3)?.unwrap_or(0.0),
+                r.get::<_, Option<String>>(4)?.unwrap_or_default(),
             ));
         }
         acc
@@ -3691,27 +3698,155 @@ fn relink_league_snapshots(tx: &rusqlite::Transaction<'_>, league: &str) -> Resu
             SET duration_secs = ?2, delta_chaos = ?3, build_delta_chaos = ?4
           WHERE id = ?1",
     )?;
-    let mut prev: Option<(DateTime<Utc>, f64, f64)> = None;
-    for (id, ts_s, total_c, build_c) in surviving {
+    let mut prev_stash: Option<(DateTime<Utc>, f64)> = None;
+    let mut last_build_by_char: HashMap<String, f64> = HashMap::new();
+    for (id, ts_s, total_c, build_c, build_char) in surviving {
         let ts = DateTime::parse_from_rfc3339(&ts_s)
             .map(|d| d.with_timezone(&Utc))
             .unwrap_or_else(|_| Utc::now());
-        let (dur, delta, b_delta) = match prev {
-            Some((pts, pc, pb)) => (
+        let (dur, delta) = match prev_stash {
+            Some((pts, pc)) => (
                 ts.signed_duration_since(pts).num_seconds().max(0),
                 total_c - pc,
-                if pb > 0.0 && build_c > 0.0 {
-                    build_c - pb
-                } else {
-                    0.0
-                },
             ),
-            None => (0, 0.0, 0.0),
+            None => (0, 0.0),
+        };
+        let char_key = build_char.trim().to_ascii_lowercase();
+        let b_delta = if build_c > 0.0 {
+            let prev_b = last_build_by_char.get(&char_key).copied().unwrap_or(0.0);
+            last_build_by_char.insert(char_key, build_c);
+            if prev_b > 0.0 {
+                build_c - prev_b
+            } else {
+                0.0
+            }
+        } else {
+            0.0
         };
         upd.execute(params![id, dur, delta, b_delta])?;
-        prev = Some((ts, total_c, build_c));
+        prev_stash = Some((ts, total_c));
     }
     Ok(())
+}
+
+impl WealthDb {
+    /// Infers `build_character` on pre-1.2.15 snapshots (`build_character = '' AND build_chaos > 0`)
+    /// from committed `character_gear_events` or per-character build totals in `character_gear_items`,
+    /// then repairs any cross-character `build_delta_chaos` transitions so switching characters never
+    /// masquerades as a build value loss or gain.
+    pub fn backfill_and_repair_snapshot_build_characters(&self, league: &str) -> Result<usize> {
+        if league.trim().is_empty() {
+            return Ok(0);
+        }
+        let known_chars: Vec<String> = {
+            let conn = self.conn.lock();
+            let mut st = conn.prepare(
+                "SELECT DISTINCT character_name FROM character_gear_items WHERE league = ?1",
+            )?;
+            let rows = st.query_map(params![league], |r| r.get::<_, String>(0))?;
+            rows.filter_map(Result::ok)
+                .filter(|s| !s.trim().is_empty())
+                .collect()
+        };
+        let char_totals: Vec<(String, f64)> = known_chars
+            .into_iter()
+            .map(|cn| {
+                let tot = self.compute_character_build_breakdown(league, &cn).total_chaos();
+                (cn, tot)
+            })
+            .filter(|(_, tot)| *tot > 0.0)
+            .collect();
+
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+
+        let mut event_char_by_snap: HashMap<i64, String> = HashMap::new();
+        {
+            let mut st = tx.prepare(
+                "SELECT snapshot_id, character_name
+                   FROM character_gear_events
+                  WHERE league = ?1 AND snapshot_id IS NOT NULL
+                  ORDER BY id ASC",
+            )?;
+            let mut rows = st.query(params![league])?;
+            while let Some(r) = rows.next()? {
+                let sid: i64 = r.get(0)?;
+                let cname: String = r.get(1)?;
+                if !cname.trim().is_empty() {
+                    event_char_by_snap.entry(sid).or_insert(cname);
+                }
+            }
+        }
+
+        let snaps: Vec<(i64, String, f64, f64)> = {
+            let mut st = tx.prepare(
+                "SELECT id, build_character, build_chaos, build_delta_chaos
+                   FROM economy_snapshots
+                  WHERE league = ?1
+                  ORDER BY timestamp ASC, id ASC",
+            )?;
+            let mut rows = st.query(params![league])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push((
+                    r.get(0)?,
+                    r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    r.get::<_, Option<f64>>(2)?.unwrap_or(0.0),
+                    r.get::<_, Option<f64>>(3)?.unwrap_or(0.0),
+                ));
+            }
+            out
+        };
+
+        let mut last_build_by_char: HashMap<String, f64> = HashMap::new();
+        let mut updated = 0usize;
+        {
+            let mut upd = tx.prepare(
+                "UPDATE economy_snapshots
+                    SET build_character = ?2, build_delta_chaos = ?3
+                  WHERE id = ?1",
+            )?;
+            for (id, orig_char, build_c, orig_b_delta) in snaps {
+                let mut resolved_char = orig_char.trim().to_string();
+                if resolved_char.is_empty() && build_c > 0.0 {
+                    if let Some(ev_c) = event_char_by_snap.get(&id) {
+                        resolved_char = ev_c.clone();
+                    } else if let Some((best_c, _)) = char_totals
+                        .iter()
+                        .filter_map(|(cn, tot)| {
+                            let dist = (build_c / *tot).ln().abs();
+                            (dist <= 0.45).then_some((cn, dist))
+                        })
+                        .min_by(|a, b| a.1.total_cmp(&b.1))
+                    {
+                        resolved_char = best_c.clone();
+                    } else if char_totals.len() == 1 {
+                        resolved_char = char_totals[0].0.clone();
+                    }
+                }
+
+                let expected_delta = if build_c > 0.0 && !resolved_char.is_empty() {
+                    let key = resolved_char.to_ascii_lowercase();
+                    let prev_b = last_build_by_char.get(&key).copied().unwrap_or(0.0);
+                    last_build_by_char.insert(key, build_c);
+                    if prev_b > 0.0 {
+                        build_c - prev_b
+                    } else {
+                        0.0
+                    }
+                } else {
+                    orig_b_delta
+                };
+
+                if resolved_char != orig_char || (expected_delta - orig_b_delta).abs() > 0.5 {
+                    upd.execute(params![id, resolved_char, expected_delta])?;
+                    updated += 1;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
 }
 
 fn row_to_gear_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<CharacterGearEvent> {
@@ -3828,6 +3963,7 @@ mod tests {
             backpack_chaos: 0.0,
             item_count: 18,
             trigger_kind: "auto".into(),
+            build_character: String::new(),
             build_chaos: 0.0,
             build_delta_chaos: 0.0,
             gear_chaos: 0.0,
@@ -3910,6 +4046,7 @@ mod tests {
                     backpack_chaos: 0.0,
                     item_count: 5,
                     trigger_kind: "manual".into(),
+                    build_character: String::new(),
                     build_chaos: 0.0,
                     build_delta_chaos: 0.0,
                     gear_chaos: 0.0,
@@ -3937,6 +4074,7 @@ mod tests {
                     backpack_chaos: 0.0,
                     item_count: 6,
                     trigger_kind: "auto".into(),
+                    build_character: String::new(),
                     build_chaos: 0.0,
                     build_delta_chaos: 0.0,
                     gear_chaos: 0.0,
@@ -3964,6 +4102,7 @@ mod tests {
                     backpack_chaos: 0.0,
                     item_count: 7,
                     trigger_kind: "auto".into(),
+                    build_character: String::new(),
                     build_chaos: 0.0,
                     build_delta_chaos: 0.0,
                     gear_chaos: 0.0,
@@ -4000,6 +4139,7 @@ mod tests {
             backpack_chaos: 0.0,
             item_count: 10,
             trigger_kind: "auto".into(),
+            build_character: String::new(),
             build_chaos: 0.0,
             build_delta_chaos: 0.0,
             gear_chaos: 0.0,
@@ -4397,6 +4537,7 @@ mod tests {
                     backpack_chaos: 0.0,
                     item_count: 100,
                     trigger_kind: "auto".into(),
+                    build_character: String::new(),
                     build_chaos: bd.total_chaos(),
                     build_delta_chaos: 3800.0,
                     gear_chaos: bd.gear_chaos,
@@ -4452,6 +4593,7 @@ mod tests {
                     backpack_chaos: 0.0,
                     item_count: 100,
                     trigger_kind: "manual".into(),
+                    build_character: String::new(),
                     build_chaos: bd.total_chaos(),
                     build_delta_chaos: 0.0,
                     gear_chaos: bd.gear_chaos,
@@ -4630,6 +4772,7 @@ mod tests {
                     price_count: 60,
                     deltas: rich_deltas,
                     price_deltas: rich_prices,
+                    build_character: String::new(),
                     build_chaos: 0.0,
                     build_delta_chaos: 0.0,
                     gear_chaos: 0.0,
@@ -4740,6 +4883,7 @@ mod tests {
                 backpack_chaos: 0.0,
                 item_count: 100,
                 trigger_kind: "auto".to_string(),
+                build_character: String::new(),
                 build_chaos: 0.0,
                 build_delta_chaos: 0.0,
                 gear_chaos: 0.0,
@@ -4944,5 +5088,138 @@ mod tests {
             "Baseline must be scrubbed back to 0.0c; got {}",
             fixed_base["v2|lucky connections|ft6"].unit_chaos
         );
+    }
+
+    #[test]
+    fn per_character_snapshot_builds_isolate_character_switches_and_auto_repair_legacy_deltas() {
+        let db = WealthDb::open_in_memory().unwrap();
+        let char_a_json = r#"{
+            "character": {"name": "DweatideBrand", "league": "Covens", "class": "Elementalist", "level": 97},
+            "items": [
+                {
+                    "id": "mb_a",
+                    "name": "Mageblood",
+                    "typeLine": "Heavy Belt",
+                    "baseType": "Heavy Belt",
+                    "frameType": 3,
+                    "ilvl": 85,
+                    "w": 2,
+                    "h": 1,
+                    "inventoryId": "Belt"
+                }
+            ]
+        }"#;
+        let char_b_json = r#"{
+            "character": {"name": "TurboblastingRainer", "league": "Covens", "class": "Deadeye", "level": 89},
+            "items": [
+                {
+                    "id": "bow_b",
+                    "name": "Storm Scratch",
+                    "typeLine": "Spine Bow",
+                    "baseType": "Spine Bow",
+                    "frameType": 2,
+                    "ilvl": 82,
+                    "w": 2,
+                    "h": 4,
+                    "inventoryId": "Weapon"
+                }
+            ]
+        }"#;
+        let snap_a =
+            crate::poe_api::parse_character_items_response(char_a_json, "DweatideBrand").unwrap();
+        let snap_b =
+            crate::poe_api::parse_character_items_response(char_b_json, "TurboblastingRainer")
+                .unwrap();
+
+        db.sync_character_gear_ledger("Covens", "DweatideBrand", &snap_a, 200.0)
+            .unwrap();
+        db.save_character_gear_trade_estimate(
+            "Covens",
+            "DweatideBrand",
+            "mb_a",
+            Some(168_206.4),
+            7,
+            None,
+            "Trade (7)",
+        )
+        .unwrap();
+
+        db.sync_character_gear_ledger("Covens", "TurboblastingRainer", &snap_b, 200.0)
+            .unwrap();
+        db.save_character_gear_trade_estimate(
+            "Covens",
+            "TurboblastingRainer",
+            "bow_b",
+            Some(1_695.2),
+            14,
+            None,
+            "Trade (14)",
+        )
+        .unwrap();
+
+        let t0 = Utc::now() - chrono::Duration::hours(2);
+        let mk_legacy = |mins: i64, build_c: f64, bogus_b_delta: f64| EconomySnapshot {
+            id: 0,
+            timestamp: t0 + chrono::Duration::minutes(mins),
+            duration_secs: 1800,
+            total_chaos: 100_000.0,
+            delta_chaos: 0.0,
+            divine_chaos: 200.0,
+            stash_chaos: 100_000.0,
+            backpack_chaos: 0.0,
+            item_count: 100,
+            trigger_kind: "auto".into(),
+            build_character: String::new(),
+            build_chaos: build_c,
+            build_delta_chaos: bogus_b_delta,
+            gear_chaos: build_c,
+            gems_chaos: 0.0,
+            archive_tier: 0,
+            flow_count: 0,
+            price_count: 0,
+            deltas: Vec::new(),
+            price_deltas: Vec::new(),
+            gear_events: Vec::new(),
+        };
+
+        // Simulate legacy #72 (DweatideBrand 168,206.4c) -> #73 (TurboblastingRainer 1,695.2c with bogus -166,511.2c!)
+        let _ = db
+            .insert_economy_snapshot("Covens", &mk_legacy(0, 168_206.4, 0.0))
+            .unwrap();
+        let s73 = db
+            .insert_economy_snapshot("Covens", &mk_legacy(30, 1_695.2, -166_511.2))
+            .unwrap();
+        // Later upgrade on DweatideBrand (+1,800c -> 170,006.4c)
+        let _ = db
+            .insert_economy_snapshot("Covens", &mk_legacy(60, 170_006.4, 168_311.2))
+            .unwrap();
+
+        let fixed_cnt = db
+            .backfill_and_repair_snapshot_build_characters("Covens")
+            .unwrap();
+        assert_eq!(fixed_cnt, 3);
+
+        let loaded = db.load_economy_snapshots("Covens", 10).unwrap();
+        assert_eq!(loaded[0].build_character, "DweatideBrand");
+        assert_eq!(loaded[0].build_delta_chaos, 0.0);
+
+        assert_eq!(loaded[1].build_character, "TurboblastingRainer");
+        assert_eq!(
+            loaded[1].build_delta_chaos, 0.0,
+            "Switching characters must NEVER record -715 div false build loss"
+        );
+
+        assert_eq!(loaded[2].build_character, "DweatideBrand");
+        assert!(
+            (loaded[2].build_delta_chaos - 1_800.0).abs() < 0.1,
+            "Switching back to Character A must compare against Character A's prior build, got {}",
+            loaded[2].build_delta_chaos
+        );
+
+        // Deleting intermediate Character B snapshot (#73) keeps Character A's +1,800c build delta intact!
+        db.delete_economy_snapshot(s73).unwrap();
+        let after_del = db.load_economy_snapshots("Covens", 10).unwrap();
+        assert_eq!(after_del.len(), 2);
+        assert!((after_del[1].build_delta_chaos - 1_800.0).abs() < 0.1);
     }
 }
