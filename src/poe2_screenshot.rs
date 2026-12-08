@@ -8,7 +8,7 @@ use tokio::sync::Semaphore;
 
 use crate::config::icons_cache_dir;
 use crate::icons::{derive_native_hd_icon_url, icon_cache_key};
-use crate::poe2_pricing::{Poe2PriceEntry, Poe2PriceTable};
+use crate::poe2_pricing::Poe2PriceTable;
 
 pub const POE2_TAB_KINDS: &[&str] = &[
     "Currency",
@@ -51,7 +51,7 @@ pub struct ScreenshotParseResult {
     pub elapsed_ms: u64,
 }
 
-const TMPL_SZ: usize = 20;
+const TMPL_SZ: usize = 28;
 const TMPL_LEN: usize = TMPL_SZ * TMPL_SZ;
 
 struct IconTemplate {
@@ -62,10 +62,11 @@ struct IconTemplate {
     is_primary_cat: bool,
     /// Opponent-color `(lum, rg, yb)` feature vector per pixel (preserves both silhouette and exact hue).
     opp: [[f32; 3]; TMPL_LEN],
-    grad: [f32; TMPL_LEN],
-    valid_count: usize,
+    /// Signed oriented Sobel-like gradient `(gx, gy)` per pixel (preserves stroke angles for Runes/Omens/Bones).
+    grad_xy: [[f32; 2]; TMPL_LEN],
+    /// Foreground alpha weight (`0.22..=1.0`) so item pixels outweigh transparent slot margins.
+    weight: [f32; TMPL_LEN],
     opp_norm: f32,
-    grad_mean: f32,
     grad_norm: f32,
 }
 
@@ -74,8 +75,8 @@ fn primary_categories_for_tab_kind(tab_kind: &str) -> &'static [&'static str] {
         "Currency" => &["Currency"],
         "Essence" => &["Essence"],
         "Delirium" => &["Delirium"],
-        "Socketables" => &["Rune", "Soul Core", "Idol"],
-        "Expedition" => &["Expedition"],
+        "Socketables" | "Augment" => &["Rune", "Soul Core", "Idol"],
+        "Expedition" => &["Expedition", "Verisium"],
         "Breach" => &["Breach"],
         "Ritual" => &["Ritual"],
         "Fragment" => &["Fragment", "Abyss"],
@@ -85,29 +86,242 @@ fn primary_categories_for_tab_kind(tab_kind: &str) -> &'static [&'static str] {
 
 fn secondary_categories_for_tab_kind(tab_kind: &str) -> &'static [&'static str] {
     match tab_kind.trim() {
-        // Currency tab has 14 generic bottom slots often holding Splinters, Runes, Soul Cores, Omens, Essences, Fragments
+        // Currency tab has 14 generic bottom slots often holding Abyss bones, Splinters, Runes, Omens, etc.
         "Currency" => &[
+            "Abyss",
             "Breach",
             "Delirium",
-            "Rune",
-            "Soul Core",
-            "Essence",
             "Ritual",
             "Fragment",
-            "Abyss",
+            "Rune",
+            "Soul Core",
+            "Idol",
+            "Essence",
             "Expedition",
+            "Verisium",
+            "Vaal",
             "Uncut Gem",
             "Lineage Support",
-            "Verisium",
         ],
-        "Socketables" => &["Currency", "Ritual", "Verisium"],
-        "Fragment" => &["Currency", "Ritual", "Breach", "Expedition", "Delirium"],
+        "Socketables" | "Augment" => &["Vaal", "Currency", "Ritual", "Verisium"],
+        "Delirium" => &["Fragment"],
+        "Expedition" => &["Fragment", "Currency"],
+        "Breach" => &["Fragment"],
+        "Ritual" => &["Fragment"],
+        "Fragment" => &["Breach", "Delirium", "Ritual", "Expedition", "Verisium", "Currency"],
+        "Essence" => &["Currency"],
         _ => &[],
     }
 }
 
-/// Ensures cached icon files exist locally for candidate PoE 2 items before offline matching.
-/// Only fetches icons not already cached on disk; completely skipped when offline or already warm.
+fn infer_static_item_category(name_lower: &str) -> Option<&'static str> {
+    if name_lower.contains("soul core") {
+        Some("Soul Core")
+    } else if name_lower.starts_with("idol of ") || name_lower.contains("talisman") {
+        Some("Idol")
+    } else if name_lower.contains("rune") {
+        Some("Rune")
+    } else if name_lower.starts_with("omen of ")
+        || name_lower.contains("petition splinter")
+        || name_lower.contains("audience with the king")
+        || name_lower == "sacred bloom"
+        || name_lower == "head of the king"
+    {
+        Some("Ritual")
+    } else if name_lower.contains("catalyst") || name_lower.contains("breach") {
+        Some("Breach")
+    } else if name_lower.contains("liquid ") || name_lower.contains("distilled ") {
+        Some("Delirium")
+    } else if name_lower.contains("essence") {
+        Some("Essence")
+    } else if name_lower.contains("jawbone")
+        || name_lower.contains("collarbone")
+        || name_lower.contains("cranium")
+        || name_lower.contains("vertebrae")
+        || name_lower.contains(" rib")
+        || name_lower.ends_with("'s gaze")
+    {
+        Some("Abyss")
+    } else if name_lower.contains("verisium")
+        || name_lower.contains("alloy")
+        || name_lower.contains("starlit ore")
+        || name_lower.contains("crest of ")
+    {
+        Some("Verisium")
+    } else if name_lower.contains("expedition")
+        || name_lower.contains(" flux")
+        || name_lower.contains("'s saga")
+        || name_lower.contains("emergent ")
+        || name_lower.contains("carved ")
+    {
+        Some("Expedition")
+    } else if name_lower.contains("vaal ")
+        || name_lower.contains("architect's orb")
+        || name_lower.contains("thesis")
+        || name_lower.contains("orb of sacrifice")
+    {
+        Some("Vaal")
+    } else if name_lower.contains("simulacrum")
+        || name_lower.contains("reliquary key")
+        || name_lower.contains("crisis fragment")
+        || name_lower.contains("calamity fragment")
+        || name_lower.contains("runic splinter")
+        || name_lower.contains("triskelion")
+        || name_lower.contains("invitation")
+        || name_lower.ends_with(" fate")
+    {
+        Some("Fragment")
+    } else if name_lower.starts_with("uncut ") {
+        Some("Uncut Gem")
+    } else if name_lower.starts_with("waystone") {
+        Some("Waystone")
+    } else if name_lower.contains(" orb")
+        || name_lower.starts_with("orb of ")
+        || name_lower.contains(" shard")
+        || name_lower.contains("scroll of ")
+        || name_lower.contains("whetstone")
+        || name_lower.contains("scrap")
+        || name_lower.contains("etcher")
+        || name_lower.contains("bauble")
+        || name_lower.contains("prism")
+        || name_lower.contains("kalandra")
+        || name_lower.contains("hinekora")
+        || name_lower.contains("cryptic key")
+    {
+        Some("Currency")
+    } else {
+        None
+    }
+}
+
+fn title_case_item_name(name_lower: &str) -> String {
+    const MINOR: &[&str] = &["of", "the", "with", "in", "to", "and", "a", "an"];
+    name_lower
+        .split_whitespace()
+        .enumerate()
+        .map(|(i, word)| {
+            if i > 0 && MINOR.contains(&word) {
+                word.to_string()
+            } else {
+                let mut chars = word.chars();
+                match chars.next() {
+                    Some(c) => {
+                        let mut s = c.to_uppercase().to_string();
+                        s.push_str(chars.as_str());
+                        s
+                    }
+                    None => String::new(),
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+struct CandidateCatalogItem {
+    name: String,
+    category: String,
+    icon: String,
+    unit_exalted: f64,
+    is_primary: bool,
+}
+
+fn collect_candidate_catalog_items(
+    prices: &Poe2PriceTable,
+    tab_kind: &str,
+) -> Vec<CandidateCatalogItem> {
+    let primary = primary_categories_for_tab_kind(tab_kind);
+    let secondary = secondary_categories_for_tab_kind(tab_kind);
+    let matches_cats = |cat: &str| -> (bool, bool) {
+        if primary.is_empty() {
+            return (true, true);
+        }
+        let is_p = primary.iter().any(|c| c.eq_ignore_ascii_case(cat));
+        let is_s = secondary.iter().any(|c| c.eq_ignore_ascii_case(cat));
+        (is_p || is_s, is_p)
+    };
+
+    let mut out = Vec::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
+
+    // 1. All live-priced PoE 2 items matching the target tab categories
+    for entry in prices.by_name.values() {
+        let (keep, is_primary) = matches_cats(&entry.category);
+        if !keep {
+            continue;
+        }
+        let icon_url = prices.icon_for(&entry.name).unwrap_or(&entry.icon).trim();
+        if icon_url.is_empty() {
+            continue;
+        }
+        let lc = entry.name.to_ascii_lowercase();
+        if seen_names.insert(lc) {
+            out.push(CandidateCatalogItem {
+                name: entry.name.clone(),
+                category: entry.category.clone(),
+                icon: icon_url.to_string(),
+                unit_exalted: entry.exalted_value,
+                is_primary,
+            });
+        }
+    }
+
+    // 2. Unpriced official GGG trade2/data/static items (so icons not yet listed on poe.ninja still match!)
+    if !prices.static_catalog.is_empty() {
+        for item in &prices.static_catalog {
+            let lc = item.name.to_ascii_lowercase();
+            if seen_names.contains(&lc) {
+                continue;
+            }
+            let (keep, is_primary) = matches_cats(&item.category);
+            if !keep || item.icon.trim().is_empty() {
+                continue;
+            }
+            seen_names.insert(lc);
+            out.push(CandidateCatalogItem {
+                name: item.name.clone(),
+                category: item.category.clone(),
+                icon: item.icon.clone(),
+                unit_exalted: 0.0,
+                is_primary,
+            });
+        }
+    } else {
+        // Fallback for caches written before `static_catalog` existed: use `icons_by_name`
+        for (lc, icon_url) in &prices.icons_by_name {
+            if seen_names.contains(lc) || icon_url.trim().is_empty() {
+                continue;
+            }
+            let Some(cat) = infer_static_item_category(lc) else {
+                continue;
+            };
+            let (keep, is_primary) = matches_cats(cat);
+            if !keep {
+                continue;
+            }
+            seen_names.insert(lc.clone());
+            out.push(CandidateCatalogItem {
+                name: title_case_item_name(lc),
+                category: cat.to_string(),
+                icon: icon_url.clone(),
+                unit_exalted: 0.0,
+                is_primary,
+            });
+        }
+    }
+
+    out.sort_by(|a, b| {
+        b.is_primary
+            .cmp(&a.is_primary)
+            .then_with(|| b.unit_exalted.total_cmp(&a.unit_exalted))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    out
+}
+
+/// Ensures high-resolution cached PoE 2 CDN icon files exist locally for both priced and static
+/// candidate items before offline matching. Upgrades low-res cached icons to native 108x108 HD
+/// icons when available; skipped when offline or already warm.
 pub async fn warm_poe2_icons_for_tab_kind(
     client: &reqwest::Client,
     prices: &Poe2PriceTable,
@@ -116,45 +330,26 @@ pub async fn warm_poe2_icons_for_tab_kind(
     let dir = icons_cache_dir();
     let _ = tokio::fs::create_dir_all(&dir).await;
 
-    let primary = primary_categories_for_tab_kind(tab_kind);
-    let secondary = secondary_categories_for_tab_kind(tab_kind);
-
+    let candidates = collect_candidate_catalog_items(prices, tab_kind);
     let mut urls: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut entries: Vec<&Poe2PriceEntry> = prices.by_name.values().collect();
-    entries.sort_by(|a, b| {
-        let ap = primary.iter().any(|c| c.eq_ignore_ascii_case(&a.category));
-        let bp = primary.iter().any(|c| c.eq_ignore_ascii_case(&b.category));
-        bp.cmp(&ap)
-            .then_with(|| b.exalted_value.total_cmp(&a.exalted_value))
-    });
 
-    for e in entries {
-        let keep = if primary.is_empty() {
-            true
-        } else {
-            primary.iter().any(|c| c.eq_ignore_ascii_case(&e.category))
-                || secondary
-                    .iter()
-                    .any(|c| c.eq_ignore_ascii_case(&e.category))
-        };
-        if !keep {
-            continue;
-        }
-        let url = prices.icon_for(&e.name).unwrap_or(&e.icon).trim();
+    for item in candidates {
+        let url = item.icon.trim();
         if url.is_empty() || (!url.starts_with("https://") && !url.starts_with("http://")) {
             continue;
         }
         let key = icon_cache_key(url);
         let hd_path = dir.join(format!("{key}_hd.img"));
         let std_path = dir.join(format!("{key}.img"));
-        if hd_path.exists() || std_path.exists() {
+        let nohd_path = dir.join(format!("{key}.nohd"));
+        if hd_path.exists() || (std_path.exists() && nohd_path.exists()) {
             continue;
         }
         if seen.insert(url.to_string()) {
             urls.push(url.to_string());
         }
-        if urls.len() >= 180 {
+        if urls.len() >= 260 {
             break;
         }
     }
@@ -163,7 +358,7 @@ pub async fn warm_poe2_icons_for_tab_kind(
         return;
     }
 
-    let sem = Arc::new(Semaphore::new(12));
+    let sem = Arc::new(Semaphore::new(14));
     let mut handles = Vec::with_capacity(urls.len());
     for url in urls {
         let permit = match sem.clone().acquire_owned().await {
@@ -199,7 +394,13 @@ pub async fn warm_poe2_icons_for_tab_kind(
                             let _ = tokio::fs::write(&nohd_path, b"").await;
                         }
                     }
+                } else {
+                    let _ = tokio::fs::write(&nohd_path, b"").await;
                 }
+            }
+
+            if std_path.exists() {
+                return;
             }
 
             if let Ok(resp) = c
@@ -224,8 +425,8 @@ pub async fn warm_poe2_icons_for_tab_kind(
     }
 }
 
-/// Crops the square PoE 2 stash canvas out of a full-screen / ultrawide screenshot, or keeps a
-/// tightly cropped stash region intact.
+/// Crops the square PoE 2 stash canvas out of full-screen / ultrawide captures OR Stash-window
+/// cutouts (including the top "STASH" banner and right tab list), while preserving tight inner-grid crops.
 pub fn crop_poe2_stash_canvas(img: &RgbaImage) -> RgbaImage {
     let w = img.width();
     let h = img.height();
@@ -242,16 +443,111 @@ pub fn crop_poe2_stash_canvas(img: &RgbaImage) -> RgbaImage {
             .min(w.saturating_sub(x0))
             .min(h.saturating_sub(y0))
             .max(1);
-        image::imageops::crop_imm(img, x0, y0, side, side).to_image()
-    } else {
-        img.clone()
+        return image::imageops::crop_imm(img, x0, y0, side, side).to_image();
     }
+
+    // Detect crisp silver-gray inner stash frame borders inside Stash-window cutouts
+    // (e.g. snips that include the top "STASH" header bar and/or right-hand tab list sidebar).
+    if w >= 240 && h >= 240 {
+        let wu = w as usize;
+        let hu = h as usize;
+        let mut lum = vec![0.0_f32; wu * hu];
+        for y in 0..hu {
+            let row = y * wu;
+            for x in 0..wu {
+                let p = img.get_pixel(x as u32, y as u32);
+                lum[row + x] = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+            }
+        }
+
+        let ya = ((hu as f32 * 0.22).round() as usize).min(hu.saturating_sub(2));
+        let yb = ((hu as f32 * 0.96).round() as usize).clamp(ya + 1, hu);
+        let y_span = (yb - ya) as f32;
+
+        let mut v_scores = vec![0.0_f32; wu];
+        for x in 2..wu.saturating_sub(2) {
+            let mut hits = 0u32;
+            for y in ya..yb {
+                let row = y * wu;
+                let adj_min = lum[row + x - 2].min(lum[row + x + 2]);
+                if adj_min < 42.0 && (lum[row + x] - adj_min) > 22.0 {
+                    hits += 1;
+                }
+            }
+            v_scores[x] = hits as f32 / y_span;
+        }
+
+        let lx_hi = ((wu as f32 * 0.15).round() as usize).clamp(4, wu.saturating_sub(2));
+        let (mut left_x, mut left_s) = (2usize, -1.0_f32);
+        for (x, &sc) in v_scores.iter().enumerate().take(lx_hi).skip(2) {
+            if sc > left_s {
+                left_s = sc;
+                left_x = x;
+            }
+        }
+
+        let rx_lo = ((wu as f32 * 0.55).round() as usize).clamp(lx_hi, wu.saturating_sub(2));
+        let (mut right_x, mut right_s) = (rx_lo, -1.0_f32);
+        for (x, &sc) in v_scores.iter().enumerate().take(wu - 2).skip(rx_lo) {
+            if sc > right_s {
+                right_s = sc;
+                right_x = x;
+            }
+        }
+
+        let side = right_x.saturating_sub(left_x);
+        let min_side = (wu.min(hu) as f32 * 0.55).round() as usize;
+        if left_s >= 0.45 && right_s >= 0.45 && side >= min_side && side <= hu {
+            let est_y0 = hu.saturating_sub(side);
+            let is_tight_crop = est_y0 <= (hu as f32 * 0.04).round() as usize
+                && left_x <= (wu as f32 * 0.03).round() as usize
+                && right_x >= (wu as f32 * 0.97).round() as usize;
+            if !is_tight_crop && right_x > left_x + 24 {
+                let y_lo = est_y0.saturating_sub((hu as f32 * 0.06).round() as usize).max(2);
+                let y_hi = (est_y0 + (hu as f32 * 0.06).round() as usize).min(hu - 3);
+                let xa = left_x + 10;
+                let xb = right_x - 10;
+                let x_span = (xb - xa) as f32;
+                let (mut best_y, mut best_ys) = (est_y0, -1.0_f32);
+                for y in y_lo..=y_hi {
+                    let mut hits = 0u32;
+                    for x in xa..xb {
+                        let adj_min = lum[(y - 2) * wu + x].min(lum[(y + 2) * wu + x]);
+                        if (lum[y * wu + x] - adj_min) > 22.0 {
+                            hits += 1;
+                        }
+                    }
+                    let sc = hits as f32 / x_span;
+                    if sc > best_ys {
+                        best_ys = sc;
+                        best_y = y;
+                    }
+                }
+                if best_ys >= 0.45 {
+                    let side_u32 = (side as u32)
+                        .min(w.saturating_sub(left_x as u32))
+                        .min(h.saturating_sub(best_y as u32))
+                        .max(1);
+                    return image::imageops::crop_imm(
+                        img,
+                        left_x as u32,
+                        best_y as u32,
+                        side_u32,
+                        side_u32,
+                    )
+                    .to_image();
+                }
+            }
+        }
+    }
+
+    img.clone()
 }
 
 #[inline]
 fn is_in_digit_mask(x: usize, y: usize) -> bool {
-    // Top-left stack-count badge zone (`x < 56%`, `y < 36%`) excluded from icon template NCC
-    x < 11 && y < 7
+    // Top-left stack-count badge zone (~50% x 32% at 28x28) excluded from icon template correlation
+    x < 14 && y < 9
 }
 
 #[inline]
@@ -274,10 +570,11 @@ fn build_template_from_rgba(
         rgba,
         TMPL_SZ as u32,
         TMPL_SZ as u32,
-        image::imageops::FilterType::Triangle,
+        image::imageops::FilterType::CatmullRom,
     );
     let mut opp = [[0.0_f32; 3]; TMPL_LEN];
     let mut lum = [0.0_f32; TMPL_LEN];
+    let mut weight = [0.0_f32; TMPL_LEN];
     let mut valid_count = 0usize;
     let mut opaque_count = 0usize;
 
@@ -286,12 +583,13 @@ fn build_template_from_rgba(
             let p = resized.get_pixel(x as u32, y as u32);
             let idx = y * TMPL_SZ + x;
             let a = p[3] as f32 / 255.0;
-            // Composite onto dark PoE slot background `(12, 14, 18)` so transparent margins match slots
+            // Composite onto authentic PoE 2 occupied-slot navy `(12, 20, 44)` so transparent margins align
             let r = (p[0] as f32 * a + 12.0 * (1.0 - a)) / 255.0;
-            let g = (p[1] as f32 * a + 14.0 * (1.0 - a)) / 255.0;
-            let b = (p[2] as f32 * a + 18.0 * (1.0 - a)) / 255.0;
+            let g = (p[1] as f32 * a + 20.0 * (1.0 - a)) / 255.0;
+            let b = (p[2] as f32 * a + 44.0 * (1.0 - a)) / 255.0;
             opp[idx] = rgb_to_opponent(r, g, b);
             lum[idx] = 0.299 * r + 0.587 * g + 0.114 * b;
+            weight[idx] = 0.22 + 0.78 * a;
             if !is_in_digit_mask(x, y) {
                 valid_count += 1;
                 if p[3] >= 36 {
@@ -300,26 +598,24 @@ fn build_template_from_rgba(
             }
         }
     }
-    if opaque_count < 16 || valid_count < 32 {
+    if opaque_count < 24 || valid_count < 64 {
         return None;
     }
 
-    let mut grad = [0.0_f32; TMPL_LEN];
-    let mut grad_sum = 0.0_f32;
+    let mut grad_xy = [[0.0_f32; 2]; TMPL_LEN];
     for y in 1..(TMPL_SZ - 1) {
         for x in 1..(TMPL_SZ - 1) {
             let idx = y * TMPL_SZ + x;
-            let gx = lum[idx + 1] - lum[idx - 1];
-            let gy = lum[idx + TMPL_SZ] - lum[idx - TMPL_SZ];
-            let mag = (gx * gx + gy * gy).sqrt();
-            grad[idx] = mag;
-            if !is_in_digit_mask(x, y) {
-                grad_sum += mag;
-            }
+            let gx = (lum[idx + 1] - lum[idx - 1])
+                + 0.5 * (lum[idx - TMPL_SZ + 1] - lum[idx - TMPL_SZ - 1])
+                + 0.5 * (lum[idx + TMPL_SZ + 1] - lum[idx + TMPL_SZ - 1]);
+            let gy = (lum[idx + TMPL_SZ] - lum[idx - TMPL_SZ])
+                + 0.5 * (lum[idx + TMPL_SZ - 1] - lum[idx - TMPL_SZ - 1])
+                + 0.5 * (lum[idx + TMPL_SZ + 1] - lum[idx - TMPL_SZ + 1]);
+            grad_xy[idx] = [gx, gy];
         }
     }
 
-    let grad_mean = grad_sum / valid_count as f32;
     let mut opp_sq = 0.0_f32;
     let mut grad_sq = 0.0_f32;
     for y in 0..TMPL_SZ {
@@ -328,9 +624,9 @@ fn build_template_from_rgba(
                 continue;
             }
             let i = y * TMPL_SZ + x;
-            opp_sq += opp[i][0] * opp[i][0] + opp[i][1] * opp[i][1] + opp[i][2] * opp[i][2];
-            let gd = grad[i] - grad_mean;
-            grad_sq += gd * gd;
+            let w = weight[i];
+            opp_sq += w * (opp[i][0] * opp[i][0] + opp[i][1] * opp[i][1] + opp[i][2] * opp[i][2]);
+            grad_sq += w * (grad_xy[i][0] * grad_xy[i][0] + grad_xy[i][1] * grad_xy[i][1]);
         }
     }
 
@@ -341,10 +637,9 @@ fn build_template_from_rgba(
         unit_exalted,
         is_primary_cat,
         opp,
-        grad,
-        valid_count,
+        grad_xy,
+        weight,
         opp_norm: opp_sq.sqrt().max(1e-5),
-        grad_mean,
         grad_norm: grad_sq.sqrt().max(1e-5),
     })
 }
@@ -354,26 +649,11 @@ fn load_template_bank(
     tab_kind: &str,
     cache_dir: &Path,
 ) -> Vec<IconTemplate> {
-    let primary = primary_categories_for_tab_kind(tab_kind);
-    let secondary = secondary_categories_for_tab_kind(tab_kind);
+    let candidates = collect_candidate_catalog_items(prices, tab_kind);
+    let mut bank = Vec::with_capacity(candidates.len());
 
-    let mut bank = Vec::new();
-    for entry in prices.by_name.values() {
-        let is_primary = !primary.is_empty()
-            && primary
-                .iter()
-                .any(|c| c.eq_ignore_ascii_case(&entry.category));
-        let is_secondary = secondary
-            .iter()
-            .any(|c| c.eq_ignore_ascii_case(&entry.category));
-        if !primary.is_empty() && !is_primary && !is_secondary {
-            continue;
-        }
-        let icon_url = prices.icon_for(&entry.name).unwrap_or(&entry.icon).trim();
-        if icon_url.is_empty() {
-            continue;
-        }
-        let key = icon_cache_key(icon_url);
+    for item in candidates {
+        let key = icon_cache_key(&item.icon);
         let hd_path = cache_dir.join(format!("{key}_hd.img"));
         let std_path = cache_dir.join(format!("{key}.img"));
         let bytes = std::fs::read(&hd_path)
@@ -388,11 +668,11 @@ fn load_template_bank(
         let rgba = dyn_img.to_rgba8();
         if let Some(t) = build_template_from_rgba(
             &rgba,
-            entry.name.clone(),
-            entry.category.clone(),
-            icon_url.to_string(),
-            entry.exalted_value,
-            is_primary,
+            item.name,
+            item.category,
+            item.icon,
+            item.unit_exalted,
+            item.is_primary,
         ) {
             bank.push(t);
         }
@@ -400,12 +680,12 @@ fn load_template_bank(
     bank
 }
 
-fn patch_opp_and_grad(patch: &RgbaImage) -> ([[f32; 3]; TMPL_LEN], [f32; TMPL_LEN]) {
+fn patch_opp_and_grad(patch: &RgbaImage) -> ([[f32; 3]; TMPL_LEN], [[f32; 2]; TMPL_LEN]) {
     let resized = image::imageops::resize(
         patch,
         TMPL_SZ as u32,
         TMPL_SZ as u32,
-        image::imageops::FilterType::Triangle,
+        image::imageops::FilterType::CatmullRom,
     );
     let mut opp = [[0.0_f32; 3]; TMPL_LEN];
     let mut lum = [0.0_f32; TMPL_LEN];
@@ -420,74 +700,253 @@ fn patch_opp_and_grad(patch: &RgbaImage) -> ([[f32; 3]; TMPL_LEN], [f32; TMPL_LE
             lum[idx] = 0.299 * r + 0.587 * g + 0.114 * b;
         }
     }
-    let mut grad = [0.0_f32; TMPL_LEN];
+    let mut grad_xy = [[0.0_f32; 2]; TMPL_LEN];
     for y in 1..(TMPL_SZ - 1) {
         for x in 1..(TMPL_SZ - 1) {
             let idx = y * TMPL_SZ + x;
-            let gx = lum[idx + 1] - lum[idx - 1];
-            let gy = lum[idx + TMPL_SZ] - lum[idx - TMPL_SZ];
-            grad[idx] = (gx * gx + gy * gy).sqrt();
+            let gx = (lum[idx + 1] - lum[idx - 1])
+                + 0.5 * (lum[idx - TMPL_SZ + 1] - lum[idx - TMPL_SZ - 1])
+                + 0.5 * (lum[idx + TMPL_SZ + 1] - lum[idx + TMPL_SZ - 1]);
+            let gy = (lum[idx + TMPL_SZ] - lum[idx - TMPL_SZ])
+                + 0.5 * (lum[idx + TMPL_SZ - 1] - lum[idx - TMPL_SZ - 1])
+                + 0.5 * (lum[idx + TMPL_SZ + 1] - lum[idx - TMPL_SZ + 1]);
+            grad_xy[idx] = [gx, gy];
         }
     }
-    (opp, grad)
+    (opp, grad_xy)
 }
 
 fn score_template_against_patch(
     tmpl: &IconTemplate,
     patch_opp: &[[f32; 3]; TMPL_LEN],
-    patch_grad: &[f32; TMPL_LEN],
+    patch_grad_xy: &[[f32; 2]; TMPL_LEN],
 ) -> f32 {
     let mut best = -1.0_f32;
-    let vc = tmpl.valid_count as f32;
+    const OFFSETS: [(i32, i32); 5] = [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)];
 
-    // 3x3 alignment jitter (+-1px at 20x20) absorbs slight specialty-slot centering variance
-    for dy in -1i32..=1 {
-        for dx in -1i32..=1 {
-            let mut pg_sum = 0.0_f32;
-            for y in 0..TMPL_SZ {
-                let sy = (y as i32 + dy).clamp(0, (TMPL_SZ - 1) as i32) as usize;
-                for x in 0..TMPL_SZ {
-                    if is_in_digit_mask(x, y) {
-                        continue;
-                    }
-                    let sx = (x as i32 + dx).clamp(0, (TMPL_SZ - 1) as i32) as usize;
-                    pg_sum += patch_grad[sy * TMPL_SZ + sx];
+    // 5-point alignment cross (+-1px at 28x28) absorbs slight specialty-slot centering variance
+    for (dx, dy) in OFFSETS {
+        let mut opp_dot = 0.0_f32;
+        let mut p_opp_sq = 0.0_f32;
+        let mut g_dot = 0.0_f32;
+        let mut pg_sq = 0.0_f32;
+        for y in 0..TMPL_SZ {
+            let sy = (y as i32 + dy).clamp(0, (TMPL_SZ - 1) as i32) as usize;
+            let t_row = y * TMPL_SZ;
+            let s_row = sy * TMPL_SZ;
+            for x in 0..TMPL_SZ {
+                if is_in_digit_mask(x, y) {
+                    continue;
                 }
+                let ti = t_row + x;
+                let sx = (x as i32 + dx).clamp(0, (TMPL_SZ - 1) as i32) as usize;
+                let si = s_row + sx;
+                let w = tmpl.weight[ti];
+                let to = tmpl.opp[ti];
+                let po = patch_opp[si];
+                opp_dot += w * (to[0] * po[0] + to[1] * po[1] + to[2] * po[2]);
+                p_opp_sq += w * (po[0] * po[0] + po[1] * po[1] + po[2] * po[2]);
+                let tg = tmpl.grad_xy[ti];
+                let pg = patch_grad_xy[si];
+                g_dot += w * (tg[0] * pg[0] + tg[1] * pg[1]);
+                pg_sq += w * (pg[0] * pg[0] + pg[1] * pg[1]);
             }
-            let pg_mean = pg_sum / vc;
-
-            let mut opp_dot = 0.0_f32;
-            let mut p_opp_sq = 0.0_f32;
-            let mut g_dot = 0.0_f32;
-            let mut pg_sq = 0.0_f32;
-            for y in 0..TMPL_SZ {
-                let sy = (y as i32 + dy).clamp(0, (TMPL_SZ - 1) as i32) as usize;
-                for x in 0..TMPL_SZ {
-                    if is_in_digit_mask(x, y) {
-                        continue;
-                    }
-                    let ti = y * TMPL_SZ + x;
-                    let sx = (x as i32 + dx).clamp(0, (TMPL_SZ - 1) as i32) as usize;
-                    let si = sy * TMPL_SZ + sx;
-                    let to = tmpl.opp[ti];
-                    let po = patch_opp[si];
-                    opp_dot += to[0] * po[0] + to[1] * po[1] + to[2] * po[2];
-                    p_opp_sq += po[0] * po[0] + po[1] * po[1] + po[2] * po[2];
-                    let gd_t = tmpl.grad[ti] - tmpl.grad_mean;
-                    let gd_p = patch_grad[si] - pg_mean;
-                    g_dot += gd_t * gd_p;
-                    pg_sq += gd_p * gd_p;
-                }
-            }
-            let opp_cos = opp_dot / (tmpl.opp_norm * p_opp_sq.sqrt().max(1e-5));
-            let grad_ncc = g_dot / (tmpl.grad_norm * pg_sq.sqrt().max(1e-5));
-            let combined = 0.72 * opp_cos + 0.28 * grad_ncc;
-            if combined > best {
-                best = combined;
-            }
+        }
+        let opp_cos = opp_dot / (tmpl.opp_norm * p_opp_sq.sqrt().max(1e-5));
+        let grad_cos = g_dot / (tmpl.grad_norm * pg_sq.sqrt().max(1e-5));
+        let combined = 0.62 * opp_cos + 0.38 * grad_cos;
+        if combined > best {
+            best = combined;
         }
     }
     best
+}
+
+/// Detects occupied 1x1 PoE 2 specialty stash slots using a 2D integral image over deep-navy
+/// occupied-slot interiors (`r < 36, g < 44, b in 24..=96, b - r >= 12, b - g >= 8`),
+/// top-left white Fontin stack ink, and dark/bronze border ring suppression + NMS.
+/// Avoids merging adjacent touching slots (e.g. 3-column Runes grids) and returns 0 boxes on empty tabs.
+fn detect_specialty_navy_slots(canvas: &RgbaImage, tab_kind: &str) -> Vec<(u32, u32, u32, u32)> {
+    let w = canvas.width() as usize;
+    let h = canvas.height() as usize;
+    let s = ((w as f32 * 0.0858).round() as usize).max(16);
+    if w <= s + 6 || h <= s + 6 {
+        return Vec::new();
+    }
+
+    let stride = w + 1;
+    let mut ii_navy = vec![0.0_f32; (h + 1) * stride];
+    let mut ii_white = vec![0.0_f32; (h + 1) * stride];
+    let mut ii_bright = vec![0.0_f32; (h + 1) * stride];
+
+    for y in 0..h {
+        let mut r_navy = 0.0_f32;
+        let mut r_white = 0.0_f32;
+        let mut r_bright = 0.0_f32;
+        let prev_row = y * stride;
+        let cur_row = (y + 1) * stride;
+        for x in 0..w {
+            let p = canvas.get_pixel(x as u32, y as u32);
+            let r = p[0];
+            let g = p[1];
+            let b = p[2];
+            let vmax = r.max(g).max(b);
+            let vmin = r.min(g).min(b);
+            if r < 36
+                && g < 44
+                && (24..=96).contains(&b)
+                && (b as i32 - r as i32) >= 12
+                && (b as i32 - g as i32) >= 8
+            {
+                r_navy += 1.0;
+            }
+            if vmax >= 175 && (vmax - vmin) as f32 / vmax as f32 <= 0.34 {
+                r_white += 1.0;
+            }
+            if vmax > 110 {
+                r_bright += 1.0;
+            }
+            ii_navy[cur_row + x + 1] = ii_navy[prev_row + x + 1] + r_navy;
+            ii_white[cur_row + x + 1] = ii_white[prev_row + x + 1] + r_white;
+            ii_bright[cur_row + x + 1] = ii_bright[prev_row + x + 1] + r_bright;
+        }
+    }
+
+    let box_sum = |ii: &[f32], x0: usize, y0: usize, x1: usize, y1: usize| -> f32 {
+        let xa = x0.min(w);
+        let xb = x1.min(w);
+        let ya = y0.min(h);
+        let yb = y1.min(h);
+        if xb <= xa || yb <= ya {
+            return 0.0;
+        }
+        ii[yb * stride + xb] - ii[ya * stride + xb] - ii[yb * stride + xa] + ii[ya * stride + xa]
+    };
+
+    let pad = ((s as f32 * 0.06).round() as usize).max(2);
+    let top_cut_frac = match tab_kind.trim() {
+        "Socketables" | "Augment" | "Breach" | "Fragment" => 0.115_f32,
+        _ => 0.015_f32,
+    };
+    let top_cut = ((h as f32 * top_cut_frac).round() as usize).max(2);
+    let bot_cut = h.saturating_sub(s + 2);
+    let right_cut = w.saturating_sub(s + 2);
+    if bot_cut <= top_cut || right_cut <= 2 {
+        return Vec::new();
+    }
+
+    let area = ((s - 2) * (s - 2)) as f32;
+    let tl_h = ((s as f32 * 0.38).round() as usize).max(6);
+    let tl_w = ((s as f32 * 0.68).round() as usize).max(8);
+
+    let mut cands: Vec<(f32, usize, usize)> = Vec::new();
+    let mut y = top_cut;
+    while y < bot_cut {
+        let mut x = 2usize;
+        while x < right_cut {
+            let inner = box_sum(&ii_navy, x + 1, y + 1, x + s - 1, y + s - 1);
+            let navy_frac = inner / area;
+            if navy_frac >= 0.14 {
+                let outer = box_sum(
+                    &ii_navy,
+                    x.saturating_sub(pad),
+                    y.saturating_sub(pad),
+                    (x + s + pad).min(w),
+                    (y + s + pad).min(h),
+                );
+                let full = box_sum(&ii_navy, x, y, x + s, y + s);
+                let ring = (outer - full).max(0.0);
+                if ring <= inner * 0.30 {
+                    let tlw = box_sum(&ii_white, x + 1, y + 1, x + tl_w, y + tl_h);
+                    let br_frac = box_sum(&ii_bright, x + 1, y + 1, x + s - 1, y + s - 1) / area;
+                    if (tlw >= 4.0 && br_frac >= 0.03) || (navy_frac >= 0.28 && br_frac >= 0.15) {
+                        let sc = inner - 3.2 * ring + tlw.min(25.0) * 8.0;
+                        cands.push((sc, x, y));
+                    }
+                }
+            }
+            x += 2;
+        }
+        y += 2;
+    }
+
+    cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    let min_dist = (s as f32 * 0.85).round() as isize;
+    let mut picked: Vec<(u32, u32, u32, u32)> = Vec::new();
+    for (sc, cx, cy) in cands {
+        if picked.iter().any(|&(px, py, _, _)| {
+            (cx as isize - px as isize).abs() < min_dist
+                && (cy as isize - py as isize).abs() < min_dist
+        }) {
+            continue;
+        }
+
+        // Local 1px refinement around the stride-2 NMS peak
+        let mut best_sc = sc;
+        let mut bx = cx;
+        let mut by = cy;
+        for dy in -2isize..=2 {
+            let ny = cy as isize + dy;
+            if ny < top_cut as isize || ny as usize + s + 2 >= h {
+                continue;
+            }
+            let ny = ny as usize;
+            for dx in -2isize..=2 {
+                let nx = cx as isize + dx;
+                if nx < 2 || nx as usize + s + 2 >= w {
+                    continue;
+                }
+                let nx = nx as usize;
+                let inn = box_sum(&ii_navy, nx + 1, ny + 1, nx + s - 1, ny + s - 1);
+                let out = box_sum(
+                    &ii_navy,
+                    nx.saturating_sub(pad),
+                    ny.saturating_sub(pad),
+                    (nx + s + pad).min(w),
+                    (ny + s + pad).min(h),
+                );
+                let rng = (out - box_sum(&ii_navy, nx, ny, nx + s, ny + s)).max(0.0);
+                let tlw = box_sum(&ii_white, nx + 1, ny + 1, nx + tl_w, ny + tl_h);
+                let s2 = inn - 3.2 * rng + tlw.min(25.0) * 8.0;
+                if s2 > best_sc {
+                    best_sc = s2;
+                    bx = nx;
+                    by = ny;
+                }
+            }
+        }
+
+        let inn = box_sum(&ii_navy, bx + 1, by + 1, bx + s - 1, by + s - 1);
+        let out = box_sum(
+            &ii_navy,
+            bx.saturating_sub(pad),
+            by.saturating_sub(pad),
+            (bx + s + pad).min(w),
+            (by + s + pad).min(h),
+        );
+        let rng = (out - box_sum(&ii_navy, bx, by, bx + s, by + s)).max(0.0);
+        let tlw = box_sum(&ii_white, bx + 1, by + 1, bx + tl_w, by + tl_h);
+        let br_v = box_sum(&ii_bright, bx + 1, by + 1, bx + s - 1, by + s - 1);
+        let passes_occ =
+            (inn / area >= 0.14 && tlw >= 4.0) || (inn / area >= 0.28 && br_v / area >= 0.15);
+        let overlaps_existing = picked.iter().any(|&(px, py, _, _)| {
+            (bx as isize - px as isize).abs() < min_dist
+                && (by as isize - py as isize).abs() < min_dist
+        });
+        if rng <= inn * 0.30 && passes_occ && !overlaps_existing {
+            picked.push((bx as u32, by as u32, (bx + s) as u32, (by + s) as u32));
+        }
+    }
+
+    // Sort cleanly top-to-bottom, left-to-right (row-major)
+    let row_bin = (s as f32 * 0.65).max(8.0);
+    picked.sort_by(|a, b| {
+        let ra = ((a.1 + a.3) as f32 * 0.5 / row_bin).round() as i32;
+        let rb = ((b.1 + b.3) as f32 * 0.5 / row_bin).round() as i32;
+        ra.cmp(&rb).then_with(|| a.0.cmp(&b.0))
+    });
+    picked
 }
 
 /// Detects occupied item bounding boxes `(x0, y0, x1, y1)` inside the cropped stash canvas.
@@ -541,7 +1000,12 @@ fn detect_occupied_slot_boxes(canvas: &RgbaImage, tab_kind: &str) -> Vec<(u32, u
         return boxes;
     }
 
-    // 2. Specialty / Auto tabs: morphological connected-component detection of vivid occupied slots
+    // 2. High-res PoE 2 specialty tabs: exact 2D integral-image deep-navy slot detection
+    if w >= 180 && h >= 180 {
+        return detect_specialty_navy_slots(canvas, tab_kind);
+    }
+
+    // 3. Low-resolution fallback (< 180px): morphological connected-component detection
     let s = w.min(h) as f32;
     let top_cut_frac = match tab_kind {
         "Socketables" | "Breach" | "Fragment" => 0.105_f32,
@@ -981,49 +1445,79 @@ fn match_fontin_glyph_crop(
         }
     }
 
-    let mut best_sc = f32::NEG_INFINITY;
-    let mut best_d = 0u32;
-    for dy in -1i32..=1 {
-        let mut gs = [0.0_f32; 96];
-        let mut g_sum = 0.0_f32;
-        for ty in 0..12usize {
-            let sy = ty as i32 - dy;
-            if (0..12).contains(&sy) {
-                for tx in 0..8usize {
-                    let v = g[sy as usize * 8 + tx];
-                    gs[ty * 8 + tx] = v;
-                    g_sum += v;
+    let score_grid = |grid: &[f32; 96]| -> (u32, f32) {
+        let mut best_sc = f32::NEG_INFINITY;
+        let mut best_d = 0u32;
+        for dy in -1i32..=1 {
+            let mut gs = [0.0_f32; 96];
+            let mut g_sum = 0.0_f32;
+            for ty in 0..12usize {
+                let sy = ty as i32 - dy;
+                if (0..12).contains(&sy) {
+                    for tx in 0..8usize {
+                        let v = grid[sy as usize * 8 + tx];
+                        gs[ty * 8 + tx] = v;
+                        g_sum += v;
+                    }
+                }
+            }
+            let g_mean = g_sum / 96.0;
+            let mut g_sq = 0.0_f32;
+            for v in &gs {
+                let d = *v - g_mean;
+                g_sq += d * d;
+            }
+            let g_norm = g_sq.sqrt().max(1e-5);
+
+            for (digit_idx, &(t_asp, ref tmpl)) in FONTIN_8X12_TEMPLATES.iter().enumerate() {
+                let mut t_sum = 0.0_f32;
+                for &b in tmpl {
+                    t_sum += b as f32 / 255.0;
+                }
+                let t_mean = t_sum / 96.0;
+                let mut dot = 0.0_f32;
+                let mut t_sq = 0.0_f32;
+                for i in 0..96 {
+                    let tv = tmpl[i] as f32 / 255.0 - t_mean;
+                    let gv = gs[i] - g_mean;
+                    dot += gv * tv;
+                    t_sq += tv * tv;
+                }
+                let ncc = dot / (g_norm * t_sq.sqrt().max(1e-5));
+                let sc = ncc - (asp - t_asp).abs() * 0.25 - dy.unsigned_abs() as f32 * 0.02;
+                if sc > best_sc {
+                    best_sc = sc;
+                    best_d = digit_idx as u32;
                 }
             }
         }
-        let g_mean = g_sum / 96.0;
-        let mut g_sq = 0.0_f32;
-        for v in &gs {
-            let d = *v - g_mean;
-            g_sq += d * d;
-        }
-        let g_norm = g_sq.sqrt().max(1e-5);
+        (best_d, best_sc)
+    };
 
-        for (digit_idx, &(t_asp, ref tmpl)) in FONTIN_8X12_TEMPLATES.iter().enumerate() {
-            let mut t_sum = 0.0_f32;
-            for &b in tmpl {
-                t_sum += b as f32 / 255.0;
+    let (mut best_d, mut best_sc) = score_grid(&g);
+
+    // Thin 1px Fontin strokes (e.g. 1440p/4K captures downscaled to ~1024px) have lower fill density
+    // than native 1080p bold strokes; gently thicken thin glyphs horizontally and take the cleaner match.
+    let raw_mean = g.iter().sum::<f32>() / 96.0;
+    if raw_mean < 0.29 {
+        let mut g_thick = [0.0_f32; 96];
+        for ty in 0..12usize {
+            let row = ty * 8;
+            for tx in 0..8usize {
+                let mut v = g[row + tx];
+                if tx > 0 {
+                    v = v.max(g[row + tx - 1] * 0.58);
+                }
+                if tx + 1 < 8 {
+                    v = v.max(g[row + tx + 1] * 0.58);
+                }
+                g_thick[row + tx] = v;
             }
-            let t_mean = t_sum / 96.0;
-            let mut dot = 0.0_f32;
-            let mut t_sq = 0.0_f32;
-            for i in 0..96 {
-                let tv = tmpl[i] as f32 / 255.0 - t_mean;
-                let gv = gs[i] - g_mean;
-                dot += gv * tv;
-                t_sq += tv * tv;
-            }
-            let ncc = dot / (g_norm * t_sq.sqrt().max(1e-5));
-            let sc = ncc - (asp - t_asp).abs() * 0.25 - dy.unsigned_abs() as f32 * 0.02;
-            if sc > best_sc {
-                best_sc = sc;
-                best_d = digit_idx as u32;
-            }
+        }
+        let (td, tsc) = score_grid(&g_thick);
+        if tsc - 0.03 > best_sc {
+            best_d = td;
+            best_sc = tsc - 0.03;
         }
     }
     Some((best_d, best_sc))
@@ -1150,7 +1644,7 @@ pub fn read_slot_stack_count(slot_patch: &RgbaImage) -> (u32, bool) {
         }
     }
 
-    let max_gap = ((bh as f32 * 0.32).round() as usize).max(2);
+    let max_gap = ((bh as f32 * 0.34).round() as usize).max(2);
     let start_limit = ((rw as f32 * 0.28).round() as usize).max(8);
     let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut in_r = false;
@@ -1662,6 +2156,7 @@ pub fn read_clipboard_image_bytes() -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::poe2_pricing::Poe2PriceEntry;
     use std::collections::HashMap;
 
     fn paint_fontin_digits_into(
@@ -1934,5 +2429,56 @@ mod tests {
             assert!(slot.match_confidence >= 0.98, "slot {expected_name}");
             assert!(!slot.qty_uncertain, "slot {expected_name} should be certain");
         }
+    }
+
+    #[test]
+    fn crops_stash_header_sidebar_cutout_and_detects_adjacent_navy_specialty_slots() {
+        // 1. Synthesize a 1024x877 Stash window + header + right sidebar cutout with silver frame
+        let mut cutout = RgbaImage::from_pixel(1024, 877, image::Rgba([16, 15, 14, 255]));
+        // Draw crisp silver-gray frame borders around (17, 144) .. (750, 876) => 733x733 square
+        let border = image::Rgba([165, 160, 150, 255]);
+        for y in 144..877u32 {
+            cutout.put_pixel(17, y, border);
+            cutout.put_pixel(750, y, border);
+        }
+        for x in 17..=750u32 {
+            cutout.put_pixel(x, 144, border);
+            cutout.put_pixel(x, 876, border);
+        }
+        let cropped = crop_poe2_stash_canvas(&cutout);
+        assert_eq!(cropped.width(), cropped.height());
+        assert!(
+            (cropped.width() as i32 - 733).abs() <= 4,
+            "Expected ~733x733 inner stash canvas, got {}x{}",
+            cropped.width(),
+            cropped.height()
+        );
+
+        // 2. Empty specialty tab yields zero occupied boxes
+        let empty = RgbaImage::from_pixel(733, 733, image::Rgba([22, 22, 24, 255]));
+        assert!(detect_occupied_slot_boxes(&empty, "Fragment").is_empty());
+
+        // 3. Two adjacent occupied deep-navy specialty slots (separated by thin 6px bronze border)
+        // must be detected as 2 distinct slots without merging.
+        let mut tab = RgbaImage::from_pixel(733, 733, image::Rgba([22, 22, 24, 255]));
+        for &(sx, sy, label) in &[(40u32, 160u32, "3"), (110u32, 160u32, "17")] {
+            for y in sy..(sy + 63) {
+                for x in sx..(sx + 63) {
+                    tab.put_pixel(x, y, image::Rgba([12, 20, 48, 255]));
+                }
+            }
+            for y in (sy + 18)..(sy + 48) {
+                for x in (sx + 18)..(sx + 48) {
+                    tab.put_pixel(x, y, image::Rgba([70, 165, 240, 255]));
+                }
+            }
+            paint_fontin_digits_into(&mut tab, sx + 4, sy + 5, label, 11);
+        }
+        let detected = detect_occupied_slot_boxes(&tab, "Socketables");
+        assert_eq!(
+            detected.len(),
+            2,
+            "Adjacent deep-navy specialty slots must not merge; got {detected:?}"
+        );
     }
 }

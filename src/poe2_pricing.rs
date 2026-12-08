@@ -83,6 +83,13 @@ pub struct Poe2PriceEntry {
     pub listing_count: u32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Poe2StaticCatalogItem {
+    pub name: String,
+    pub category: String,
+    pub icon: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Poe2PriceTable {
     #[serde(default)]
@@ -105,6 +112,10 @@ pub struct Poe2PriceTable {
     /// indexed by lowercased item name -> `https://web.poecdn.com/...`.
     #[serde(default)]
     pub icons_by_name: HashMap<String, String>,
+    /// Full GGG Trade 2 `/api/trade2/data/static` catalog preserving display names and categories
+    /// for both priced and unpriced official PoE 2 currency/socketable/league items.
+    #[serde(default)]
+    pub static_catalog: Vec<Poe2StaticCatalogItem>,
     pub total_entries: usize,
     /// Precomputed sorted currency names for fast zero-allocation UI dropdowns.
     #[serde(skip)]
@@ -123,6 +134,7 @@ impl Default for Poe2PriceTable {
             scout_divine_exalted: 0.0,
             by_name: HashMap::new(),
             icons_by_name: HashMap::new(),
+            static_catalog: Vec::new(),
             total_entries: 0,
             cached_currency_names: Vec::new(),
         }
@@ -331,13 +343,42 @@ pub fn parse_exchange_overview_json(
     })
 }
 
-/// Parses GGG Trade 2 `/api/trade2/data/static` JSON into `(item_name, full_cdn_icon_url)` pairs.
-pub fn parse_trade2_static_icons_json(body: &str) -> Result<Vec<(String, String)>> {
+fn map_trade2_static_group_category(group_id: &str, item_name: &str) -> &'static str {
+    let low = item_name.to_ascii_lowercase();
+    if low.contains("soul core") {
+        return "Soul Core";
+    }
+    if low.starts_with("idol of ") || low.contains(" talisman") {
+        return "Idol";
+    }
+    match group_id.trim() {
+        "Currency" => "Currency",
+        "Fragments" => "Fragment",
+        "Verisium" => "Verisium",
+        "Runes" => "Rune",
+        "Expedition" => "Expedition",
+        "Vaal" => "Vaal",
+        "Delirium" => "Delirium",
+        "Breach" => "Breach",
+        "Ritual" => "Ritual",
+        "Abyss" => "Abyss",
+        "Essences" => "Essence",
+        "UncutGems" => "Uncut Gem",
+        "LineageSupportGems" => "Lineage Support",
+        "Waystones" => "Waystone",
+        _ => "Currency",
+    }
+}
+
+/// Parses GGG Trade 2 `/api/trade2/data/static` JSON into full catalog entries preserving
+/// display names, canonical categories, and official `web.poecdn.com` icon URLs.
+pub fn parse_trade2_static_catalog_json(body: &str) -> Result<Vec<Poe2StaticCatalogItem>> {
     let root: serde_json::Value =
         serde_json::from_str(body).context("Invalid GGG trade2 static data JSON")?;
     let mut out = Vec::new();
     if let Some(groups) = root.get("result").and_then(|v| v.as_array()) {
         for group in groups {
+            let group_id = group.get("id").and_then(|v| v.as_str()).unwrap_or("");
             if let Some(entries) = group.get("entries").and_then(|v| v.as_array()) {
                 for entry in entries {
                     let text = entry
@@ -349,7 +390,11 @@ pub fn parse_trade2_static_icons_json(body: &str) -> Result<Vec<(String, String)
                         entry.get("image").and_then(|v| v.as_str()).unwrap_or(""),
                     );
                     if !text.is_empty() && !img.is_empty() {
-                        out.push((text.to_string(), img));
+                        out.push(Poe2StaticCatalogItem {
+                            name: text.to_string(),
+                            category: map_trade2_static_group_category(group_id, text).to_string(),
+                            icon: img,
+                        });
                     }
                 }
             }
@@ -944,7 +989,7 @@ impl Poe2PriceTable {
                 return None;
             }
             let text = resp.text().await.ok()?;
-            parse_trade2_static_icons_json(&text).ok()
+            parse_trade2_static_catalog_json(&text).ok()
         };
 
         let mut cat_handles = Vec::with_capacity(POE2_NINJA_EXCHANGE_CATEGORIES.len());
@@ -978,13 +1023,14 @@ impl Poe2PriceTable {
             ..Self::default()
         };
 
-        if let Some(static_icons) = static_icons_opt {
-            for (name, url) in static_icons {
+        if let Some(static_catalog) = static_icons_opt {
+            for item in &static_catalog {
                 table
                     .icons_by_name
-                    .entry(name.to_ascii_lowercase())
-                    .or_insert(url);
+                    .entry(item.name.to_ascii_lowercase())
+                    .or_insert_with(|| item.icon.clone());
             }
+            table.static_catalog = static_catalog;
         }
 
         for h in cat_handles {
@@ -1106,15 +1152,23 @@ mod tests {
         let static_json = r#"{"result":[
             {"id":"Currency","label":"Currency","entries":[
                 {"id":"regal","text":"Regal Orb","image":"/gen/image/reg/Regal.png"}
+            ]},
+            {"id":"Vaal","label":"Vaal","entries":[
+                {"id":"sc","text":"Soul Core of Citaqualotl","image":"/gen/image/sc/Cita.png"}
+            ]},
+            {"id":"Ritual","label":"Ritual","entries":[
+                {"id":"ps","text":"Petition Splinter","image":"/gen/image/ps/Pet.png"}
             ]}
         ]}"#;
-        let static_icons = parse_trade2_static_icons_json(static_json).unwrap();
+        let static_catalog = parse_trade2_static_catalog_json(static_json).unwrap();
+        assert_eq!(static_catalog.len(), 3);
+        assert_eq!(static_catalog[0].category, "Currency");
+        assert_eq!(static_catalog[1].category, "Soul Core");
+        assert_eq!(static_catalog[2].category, "Ritual");
+        assert_eq!(static_catalog[0].name, "Regal Orb");
         assert_eq!(
-            static_icons,
-            vec![(
-                "Regal Orb".to_string(),
-                "https://web.poecdn.com/gen/image/reg/Regal.png".to_string()
-            )]
+            static_catalog[0].icon,
+            "https://web.poecdn.com/gen/image/reg/Regal.png"
         );
 
         let mut table = Poe2PriceTable {
@@ -1123,9 +1177,12 @@ mod tests {
             divine_chaos: parsed.divine_chaos.unwrap(),
             ..Poe2PriceTable::default()
         };
-        for (n, u) in static_icons {
-            table.icons_by_name.insert(n.to_ascii_lowercase(), u);
+        for item in &static_catalog {
+            table
+                .icons_by_name
+                .insert(item.name.to_ascii_lowercase(), item.icon.clone());
         }
+        table.static_catalog = static_catalog;
         for (n, u) in parsed.icons {
             table.icons_by_name.insert(n.to_ascii_lowercase(), u);
         }

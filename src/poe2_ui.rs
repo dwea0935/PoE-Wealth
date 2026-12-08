@@ -1487,7 +1487,48 @@ impl PoeWealthApp {
                                 .wrap(),
                             );
 
-                            ui.add_space(14.0);
+                            ui.add_space(12.0);
+                            egui::Frame::new()
+                                .fill(Color32::from_rgb(32, 25, 18))
+                                .stroke(Stroke::new(1.0_f32, ACCENT_AMBER.gamma_multiply(0.55)))
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(14, 10))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new("EXPERIMENTAL FEATURE")
+                                            .font(Self::font_semibold(10.0))
+                                            .color(ACCENT_AMBER),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        ui.label(
+                                            RichText::new(
+                                                "Offline screenshot parsing is an experimental best-effort feature while PoE 2 lacks a Stash API. If any currency or tab you paste does not parse as expected, please email the screenshot to",
+                                            )
+                                            .font(FontId::proportional(11.5))
+                                            .color(TEXT_SECONDARY),
+                                        );
+                                        if Self::render_hyperlink_text(
+                                            ui,
+                                            "dwea@poewealth.cc",
+                                            "Email screenshot feedback to dwea@poewealth.cc (also copies address)",
+                                        ) {
+                                            ui.ctx().copy_text("dwea@poewealth.cc".to_string());
+                                            ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                                "mailto:dwea@poewealth.cc?subject=PoE%202%20Screenshot%20Parser%20Feedback",
+                                            ));
+                                        }
+                                        ui.label(
+                                            RichText::new(".")
+                                                .font(FontId::proportional(11.5))
+                                                .color(TEXT_SECONDARY),
+                                        );
+                                    });
+                                });
+
+                            ui.add_space(12.0);
                             egui::Frame::new()
                                 .fill(BG_CARD_ALT)
                                 .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
@@ -2290,7 +2331,39 @@ impl PoeWealthApp {
                                 );
                             });
 
-                            ui.add_space(8.0);
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.label(
+                                    RichText::new("Experimental:")
+                                        .font(Self::font_semibold(10.5))
+                                        .color(ACCENT_AMBER),
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        "best-effort local parsing. If any currency here is misread or missing, email the screenshot to",
+                                    )
+                                    .font(FontId::proportional(10.5))
+                                    .color(TEXT_MUTED),
+                                );
+                                if Self::render_hyperlink_text(
+                                    ui,
+                                    "dwea@poewealth.cc",
+                                    "Email screenshot feedback to dwea@poewealth.cc (also copies address)",
+                                ) {
+                                    ui.ctx().copy_text("dwea@poewealth.cc".to_string());
+                                    ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                        "mailto:dwea@poewealth.cc?subject=PoE%202%20Screenshot%20Parser%20Feedback",
+                                    ));
+                                }
+                                ui.label(
+                                    RichText::new(".")
+                                        .font(FontId::proportional(10.5))
+                                        .color(TEXT_MUTED),
+                                );
+                            });
+
+                            ui.add_space(6.0);
                             let body_w = ui.available_width();
                             let body_h = ui.available_height().max(160.0);
                             let preview_side = if body_w >= 680.0 {
@@ -2682,6 +2755,37 @@ impl PoeWealthApp {
                                         "Create a virtual tab on the left, then import or paste a PoE 2 stash screenshot.".to_string()
                                     };
                                     ui.label(RichText::new(hint).color(TEXT_MUTED));
+                                    ui.add_space(10.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        ui.label(
+                                            RichText::new("Experimental feature:")
+                                                .font(Self::font_semibold(10.5))
+                                                .color(ACCENT_AMBER),
+                                        );
+                                        ui.label(
+                                            RichText::new(
+                                                "best-effort local parsing. If any currency you paste does not parse as expected, email the screenshot to",
+                                            )
+                                            .font(FontId::proportional(10.5))
+                                            .color(TEXT_MUTED),
+                                        );
+                                        if Self::render_hyperlink_text(
+                                            ui,
+                                            "dwea@poewealth.cc",
+                                            "Email screenshot feedback to dwea@poewealth.cc (also copies address)",
+                                        ) {
+                                            ui.ctx().copy_text("dwea@poewealth.cc".to_string());
+                                            ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                                "mailto:dwea@poewealth.cc?subject=PoE%202%20Screenshot%20Parser%20Feedback",
+                                            ));
+                                        }
+                                        ui.label(
+                                            RichText::new(".")
+                                                .font(FontId::proportional(10.5))
+                                                .color(TEXT_MUTED),
+                                        );
+                                    });
                                 });
                             } else {
                                 ui.add_space(4.0);
@@ -5447,6 +5551,12 @@ mod tests {
         // 1. Partial consent phrase keeps Enable button disabled and emits zero commands
         app.poe2_ui.consent_input = "I agree".to_string();
         let f_partial = run_frame(&mut app, &state, Vec::new());
+        let consent_texts = collect_texts(&f_partial.shapes);
+        assert!(
+            consent_texts.iter().any(|s| s == "EXPERIMENTAL FEATURE")
+                && consent_texts.iter().any(|s| s == "dwea@poewealth.cc"),
+            "Consent gate must show experimental disclaimer and feedback email; saw: {consent_texts:?}"
+        );
         let enable_pos = find_text_center(&f_partial.shapes, "Enable Screenshot Import")
             .expect("Enable Screenshot Import button must render");
         let _ = click_at(&mut app, &state, enable_pos);
@@ -5522,8 +5632,9 @@ mod tests {
         let review_texts = collect_texts(&f_review.shapes);
         assert!(
             review_texts.iter().any(|s| s == "VERIFY SCREENSHOT -> Currency")
-                && review_texts.iter().any(|s| s == "Apply to Tab"),
-            "Pending screenshot parse must render verification panel; saw: {review_texts:?}"
+                && review_texts.iter().any(|s| s == "Apply to Tab")
+                && review_texts.iter().any(|s| s == "dwea@poewealth.cc"),
+            "Pending screenshot parse must render verification panel and feedback email; saw: {review_texts:?}"
         );
         let apply_pos = find_text_center(&f_review.shapes, "Apply to Tab")
             .expect("Apply to Tab button must render");
