@@ -4626,7 +4626,84 @@ impl PoeWealthApp {
         };
         let div_hr = state.session_div_per_hour();
         let chaos_hr = state.session_chaos_per_hour();
+        let rate_label = format!("{div_hr:.2} div/hr");
+        let rate_hover = format!(
+            "Session farming rate: {div_hr:.2} div/hr ({chaos_hr:.0} c/hr, normalized 1h)"
+        );
 
+        let active_goal = state
+            .goals
+            .iter()
+            .find(|g| g.is_active_goal)
+            .or_else(|| state.goals.first());
+        let active_goal_info: Option<ActiveGoalCardInfo> = active_goal.map(|goal| {
+            let price_entry = state.lookup_goal_price(goal);
+            let unit_chaos = price_entry
+                .map(|e| e.chaos)
+                .filter(|&v| v > 0.0)
+                .or_else(|| (goal.last_unit_chaos > 0.0).then_some(goal.last_unit_chaos))
+                .or_else(|| goal.history.last().map(|p| p.chaos_value))
+                .unwrap_or(0.0);
+            let target_chaos = unit_chaos * goal.target_qty.max(1) as f64;
+            let eta = estimate_goal_eta(
+                target_chaos,
+                state.total_chaos,
+                &state.net_worth_history,
+                chaos_hr,
+            );
+            let progress = if target_chaos > 0.0 {
+                (state.total_chaos / target_chaos).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            let pct = (progress * 100.0).round() as u32;
+            let affordable = target_chaos > 0.0 && state.total_chaos >= target_chaos;
+            let header_right = if affordable {
+                "AFFORDABLE".to_string()
+            } else if let Some(hrs) = eta.eta_hours {
+                format!("{pct}% · {}", format_eta_hours(hrs))
+            } else if target_chaos > 0.0 {
+                format!("{pct}%")
+            } else {
+                "Priceless".to_string()
+            };
+            let price_txt = if target_chaos > 0.0 {
+                format_chaos_or_div(target_chaos, div_rate)
+            } else {
+                "--".to_string()
+            };
+            let remaining = (target_chaos - state.total_chaos).max(0.0);
+            let footer_txt = if affordable {
+                "Target reached! Ready to buy".to_string()
+            } else if target_chaos > 0.0 {
+                format!("Need {}", format_chaos_or_div(remaining, div_rate))
+            } else {
+                "Awaiting live price".to_string()
+            };
+            let (rarity_col, _, _) = poe_rarity_palette(goal.effective_item_class());
+            let name_display = if goal.target_qty > 1 {
+                format!("{}x {}", goal.target_qty, goal.name)
+            } else {
+                goal.name.clone()
+            };
+            let hover_tip = format!(
+                "{name_display}\nTarget: {price_txt} ({pct}% funded)\nClick to open in Goals"
+            );
+            ActiveGoalCardInfo {
+                goal_id: goal.id,
+                name: name_display,
+                icon: goal.icon.clone(),
+                name_color: rarity_col,
+                header_right,
+                price_txt,
+                progress,
+                affordable,
+                footer_txt,
+                hover_tip,
+            }
+        });
+
+        let mut clicked_goal_nav: Option<Option<i64>> = None;
         let outer_avail_w = ui.available_width().max(320.0);
         let outer_avail_h = ui.available_height();
         ui.vertical(|ui| {
@@ -4672,18 +4749,22 @@ impl PoeWealthApp {
                             last_snap_age_hdr.as_deref(),
                             &last_snap_val,
                             last_snap_col,
+                            &rate_label,
+                            Some(&rate_hover),
                             &last_snap_sub,
                             last_snap_sub_tip.as_deref(),
                             last_watchdog.as_ref(),
                         );
-                        render_kpi_card(
+                        if render_active_goal_kpi_card(
                             ui,
+                            Some(&mut self.icons),
                             card_w,
-                            "FARMING RATE",
-                            &format!("{div_hr:.2} div/hr"),
-                            TEXT_PRIMARY,
-                            &format!("{chaos_hr:.0} c/hr  (normalized 1h)"),
-                        );
+                            active_goal_info.as_ref(),
+                            ACCENT_GOLD,
+                        ) {
+                            clicked_goal_nav =
+                                Some(active_goal_info.as_ref().map(|g| g.goal_id));
+                        }
                         self.render_currency_rates_card(ui, state, card_w);
                     });
                 } else {
@@ -4705,6 +4786,8 @@ impl PoeWealthApp {
                             last_snap_age_hdr.as_deref(),
                             &last_snap_val,
                             last_snap_col,
+                            &rate_label,
+                            Some(&rate_hover),
                             &last_snap_sub,
                             last_snap_sub_tip.as_deref(),
                             last_watchdog.as_ref(),
@@ -4713,16 +4796,24 @@ impl PoeWealthApp {
                     ui.add_space(gap);
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
-                        render_kpi_card(
+                        if render_active_goal_kpi_card(
                             ui,
+                            Some(&mut self.icons),
                             card_w,
-                            "FARMING RATE",
-                            &format!("{div_hr:.2} div/hr"),
-                            TEXT_PRIMARY,
-                            &format!("{chaos_hr:.0} c/hr  (normalized 1h)"),
-                        );
+                            active_goal_info.as_ref(),
+                            ACCENT_GOLD,
+                        ) {
+                            clicked_goal_nav =
+                                Some(active_goal_info.as_ref().map(|g| g.goal_id));
+                        }
                         self.render_currency_rates_card(ui, state, card_w);
                     });
+                }
+                if let Some(goal_id_opt) = clicked_goal_nav {
+                    if let Some(gid) = goal_id_opt {
+                        self.selected_goal_id = Some(gid);
+                    }
+                    self.switch_tab(NavTab::Goals);
                 }
 
                 if !state.pending_price_spikes.is_empty() {
@@ -15657,15 +15748,205 @@ fn render_net_worth_kpi_card(
     });
 }
 
-fn render_kpi_card(
+struct ActiveGoalCardInfo {
+    goal_id: i64,
+    name: String,
+    icon: String,
+    name_color: Color32,
+    header_right: String,
+    price_txt: String,
+    progress: f32,
+    affordable: bool,
+    footer_txt: String,
+    hover_tip: String,
+}
+
+/// Shared 104px `ACTIVE GOAL` KPI card for both PoE 1 (live pinned goal + progress bar + ETA)
+/// and PoE 2 (matching empty/ready state). Returns `true` when clicked to jump to the `Goals` tab.
+fn render_active_goal_kpi_card(
     ui: &mut egui::Ui,
+    icons: Option<&mut IconCache>,
     width: f32,
-    eyebrow: &str,
-    value: &str,
-    value_color: Color32,
-    sub: &str,
-) {
-    render_kpi_card_ext(ui, width, eyebrow, None, value, value_color, sub, None);
+    goal: Option<&ActiveGoalCardInfo>,
+    accent: Color32,
+) -> bool {
+    let card_rect =
+        egui::Rect::from_min_size(ui.cursor().min, Vec2::new(width.max(120.0), 104.0));
+    let mut clicked = false;
+    column_card(ui, width, 104.0, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let inner_w = ui.available_width();
+        let hover_card = ui.rect_contains_pointer(card_rect);
+
+        if let Some(g) = goal {
+            // Row 1 (16px): ACTIVE GOAL | % + ETA (or AFFORDABLE)
+            ui.allocate_ui_with_layout(
+                Vec2::new(inner_w, 16.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.label(
+                        RichText::new("ACTIVE GOAL")
+                            .font(PoeWealthApp::font_semibold(10.0))
+                            .color(TEXT_MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&g.header_right)
+                                    .font(PoeWealthApp::font_mono_bold(10.0))
+                                    .color(if g.affordable { ACCENT_GREEN } else { accent }),
+                            )
+                            .truncate(),
+                        );
+                    });
+                },
+            );
+            ui.add_space(8.0);
+            // Row 2 (28px): Icon + Item Name | Target Price
+            ui.allocate_ui_with_layout(
+                Vec2::new(inner_w, 28.0),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    ui.label(
+                        RichText::new(&g.price_txt)
+                            .font(PoeWealthApp::font_mono_bold(12.5))
+                            .color(accent),
+                    );
+                    ui.add_space(6.0);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        if let Some(ic) = icons {
+                            if !g.icon.is_empty() {
+                                ic.paint_icon(ui, &g.icon, 20.0);
+                                ui.add_space(6.0);
+                            }
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&g.name)
+                                    .font(PoeWealthApp::font_semibold(14.5))
+                                    .color(g.name_color),
+                            )
+                            .truncate(),
+                        );
+                    });
+                },
+            );
+            ui.add_space(6.0);
+            // Row 3 (16px): Sleek 4px progress bar + Remaining summary
+            ui.allocate_ui_with_layout(
+                Vec2::new(inner_w, 16.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    let bar_w = (inner_w * 0.34).clamp(52.0, 96.0);
+                    let (bar_slot, _) =
+                        ui.allocate_exact_size(Vec2::new(bar_w, 16.0), egui::Sense::hover());
+                    let bar_r = egui::Rect::from_center_size(
+                        bar_slot.center(),
+                        Vec2::new(bar_w, 4.0),
+                    );
+                    let p = ui.painter();
+                    p.rect_filled(bar_r, CornerRadius::same(2), BORDER_SUBTLE);
+                    let fill_w = (bar_r.width() * g.progress.clamp(0.0, 1.0)).max(if g.progress > 0.005 { 3.0 } else { 0.0 });
+                    if fill_w > 0.0 {
+                        p.rect_filled(
+                            egui::Rect::from_min_size(bar_r.min, Vec2::new(fill_w, 4.0)),
+                            CornerRadius::same(2),
+                            if g.affordable { ACCENT_GREEN } else { accent },
+                        );
+                    }
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&g.footer_txt)
+                                .font(FontId::proportional(11.0))
+                                .color(if g.affordable {
+                                    ACCENT_GREEN
+                                } else {
+                                    TEXT_SECONDARY
+                                }),
+                        )
+                        .truncate(),
+                    );
+                },
+            );
+        } else {
+            // Row 1 (16px): ACTIVE GOAL | Goals ->
+            ui.allocate_ui_with_layout(
+                Vec2::new(inner_w, 16.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.label(
+                        RichText::new("ACTIVE GOAL")
+                            .font(PoeWealthApp::font_semibold(10.0))
+                            .color(TEXT_MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("Goals ->")
+                                .font(FontId::proportional(10.0))
+                                .color(if hover_card { accent } else { TEXT_MUTED }),
+                        );
+                    });
+                },
+            );
+            ui.add_space(8.0);
+            // Row 2 (28px): None
+            ui.allocate_ui_with_layout(
+                Vec2::new(inner_w, 28.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.label(
+                        RichText::new("None")
+                            .font(PoeWealthApp::font_mono_bold(21.0))
+                            .color(TEXT_MUTED),
+                    );
+                },
+            );
+            ui.add_space(6.0);
+            // Row 3 (16px): Guidance prompt
+            ui.allocate_ui_with_layout(
+                Vec2::new(inner_w, 16.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Pin a target in Goals to track ETA")
+                                .font(FontId::proportional(11.0))
+                                .color(TEXT_SECONDARY),
+                        )
+                        .truncate(),
+                    );
+                },
+            );
+        }
+    });
+
+    let click_resp = ui.interact(
+        card_rect,
+        ui.id().with("overview_active_goal_kpi_click"),
+        egui::Sense::click(),
+    );
+    if click_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter().rect_stroke(
+            card_rect,
+            CornerRadius::same(3),
+            Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 120),
+            ),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if click_resp.clicked() {
+        clicked = true;
+    }
+    if let Some(g) = goal {
+        click_resp.on_hover_text(&g.hover_tip);
+    } else {
+        click_resp.on_hover_text("Open Goals to track a target item and monitor farming ETA");
+    }
+    clicked
 }
 
 /// Paints a static, non-expanding `FX` indicator pill (hover-only, zero geometry growth on hover)
@@ -15907,6 +16188,8 @@ fn render_last_snapshot_kpi_card(
     header_right: Option<&str>,
     value: &str,
     value_color: Color32,
+    rate_label: &str,
+    rate_hover: Option<&str>,
     sub: &str,
     sub_hover: Option<&str>,
     watchdog: Option<&crate::tracker::SnapshotWatchdogNotice>,
@@ -15943,25 +16226,41 @@ fn render_last_snapshot_kpi_card(
         ui.add_space(8.0);
         ui.allocate_ui_with_layout(
             Vec2::new(inner_w, 28.0),
-            egui::Layout::left_to_right(egui::Align::Center),
+            egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
-                let val_resp = ui.add(
-                    egui::Label::new(
-                        RichText::new(value)
-                            .font(PoeWealthApp::font_mono_bold(21.0))
-                            .color(value_color),
-                    )
-                    .sense(egui::Sense::hover())
-                    .truncate(),
-                );
-                if watchdog.is_some_and(|w| w.is_sign_inversion) {
-                    ui.add_space(6.0);
-                    let fx_resp =
-                        render_fx_pill(ui, Vec2::new(24.0, 18.0), 9.0, 3, val_resp.hovered());
-                    if val_resp.hovered() || fx_resp.hovered() {
-                        show_fx_popup = true;
+                if !rate_label.is_empty() {
+                    let rate_resp = ui.add(
+                        egui::Label::new(
+                            RichText::new(rate_label)
+                                .font(PoeWealthApp::font_mono_bold(11.5))
+                                .color(TEXT_SECONDARY),
+                        )
+                        .sense(egui::Sense::hover()),
+                    );
+                    if let Some(tip) = rate_hover {
+                        rate_resp.on_hover_text(tip);
                     }
+                    ui.add_space(6.0);
                 }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let val_resp = ui.add(
+                        egui::Label::new(
+                            RichText::new(value)
+                                .font(PoeWealthApp::font_mono_bold(21.0))
+                                .color(value_color),
+                        )
+                        .sense(egui::Sense::hover())
+                        .truncate(),
+                    );
+                    if watchdog.is_some_and(|w| w.is_sign_inversion) {
+                        ui.add_space(6.0);
+                        let fx_resp =
+                            render_fx_pill(ui, Vec2::new(24.0, 18.0), 9.0, 3, val_resp.hovered());
+                        if val_resp.hovered() || fx_resp.hovered() {
+                            show_fx_popup = true;
+                        }
+                    }
+                });
             },
         );
         ui.add_space(6.0);
@@ -16003,79 +16302,6 @@ fn render_last_snapshot_kpi_card(
             );
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_kpi_card_ext(
-    ui: &mut egui::Ui,
-    width: f32,
-    eyebrow: &str,
-    header_right: Option<&str>,
-    value: &str,
-    value_color: Color32,
-    sub: &str,
-    sub_hover: Option<&str>,
-) {
-    column_card(ui, width, 104.0, |ui| {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        let inner_w = ui.available_width();
-        ui.allocate_ui_with_layout(
-            Vec2::new(inner_w, 16.0),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.label(
-                    RichText::new(eyebrow)
-                        .font(PoeWealthApp::font_semibold(10.0))
-                        .color(TEXT_MUTED),
-                );
-                if let Some(hr) = header_right {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(hr)
-                                    .font(FontId::proportional(10.0))
-                                    .color(TEXT_MUTED),
-                            )
-                            .truncate(),
-                        );
-                    });
-                }
-            },
-        );
-        ui.add_space(8.0);
-        ui.allocate_ui_with_layout(
-            Vec2::new(inner_w, 28.0),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(value)
-                            .font(PoeWealthApp::font_mono_bold(21.0))
-                            .color(value_color),
-                    )
-                    .truncate(),
-                );
-            },
-        );
-        ui.add_space(6.0);
-        ui.allocate_ui_with_layout(
-            Vec2::new(inner_w, 16.0),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                let resp = ui.add(
-                    egui::Label::new(
-                        RichText::new(sub)
-                            .font(FontId::proportional(11.0))
-                            .color(TEXT_SECONDARY),
-                    )
-                    .truncate(),
-                );
-                if let Some(tip) = sub_hover {
-                    resp.on_hover_text(tip);
-                }
-            },
-        );
-    });
 }
 
 /// Paints an obsidian folder-tab cap clipped flush at `shelf_y` and returns `(left, right, top)`.
@@ -17331,7 +17557,7 @@ mod tests {
                     let kpi_heights: Vec<(&str, f32)> = [
                         "NET WORTH",
                         "LAST SNAPSHOT",
-                        "FARMING RATE",
+                        "ACTIVE GOAL",
                         "CURRENCY RATES",
                     ]
                     .iter()
@@ -21970,5 +22196,115 @@ mod tests {
                 && gear_texts.iter().any(|s| s.contains("Gear ~") && s.contains("Gems ~")),
             "Gear Upgrades sub-tab must display full character name, league, and Gear/Gems breakdown; saw: {gear_texts:?}"
         );
+    }
+
+    #[test]
+    fn overview_active_goal_kpi_card_renders_live_progress_and_navigates_to_goals() {
+        let ctx = egui::Context::default();
+        install_crisp_fonts(&ctx);
+        apply_obsidian_theme(&ctx);
+
+        let mut app = make_test_app();
+        app.active_tab = NavTab::Overview;
+        let mut state = app.handle.state.lock().clone();
+        state.total_chaos = 38_000.0; // 200 div at 190c/div
+        state.session_elapsed_secs = 3600;
+        state.hourly_rate_chaos = 3_800.0; // 20 div/hr
+        state.goals = std::sync::Arc::new(vec![TrackedGoal {
+            id: 42,
+            league: "Covens".to_string(),
+            name: "Mageblood".to_string(),
+            variant: "4 Flasks".to_string(),
+            raw_category: "UniqueAccessory".to_string(),
+            target_qty: 1,
+            is_active_goal: true,
+            notify_on_reach: false,
+            notified_reached: false,
+            added_at: Utc::now(),
+            icon: String::new(),
+            base_type: "Heavy Belt".to_string(),
+            level_required: Some(44),
+            item_class: 3,
+            properties: Vec::new(),
+            implicit_mods: Vec::new(),
+            explicit_mods: Vec::new(),
+            flavour_text: String::new(),
+            description: String::new(),
+            listing_count: 10,
+            last_unit_chaos: 76_000.0, // 400 div
+            history: Vec::new(),
+        }]);
+
+        let sz = Vec2::new(1360.0, 860.0);
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, sz)),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_overview(ui, &state);
+                });
+            },
+        );
+        let mut texts = Vec::new();
+        let mut goal_pos = None;
+        fn walk(
+            s: &egui::Shape,
+            out: &mut Vec<String>,
+            goal_pos: &mut Option<egui::Pos2>,
+        ) {
+            match s {
+                egui::Shape::Text(t) => {
+                    let txt = t.galley.text().trim().to_string();
+                    if txt == "Mageblood" {
+                        *goal_pos = Some(s.visual_bounding_rect().center());
+                    }
+                    out.push(txt);
+                }
+                egui::Shape::Vec(v) => {
+                    for ch in v {
+                        walk(ch, out, goal_pos);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &out.shapes {
+            walk(&cs.shape, &mut texts, &mut goal_pos);
+        }
+        assert!(
+            texts.iter().any(|s| s == "ACTIVE GOAL")
+                && texts.iter().any(|s| s == "Mageblood")
+                && texts.iter().any(|s| s.contains("20.00 div/hr"))
+                && texts.iter().any(|s| s.contains("Need")),
+            "Overview must display active goal Mageblood and united 20.00 div/hr rate; saw: {texts:?}"
+        );
+
+        let pos = goal_pos.expect("Mageblood active goal card text rect");
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, sz)),
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.render_overview(ui, &state);
+                    });
+                },
+            );
+        }
+        assert_eq!(app.active_tab, NavTab::Goals);
+        assert_eq!(app.selected_goal_id, Some(42));
     }
 }
