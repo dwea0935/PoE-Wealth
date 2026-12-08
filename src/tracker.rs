@@ -216,6 +216,146 @@ impl EconomySnapshot {
     }
 }
 
+/// Deterministic local currency-decomposition analysis explaining why a snapshot's Chaos-based
+/// delta (`(C1 - C0) / D1`) and its Divine-denominated total (`C1/D1 - C0/D0`) diverged or inverted
+/// when the Chaos-per-Divine exchange rate moved between snapshots (zero external APIs).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SnapshotWatchdogNotice {
+    pub is_sign_inversion: bool,
+    pub prev_divine_rate: f64,
+    pub curr_divine_rate: f64,
+    pub divine_rate_pct: f64,
+    pub prev_total_div: f64,
+    pub curr_total_div: f64,
+    pub real_div_delta: f64,
+    pub nominal_div_delta: f64,
+    pub fx_dilution_div: f64,
+    pub headline: String,
+    pub explanation: String,
+    pub short_card_note: String,
+}
+
+pub fn analyze_snapshot_divergence(
+    prev: &EconomySnapshot,
+    curr: &EconomySnapshot,
+    price_deltas_override: Option<&[SnapshotPriceDelta]>,
+) -> Option<SnapshotWatchdogNotice> {
+    if curr.duration_secs == 0 || prev.total_chaos <= 0.0 || curr.total_chaos <= 0.0 {
+        return None;
+    }
+    let d0 = prev.divine_chaos.max(20.0);
+    let d1 = curr.divine_chaos.max(20.0);
+    if !d0.is_finite() || !d1.is_finite() || (d1 - d0).abs() < 0.5 {
+        return None;
+    }
+
+    let c0 = prev.total_chaos;
+    let c1 = curr.total_chaos;
+    let prev_div = c0 / d0;
+    let curr_div = c1 / d1;
+    let chaos_delta = curr.delta_chaos;
+    let nominal_div_delta = chaos_delta / d1;
+    let real_div_delta = curr_div - prev_div;
+    let fx_dilution_div = real_div_delta - nominal_div_delta;
+    let div_rate_pct = ((d1 - d0) / d0) * 100.0;
+
+    let p_deltas = price_deltas_override.unwrap_or(&curr.price_deltas);
+    let held_div_qty: u32 = p_deltas
+        .iter()
+        .find(|d| d.name.eq_ignore_ascii_case("Divine Orb"))
+        .map(|d| d.quantity)
+        .unwrap_or(0);
+
+    // 1. Positive Chaos delta (+X div badge) while actual Divine total dropped (Divine rose in Chaos)
+    if chaos_delta >= d1 * 0.25 && real_div_delta <= -0.5 && d1 > d0 {
+        let held_clause = if held_div_qty > 0 {
+            format!(", including {held_div_qty} held Divine Orbs repricing upward in Chaos")
+        } else {
+            String::new()
+        };
+        let headline = format!(
+            "1 div rose {d0:.1}c -> {d1:.1}c ({div_rate_pct:+.1}%)  ·  Divine total {real_div_delta:+.2} div ({prev_div:.2} -> {curr_div:.2} div)"
+        );
+        let explanation = format!(
+            "Your stash grew by {chaos_delta:+.0}c ({nominal_div_delta:+.2} div at {d1:.1}c/div{held_clause}), so the Chaos-based delta is positive — but because 1 Divine rose from {d0:.1}c to {d1:.1}c ({div_rate_pct:+.1}%), your Chaos-priced stacks lost {:.2} div in purchasing power, bringing total Divine value from {prev_div:.2} div to {curr_div:.2} div ({real_div_delta:+.2} div).",
+            fx_dilution_div.abs()
+        );
+        let short_card_note = format!(
+            "{chaos_delta:+.0}c, but {real_div_delta:+.1} div total (1d: {d0:.0}c->{d1:.0}c)"
+        );
+        return Some(SnapshotWatchdogNotice {
+            is_sign_inversion: true,
+            prev_divine_rate: d0,
+            curr_divine_rate: d1,
+            divine_rate_pct: div_rate_pct,
+            prev_total_div: prev_div,
+            curr_total_div: curr_div,
+            real_div_delta,
+            nominal_div_delta,
+            fx_dilution_div,
+            headline,
+            explanation,
+            short_card_note,
+        });
+    }
+
+    // 2. Negative Chaos delta (-X div badge) while actual Divine total grew (Divine fell in Chaos)
+    if chaos_delta <= -d1 * 0.25 && real_div_delta >= 0.5 && d1 < d0 {
+        let headline = format!(
+            "1 div fell {d0:.1}c -> {d1:.1}c ({div_rate_pct:+.1}%)  ·  Divine total {real_div_delta:+.2} div ({prev_div:.2} -> {curr_div:.2} div)"
+        );
+        let explanation = format!(
+            "Your Chaos total dipped by {chaos_delta:.0}c ({nominal_div_delta:.2} div at {d1:.1}c/div), so the Chaos-based delta is negative — but because 1 Divine became cheaper ({d0:.1}c -> {d1:.1}c, {div_rate_pct:.1}%), your Chaos-priced stacks gained +{fx_dilution_div:.2} div in purchasing power, lifting total Divine value from {prev_div:.2} div to {curr_div:.2} div (+{real_div_delta:.2} div)."
+        );
+        let short_card_note = format!(
+            "{chaos_delta:.0}c, but +{real_div_delta:.1} div total (1d: {d0:.0}c->{d1:.0}c)"
+        );
+        return Some(SnapshotWatchdogNotice {
+            is_sign_inversion: true,
+            prev_divine_rate: d0,
+            curr_divine_rate: d1,
+            divine_rate_pct: div_rate_pct,
+            prev_total_div: prev_div,
+            curr_total_div: curr_div,
+            real_div_delta,
+            nominal_div_delta,
+            fx_dilution_div,
+            headline,
+            explanation,
+            short_card_note,
+        });
+    }
+
+    // 3. Large same-sign exchange-rate distortion (>= 4% Divine shift AND >= 4 Divines dilution/boost)
+    if div_rate_pct.abs() >= 4.0 && fx_dilution_div.abs() >= 4.0 {
+        let headline = format!(
+            "1 div shifted {d0:.1}c -> {d1:.1}c ({div_rate_pct:+.1}%)  ·  Divine total {real_div_delta:+.2} div ({prev_div:.2} -> {curr_div:.2} div)"
+        );
+        let explanation = format!(
+            "Chaos total changed by {chaos_delta:+.0}c ({nominal_div_delta:+.2} div at {d1:.1}c/div), while the {d0:.1}c -> {d1:.1}c ({div_rate_pct:+.1}%) Divine exchange-rate shift contributed {fx_dilution_div:+.2} div of purchasing-power movement — resulting in a {real_div_delta:+.2} div net change in Divine wealth ({prev_div:.2} div -> {curr_div:.2} div)."
+        );
+        let short_card_note = format!(
+            "{chaos_delta:+.0}c · Divine total {real_div_delta:+.1} div (1d: {d0:.0}c->{d1:.0}c)"
+        );
+        return Some(SnapshotWatchdogNotice {
+            is_sign_inversion: false,
+            prev_divine_rate: d0,
+            curr_divine_rate: d1,
+            divine_rate_pct: div_rate_pct,
+            prev_total_div: prev_div,
+            curr_total_div: curr_div,
+            real_div_delta,
+            nominal_div_delta,
+            fx_dilution_div,
+            headline,
+            explanation,
+            short_card_note,
+        });
+    }
+
+    None
+}
+
 /// Hard memory ceiling on decompressed historical snapshot payloads held simultaneously in RAM.
 pub const MAX_ARCHIVED_SNAPSHOT_CACHE: usize = 32;
 /// Maximum lightweight 120-byte snapshot summary headers loaded per league (`50,000` ~= 6 MB max).
@@ -7218,5 +7358,72 @@ mod tests {
         let filtered_after =
             collect_snapshot_filtered_spikes(&stash, &g.prices, &g.price_spike_guards, 200.0);
         assert_eq!(filtered_after.len(), 1);
+    }
+
+    #[test]
+    fn exchange_rate_watchdog_decomposes_chaos_gain_with_divine_purchasing_power_drop() {
+        let mk_snap =
+            |id: i64, dur: u64, total_c: f64, delta_c: f64, div_c: f64, held_divs: u32| {
+                EconomySnapshot {
+                    id,
+                    timestamp: Utc::now(),
+                    duration_secs: dur,
+                    total_chaos: total_c,
+                    delta_chaos: delta_c,
+                    divine_chaos: div_c,
+                    stash_chaos: total_c,
+                    backpack_chaos: 0.0,
+                    item_count: 832,
+                    trigger_kind: "auto".into(),
+                    archive_tier: 0,
+                    flow_count: 2,
+                    price_count: usize::from(held_divs > 0),
+                    deltas: Vec::new(),
+                    price_deltas: if held_divs > 0 {
+                        vec![SnapshotPriceDelta {
+                            name: "Divine Orb".into(),
+                            category: "Currency".into(),
+                            quantity: held_divs,
+                            prev_unit_chaos: 206.0,
+                            curr_unit_chaos: div_c,
+                            total_chaos: (held_divs as f64) * (div_c - 206.0),
+                            icon: String::new(),
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                    build_chaos: 0.0,
+                    build_delta_chaos: 0.0,
+                    gear_chaos: 0.0,
+                    gems_chaos: 0.0,
+                    gear_events: Vec::new(),
+                }
+            };
+
+        // 1. Exact #72 -> #73 scenario: 96,685.3c @ 206.0c/d (469.35d) -> 102,457.1c @ 232.7c/d (440.30d), delta +5,771.8c (+24.80d)
+        let s72 = mk_snap(72, 1800, 96_685.3, 779.6, 206.0, 0);
+        let s73 = mk_snap(73, 66_469, 102_457.1, 5_771.8, 232.7, 153);
+        let wd = analyze_snapshot_divergence(&s72, &s73, None).expect("Watchdog must trigger");
+        assert!(wd.is_sign_inversion);
+        assert!((wd.nominal_div_delta - 24.80).abs() < 0.05);
+        assert!((wd.real_div_delta - (-29.05)).abs() < 0.05);
+        assert!(
+            (wd.nominal_div_delta + wd.fx_dilution_div - wd.real_div_delta).abs() < 1e-6,
+            "Exact currency-decomposition identity must hold"
+        );
+        assert!(wd.explanation.contains("153 held Divine Orbs"));
+        assert!(wd.explanation.contains("469.35 div to 440.30 div"));
+
+        // 2. Stable Divine rate (206.0 -> 206.2): quiet, zero Watchdog noise
+        let s_quiet = mk_snap(74, 1800, 97_200.0, 514.7, 206.2, 0);
+        assert!(analyze_snapshot_divergence(&s72, &s_quiet, None).is_none());
+
+        // 3. Reverse sign inversion: Chaos total down (-2,000c) while cheaper Divine (220c -> 185c) lifts Divine total!
+        let s_high_d = mk_snap(80, 1800, 88_000.0, 0.0, 220.0, 0); // 400.0 div
+        let s_cheaper_d = mk_snap(81, 1800, 86_000.0, -2_000.0, 185.0, 0); // 464.86 div (+64.86 div!)
+        let wd_rev =
+            analyze_snapshot_divergence(&s_high_d, &s_cheaper_d, None).expect("Reverse inversion");
+        assert!(wd_rev.is_sign_inversion);
+        assert!(wd_rev.real_div_delta > 64.0 && wd_rev.nominal_div_delta < -10.0);
     }
 }
