@@ -296,6 +296,8 @@ pub struct PoeWealthApp {
     stash_hover_since: Instant,
     stash_hover_pos: egui::Pos2,
     stash_hover_size: Vec2,
+    stash_hover_scale: f32,
+    stash_hover_width: f32,
 
     // Cached Stash filter/sort indices + categories (avoids O(N log N) re-filtering on 240 Hz frames)
     stash_cache_stamp: Option<(usize, Option<String>, String, String, SortColumn, bool)>,
@@ -1101,6 +1103,8 @@ impl PoeWealthApp {
             stash_hover_since: Instant::now(),
             stash_hover_pos: egui::Pos2::ZERO,
             stash_hover_size: Vec2::new(336.0, 220.0),
+            stash_hover_scale: 0.0,
+            stash_hover_width: 0.0,
             stash_cache_stamp: None,
             stash_filtered_indices: Vec::new(),
             stash_filtered_sum: 0.0,
@@ -1336,6 +1340,8 @@ impl eframe::App for PoeWealthApp {
         }
         if self.game_mode != GameMode::Poe1 || self.active_tab != NavTab::Inventory {
             self.stash_hover_key = None;
+            self.stash_hover_scale = 0.0;
+            self.stash_hover_width = 0.0;
         }
         if self.game_mode != GameMode::Poe1 || self.active_tab != NavTab::Settings {
             self.settings_league_open = false;
@@ -8147,6 +8153,8 @@ impl PoeWealthApp {
                         egui::Rect,
                     )> = Vec::with_capacity(2);
 
+                    let valuation_card_rect =
+                        egui::Rect::from_min_size(ui.cursor().min, Vec2::new(right_w, table_card_h));
                     column_card(ui, right_w, table_card_h, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
@@ -8179,6 +8187,8 @@ impl PoeWealthApp {
                             || self.stash_filtered_indices.is_empty()
                         {
                             self.stash_hover_key = None;
+                            self.stash_hover_scale = 0.0;
+                            self.stash_hover_width = 0.0;
                             let es = next_shape_idx(ui.ctx(), ui.layer_id());
                             let eclip = ui.clip_rect();
                             let avail_w = ui.available_width().max(240.0);
@@ -8836,6 +8846,7 @@ impl PoeWealthApp {
                             state,
                             hovered_stash_item,
                             div_rate,
+                            valuation_card_rect,
                         );
                         }
                     });
@@ -8848,25 +8859,34 @@ impl PoeWealthApp {
 
     /// Shows an authentic Path of Exile floating tooltip strictly after hovering & holding
     /// the pointer over an item's icon or name in the Stash table for at least 3 seconds.
+    /// Confined strictly inside the `STASH VALUATION` card bounds, widening horizontally and
+    /// scaling typography down for tall items/hybrid gems (matching the Character tab).
     fn update_and_render_stash_hover_tooltip(
         &mut self,
         ctx: &egui::Context,
         state: &TrackerState,
         hovered: Option<(String, &PricedItemRow, egui::Pos2)>,
         div_rate: f64,
+        card_bounds: egui::Rect,
     ) {
         const HOLD_DELAY: Duration = Duration::from_secs(3);
         const FADE_IN_SECS: f32 = 0.16;
 
         let Some((key, row, pos)) = hovered else {
             self.stash_hover_key = None;
+            self.stash_hover_scale = 0.0;
+            self.stash_hover_width = 0.0;
             return;
         };
 
-        if self.stash_hover_key.as_deref() != Some(key.as_str()) {
+        let same_item = self.stash_hover_key.as_deref() == Some(key.as_str());
+        if !same_item {
             self.stash_hover_key = Some(key);
             self.stash_hover_since = Instant::now();
             self.stash_hover_pos = pos;
+            self.stash_hover_size = Vec2::ZERO;
+            self.stash_hover_scale = 0.0;
+            self.stash_hover_width = 0.0;
         }
 
         let is_div_card = row.effective_item_class() == 6;
@@ -8882,7 +8902,7 @@ impl PoeWealthApp {
                     let _ = self.icons.get_or_request(art_url);
                 }
             }
-            // Passive single timer wakeup — 0% CPU while waiting for the 3-second hold!
+            // Passive single timer wakeup: 0% CPU while waiting for the 3-second hold!
             self.stash_hover_pos = pos;
             ctx.request_repaint_after(HOLD_DELAY.saturating_sub(held));
             return;
@@ -8894,36 +8914,75 @@ impl PoeWealthApp {
         }
         let alpha = 1.0 - (1.0 - fade_t).powi(3);
 
-        // Position beside the hovered item icon/name without ever clipping off screen
-        let screen = ctx.screen_rect();
-        let (card_w, card_h, total_w) = if is_div_card {
-            let h = (screen.height() - 90.0).clamp(320.0, 442.0);
-            let w = (h * (440.0 / 668.0))
+        // Strictly confine floating tooltips inside the STASH VALUATION card bounds
+        let screen = ctx.screen_rect().shrink(6.0);
+        let bounds = card_bounds.intersect(screen).shrink2(Vec2::new(8.0, 8.0));
+        let max_h = bounds.height().max(180.0);
+        let max_w = bounds.width().max(220.0);
+
+        let (card_w, card_h, total_w, font_scale) = if is_div_card {
+            let avail_card_h = (max_h - 54.0).clamp(220.0, 442.0);
+            let w = (avail_card_h * (440.0 / 668.0))
                 .round()
-                .min((screen.width() - 24.0).max(210.0));
-            (w, (w * (668.0 / 440.0)).round(), w)
+                .min(max_w.max(200.0));
+            let h = (w * (668.0 / 440.0)).round().min(avail_card_h);
+            (w, h, w, 1.0_f32)
         } else {
-            let w = 340.0_f32.min((screen.width() - 24.0).max(220.0));
-            (w, 0.0, w)
+            let base_plate_w = compute_preferred_stash_tooltip_width(row, max_w);
+            let mut plate_w = if same_item && self.stash_hover_width >= base_plate_w {
+                self.stash_hover_width.min(max_w.min(740.0))
+            } else {
+                base_plate_w
+            };
+            let scale = if same_item && self.stash_hover_scale > 0.1 {
+                self.stash_hover_scale
+            } else {
+                let natural_est_h = estimate_stash_tooltip_height(row, plate_w, 1.0);
+                if natural_est_h > max_h - 4.0 {
+                    // First expand horizontally (matching the Character tab!) to collapse
+                    // wrapped skill descriptions & flavour lines before shrinking font scale.
+                    plate_w = (plate_w + 160.0).min(max_w.min(720.0));
+                    let widened_est_h = estimate_stash_tooltip_height(row, plate_w, 1.0);
+                    if widened_est_h > max_h - 4.0 {
+                        plate_w = (plate_w + 160.0).min(max_w.min(740.0));
+                        let widest_est_h = estimate_stash_tooltip_height(row, plate_w, 1.0);
+                        if widest_est_h > max_h - 4.0 {
+                            ((max_h - 10.0) / widest_est_h.max(1.0)).clamp(0.55, 0.96)
+                        } else {
+                            1.0
+                        }
+                    } else {
+                        1.0
+                    }
+                } else {
+                    1.0
+                }
+            };
+            (plate_w, 0.0, plate_w, scale)
         };
+
         let est_h = if is_div_card {
-            (card_h + 52.0).min(screen.height() - 20.0)
+            (card_h + 52.0).min(max_h)
+        } else if same_item && self.stash_hover_size.y > 40.0 {
+            self.stash_hover_size.y.clamp(100.0, max_h)
         } else {
-            self.stash_hover_size
-                .y
-                .clamp(120.0, (screen.height() - 24.0).max(120.0))
+            estimate_stash_tooltip_height(row, total_w, font_scale).clamp(100.0, max_h)
         };
+
         let mut x = self.stash_hover_pos.x + 22.0;
-        if x + total_w > screen.right() - 10.0 {
-            x = (self.stash_hover_pos.x - total_w - 18.0).max(screen.left() + 10.0);
+        if x + total_w > bounds.right() {
+            x = self.stash_hover_pos.x - total_w - 18.0;
         }
-        let max_y = (screen.bottom() - est_h - 10.0).max(screen.top() + 10.0);
-        let y = (self.stash_hover_pos.y - 24.0).clamp(screen.top() + 10.0, max_y);
+        x = x.clamp(bounds.left(), (bounds.right() - total_w).max(bounds.left()));
+        let max_y = (bounds.bottom() - est_h).max(bounds.top());
+        let y = (self.stash_hover_pos.y - 24.0).clamp(bounds.top(), max_y);
 
         let area_resp = egui::Area::new(egui::Id::new("stash_item_hover_tooltip"))
             .order(egui::Order::Tooltip)
-            .fixed_pos(egui::pos2(x, y))
+            .fixed_pos(egui::pos2(x.round(), y.round()))
+            .constrain_to(bounds)
             .interactable(false)
+            .fade_in(false)
             .show(ctx, |ui| {
                 ui.set_min_width(total_w);
                 ui.set_max_width(total_w);
@@ -8934,7 +8993,9 @@ impl PoeWealthApp {
                         ui, state, row, art_url, div_rate, card_w, card_h,
                     );
                 } else {
-                    self.render_stash_item_tooltip_plate(ui, state, row, div_rate, total_w, false);
+                    self.render_stash_item_tooltip_plate(
+                        ui, state, row, div_rate, total_w, font_scale, false,
+                    );
                 }
                 if alpha < 0.995 {
                     let layer_id = ui.layer_id();
@@ -8953,6 +9014,25 @@ impl PoeWealthApp {
         let measured = area_resp.response.rect.size();
         if measured.x > 60.0 && measured.y > 40.0 {
             self.stash_hover_size = measured;
+            if !is_div_card {
+                if measured.y > max_h - 1.0 {
+                    let next_w = (total_w + 110.0).min(max_w.min(740.0));
+                    let ratio = (max_h - 6.0) / measured.y.max(1.0);
+                    let next_scale = if next_w > total_w + 12.0 {
+                        (font_scale * ratio.max(0.88)).clamp(0.52, 1.0)
+                    } else {
+                        (font_scale * ratio * 0.975).clamp(0.52, 1.0)
+                    };
+                    self.stash_hover_width = next_w;
+                    self.stash_hover_scale = next_scale;
+                    if (next_scale - font_scale).abs() > 0.008 || (next_w - total_w).abs() > 4.0 {
+                        ctx.request_repaint();
+                    }
+                } else {
+                    self.stash_hover_width = total_w;
+                    self.stash_hover_scale = font_scale;
+                }
+            }
         }
     }
 
@@ -9325,6 +9405,7 @@ impl PoeWealthApp {
     /// official 3-piece GGG rarity header artwork, tapered ornate separators, `Fontin-SmallCaps`
     /// typography, live GGG item properties/requirements/mods/flavour (with clean fallbacks),
     /// and a restrained valuation footer.
+    #[allow(clippy::too_many_arguments)]
     fn render_stash_item_tooltip_plate(
         &mut self,
         ui: &mut egui::Ui,
@@ -9332,8 +9413,11 @@ impl PoeWealthApp {
         row: &PricedItemRow,
         div_rate: f64,
         plate_w: f32,
+        font_scale: f32,
         has_side_card_art: bool,
     ) {
+        let fs = |base: f32| (base * font_scale).max(7.5);
+        let compact = font_scale < 0.94;
         let item_class = row.effective_item_class();
         let (title_col, border_col, header_bg) = poe_rarity_palette(item_class);
         let poe_mod_blue = Color32::from_rgb(136, 136, 255);
@@ -9505,11 +9589,21 @@ impl PoeWealthApp {
         };
 
         let paint_sep = |ui: &mut egui::Ui, icons: &mut IconCache| {
-            ui.add_space(3.0);
+            let pad = if compact {
+                (2.0 * font_scale).max(1.0)
+            } else {
+                (3.0 * font_scale).max(1.5)
+            };
+            let sep_h = if compact {
+                (7.0 * font_scale).max(4.5)
+            } else {
+                (9.0 * font_scale).max(6.0)
+            };
+            ui.add_space(pad);
             let w = ui.available_width().max(60.0);
-            let (r, _) = ui.allocate_exact_size(Vec2::new(w, 9.0), egui::Sense::hover());
+            let (r, _) = ui.allocate_exact_size(Vec2::new(w, sep_h), egui::Sense::hover());
             icons.paint_poe_separator(ui.painter(), r, item_class, border_col);
-            ui.add_space(3.0);
+            ui.add_space(pad);
         };
 
         egui::Frame::new()
@@ -9567,14 +9661,30 @@ impl PoeWealthApp {
                     ui.painter().layout_job(job)
                 };
 
-                let name_g =
-                    layout_centered(ui, header_title, Self::font_poe_smallcaps(15.5), title_col);
+                let name_g = layout_centered(
+                    ui,
+                    header_title,
+                    Self::font_poe_smallcaps(fs(15.5)),
+                    title_col,
+                );
                 let sub_g = has_sub.then(|| {
-                    layout_centered(ui, sub_base, Self::font_poe_smallcaps(12.5), title_col)
+                    layout_centered(
+                        ui,
+                        sub_base,
+                        Self::font_poe_smallcaps(fs(12.5)),
+                        title_col,
+                    )
                 });
+                let sub_gap = (2.0 * font_scale).max(1.0);
                 let text_block_h =
-                    name_g.size().y + sub_g.as_ref().map(|g| 2.0 + g.size().y).unwrap_or(0.0);
-                let header_h = (text_block_h + 14.0).max(if has_sub { 50.0 } else { 34.0 });
+                    name_g.size().y + sub_g.as_ref().map(|g| sub_gap + g.size().y).unwrap_or(0.0);
+                let hdr_pad = (14.0 * font_scale).max(6.0);
+                let min_hdr = if has_sub {
+                    (50.0 * font_scale).max(30.0)
+                } else {
+                    (34.0 * font_scale).max(22.0)
+                };
+                let header_h = (text_block_h + hdr_pad).max(min_hdr);
 
                 let (header_rect, _) =
                     ui.allocate_exact_size(Vec2::new(plate_w, header_h), egui::Sense::hover());
@@ -9592,26 +9702,34 @@ impl PoeWealthApp {
                     name_g.clone(),
                     title_col,
                 );
-                cur_y += name_g.size().y + 2.0;
+                cur_y += name_g.size().y + sub_gap;
                 if let Some(sg) = sub_g {
                     hp.galley(egui::pos2(header_rect.center().x, cur_y), sg, title_col);
                 }
 
+                let pad_y = ((8.0 * font_scale).round() as i8).max(4);
                 egui::Frame::new()
-                    .inner_margin(Margin::symmetric(12, 8))
+                    .inner_margin(Margin::symmetric(12, pad_y))
                     .show(ui, |ui| {
                         ui.set_min_width((plate_w - 24.0).max(100.0));
                         ui.vertical_centered(|ui| {
-                            ui.spacing_mut().item_spacing.y = 1.5;
+                            ui.spacing_mut().item_spacing.y = if compact {
+                                (1.5 * font_scale).max(0.5)
+                            } else {
+                                1.5
+                            };
 
                             if !row.icon.is_empty() && !has_side_card_art {
                                 let (art_r, _) = ui.allocate_exact_size(
-                                    Vec2::new(50.0, 34.0),
+                                    Vec2::new(
+                                        (50.0 * font_scale).max(24.0),
+                                        (34.0 * font_scale).max(18.0),
+                                    ),
                                     egui::Sense::hover(),
                                 );
                                 self.icons
                                     .paint_icon_in_rect(ui.painter(), art_r, &row.icon);
-                                ui.add_space(3.0);
+                                ui.add_space((3.0 * font_scale).max(1.0));
                             }
 
                             let mut has_section = false;
@@ -9620,7 +9738,7 @@ impl PoeWealthApp {
                                     ui.add(
                                         egui::Label::new(styled_tooltip_layout_job(
                                             prop,
-                                            Self::font_poe_smallcaps(12.0),
+                                            Self::font_poe_smallcaps(fs(12.0)),
                                         ))
                                         .wrap(),
                                     );
@@ -9636,7 +9754,7 @@ impl PoeWealthApp {
                                     ui.add(
                                         egui::Label::new(styled_tooltip_layout_job(
                                             ilvl,
-                                            Self::font_poe_smallcaps(12.0),
+                                            Self::font_poe_smallcaps(fs(12.0)),
                                         ))
                                         .wrap(),
                                     );
@@ -9645,7 +9763,7 @@ impl PoeWealthApp {
                                     ui.add(
                                         egui::Label::new(styled_tooltip_layout_job(
                                             req,
-                                            Self::font_poe_smallcaps(12.0),
+                                            Self::font_poe_smallcaps(fs(12.0)),
                                         ))
                                         .wrap(),
                                     );
@@ -9662,7 +9780,7 @@ impl PoeWealthApp {
                                         RichText::new(crate::poe_api::strip_poe_markup(
                                             &row.tooltip.sec_descr_text,
                                         ))
-                                        .font(Self::font_poe_smallcaps(12.0))
+                                        .font(Self::font_poe_smallcaps(fs(12.0)))
                                         .color(poe_gem_desc_col),
                                     )
                                     .wrap(),
@@ -9678,7 +9796,7 @@ impl PoeWealthApp {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(crate::poe_api::strip_poe_markup(m))
-                                                .font(Self::font_poe_smallcaps(12.5))
+                                                .font(Self::font_poe_smallcaps(fs(12.5)))
                                                 .color(poe_enchant_col),
                                         )
                                         .wrap(),
@@ -9695,7 +9813,7 @@ impl PoeWealthApp {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(crate::poe_api::strip_poe_markup(m))
-                                                .font(Self::font_poe_smallcaps(12.5))
+                                                .font(Self::font_poe_smallcaps(fs(12.5)))
                                                 .color(poe_mod_blue),
                                         )
                                         .wrap(),
@@ -9712,7 +9830,7 @@ impl PoeWealthApp {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(crate::poe_api::strip_poe_markup(m))
-                                                .font(Self::font_poe_smallcaps(12.5))
+                                                .font(Self::font_poe_smallcaps(fs(12.5)))
                                                 .color(poe_mod_blue),
                                         )
                                         .wrap(),
@@ -9736,7 +9854,7 @@ impl PoeWealthApp {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(crate::poe_api::strip_poe_markup(m))
-                                                .font(Self::font_poe_smallcaps(12.5))
+                                                .font(Self::font_poe_smallcaps(fs(12.5)))
                                                 .color(poe_fractured_col),
                                         )
                                         .wrap(),
@@ -9756,7 +9874,7 @@ impl PoeWealthApp {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(clean_m)
-                                                .font(Self::font_poe_smallcaps(12.5))
+                                                .font(Self::font_poe_smallcaps(fs(12.5)))
                                                 .color(line_col),
                                         )
                                         .wrap(),
@@ -9766,7 +9884,7 @@ impl PoeWealthApp {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(crate::poe_api::strip_poe_markup(m))
-                                                .font(Self::font_poe_smallcaps(12.5))
+                                                .font(Self::font_poe_smallcaps(fs(12.5)))
                                                 .color(poe_crafted_col),
                                         )
                                         .wrap(),
@@ -9776,7 +9894,7 @@ impl PoeWealthApp {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(crate::poe_api::strip_poe_markup(m))
-                                                .font(Self::font_poe_smallcaps(12.5))
+                                                .font(Self::font_poe_smallcaps(fs(12.5)))
                                                 .color(Color32::from_rgb(129, 199, 132)),
                                         )
                                         .wrap(),
@@ -9786,7 +9904,7 @@ impl PoeWealthApp {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(crate::poe_api::strip_poe_markup(m))
-                                                .font(Self::font_poe_smallcaps(12.5))
+                                                .font(Self::font_poe_smallcaps(fs(12.5)))
                                                 .color(Color32::from_rgb(255, 130, 62)),
                                         )
                                         .wrap(),
@@ -9808,7 +9926,7 @@ impl PoeWealthApp {
                                     RichText::new(crate::poe_api::strip_poe_markup(
                                         &row.tooltip.hybrid_title,
                                     ))
-                                    .font(Self::font_poe_smallcaps(13.5))
+                                    .font(Self::font_poe_smallcaps(fs(13.5)))
                                     .color(title_col),
                                 );
                                 let h_props: Vec<crate::poe_api::StyledTooltipLine> =
@@ -9828,7 +9946,7 @@ impl PoeWealthApp {
                                         ui.add(
                                             egui::Label::new(styled_tooltip_layout_job(
                                                 hp,
-                                                Self::font_poe_smallcaps(11.5),
+                                                Self::font_poe_smallcaps(fs(11.5)),
                                             ))
                                             .wrap(),
                                         );
@@ -9841,7 +9959,7 @@ impl PoeWealthApp {
                                             RichText::new(crate::poe_api::strip_poe_markup(
                                                 &row.tooltip.hybrid_sec_descr,
                                             ))
-                                            .font(Self::font_poe_smallcaps(11.5))
+                                            .font(Self::font_poe_smallcaps(fs(11.5)))
                                             .color(poe_gem_desc_col),
                                         )
                                         .wrap(),
@@ -9853,7 +9971,7 @@ impl PoeWealthApp {
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(crate::poe_api::strip_poe_markup(hm))
-                                                    .font(Self::font_poe_smallcaps(12.5))
+                                                    .font(Self::font_poe_smallcaps(fs(12.5)))
                                                     .color(poe_mod_blue),
                                             )
                                             .wrap(),
@@ -9870,20 +9988,20 @@ impl PoeWealthApp {
                                 if !row.identified {
                                     ui.label(
                                         RichText::new("Unidentified")
-                                            .font(Self::font_poe_smallcaps(12.5))
+                                            .font(Self::font_poe_smallcaps(fs(12.5)))
                                             .color(poe_corrupt_col),
                                     );
                                 }
                                 if row.tooltip.twice_corrupted {
                                     ui.label(
                                         RichText::new("Twice Corrupted")
-                                            .font(Self::font_poe_smallcaps(12.5))
+                                            .font(Self::font_poe_smallcaps(fs(12.5)))
                                             .color(poe_corrupt_col),
                                     );
                                 } else if row.corrupted {
                                     ui.label(
                                         RichText::new("Corrupted")
-                                            .font(Self::font_poe_smallcaps(12.5))
+                                            .font(Self::font_poe_smallcaps(fs(12.5)))
                                             .color(poe_corrupt_col),
                                     );
                                 }
@@ -9898,7 +10016,7 @@ impl PoeWealthApp {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(fl)
-                                                .font(Self::font_poe_italic(12.0))
+                                                .font(Self::font_poe_italic(fs(12.0)))
                                                 .color(poe_flavour_col),
                                         )
                                         .wrap(),
@@ -9914,7 +10032,7 @@ impl PoeWealthApp {
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(&descr_text)
-                                            .font(Self::font_poe_italic(11.5))
+                                            .font(Self::font_poe_italic(fs(11.5)))
                                             .color(Color32::from_rgb(154, 154, 162)),
                                     )
                                     .wrap(),
@@ -9943,7 +10061,7 @@ impl PoeWealthApp {
                                     "Unit {unit_s}  |  Total ({}x) {total_s}{trend_s}",
                                     row.quantity
                                 ))
-                                .font(Self::font_mono(10.5))
+                                .font(Self::font_mono(fs(10.5)))
                                 .color(ACCENT_GOLD),
                             );
                             ui.label(
@@ -9951,7 +10069,7 @@ impl PoeWealthApp {
                                     "Tab: {}  |  {}",
                                     row.source_tab, row.category
                                 ))
-                                .font(FontId::proportional(10.0))
+                                .font(FontId::proportional(fs(10.0)))
                                 .color(TEXT_MUTED),
                             );
                         });
@@ -15667,6 +15785,121 @@ struct BuildApproxCardInfo {
     gems_total: usize,
 }
 
+/// Computes an authentic dynamic width for Stash hover tooltips (matching the Character tab):
+/// compact (`340px..400px`) for normal items, expanding up to `720px` for tall gems / hybrid skills
+/// / long descriptions so wrapped text collapses onto fewer vertical lines inside `STASH VALUATION`.
+fn compute_preferred_stash_tooltip_width(row: &PricedItemRow, max_avail_w: f32) -> f32 {
+    let tt = &row.tooltip;
+    let mut max_chars = row.name.chars().count().max(row.base_type.chars().count());
+    let mut inspect_len = |s: &str| {
+        max_chars = max_chars.max(s.chars().count());
+    };
+    for p in &tt.properties {
+        inspect_len(p);
+    }
+    for r in &tt.requirements {
+        inspect_len(r);
+    }
+    inspect_len(&tt.sec_descr_text);
+    for m in tt
+        .enchant_mods
+        .iter()
+        .chain(tt.implicit_mods.iter())
+        .chain(tt.utility_mods.iter())
+        .chain(tt.fractured_mods.iter())
+        .chain(tt.explicit_mods.iter())
+        .chain(tt.crafted_mods.iter())
+        .chain(tt.veiled_mods.iter())
+        .chain(tt.crucible_mods.iter())
+        .chain(tt.hybrid_properties.iter())
+        .chain(tt.hybrid_explicit_mods.iter())
+        .chain(tt.flavour_text.iter())
+    {
+        inspect_len(m);
+    }
+    inspect_len(&tt.hybrid_sec_descr);
+    inspect_len(&tt.descr_text);
+
+    let logical_lines = tt.styled_properties.len().max(tt.properties.len())
+        + tt.styled_requirements.len().max(tt.requirements.len())
+        + tt.enchant_mods.len()
+        + tt.implicit_mods.len()
+        + tt.utility_mods.len()
+        + tt.fractured_mods.len()
+        + tt.explicit_mods.len()
+        + tt.crafted_mods.len()
+        + tt.veiled_mods.len()
+        + tt.crucible_mods.len()
+        + tt.styled_hybrid_properties.len().max(tt.hybrid_properties.len())
+        + tt.hybrid_explicit_mods.len()
+        + tt.flavour_text.len()
+        + usize::from(!tt.sec_descr_text.is_empty()) * 2
+        + usize::from(!tt.hybrid_sec_descr.is_empty()) * 3
+        + usize::from(!tt.descr_text.is_empty()) * 2
+        + 2; // valuation footer lines
+
+    let tall_extra = ((logical_lines as f32 - 14.0).max(0.0) * 16.0).min(280.0);
+    let wide_line_extra = ((max_chars as f32 - 52.0).max(0.0) * 2.6).min(220.0);
+    let hybrid_floor = if !tt.hybrid_title.is_empty() && logical_lines >= 16 {
+        560.0_f32
+    } else {
+        340.0_f32
+    };
+    let desired = (340.0 + tall_extra.max(wide_line_extra)).max(hybrid_floor);
+    desired.clamp(240.0, max_avail_w.clamp(240.0, 720.0))
+}
+
+/// Fast pre-layout height estimate for Stash hover tooltips so tall gems and hybrid skills
+/// widen & scale cleanly on frame 1 before converging on exact measured height.
+fn estimate_stash_tooltip_height(row: &PricedItemRow, plate_w: f32, scale: f32) -> f32 {
+    let tt = &row.tooltip;
+    let has_sub = tt.display_title_override.is_empty()
+        && !row.base_type.is_empty()
+        && !row.base_type.eq_ignore_ascii_case(&row.name);
+    let header_h = if has_sub { 50.0 } else { 34.0 };
+    let icon_h = if row.icon.is_empty() { 0.0 } else { 37.0 };
+    let chars_per_line = (((plate_w - 28.0) / (6.8 * scale.max(0.50))).floor() as usize).max(20);
+    let wrap_lines = |s: &str| -> usize {
+        if s.is_empty() {
+            0
+        } else {
+            s.chars().count().div_ceil(chars_per_line).max(1)
+        }
+    };
+    let mut wrapped_count = tt.styled_properties.len().max(tt.properties.len())
+        + tt.styled_requirements.len().max(tt.requirements.len())
+        + usize::from(row.ilvl > 0 && !matches!(row.effective_item_class(), 4..=6))
+        + wrap_lines(&tt.sec_descr_text)
+        + wrap_lines(&tt.hybrid_sec_descr)
+        + wrap_lines(&tt.descr_text)
+        + usize::from(!tt.hybrid_title.is_empty())
+        + tt.styled_hybrid_properties.len().max(tt.hybrid_properties.len())
+        + usize::from(row.corrupted || tt.twice_corrupted || !row.identified)
+        + 2; // valuation footer
+    for m in tt
+        .enchant_mods
+        .iter()
+        .chain(tt.implicit_mods.iter())
+        .chain(tt.utility_mods.iter())
+        .chain(tt.fractured_mods.iter())
+        .chain(tt.explicit_mods.iter())
+        .chain(tt.crafted_mods.iter())
+        .chain(tt.veiled_mods.iter())
+        .chain(tt.crucible_mods.iter())
+        .chain(tt.hybrid_explicit_mods.iter())
+        .chain(tt.flavour_text.iter())
+    {
+        wrapped_count += wrap_lines(m);
+    }
+    let sep_count = 3
+        + usize::from(!tt.sec_descr_text.is_empty())
+        + usize::from(!tt.hybrid_title.is_empty()) * 3
+        + usize::from(!tt.flavour_text.is_empty())
+        + usize::from(!tt.descr_text.is_empty());
+    let sep_each = if scale < 0.94 { 11.0 } else { 15.0 };
+    (header_h + icon_h + 20.0 + wrapped_count as f32 * 17.5 + sep_count as f32 * sep_each) * scale
+}
+
 /// Returns the largest crisp 0.5pt font size in `[min_sz, max_sz]` where `text`
 /// fits within `max_w` on a single line (1 layout call on the common fast path).
 fn fit_single_font_size(
@@ -17832,6 +18065,8 @@ mod tests {
             stash_hover_since: Instant::now(),
             stash_hover_pos: egui::Pos2::ZERO,
             stash_hover_size: Vec2::new(336.0, 220.0),
+            stash_hover_scale: 0.0,
+            stash_hover_width: 0.0,
             stash_cache_stamp: None,
             stash_filtered_indices: Vec::new(),
             stash_filtered_sum: 0.0,
@@ -23333,6 +23568,202 @@ mod tests {
                 && texts.iter().any(|s| s == "Corrupted")
                 && !texts.iter().any(|s| s.contains("Unit Price:")),
             "Foulborn Mageblood tooltip must show mutated mod, clean 5 Flasks variant, Corrupted, and zero Unit Price fallback; saw: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn stash_tall_hybrid_gem_tooltip_stretches_scales_and_stays_inside_stash_valuation_card() {
+        let ctx = egui::Context::default();
+        install_crisp_fonts(&ctx);
+        apply_obsidian_theme(&ctx);
+
+        let mut app = make_test_app();
+        app.active_tab = NavTab::Inventory;
+        let mut state = app.handle.state.lock().clone();
+        state.config.tracked_tab_ids = vec!["gems_tab".to_string()];
+        state.stash_tabs = std::sync::Arc::new(vec![crate::poe_api::StashTabMeta {
+            id: "gems_tab".to_string(),
+            name: "Gems".to_string(),
+            index: 0,
+            tab_type: "GemStash".to_string(),
+            colour: None,
+            hidden: false,
+        }]);
+        let autoexertion = crate::tracker::PricedItemRow {
+            name: "Autoexertion Support".to_string(),
+            base_type: "Autoexertion".to_string(),
+            category: "Skill Gem".to_string(),
+            source_tab: "Gems".to_string(),
+            tab_id: "gems_tab".to_string(),
+            quantity: 1,
+            unit_chaos: 69.0,
+            total_chaos: 69.0,
+            change_7d_pct: Some(73.0),
+            sparkline: vec![0.0, 20.0, 73.0],
+            frame_type: 4,
+            links: 0,
+            ilvl: 0,
+            corrupted: true,
+            identified: true,
+            gem_level: Some(21),
+            gem_quality: Some(20),
+            map_tier: None,
+            map_hint: None,
+            variant_label: "21/20c".to_string(),
+            icon: String::new(),
+            tooltip: crate::poe_api::ItemTooltipData {
+                properties: vec![
+                    "Warcry, Trigger, Spell".to_string(),
+                    "Level: 21 (Max)".to_string(),
+                    "Cooldown Time: 0.60 sec".to_string(),
+                    "Cast Time: Instant".to_string(),
+                    "Quality: +20%".to_string(),
+                ],
+                requirements: vec!["Requires Level 72, 159 Str".to_string()],
+                sec_descr_text:
+                    "Reserves mana based on the supported warcries to cause those warcries to be repeatedly triggered."
+                        .to_string(),
+                explicit_mods: vec![
+                    "Supported Warcries will Trigger when their Cooldown is over".to_string(),
+                    "This Skill's Mana Reservation is the total of the Mana Reservations of Supported Skills, and cannot be further modified".to_string(),
+                ],
+                hybrid_title: "Autoexertion".to_string(),
+                hybrid_properties: vec![
+                    "Reservation Override: 20% Mana".to_string(),
+                    "Cooldown Time: 0.20 sec".to_string(),
+                ],
+                hybrid_sec_descr:
+                    "Supports warcry skills. Cannot support retaliation skills or modify the skills of minions."
+                        .to_string(),
+                hybrid_explicit_mods: vec![
+                    "Supported Skills have 30% increased Cooldown Recovery Rate".to_string(),
+                    "Supported Warcries are Triggered when their Cooldowns are over".to_string(),
+                    "Supported Skills' Base Mana Cost is 10".to_string(),
+                    "Supported Warcries do not grant Buffs or Charges to You or Allies".to_string(),
+                ],
+                descr_text:
+                    "Place into an item socket to gain this skill. Right click to remove from a socket."
+                        .to_string(),
+                ..Default::default()
+            },
+        };
+        state.items = std::sync::Arc::new(vec![autoexertion]);
+
+        // Use a compact 1240x760 window where STASH VALUATION card height (~610px) is strictly
+        // shorter than a narrow 340px Autoexertion Support tooltip (~700px tall)!
+        let sz = Vec2::new(1240.0, 760.0);
+        let first_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, sz)),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_inventory(ui, &state);
+                });
+            },
+        );
+
+        // Locate the STASH VALUATION header rect & the Autoexertion Support row text center
+        let mut stash_hdr_rect = None;
+        let mut item_pos = None;
+        fn find_anchors(
+            s: &egui::Shape,
+            hdr: &mut Option<egui::Rect>,
+            item: &mut Option<egui::Pos2>,
+        ) {
+            match s {
+                egui::Shape::Text(t) => {
+                    let txt = t.galley.text().trim();
+                    if txt == "STASH VALUATION" {
+                        *hdr = Some(s.visual_bounding_rect());
+                    } else if txt == "Autoexertion Support" {
+                        *item = Some(s.visual_bounding_rect().center());
+                    }
+                }
+                egui::Shape::Vec(v) => {
+                    for ch in v {
+                        find_anchors(ch, hdr, item);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &first_out.shapes {
+            find_anchors(&cs.shape, &mut stash_hdr_rect, &mut item_pos);
+        }
+        let hdr_r = stash_hdr_rect.expect("STASH VALUATION header");
+        let hover_pt = item_pos.expect("Autoexertion Support row");
+        // Card top is 14px above STASH VALUATION text; card bottom is within screen bottom margin
+        let card_top_approx = hdr_r.top() - 18.0;
+        let card_bottom_approx = sz.y - 6.0;
+
+        // Prime hover, fast-forward past 3s hold, and let convergence settle over 4 frames
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, sz)),
+                events: vec![egui::Event::PointerMoved(hover_pt)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_inventory(ui, &state);
+                });
+            },
+        );
+        assert!(app.stash_hover_key.is_some());
+        app.stash_hover_since = Instant::now() - Duration::from_millis(3500);
+
+        let mut last_out = None;
+        for _ in 0..4 {
+            last_out = Some(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, sz)),
+                    events: vec![egui::Event::PointerMoved(hover_pt)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.render_inventory(ui, &state);
+                    });
+                },
+            ));
+        }
+        let final_out = last_out.unwrap();
+
+        let mut tip_union = egui::Rect::NOTHING;
+        let mut saw_footer = false;
+        let mut saw_corrupted = false;
+        for cs in &final_out.shapes {
+            if let egui::Shape::Text(t) = &cs.shape {
+                let txt = t.galley.text().trim();
+                if txt == "Tab: Gems  |  Skill Gem" {
+                    saw_footer = true;
+                    tip_union = tip_union.union(cs.shape.visual_bounding_rect());
+                } else if txt == "Corrupted" {
+                    saw_corrupted = true;
+                    tip_union = tip_union.union(cs.shape.visual_bounding_rect());
+                } else if txt == "Autoexertion Support"
+                    && cs.shape.visual_bounding_rect().left() > hover_pt.x
+                {
+                    tip_union = tip_union.union(cs.shape.visual_bounding_rect());
+                }
+            }
+        }
+        assert!(
+            saw_footer && saw_corrupted,
+            "Entire tall hybrid gem tooltip (including Corrupted + valuation footer) must render"
+        );
+        assert!(
+            app.stash_hover_width > 420.0,
+            "Tall hybrid gem tooltip must expand horizontally like Character tab; width={}",
+            app.stash_hover_width
+        );
+        assert!(
+            tip_union.top() >= card_top_approx && tip_union.bottom() <= card_bottom_approx,
+            "Stash tooltip must stay strictly inside STASH VALUATION card ({card_top_approx}..={card_bottom_approx}); got {tip_union:?} (size={:?}, scale={})",
+            app.stash_hover_size,
+            app.stash_hover_scale
         );
     }
 }
