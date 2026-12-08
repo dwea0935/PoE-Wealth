@@ -41,26 +41,9 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def parse_changelog_from_app_info(app_info_path: Path, version: str) -> tuple[str, list[str]]:
-    """Extracts `(title, highlights)` for `version` directly from `src/app_info.rs`."""
-    if not app_info_path.is_file():
-        return ("", [])
-    src = app_info_path.read_text(encoding="utf-8")
-    pattern = re.compile(
-        r'ChangelogEntry\s*\{\s*'
-        r'version:\s*"' + re.escape(version) + r'"\s*,\s*'
-        r'date:\s*"[^"]*"\s*,\s*'
-        r'title:\s*"((?:\\.|[^"\\])*)"\s*,\s*'
-        r'changes:\s*&\[(.*?)\]\s*,?\s*\}',
-        re.DOTALL,
-    )
-    m = pattern.search(src)
-    if not m:
-        return ("", [])
-    raw_title, raw_changes = m.group(1), m.group(2)
-    title = bytes(raw_title, "utf-8").decode("unicode_escape")
-    highlights: list[str] = []
-    for item in re.finditer(r'"((?:\\.|[^"\\])*)"', raw_changes):
+def _extract_rust_str_list(raw_block: str) -> list[str]:
+    out: list[str] = []
+    for item in re.finditer(r'"((?:\\.|[^"\\])*)"', raw_block):
         unescaped = (
             item.group(1)
             .replace('\\"', '"')
@@ -69,8 +52,33 @@ def parse_changelog_from_app_info(app_info_path: Path, version: str) -> tuple[st
             .strip()
         )
         if unescaped:
-            highlights.append(unescaped)
-    return (title, highlights)
+            out.append(unescaped)
+    return out
+
+
+def parse_changelog_from_app_info(app_info_path: Path, version: str) -> tuple[str, list[str], list[str]]:
+    """Extracts `(title, highlights, technical_review)` for `version` directly from `src/app_info.rs`."""
+    if not app_info_path.is_file():
+        return ("", [], [])
+    src = app_info_path.read_text(encoding="utf-8")
+    pattern = re.compile(
+        r'ChangelogEntry\s*\{\s*'
+        r'version:\s*"' + re.escape(version) + r'"\s*,\s*'
+        r'date:\s*"[^"]*"\s*,\s*'
+        r'title:\s*"((?:\\.|[^"\\])*)"\s*,\s*'
+        r'changes:\s*&\[(.*?)\]\s*,\s*'
+        r'(?:technical_review:\s*&\[(.*?)\]\s*,?\s*)?'
+        r'\}',
+        re.DOTALL,
+    )
+    m = pattern.search(src)
+    if not m:
+        return ("", [], [])
+    raw_title, raw_changes, raw_tech = m.group(1), m.group(2), m.group(3) or ""
+    title = raw_title.replace('\\"', '"').replace("\\\\", "\\").strip()
+    highlights = _extract_rust_str_list(raw_changes)
+    technical_review = _extract_rust_str_list(raw_tech)
+    return (title, highlights, technical_review)
 
 
 def vt_request_json(
@@ -178,10 +186,13 @@ def render_release_notes(manifest: dict[str, Any]) -> str:
     repo = manifest["repo"]
     win = manifest["windows"]
     lin = manifest["linux"]
+    title = manifest.get("title") or ""
     highlights: list[str] = manifest.get("highlights") or []
+    technical_review: list[str] = manifest.get("technical_review") or []
 
+    heading = f"## PoE Wealth {tag} — {title}" if title else f"## PoE Wealth {tag}"
     lines: list[str] = [
-        f"## PoE Wealth {tag}",
+        heading,
         "",
         "Standalone native Path of Exile net-worth, stash valuation, economy snapshot, and goal tracker for **Windows (x86_64)** and **Linux (x86_64 Wayland/X11)**.",
         "",
@@ -191,6 +202,12 @@ def render_release_notes(manifest: dict[str, Any]) -> str:
         lines.append("### Highlights")
         for h in highlights:
             lines.append(f"- {h}")
+        lines.append("")
+
+    if technical_review:
+        lines.append("### Technical Review")
+        for tr in technical_review:
+            lines.append(f"- {tr}")
         lines.append("")
 
     lines.extend(
@@ -387,7 +404,7 @@ def main() -> int:
         encoding="utf-8",
     )
 
-    title, highlights = parse_changelog_from_app_info(args.app_info, version)
+    title, highlights, technical_review = parse_changelog_from_app_info(args.app_info, version)
 
     win_counts: tuple[int, int] | None = None
     lin_counts: tuple[int, int] | None = None
@@ -409,6 +426,7 @@ def main() -> int:
         "ci_run_id": args.run_id,
         "ci_run_url": ci_run_url,
         "highlights": highlights,
+        "technical_review": technical_review,
         "windows": {
             "archive": "poe-wealth-windows-x86_64.zip",
             "archive_size": win_zip.stat().st_size,

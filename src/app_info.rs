@@ -23,143 +23,199 @@ pub struct ChangelogEntry {
     pub version: &'static str,
     pub date: &'static str,
     pub title: &'static str,
+    /// Player-facing release notes written in plain English: what was broken, what we fixed, and what's new.
     pub changes: &'static [&'static str],
+    /// Human-oriented engineering breakdown for readers who want to see how the update works under the hood.
+    pub technical_review: &'static [&'static str],
 }
 
 pub const CHANGELOG: &[ChangelogEntry] = &[
     ChangelogEntry {
+        version: "1.2.9",
+        date: "2026-12-08",
+        title: "Human-Readable Changelogs & Technical Review Sub-Tab",
+        changes: &[
+            "Rewrote every changelog from 1.0.0 onward in plain English so you can immediately see what was broken, why it happened, and what changed for you — without wading through database jargon or internal code names.",
+            "Added a Technical Review sub-tab to the Changelog view (both inside the app and on poewealth.cc/changelog) for players and developers who want the under-the-hood engineering story behind each release.",
+        ],
+        technical_review: &[
+            "Structured each release entry into two distinct views: a player-first summary focused on real gameplay impact, and an engineering review written for human developers rather than automated commit logs.",
+            "Updated the CI release manifest pipeline and poewealth.cc backend so both views stay synchronized from a single source of truth whenever a new version tag is published.",
+        ],
+    },
+    ChangelogEntry {
         version: "1.2.8",
         date: "2026-12-08",
-        title: "Suspicious Price Spike Quarantine Gate, 7-Day Liquidity Verification Graph & 3:1 Vendor Ceilings",
+        title: "Stopping Fake Market Spikes From Wrecking Your Net Worth",
         changes: &[
-            "Added a persistent Suspicious Price Growth Quarantine Gate (price_spike_guards): sudden poe.ninja spikes (>= 2 Divines stack jump with >= 8x historic unit price or <= 2/7 active trade days in mature leagues) are held at their safe local historic baseline — protecting Total Net Worth, normalized 1-hour Divine/hr (including newly looted Item Flow), and SQLite Snapshots until explicitly confirmed.",
-            "Added an inline 7-day verification check-gate strip on Overview and Snapshots (plotting all 7 day slots against the local historic floor, distinguishing untraded null wash-trade days from multi-day organic climbs, with one-click Confirm Organic and Keep Historic actions) plus interactive SPIKE ? / CLAMPED badges on Stash rows (zero new windows).",
-            "Enforced deterministic Path of Exile 3:1 vendor-upgrade ceilings across the 7 standard Essence tiers (Whispering -> ... -> Deafening) and 13 Blight Oil tiers (Clear -> ... -> Golden), automatically clamping single-trade Faustus Currency Exchange wash-trades on illiquid low-tier Essences and Oils.",
+            "We noticed market manipulation and single-item RMT trades on the Currency Exchange could cause poe.ninja to report absurd prices — like a single low-tier Wailing Essence jumping to 370+ Divines — and suddenly blow up your Net Worth graph.",
+            "Low-tier Essences and Blight Oils are now automatically capped using Path of Exile's 3-to-1 vendor upgrade rule, so a cheap crafting tier can never be valued higher than the tier three of them combine into.",
+            "For every other item in your stash, sudden multi-Divine price jumps are held back before they can touch your Net Worth, Divine/hr farming rate, or saved Snapshots. An inline banner on Overview and Snapshots (plus a badge in Stash) shows the item's 7-day trading graph so you can confirm whether a price jump is real or dismiss it.",
+        ],
+        technical_review: &[
+            "Why the spike happened: poe.ninja's Currency Exchange feed picks whichever currency pair had the highest chaos-equivalent volume in the recent window. When an illiquid item had zero normal Chaos trades and someone moved 373 Divines across a single trade on the Divine pair, poe.ninja published 373 Divines as the market price.",
+            "3-to-1 vendor ceiling: Standard Essences (7 tiers) and Blight Oils (13 tiers, excluding Reflective and Tainted) follow a fixed 3:1 upgrade ladder. Walking each ladder from top to bottom caps any lower tier that exceeds 3× a higher tier back down to 1/3 of that higher tier's price, while ignoring sparse 1-day spikes at the top tier so they cannot inflate the ceiling below them.",
+            "Quarantine check-gate: A local SQLite guard table tracks each item variant's last sane unit price and your confirm/reject decision. Any held stack jumping by at least 2 Divines (with either an 8× jump over its local historic price or 2 or fewer active trade days out of 7 once a league is at least 4 days old) stays anchored to its historic price across live valuation and snapshot diffing until you confirm it against the 7-day trade plot.",
         ],
     },
     ChangelogEntry {
         version: "1.2.7",
         date: "2026-12-07",
-        title: "Lossless 4-Tier Compressed SQLite Snapshot Archives, Virtualized Scroll & Bounded LRU Cache",
+        title: "Keeping Years of Snapshot History Without Slowing Down",
         changes: &[
-            "Replaced destructive historical snapshot pruning and downsampling with lossless 4-tier age-based SQLite storage: <7d hot uncompressed rows in poe-wealth.db, 7–30d warm archives in poe-wealth-7d.db (string-interned PWA1 binary frame + DEFLATE L3), 30–180d cold archives in poe-wealth-30d.db (DEFLATE L6), and 180d+ deep archives in poe-wealth-180d.db (DEFLATE L9), lazily creating archive files only once snapshots reach that age.",
-            "Virtualized the Snapshots timeline via O(viewport) show_rows rendering and added a 120 ms viewport-settle prefetch gate with 6-row boundary lookahead and monotonic latest-wins decompression cancellation — eliminating scrollbar drag stalls across 3,000+ historical snapshots while proactively decompressing nearby 7-day+ snapshots in the background.",
-            "Capped in-memory decompressed historical snapshot payloads via a 32-slot SnapshotArchiveLru cache (<1 MB RAM even across year-long 50,000-snapshot histories) while preserving instant Item Flow / Price Changes badge counts, Overview Last Snapshot stats, single-row archive deletion, multi-tier Compact DB VACUUM, and full companion archive cleanup on Disconnect Account.",
+            "Previously, older snapshots had their detailed item breakdowns trimmed after a week to keep the main database small. PoE Wealth now keeps every historical snapshot and per-item breakdown permanently without deleting old history.",
+            "Snapshots older than 7 days, 30 days, and 6 months are automatically moved into separate compressed archive files in the background so your daily database stays fast and lightweight.",
+            "Reworked the Snapshots timeline so scrolling back through thousands of older snapshots stays smooth — even if you drag the scrollbar straight to the bottom — while older item details load quietly in the background once you stop scrolling.",
+        ],
+        technical_review: &[
+            "4-tier SQLite archives: Snapshots under 7 days remain uncompressed in poe-wealth.db for instant access. Older snapshot breakdowns move into companion SQLite files (7–30 days at DEFLATE level 3, 30–180 days at level 6, and 180+ days at level 9) using a compact binary layout that deduplicates repeated item names, categories, and GGG CDN icon URL prefixes. Companion archive files are only created on disk once snapshots reach those ages.",
+            "Virtualized scrolling & settle gate: Startup loads lightweight ~120-byte snapshot headers while the list renders only the ~18 rows currently visible in the viewport. Active scrollbar dragging suppresses all background archive reads until scrolling settles for 120 ms, and a sequence counter drops stale intermediate requests.",
+            "Bounded memory: Decompressed historical breakdowns are held in a 32-snapshot LRU cache, keeping decompressed archive memory under 1 MB even across multi-year histories.",
         ],
     },
     ChangelogEntry {
         version: "1.2.6",
         date: "2026-12-07",
-        title: "Snapshots Action Bar Alignment, SQLite DB Size Readout & Fullscreen Character Scaling",
+        title: "Snapshots Toolbar Polish & Fullscreen Character Scaling",
         changes: &[
-            "Unified the Snapshots header action buttons (Compact DB, Reset Session, and Take Snapshot) with pixel-identical 112x24 dimensions, matching golden borders/text, identical 11.5pt semibold typography, and exact vertical Y alignment with zero layout drift.",
-            "Added a live SQLite DB size readout (with hover snapshot & delta row breakdown) directly beside Compact DB in the Full-Economy Snapshots header card, matching Settings.",
-            "Scaled the Character tab cleanly up to fullscreen resolutions (1080p, 1440p, 4K, and ultrawide): both GEAR/GEM ESTIMATES and INVENTORY cards now fill the full vertical workspace with zero bottom or top dead space, while the Path of Exile equipment paper-doll, socket/gem/link sprites, weapon-swap tabs, flasks, and passive jewels scale proportionally.",
+            "Unified the Compact DB, Reset Session, and Take Snapshot buttons on the Snapshots tab so they share the exact same size, gold styling, and alignment, and added a live database size readout right next to Compact DB.",
+            "Fixed the large empty gap below the Character tab cards when maximizing the window on 1080p, 1440p, 4K, and ultrawide monitors — both the Gear/Gem Estimates panel and the Inventory paper-doll now scale cleanly to fill the screen.",
+            "Fixed a browser caching hiccup on poewealth.cc where returning visitors could briefly see the previous version number right after a new release went live.",
+        ],
+        technical_review: &[
+            "Exact button geometry: Standard immediate-mode buttons inside mixed right-to-left layouts can drift vertically by 1–2 px due to internal font padding. Painting all three action buttons through shared fixed-size 112×24 allocations locks their vertical centers to the pixel.",
+            "Proportional paper-doll scaling: Derived the Character tab's equipment grid and jewel row scale from both available column width and viewport height so fullscreen windows expand cleanly without distorting authentic Path of Exile slot proportions.",
+            "Zero-stale release metadata: Switched poewealth.cc's HTML and JSON release endpoints to strict no-store cache headers paired with server-embedded release bootstrap data and automatic tab-focus revalidation.",
         ],
     },
     ChangelogEntry {
         version: "1.2.5",
         date: "2026-12-06",
-        title: "Normalized 1-Hour Divine/hr & Goal ETA, SQLite Schema Upgrade Fix, and Automated Release Provenance",
+        title: "Accurate Hourly Divine/hr Rate & Upgrade Crash Fix",
         changes: &[
-            "Replaced per-snapshot Divine/hr speed extrapolation with a normalized trailing 60-minute Item Flow window ([last_snapshot - 60m, last_snapshot]) using a 1.0-hour minimum denominator and excluding held-item poe.ninja market repricings (price_deltas), eliminating short-interval spikes (such as +20 div/hr after 3 minutes) while sliding smoothly across multi-hour sessions.",
-            "Aligned Goal Farming ETA calculations with the normalized 1-hour farming rate and added a normalized 60-minute SQLite snapshot fallback so short snapshot gaps never over-extrapolate ETA.",
-            "Fixed SQLite schema upgrade ordering when opening pre-1.2.4 databases (character_gear_events.queued column migration now runs strictly before idx_char_gear_events_queued index creation) and re-anchored active session baselines cleanly when switching leagues in Settings.",
-            "Added automated GitHub Actions release-manifest.json generation, VirusTotal v3 submission/polling support, README checksum/VirusTotal synchronization, and zero-touch poewealth.cc release provenance ingestion.",
+            "Fixed Divine/hr showing wild numbers like +20 div/hr right after taking a quick 3-minute snapshot. Farming speed is now measured across your last 60 minutes of real item drops and trades, and ignores market price swings on items already sitting in your stash.",
+            "Updated Goal farming time estimates to use the same 1-hour farming rate so short snapshot gaps no longer make chase upgrades look artificially close.",
+            "Fixed a startup database error that could happen when upgrading directly from version 1.2.3 or earlier, and made sure switching leagues in Settings cleanly resets your active session baseline.",
+        ],
+        technical_review: &[
+            "Rolling 60-minute farming window: Extrapolating a 3-minute snapshot delta by 20× turns one lucky map drop into a misleading hourly rate. Farming speed now sums physical Item Flow across a trailing 60-minute window with a 1-hour minimum denominator while excluding passive market repricing deltas.",
+            "SQLite migration ordering: Older pre-1.2.4 databases lacked the queued column on character upgrade events, and creating its index before running the column migration caused startup to fail. Schema migrations now add missing columns strictly before building dependent indexes.",
+            "Automated release provenance: GitHub Actions now generates SHA-256 manifests, supports automated VirusTotal v3 binary submission, and updates README checksums on every tagged build.",
         ],
     },
     ChangelogEntry {
         version: "1.2.4",
         date: "2026-12-06",
-        title: "Single-Binary Runtime WebKitGTK Discovery, Rate-Limit & Valuation Fixes, and SQLite/UI Performance",
+        title: "Linux Launch Fix, Fairer Rate Limits & Better Gem/Unique Pricing",
         changes: &[
-            "Shipped Linux as a single self-contained libc-only ELF binary with bundled SQLite and zero companion helper binaries: --login-window dynamically probes WebKitGTK 6.0/5.0 (GTK4) and WebKit2GTK 4.1/4.0 (GTK3) via dlopen at runtime with automatic isolated Chromium/Brave/Chrome/Edge/Flatpak --app fallback, and Windows WebView2 deterministically releases temporary profile locks before cleanup.",
-            "Hardened GGG Rate-Limit & API compliance: separated Stash and Character rate limiters, removed 60s probe ratcheting inside 300s/1800s server windows, raised Retry-After handling to 3600s, deduplicated Account/IP windows, added persistent HTTP connection pooling, and parallelized poe.ninja dense + currency syncs.",
-            "Fixed Stash & Character valuation accuracy: canonical Vaal Transfigured gem naming (Vaal X (Transfigured Y)) with transfigured-only fallback, 1-passive Voices singular mod matching (grants nothing), Forbidden Flame/Flesh and multi-base Unique matching in Stash, 1/20c corrupted gem priority, sale_type: priced showcase filtering, mirror-shard trade conversion, and Ruthless Divine Orb floor.",
-            "Optimized SQLite snapshot ledger & 240 Hz GUI responsiveness: explicit queued column on character_gear_events with retention bucket reassignment and consecutive delta relinking, 3-query batched snapshot loading (down from 2,001 queries) + PRAGMA mmap_size, O(N) incremental Stash sync updates, v2 variant-discriminated baselines, cancelled-sync & account_epoch guards, tab_id Stash focusing, UTF-8 char-boundary safety, IconCache retry backoff, cached Stash table filtering, and 0% idle/pacing CPU.",
+            "Fixed a bug on Linux where the app could open and immediately close on distros with newer or mismatched WebKitGTK packages. Linux stays a single standalone file and now works automatically across distros.",
+            "Fixed Path of Exile API rate-limit timers sometimes waiting longer than necessary or colliding when syncing your Character and Stash back-to-back.",
+            "Fixed several tricky item valuations: Vaal Transfigured gems no longer get priced as cheap 1-chaos base Vaal gems, 1-passive Voices are no longer confused with multi-passive rolls, and Forbidden Flame/Flesh notables match reliably in your stash.",
+            "Cut startup loading time and background idle CPU usage down to near zero so PoE Wealth stays completely quiet while you play.",
+        ],
+        technical_review: &[
+            "Runtime WebKitGTK discovery on Linux: Linux distributions ship mutually incompatible WebKitGTK ABI versions (GTK4's 6.0 vs. GTK3's 4.1 and 4.0). Linking against one at compile time breaks startup on distros without that exact library, so PoE Wealth now compiles as a pure libc-only ELF binary and dynamically loads whichever WebKitGTK generation is installed at sign-in time (falling back to an isolated temporary browser window if none is present).",
+            "GGG rate-limit buckets: Grinding Gear Games enforces separate sliding 5-minute and 30-minute quotas across Stash and Character endpoints. Giving each endpoint its own rate limiter and respecting the full server window duration prevents early retry probes from extending cooldown penalties.",
+            "Batched startup & variant baselines: Consolidated startup snapshot reads from thousands of per-snapshot queries down to 3 batched SQLite queries, switched idle rendering purely to event-driven repaints (0% idle CPU/GPU), and keyed snapshot baselines by item variant attributes so distinct gem qualities and unique rolls never merge.",
         ],
     },
     ChangelogEntry {
         version: "1.2.3",
         date: "2026-12-06",
-        title: "Equipped Gem Estimates, Queued Build Upgrade History & Awakened PoE Trade Attribution",
+        title: "Equipped Skill Gem Pricing & Build Upgrade History",
         changes: &[
-            "Split Character valuation into Gear and Gems sub-tabs: Active Gems followed by Support Gems sorted most-expensive first, with Gem Level/Quality/Corrupted/Imbued filters, live GGG Trade discriminator support for Transfigured and Vaal Transfigured gems, and persistent SQLite cost tracking.",
-            "Added queued build upgrade history (character_gear_events): Sync Char queues detected gear and gem upgrades into the next automatic or manual global snapshot with status indicators, surfaced under Snapshots -> Gear Upgrades (This Snapshot / All History).",
-            "Expanded Overview BUILD PRICE APPROX to combine equipped Gear and Gems (-15% to 0% conservative resale range) while keeping build valuation strictly separate from liquid Stash Net Worth and div/hr.",
-            "Added Awakened PoE Trade (MIT, Alexander Drozdov / SnosMe) credits and author attribution note in-app, on GitHub, and on poewealth.cc.",
+            "Added a Gems sub-tab on the Character screen that prices all of your equipped Active and Support gems — including Transfigured, Vaal, Awakened, and 21/20 corrupted gems — sorted from most expensive to cheapest.",
+            "Syncing your character now notices whenever you equip or upgrade a piece of gear or gem and records that upgrade into your next economy snapshot under Snapshots -> Gear Upgrades.",
+            "Updated the approximate build value on Overview to include both your equipped gear and your socketed gems, while keeping your build value separate from your liquid Stash Net Worth and Divine/hr.",
+        ],
+        technical_review: &[
+            "Trade gem discriminators: Path of Exile's Trade API identifies Transfigured and Vaal Transfigured gems through specific skill discriminators rather than plain base names. Matching against the official Trade item catalog ensures gems like Vaal Penance Brand of Dissipation query the exact transfigured variant.",
+            "Snapshot-queued upgrade ledger: Character syncs run independently of full Stash snapshots, so detected gear and gem changes are recorded locally as queued events and atomically attached to the next manual or scheduled economy snapshot.",
+            "Attributed open-source modifier rules adapted under the MIT License from Alexander Drozdov's (SnosMe) Awakened PoE Trade.",
         ],
     },
     ChangelogEntry {
         version: "1.2.2",
         date: "2026-12-06",
-        title: "Heist Trinket & The Unseen Hand 3rd Ring Slots, Expandable Gear Estimates & Dynamic Wide Tooltips",
+        title: "Roll-Aware Gear Price Checks, Trinket & 3rd Ring Slots",
         changes: &[
-            "Added Heist Thieves' Trinket slot beside the 5-Flask tray when equipped, and added the 3rd Ring slot (Ring3) mirrored opposite Amulet when The Unseen Hand is allocated.",
-            "Added expandable Gear Estimates using Awakened PoE Trade's filter rules: 62 unique fixedStats definitions, exact Timeless seeds, Watcher's Eye aura selection, Q20 Weapon DPS & Armour defences, Pseudo-stats, Golden/Silver Oil anointments, Cluster ilvl brackets, Influences, MAX-roll exact floors, and persistent SQLite checkbox memory.",
-            "Added persistent SQLite gear ID tracking (character_gear_items) saving manual/batch Trade checks across restarts, prompting purchase costs on new upgrades, and showing BUILD PRICE APPROX on Overview.",
-            "Added live GGG Trade API throttle visibility in the top-right status bar and in-game-style horizontal width expansion for tall tooltips.",
+            "Added expandable Trade price-checking on the Character tab using proven modifier rules adapted from Awakened PoE Trade — supporting Timeless Jewel seeds, Watcher's Eye auras, weapon DPS, armour defences, oil anointments, cluster jewels, and high-roll uniques.",
+            "Added the Heist Thieves' Trinket slot next to your flasks and the third ring slot when your character uses The Unseen Hand.",
+            "Saved your checked gear prices across restarts, added an optional prompt to record what you actually paid for an upgrade, and showed an approximate build value right on Overview.",
+        ],
+        technical_review: &[
+            "Roll-aware Trade queries: Combined local unique roll-bound tables with Awakened PoE Trade's curated modifier rules to pre-select meaningful affixes, compute quality-normalized weapon DPS and armour defences, and snap perfect rolls to exact floors instead of underpricing top-rolled items.",
+            "Outlier-resistant pricing & quota pacing: Trade listings are evaluated using a price-fixer-resistant median across initial listings while pacing search and fetch calls against GGG's Trade API rate-limit headers.",
         ],
     },
     ChangelogEntry {
         version: "1.2.1",
         date: "2026-12-06",
-        title: "Tooltip Requirements Separation, Augmented Value Colours & Live Gem Level/Quality Bonuses",
+        title: "More Authentic In-Game Item Tooltips & Socketed Gem Bonuses",
         changes: &[
-            "Separated Properties from Item Level and Requirements with an ornate horizontal divider across Character, Stash, and Goals tooltips, and preserved GGG requirement suffixes such as (gem).",
-            "Preserved GGG property value colour codes across all tooltips so Quality, quality-boosted defences (Energy Shield, Armour, Evasion), boosted Gem Levels, and elemental damage render with authentic white, augmented blue, and elemental colours.",
-            "Computed live socketed gem Level and Quality breakdowns from matching socket colours (+10% Quality in PoE 3.29), host item local mods, linked Empower/Enhance/Awakened Supports, equipped gear, passive jewels, and passive masteries/Runegraft overrides.",
-            "Fixed Vaal Hybrid gem headers (e.g. Cold Snap of Power above Vaal Cold Snap) and added Twice Corrupted badge support.",
+            "Polished item hover tooltips across Character, Stash, and Goals so item requirements, quality-boosted defences, and elemental damage rolls use the same dividers and colours you see inside Path of Exile.",
+            "Hovering a socketed gem on your character now shows the real effective Level and Quality it gets from linked Empower/Enhance supports, +level gear mods, passive masteries, and matching socket colours.",
+            "Fixed Vaal Transfigured gem headers and Twice Corrupted labels in tooltips.",
+        ],
+        technical_review: &[
+            "GGG property colour codes: Preserved Path of Exile's per-value colour indices from the item API payload so augmented blue stats and fire/cold/lightning/chaos damage ranges render natively instead of flattening to plain text.",
+            "Effective socketed gem solver: Evaluated socket link groups alongside local host-item modifiers, global +gem-level equipment affixes, passive jewels, and PoE 3.29 matching-socket quality bonuses to display live effective gem stats.",
         ],
     },
     ChangelogEntry {
         version: "1.2.0",
         date: "2026-12-06",
-        title: "Character Equipment Viewer, Official PoE Sockets & Unified Command Header",
+        title: "Character Equipment Viewer & Cleaner Top Bar",
         changes: &[
-            "Added the Character tab with an authentic Path of Exile inventory paper-doll on the right (equipment slots, flush I | II weapon swap tabs with dimmed 2H offhand silhouettes, unified 5-Flask tray, and dynamic center-aligned Passive Tree Jewel rows fitting up to 10 jewels per row with balanced multi-row wrapping).",
-            "Rendered official Path of Exile socket, active/support gem, Abyssal Jewel, and horizontal/vertical link sprites cached from GGG's CDN, with per-socket gem hover inspection.",
-            "Added readable floating in-game Path of Exile hover tooltips confined strictly within the Character tab bounds so tooltips never obscure the top navigation bar.",
-            "Redesigned the top command header into a pixel-aligned 2-row layout featuring a larger app icon, refined PoE Wealth typography, clickable League link opening the Settings league dropdown, character level/ascendancy beside the character switcher, Sync Char next to Sync Stash, and an auto-hiding sync progress bar.",
-            "Upgraded the PoE markup parser to cleanly resolve GGG's hyperlinked [internal_id|Display Text] and [Keyword] tags (Cluster Jewel notables, granted skills such as Aspect of the Spider, keystones, and keywords) across tooltips.",
+            "Added the Character tab with an in-game style inventory layout showing your equipped gear, weapon swap sets, flasks, passive tree jewels, socket colours, links, and socketed gems.",
+            "Added readable in-game style hover tooltips for every equipped item, jewel, flask, and socketed gem without covering the top navigation bar.",
+            "Cleaned up the top bar so switching leagues or characters, syncing your character or stash, and watching sync progress all sit neatly in one place.",
+        ],
+        technical_review: &[
+            "Equipment & socket rendering: Mapped GGG character equipment coordinates, weapon-swap slots, and passive tree jewel sockets onto a proportional canvas backed by locally disk-cached socket, gem, and link sprites.",
+            "PoE markup parser: Added a parser for GGG's bracketed hyperlink and keyword notation so Cluster Jewel notables, granted skills, and keystones render cleanly inside tooltips.",
         ],
     },
     ChangelogEntry {
         version: "1.1.6",
         date: "2026-12-06",
-        title: "Window Layout Sizing, Scroll-Free Overview, Tabbed Privacy/Signing & Auto-Fade Modal Scrollbars",
+        title: "Cleaner Window Layout, No Extra Scrollbars & Privacy Docs",
         changes: &[
-            "Increased default window size to 1480x940 and enforced a 1240x860 minimum resize threshold so Overview and Settings fit all cards cleanly without spawning outer scrollbars.",
-            "Removed the outer vertical scrollbar from Overview, corrected TOP HOLDINGS table height math to eliminate bottom-edge overflow, and made the tab-switch settle animation height-invariant so switching tabs never jerks or flashes a scrollbar.",
-            "Added a tabbed Privacy Policy & Code Signing modal (opened from the Settings footer Privacy Policy link) matching the main folder-tab style, with direct PRIVACY.md and CODE_SIGNING.md online document hyperlinks next to Close.",
-            "Replaced modal scrollbars with a slim gutter-centered scrollbar positioned midway between the content cards and the outer modal border that only appears while scrolling and smoothly fades out when idle.",
-            "Fixed baseline alignment on inline footer/header hyperlinks and Goals card GOAL/ALERT/category rows, and added consistent hover-underlined domain hyperlinks across the Credits window.",
-            "Published repository PRIVACY.md and SignPath Foundation CODE_SIGNING.md policies in preparation for signed Windows releases and GGG OAuth verification.",
+            "Adjusted default and minimum window sizes and fixed card heights on Overview so tables fit cleanly without spawning awkward double scrollbars or jerking when switching tabs.",
+            "Added an in-app Privacy Policy & Code Signing viewer in Settings so you can see every file PoE Wealth stores locally and every public API it talks to.",
+            "Smoothed out popup scrollbars so they stay out of the way until you actually scroll.",
+        ],
+        technical_review: &[
+            "Height-invariant tab transitions: Kept top and bottom panel margins summing to a constant pixel height during tab-switch animations so viewport height never shrinks mid-transition or flashes temporary scrollbars.",
+            "Published repository PRIVACY.md and SignPath Foundation CODE_SIGNING.md documentation detailing local file paths, owner-only session permissions, and reproducible CI build provenance.",
         ],
     },
     ChangelogEntry {
         version: "1.1.0",
         date: "2026-12-06",
-        title: "Full League Support, Guided Onboarding & Credits",
+        title: "All Leagues Supported (SSF, HC, Ruthless & Private) + Guided Setup",
         changes: &[
-            "Parse all available Path of Exile leagues — including SSF, Hardcore, Ruthless, Private Leagues, Standard, and outdated character leagues — showing only leagues with characters (with character counts in the dropdown) sorted strictly by relevance.",
-            "Map SSF & Ruthless leagues to the matching regular trade league on poe.ninja, and query Private Leagues against their own poe.ninja economy with automatic trade-league fallback.",
-            "Aligned top-left league badge directly with the league selected in Settings, upgraded Settings League & Character dropdowns with smooth animated 6-row popups, and removed the outdated top-right location badge.",
-            "Added first-start onboarding flow: opens on Settings when unbound, auto-jumps to Stash tab selection on sign-in (with zero pre-queried tabs), glows Sync Stash golden with an instant empty-database tooltip once tabs are selected, and jumps to Overview on first sync.",
-            "Added Disconnect Account in Settings (with confirmation) to revoke the local session and reset the database and settings cleanly back to default state.",
-            "Added interactive v1.1.0 Changelog window, Credits & External Sources window, and direct GitHub repository link.",
+            "Added full support for Hardcore, SSF, Ruthless, Standard, and Private Leagues — automatically matching SSF/Ruthless characters to trade-league reference prices and supporting Private League economies.",
+            "Added a guided first-time setup flow that walks you from signing in, to picking which stash tabs you want to track (without wasting API quota on empty tabs), to taking your first snapshot.",
+            "Added a Disconnect Account button in Settings to wipe your local session and reset local data whenever you want, along with Credits and Changelog views.",
+        ],
+        technical_review: &[
+            "League economy resolution: Cross-referenced GGG's active character leagues against poe.ninja's active and historical economy catalogs so non-trade variants (SSF and Ruthless) map cleanly to their parent trade economy while Private Leagues probe dedicated poe.ninja data first with automatic parent-league fallback.",
+            "Quota-safe onboarding: Stash discovery fetches tab metadata in a single API call with all tabs initially unchecked, preventing accidental multi-tab sync bursts before the user chooses which tabs hold tradeable wealth.",
         ],
     },
     ChangelogEntry {
         version: "1.0.0",
         date: "2026-12-06",
-        title: "Initial Cross-Platform Release (Linux & Windows)",
+        title: "Initial Release for Linux & Windows",
         changes: &[
-            "Native Rust (eframe/egui) net-worth overview, asset allocation, live currency rate pairs, and net-worth history graph.",
-            "Stash valuation with quality-aware Skill Gems, Viscera implicit modifiers, endgame maps, 7-day price trends, and hold-to-inspect in-game tooltips (including Divination Cards).",
-            "Full-economy Snapshots separating physical Item Flow from held-item Price Changes with SQLite persistence and Divine/hr tracking.",
-            "Goal tracking with poe.ninja historic prices, poedb.tw details, farming ETA, and native desktop arrival notifications.",
-            "Native Windows x86_64 port with DirectX 12 / Vulkan / WARP renderer, static CRT, embedded WebView2 sign-in, and Win32 notifications.",
+            "Launched PoE Wealth as a fast, lightweight desktop tracker for Windows and Linux — built to check your liquid Stash value without browser bloat or third-party accounts.",
+            "Included the Net-Worth Overview dashboard, category breakdown, customizable currency exchange rates, and Stash tab valuation with 7-day price trends and hold-to-inspect item tooltips (including Divination Card art).",
+            "Included local Economy Snapshots that separate real drops and trades (Item Flow) from market price drift (Price Changes), plus chase-item Goal tracking with desktop notifications.",
+        ],
+        technical_review: &[
+            "Native cross-platform stack: Built in Rust with immediate-mode GPU rendering (DirectX 12 / Vulkan / Wayland / X11), bundled SQLite 3 in WAL mode for crash-safe local storage, and isolated ephemeral WebView sign-in so account tokens never leave your machine except over HTTPS to pathofexile.com.",
+            "Item Flow vs. Price Changes separation: Maintained a local per-item baseline across snapshots so physical stack quantity changes (drops, crafts, and trades) are separated mathematically from passive poe.ninja market repricings on held items.",
         ],
     },
 ];
@@ -407,13 +463,21 @@ mod tests {
         assert_eq!(APP_NAME, "PoE Wealth");
         assert_eq!(APP_DEVELOPER, "Dwea");
         assert_eq!(APP_ID, "local.poe.wealth");
-        assert_eq!(APP_VERSION, "1.2.8");
+        assert_eq!(APP_VERSION, "1.2.9");
         assert!(APP_REPO_URL.contains("PoE-Wealth"));
         assert!(APP_PRIVACY_URL.ends_with("/PRIVACY.md"));
         assert!(APP_CODE_SIGNING_URL.ends_with("/CODE_SIGNING.md"));
         assert!(!CHANGELOG.is_empty());
         assert_eq!(CHANGELOG[0].version, APP_VERSION);
+        assert!(CHANGELOG.iter().any(|c| c.version == "1.2.8"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.7"));
+        for entry in CHANGELOG {
+            assert!(
+                !entry.changes.is_empty() && !entry.technical_review.is_empty(),
+                "Every changelog version ({}) must have both human release notes and a technical review",
+                entry.version
+            );
+        }
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.6"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.5"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.4"));
