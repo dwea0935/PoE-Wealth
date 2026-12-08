@@ -761,10 +761,15 @@ impl WealthDb {
                 level_required      INTEGER,
                 item_class          INTEGER NOT NULL DEFAULT 3,
                 properties_json     TEXT NOT NULL DEFAULT '[]',
+                enchant_mods_json   TEXT NOT NULL DEFAULT '[]',
                 implicit_mods_json  TEXT NOT NULL DEFAULT '[]',
                 explicit_mods_json  TEXT NOT NULL DEFAULT '[]',
+                mutated_mods_json   TEXT NOT NULL DEFAULT '[]',
+                sec_descr           TEXT NOT NULL DEFAULT '',
+                corrupted           INTEGER NOT NULL DEFAULT 0,
                 flavour_text        TEXT NOT NULL DEFAULT '',
                 description         TEXT NOT NULL DEFAULT '',
+                tooltip_rev         INTEGER NOT NULL DEFAULT 0,
                 listing_count       INTEGER NOT NULL DEFAULT 0,
                 last_unit_chaos     REAL NOT NULL DEFAULT 0.0,
                 history_json        TEXT NOT NULL DEFAULT '[]',
@@ -866,7 +871,12 @@ impl WealthDb {
             "ALTER TABLE tracked_goals ADD COLUMN notify_on_reach INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE tracked_goals ADD COLUMN notified_reached INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE tracked_goals ADD COLUMN properties_json TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE tracked_goals ADD COLUMN enchant_mods_json TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE tracked_goals ADD COLUMN mutated_mods_json TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE tracked_goals ADD COLUMN sec_descr TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE tracked_goals ADD COLUMN corrupted INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE tracked_goals ADD COLUMN description TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE tracked_goals ADD COLUMN tooltip_rev INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE tracked_goals ADD COLUMN last_unit_chaos REAL NOT NULL DEFAULT 0.0",
             "ALTER TABLE stash_items ADD COLUMN map_hint TEXT",
             "ALTER TABLE stash_items ADD COLUMN tooltip_json TEXT",
@@ -2685,22 +2695,32 @@ impl WealthDb {
     pub fn update_goal_details(&self, id: i64, payload: &GoalDetailsPayload) -> Result<()> {
         let conn = self.conn.lock();
         let prop_json = serde_json::to_string(&payload.properties).unwrap_or_else(|_| "[]".into());
+        let ench_json =
+            serde_json::to_string(&payload.enchant_mods).unwrap_or_else(|_| "[]".into());
         let imp_json =
             serde_json::to_string(&payload.implicit_mods).unwrap_or_else(|_| "[]".into());
         let exp_json =
             serde_json::to_string(&payload.explicit_mods).unwrap_or_else(|_| "[]".into());
+        let mut_json =
+            serde_json::to_string(&payload.mutated_mods).unwrap_or_else(|_| "[]".into());
         let hist_json = serde_json::to_string(&payload.history).unwrap_or_else(|_| "[]".into());
+        let is_full_refresh = payload.tooltip_rev >= crate::goals::GOAL_TOOLTIP_REV;
         conn.execute(
             "UPDATE tracked_goals
              SET icon = CASE WHEN ?2 <> '' THEN ?2 ELSE icon END,
-                 base_type = CASE WHEN ?3 <> '' THEN ?3 ELSE base_type END,
-                 level_required = COALESCE(?4, level_required),
+                 base_type = CASE WHEN ?18 <> 0 OR ?3 <> '' THEN ?3 ELSE base_type END,
+                 level_required = CASE WHEN ?18 <> 0 THEN ?4 ELSE COALESCE(?4, level_required) END,
                  item_class = ?5,
-                 properties_json = CASE WHEN ?6 <> '[]' THEN ?6 ELSE properties_json END,
-                 implicit_mods_json = CASE WHEN ?7 <> '[]' THEN ?7 ELSE implicit_mods_json END,
-                 explicit_mods_json = CASE WHEN ?8 <> '[]' THEN ?8 ELSE explicit_mods_json END,
-                 flavour_text = CASE WHEN ?9 <> '' THEN ?9 ELSE flavour_text END,
-                 description = CASE WHEN ?10 <> '' THEN ?10 ELSE description END,
+                 properties_json = CASE WHEN ?18 <> 0 OR ?6 <> '[]' THEN ?6 ELSE properties_json END,
+                 enchant_mods_json = CASE WHEN ?18 <> 0 OR ?14 <> '[]' THEN ?14 ELSE enchant_mods_json END,
+                 implicit_mods_json = CASE WHEN ?18 <> 0 OR ?7 <> '[]' THEN ?7 ELSE implicit_mods_json END,
+                 explicit_mods_json = CASE WHEN ?18 <> 0 OR ?8 <> '[]' THEN ?8 ELSE explicit_mods_json END,
+                 mutated_mods_json = CASE WHEN ?18 <> 0 OR ?15 <> '[]' THEN ?15 ELSE mutated_mods_json END,
+                 sec_descr = CASE WHEN ?18 <> 0 OR ?16 <> '' THEN ?16 ELSE sec_descr END,
+                 corrupted = CASE WHEN ?18 <> 0 THEN ?17 ELSE MAX(corrupted, ?17) END,
+                 flavour_text = CASE WHEN ?18 <> 0 OR ?9 <> '' THEN ?9 ELSE flavour_text END,
+                 description = CASE WHEN ?18 <> 0 OR ?10 <> '' THEN ?10 ELSE description END,
+                 tooltip_rev = MAX(tooltip_rev, ?19),
                  listing_count = CASE WHEN ?11 > 0 THEN ?11 ELSE listing_count END,
                  last_unit_chaos = CASE WHEN ?12 > 0.0 THEN ?12 ELSE last_unit_chaos END,
                  history_json = CASE WHEN ?13 <> '[]' THEN ?13 ELSE history_json END
@@ -2719,6 +2739,12 @@ impl WealthDb {
                 payload.listing_count as i64,
                 payload.last_unit_chaos,
                 hist_json,
+                ench_json,
+                mut_json,
+                payload.sec_descr,
+                if payload.corrupted { 1i64 } else { 0i64 },
+                if is_full_refresh { 1i64 } else { 0i64 },
+                payload.tooltip_rev as i64,
             ],
         )?;
         Ok(())
@@ -2779,7 +2805,8 @@ impl WealthDb {
             "SELECT id, league, name, variant, raw_category, target_qty, is_active_goal,
                     notify_on_reach, notified_reached, added_at, icon, base_type, level_required,
                     item_class, properties_json, implicit_mods_json, explicit_mods_json,
-                    flavour_text, description, listing_count, last_unit_chaos, history_json
+                    flavour_text, description, listing_count, last_unit_chaos, history_json,
+                    enchant_mods_json, mutated_mods_json, sec_descr, corrupted, tooltip_rev
              FROM tracked_goals
              WHERE league = ?1
              ORDER BY is_active_goal DESC, id DESC",
@@ -2794,11 +2821,17 @@ impl WealthDb {
                 let imp_json: String = r.get(15)?;
                 let exp_json: String = r.get(16)?;
                 let hist_json: String = r.get(21)?;
+                let ench_json: String = r.get(22)?;
+                let mut_json: String = r.get(23)?;
                 let properties: Vec<String> = serde_json::from_str(&prop_json).unwrap_or_default();
+                let enchant_mods: Vec<String> =
+                    serde_json::from_str(&ench_json).unwrap_or_default();
                 let implicit_mods: Vec<String> =
                     serde_json::from_str(&imp_json).unwrap_or_default();
                 let explicit_mods: Vec<String> =
                     serde_json::from_str(&exp_json).unwrap_or_default();
+                let mutated_mods: Vec<String> =
+                    serde_json::from_str(&mut_json).unwrap_or_default();
                 let history: Vec<GoalHistoryPoint> =
                     serde_json::from_str(&hist_json).unwrap_or_default();
                 Ok(TrackedGoal {
@@ -2817,10 +2850,15 @@ impl WealthDb {
                     level_required: r.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u32),
                     item_class: r.get::<_, i64>(13)?.clamp(0, 255) as u8,
                     properties,
+                    enchant_mods,
                     implicit_mods,
                     explicit_mods,
+                    mutated_mods,
+                    sec_descr: r.get(24)?,
+                    corrupted: r.get::<_, i64>(25)? != 0,
                     flavour_text: r.get(17)?,
                     description: r.get(18)?,
+                    tooltip_rev: r.get::<_, i64>(26)?.max(0) as u32,
                     listing_count: r.get::<_, i64>(19)?.max(0) as u32,
                     last_unit_chaos: r.get::<_, f64>(20)?.max(0.0),
                     history,
@@ -4271,14 +4309,19 @@ mod tests {
                 level_required: Some(44),
                 item_class: 3,
                 properties: vec!["Belts".into()],
+                enchant_mods: Vec::new(),
                 implicit_mods: vec!["+(25-35) to Strength".into()],
                 explicit_mods: vec![
                     "+(30-50) to Dexterity".into(),
                     "Leftmost 4 Magic Utility Flasks constantly apply their Flask Effects to you"
                         .into(),
                 ],
+                mutated_mods: Vec::new(),
+                sec_descr: String::new(),
+                corrupted: false,
                 flavour_text: "Rivers of power course through your veins.".into(),
                 description: String::new(),
+                tooltip_rev: crate::goals::GOAL_TOOLTIP_REV,
                 listing_count: 142,
                 last_unit_chaos: 55000.0,
                 history: vec![GoalHistoryPoint {

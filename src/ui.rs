@@ -10345,7 +10345,7 @@ impl PoeWealthApp {
                                                             max_width: bot_max_w,
                                                             max_rows: 1,
                                                             break_anywhere: true,
-                                                            overflow_character: Some('.'),
+                                                            overflow_character: Some('…'),
                                                         };
                                                         let bot_g = p.layout_job(bot_job);
                                                         p.galley(
@@ -10759,10 +10759,18 @@ impl PoeWealthApp {
                                                 }
                                                 None => ("ETA pending".to_string(), TEXT_MUTED),
                                             };
+                                            let (eta_sz, _) = fit_single_font_size(
+                                                ui.painter(),
+                                                &eta_main,
+                                                Self::font_mono_bold,
+                                                eta_col_w,
+                                                13.0,
+                                                10.5,
+                                            );
                                             ui.add(
                                                 egui::Label::new(
                                                     RichText::new(eta_main)
-                                                        .font(Self::font_mono_bold(13.0))
+                                                        .font(Self::font_mono_bold(eta_sz))
                                                         .color(eta_col),
                                                 )
                                                 .truncate(),
@@ -10822,21 +10830,32 @@ impl PoeWealthApp {
                                                         )
                                                         .truncate(),
                                                     );
+                                                    let budget_str = format!(
+                                                        "{} / {}",
+                                                        format_chaos_or_div(
+                                                            state.total_chaos,
+                                                            div_rate
+                                                        ),
+                                                        format_chaos_or_div(
+                                                            target_chaos,
+                                                            div_rate
+                                                        )
+                                                    );
+                                                    let (budget_sz, _) = fit_single_font_size(
+                                                        ui.painter(),
+                                                        &budget_str,
+                                                        Self::font_mono_bold,
+                                                        left_m_w,
+                                                        12.5,
+                                                        9.5,
+                                                    );
                                                     ui.add(
                                                         egui::Label::new(
-                                                            RichText::new(format!(
-                                                                "{} / {}",
-                                                                format_chaos_or_div(
-                                                                    state.total_chaos,
-                                                                    div_rate
-                                                                ),
-                                                                format_chaos_or_div(
-                                                                    target_chaos,
-                                                                    div_rate
-                                                                )
-                                                            ))
-                                                            .font(Self::font_mono_bold(12.5))
-                                                            .color(TEXT_PRIMARY),
+                                                            RichText::new(budget_str)
+                                                                .font(Self::font_mono_bold(
+                                                                    budget_sz,
+                                                                ))
+                                                                .color(TEXT_PRIMARY),
                                                         )
                                                         .truncate(),
                                                     );
@@ -10885,10 +10904,18 @@ impl PoeWealthApp {
                                                         )
                                                         .truncate(),
                                                     );
+                                                    let (rem_sz, _) = fit_single_font_size(
+                                                        ui.painter(),
+                                                        &val,
+                                                        Self::font_mono_bold,
+                                                        right_m_w,
+                                                        12.5,
+                                                        9.5,
+                                                    );
                                                     ui.add(
                                                         egui::Label::new(
                                                             RichText::new(val)
-                                                                .font(Self::font_mono_bold(12.5))
+                                                                .font(Self::font_mono_bold(rem_sz))
                                                                 .color(col),
                                                         )
                                                         .truncate(),
@@ -11140,7 +11167,7 @@ impl PoeWealthApp {
                             ui.set_min_height(24.0);
                             ui.label(
                                 RichText::new("HISTORIC PRICE")
-                                    .font(Self::font_semibold(10.5))
+                                    .font(Self::font_semibold(10.0))
                                     .color(TEXT_MUTED),
                             );
                             ui.with_layout(
@@ -11243,11 +11270,57 @@ impl PoeWealthApp {
         });
     }
 
-    /// Renders an authentic in-game Path of Exile item tooltip plate:
-    /// official 3-piece GGG rarity header artwork (`ItemsHeader*Left/Middle/Right`),
-    /// official tapered ornate separators (`ItemsSeparator*`), and `Fontin-SmallCaps`
-    /// typography across header, properties, requirements, PoE blue (`#8888ff`) mods,
-    /// and `#af6025` flavour text.
+    fn clean_goal_variant_for_tooltip(goal: &TrackedGoal) -> String {
+        let raw = goal.variant.trim();
+        if raw.is_empty() {
+            return String::new();
+        }
+        if matches!(
+            goal.raw_category.as_str(),
+            "ClusterJewel" | "ForbiddenJewel" | "ImbuedGem" | "ValdoMap" | "Viscera"
+        ) {
+            return String::new();
+        }
+        if goal.raw_category == "SkillGem"
+            && goal.properties.iter().any(|p| p.starts_with("Level:"))
+        {
+            return String::new();
+        }
+        let has_links_prop = goal.properties.iter().any(|p| p.ends_with("-Link"));
+        let parts: Vec<&str> = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|part| {
+                if part.is_empty() {
+                    return false;
+                }
+                if part.eq_ignore_ascii_case(&goal.base_type)
+                    || part.eq_ignore_ascii_case(&goal.name)
+                {
+                    return false;
+                }
+                if matches!(
+                    part.to_ascii_lowercase().as_str(),
+                    "t0" | "gen-24" | "atlas" | "temple" | "relic" | "tincture"
+                ) {
+                    return false;
+                }
+                if has_links_prop
+                    && matches!(part.to_ascii_lowercase().as_str(), "5l" | "6l")
+                {
+                    return false;
+                }
+                true
+            })
+            .collect();
+        parts.join(", ")
+    }
+
+    /// Renders an authentic in-game Path of Exile item tooltip plate unified 1:1 with the Stash
+    /// item tooltip: official 3-piece GGG rarity header artwork, tapered ornate separators,
+    /// `Fontin-SmallCaps` typography, enchant lavender, gem teal, PoE mod blue (`#8888ff`),
+    /// Foulborn mutated amethyst-violet, crimson `Corrupted`, `#af6025` flavour text, and
+    /// italic usage description.
     fn render_poe_item_tooltip(
         &mut self,
         ui: &mut egui::Ui,
@@ -11259,9 +11332,14 @@ impl PoeWealthApp {
         let item_class = goal.effective_item_class();
         let (title_col, border_col, header_bg) = poe_rarity_palette(item_class);
         let poe_mod_blue = Color32::from_rgb(136, 136, 255);
+        let poe_enchant_col = Color32::from_rgb(180, 180, 255);
+        let poe_gem_desc_col = Color32::from_rgb(112, 198, 190);
+        let poe_mutated_col = Color32::from_rgb(206, 152, 246);
+        let poe_div_reward_col = Color32::from_rgb(199, 114, 52);
         let poe_flavour_col = Color32::from_rgb(175, 96, 37);
+        let poe_corrupt_col = Color32::from_rgb(210, 48, 48);
         let poe_prop_col = Color32::from_rgb(142, 142, 150);
-        let poe_bg = Color32::from_rgb(5, 6, 9);
+        let poe_bg = Color32::from_rgb(6, 7, 10);
 
         let paint_sep = |ui: &mut egui::Ui, icons: &mut IconCache| {
             ui.add_space(4.0);
@@ -11289,13 +11367,35 @@ impl PoeWealthApp {
                 ui.set_min_width(plate_w);
                 ui.set_max_width(plate_w);
 
-                // Official 3-piece in-game GGG ornate rarity header bar with centered Fontin SmallCaps
-                let sub_base = if !goal.base_type.is_empty()
+                // Authentic 1-line vs 2-line PoE header: only Unique/Rare items with a real baseType
+                // (never raw exchange category codes like `"Currency"` or gem variants like `"20/20"`)
+                // use a double-line header.
+                let is_generic_cat_label = matches!(
+                    goal.base_type.trim(),
+                    "" | "Currency"
+                        | "Fragment"
+                        | "DivinationCard"
+                        | "Essence"
+                        | "Fossil"
+                        | "Resonator"
+                        | "Scarab"
+                        | "Oil"
+                        | "DeliriumOrb"
+                        | "Tattoo"
+                        | "Omen"
+                        | "Artifact"
+                        | "Runegraft"
+                        | "AllflameEmber"
+                        | "EnshroudingCrystal"
+                        | "Ducat"
+                        | "Astrolabe"
+                        | "Thread"
+                );
+                let sub_base = if ((matches!(item_class, 2 | 3) && !is_generic_cat_label)
+                    || (goal.raw_category == "ScryingOrb" && !goal.base_type.is_empty()))
                     && !goal.base_type.eq_ignore_ascii_case(&goal.name)
                 {
                     goal.base_type.as_str()
-                } else if !goal.variant.is_empty() {
-                    goal.variant.as_str()
                 } else {
                     ""
                 };
@@ -11347,7 +11447,7 @@ impl PoeWealthApp {
                     hp.galley(egui::pos2(header_rect.center().x, cur_y), sg, title_col);
                 }
 
-                // Inner body — authentic Fontin-SmallCaps & tapered ornate GGG separators
+                // Inner body: authentic Fontin-SmallCaps & tapered ornate GGG separators
                 egui::Frame::new()
                     .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
@@ -11356,7 +11456,7 @@ impl PoeWealthApp {
                             ui.spacing_mut().item_spacing.y = 1.5;
 
                             // Centered transparent official PoE item artwork
-                            if !goal.icon.is_empty() {
+                            if !goal.icon.is_empty() && !goal.icon.contains("Hidden1x1") {
                                 let (art_r, _) = ui.allocate_exact_size(
                                     Vec2::new(56.0, 38.0),
                                     egui::Sense::hover(),
@@ -11366,11 +11466,20 @@ impl PoeWealthApp {
                                 ui.add_space(4.0);
                             }
 
-                            // Properties + Variant separated cleanly from Requirements (authentic in-game PoE layout)
+                            // Properties separated cleanly from Requirements & Corrupted footer
                             let mut has_meta = false;
+                            let mut legacy_corrupted_prop = false;
                             let mut goal_prop_lines: Vec<crate::poe_api::StyledTooltipLine> = goal
                                 .properties
                                 .iter()
+                                .filter(|p| {
+                                    if p.trim().eq_ignore_ascii_case("Corrupted") {
+                                        legacy_corrupted_prop = true;
+                                        false
+                                    } else {
+                                        true
+                                    }
+                                })
                                 .map(|p| crate::poe_api::style_plain_property_line(p))
                                 .filter(|l| !l.is_empty())
                                 .collect();
@@ -11386,12 +11495,13 @@ impl PoeWealthApp {
                                 );
                                 has_meta = true;
                             }
-                            if !goal.variant.is_empty()
-                                && !goal.variant.eq_ignore_ascii_case(&goal.base_type)
-                            {
+
+                            // Concise, non-redundant Variant line (strips duplicated baseType suffix
+                            // and suppresses internal poe.ninja bucket tags already shown elsewhere)
+                            let compact_variant = Self::clean_goal_variant_for_tooltip(goal);
+                            if !compact_variant.is_empty() {
                                 let var_line = crate::poe_api::style_plain_property_line(&format!(
-                                    "Variant: {}",
-                                    goal.variant
+                                    "Variant: {compact_variant}"
                                 ));
                                 ui.add(
                                     egui::Label::new(styled_tooltip_layout_job(
@@ -11402,6 +11512,7 @@ impl PoeWealthApp {
                                 );
                                 has_meta = true;
                             }
+
                             if goal_ilvl_line.is_some() || goal.level_required.is_some() {
                                 if has_meta {
                                     paint_sep(ui, &mut self.icons);
@@ -11430,6 +11541,40 @@ impl PoeWealthApp {
                                 has_meta = true;
                             }
 
+                            if !goal.enchant_mods.is_empty() {
+                                if has_meta {
+                                    paint_sep(ui, &mut self.icons);
+                                }
+                                for m in &goal.enchant_mods {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(crate::poe_api::strip_poe_markup(m))
+                                                .font(Self::font_poe_smallcaps(13.0))
+                                                .color(poe_enchant_col),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                has_meta = true;
+                            }
+
+                            if !goal.sec_descr.is_empty() {
+                                if has_meta {
+                                    paint_sep(ui, &mut self.icons);
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(crate::poe_api::strip_poe_markup(
+                                            &goal.sec_descr,
+                                        ))
+                                        .font(Self::font_poe_smallcaps(12.5))
+                                        .color(poe_gem_desc_col),
+                                    )
+                                    .wrap(),
+                                );
+                                has_meta = true;
+                            }
+
                             if !goal.implicit_mods.is_empty() {
                                 if has_meta {
                                     paint_sep(ui, &mut self.icons);
@@ -11438,7 +11583,7 @@ impl PoeWealthApp {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(crate::poe_api::strip_poe_markup(m))
-                                                .font(Self::font_poe_smallcaps(13.5))
+                                                .font(Self::font_poe_smallcaps(13.0))
                                                 .color(poe_mod_blue),
                                         )
                                         .wrap(),
@@ -11447,25 +11592,55 @@ impl PoeWealthApp {
                                 has_meta = true;
                             }
 
-                            if !goal.explicit_mods.is_empty() {
+                            if !goal.explicit_mods.is_empty() || !goal.mutated_mods.is_empty() {
                                 if has_meta {
                                     paint_sep(ui, &mut self.icons);
                                 }
                                 let exp_col = if item_class == 6 {
-                                    Color32::from_rgb(199, 114, 52)
+                                    poe_div_reward_col
                                 } else {
                                     poe_mod_blue
                                 };
                                 for m in &goal.explicit_mods {
+                                    let clean_m = crate::poe_api::strip_poe_markup(m);
+                                    let col = if item_class == 6
+                                        && clean_m.eq_ignore_ascii_case("Corrupted")
+                                    {
+                                        poe_corrupt_col
+                                    } else {
+                                        exp_col
+                                    };
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(crate::poe_api::strip_poe_markup(m))
-                                                .font(Self::font_poe_smallcaps(13.5))
-                                                .color(exp_col),
+                                            RichText::new(clean_m)
+                                                .font(Self::font_poe_smallcaps(13.0))
+                                                .color(col),
                                         )
                                         .wrap(),
                                     );
                                 }
+                                for m in &goal.mutated_mods {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(crate::poe_api::strip_poe_markup(m))
+                                                .font(Self::font_poe_smallcaps(13.0))
+                                                .color(poe_mutated_col),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                has_meta = true;
+                            }
+
+                            if goal.corrupted || legacy_corrupted_prop {
+                                if has_meta {
+                                    paint_sep(ui, &mut self.icons);
+                                }
+                                ui.label(
+                                    RichText::new("Corrupted")
+                                        .font(Self::font_poe_smallcaps(13.0))
+                                        .color(poe_corrupt_col),
+                                );
                                 has_meta = true;
                             }
 
@@ -11499,38 +11674,52 @@ impl PoeWealthApp {
                                 has_meta = true;
                             }
 
-                            // Clean fallback economy summary if no mod/description was available yet
-                            if goal.implicit_mods.is_empty()
-                                && goal.explicit_mods.is_empty()
-                                && goal.description.is_empty()
-                            {
+                            // Clean fallback ONLY when an item has zero hydrated PoE details at all
+                            let has_any_poe_body = !goal.enchant_mods.is_empty()
+                                || !goal.implicit_mods.is_empty()
+                                || !goal.explicit_mods.is_empty()
+                                || !goal.mutated_mods.is_empty()
+                                || !goal.sec_descr.is_empty()
+                                || !goal.description.is_empty()
+                                || !goal.flavour_text.is_empty();
+                            if !has_any_poe_body {
                                 if has_meta {
                                     paint_sep(ui, &mut self.icons);
                                 }
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Unit Price: {} ({:.1} c)",
-                                        format_chaos_or_div(unit_chaos, div_rate),
-                                        unit_chaos
-                                    ))
-                                    .font(Self::font_poe_smallcaps(12.5))
-                                    .color(ACCENT_GOLD),
-                                );
-                                if let Some(pct) = change_7d {
-                                    let sign = if pct > 0.0 { "+" } else { "" };
-                                    let col = if pct > 0.5 {
-                                        ACCENT_GREEN
-                                    } else if pct < -0.5 {
-                                        ACCENT_RED
-                                    } else {
-                                        TEXT_MUTED
-                                    };
-                                    ui.add_space(2.0);
+                                if goal.tooltip_rev < crate::goals::GOAL_TOOLTIP_REV {
                                     ui.label(
-                                        RichText::new(format!("7-Day Change: {sign}{pct:.1}%"))
+                                        RichText::new("Loading item tooltip...")
+                                            .font(Self::font_poe_italic(12.0))
+                                            .color(TEXT_MUTED),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Unit Price: {} ({:.1} c)",
+                                            format_chaos_or_div(unit_chaos, div_rate),
+                                            unit_chaos
+                                        ))
+                                        .font(Self::font_poe_smallcaps(12.5))
+                                        .color(ACCENT_GOLD),
+                                    );
+                                    if let Some(pct) = change_7d {
+                                        let sign = if pct > 0.0 { "+" } else { "" };
+                                        let col = if pct > 0.5 {
+                                            ACCENT_GREEN
+                                        } else if pct < -0.5 {
+                                            ACCENT_RED
+                                        } else {
+                                            TEXT_MUTED
+                                        };
+                                        ui.add_space(2.0);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "7-Day Change: {sign}{pct:.1}%"
+                                            ))
                                             .font(Self::font_poe_smallcaps(12.0))
                                             .color(col),
-                                    );
+                                        );
+                                    }
                                 }
                             }
                         });
@@ -22644,10 +22833,15 @@ mod tests {
             level_required: Some(44),
             item_class: 3,
             properties: Vec::new(),
+            enchant_mods: Vec::new(),
             implicit_mods: Vec::new(),
             explicit_mods: Vec::new(),
+            mutated_mods: Vec::new(),
+            sec_descr: String::new(),
+            corrupted: false,
             flavour_text: String::new(),
             description: String::new(),
+            tooltip_rev: crate::goals::GOAL_TOOLTIP_REV,
             listing_count: 10,
             last_unit_chaos: 76_000.0, // 400 div
             history: Vec::new(),
@@ -22853,10 +23047,15 @@ mod tests {
             level_required: Some(72),
             item_class: 4,
             properties: Vec::new(),
+            enchant_mods: Vec::new(),
             implicit_mods: Vec::new(),
             explicit_mods: Vec::new(),
+            mutated_mods: Vec::new(),
+            sec_descr: String::new(),
+            corrupted: false,
             flavour_text: String::new(),
             description: String::new(),
+            tooltip_rev: crate::goals::GOAL_TOOLTIP_REV,
             listing_count: 25,
             last_unit_chaos: 2_800_000.0, // 14,000 div target -> 21% done, "3,000 / 14,000 div"
             history: Vec::new(),
@@ -23044,6 +23243,96 @@ mod tests {
         assert!(
             tracked_name.rect.right() < tracked_price.rect.left(),
             "Tracked list name and price overlapped: {tracked_name:?} vs {tracked_price:?}"
+        );
+    }
+
+    #[test]
+    fn goal_item_tooltip_renders_foulborn_mutated_mods_clean_variant_and_single_line_currency() {
+        let ctx = egui::Context::default();
+        install_crisp_fonts(&ctx);
+        apply_obsidian_theme(&ctx);
+
+        let mut app = make_test_app();
+        let now = Utc::now();
+        let foulborn = TrackedGoal {
+            id: 501,
+            league: "Covens".to_string(),
+            name: "Foulborn Mageblood".to_string(),
+            variant: "5 Flasks, Heavy Belt".to_string(),
+            raw_category: "UniqueAccessory".to_string(),
+            target_qty: 1,
+            is_active_goal: true,
+            notify_on_reach: false,
+            notified_reached: false,
+            added_at: now,
+            icon: String::new(),
+            base_type: "Heavy Belt".to_string(),
+            level_required: Some(44),
+            item_class: 3,
+            properties: vec!["Belt".to_string()],
+            enchant_mods: Vec::new(),
+            implicit_mods: vec!["+(25-42) to Strength".to_string()],
+            explicit_mods: vec![
+                "+(30-60) to Dexterity".to_string(),
+                "Magic Utility Flasks cannot be Used".to_string(),
+            ],
+            mutated_mods: vec![
+                "Rightmost 5 Magic Utility Flasks constantly apply their Flask Effects to you"
+                    .to_string(),
+            ],
+            sec_descr: String::new(),
+            corrupted: true,
+            flavour_text: "Rivers of power course through your veins.".to_string(),
+            description: String::new(),
+            tooltip_rev: crate::goals::GOAL_TOOLTIP_REV,
+            listing_count: 1,
+            last_unit_chaos: 705_376.0,
+            history: Vec::new(),
+        };
+        assert_eq!(
+            PoeWealthApp::clean_goal_variant_for_tooltip(&foulborn),
+            "5 Flasks"
+        );
+
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(420.0, 620.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_poe_item_tooltip(ui, &foulborn, 705_376.0, 200.0, Some(12.0));
+                });
+            },
+        );
+        let mut texts = Vec::new();
+        fn walk(s: &egui::Shape, out: &mut Vec<String>) {
+            match s {
+                egui::Shape::Text(t) => out.push(t.galley.text().trim().to_string()),
+                egui::Shape::Vec(v) => {
+                    for ch in v {
+                        walk(ch, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &out.shapes {
+            walk(&cs.shape, &mut texts);
+        }
+        assert!(
+            texts.iter().any(|s| s == "Foulborn Mageblood")
+                && texts.iter().any(|s| s == "Heavy Belt")
+                && texts.iter().any(|s| s == "Variant: 5 Flasks")
+                && texts
+                    .iter()
+                    .any(|s| s.contains("Rightmost 5 Magic Utility Flasks"))
+                && texts.iter().any(|s| s == "Corrupted")
+                && !texts.iter().any(|s| s.contains("Unit Price:")),
+            "Foulborn Mageblood tooltip must show mutated mod, clean 5 Flasks variant, Corrupted, and zero Unit Price fallback; saw: {texts:?}"
         );
     }
 }

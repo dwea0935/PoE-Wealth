@@ -1340,6 +1340,7 @@ impl TrackerHandle {
                 level_required: Some(44),
                 item_class: 3,
                 properties: vec!["Belts".to_string()],
+                enchant_mods: Vec::new(),
                 implicit_mods: vec!["+(25-35) to Strength".to_string()],
                 explicit_mods: vec![
                     "+(30-50) to Dexterity".to_string(),
@@ -1349,8 +1350,12 @@ impl TrackerHandle {
                     "Leftmost 4 Magic Utility Flasks constantly apply their Flask Effects to you"
                         .to_string(),
                 ],
+                mutated_mods: Vec::new(),
+                sec_descr: String::new(),
+                corrupted: false,
                 flavour_text: "Rivers of power course through your veins.".to_string(),
                 description: String::new(),
+                tooltip_rev: crate::goals::GOAL_TOOLTIP_REV,
                 listing_count: 148,
                 last_unit_chaos: 55100.0,
                 history: vec![
@@ -1996,17 +2001,7 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
     let goals = db.load_goals(&config.league).unwrap_or_default();
     let stale_goal_ids: Vec<i64> = goals
         .iter()
-        .filter(|g| {
-            let is_currency_or_card = matches!(g.effective_item_class(), 5 | 6);
-            g.history.is_empty()
-                || g.icon.is_empty()
-                || (!is_currency_or_card && g.properties.is_empty())
-                || g.last_unit_chaos <= 0.0
-                || (g.implicit_mods.is_empty()
-                    && g.explicit_mods.is_empty()
-                    && g.description.is_empty()
-                    && g.flavour_text.is_empty())
-        })
+        .filter(|g| crate::goals::goal_needs_refresh(g))
         .map(|g| g.id)
         .collect();
     let last_stash_sync = db
@@ -3125,6 +3120,7 @@ async fn run_tracker_loop(
                                 poesessid = raw_sess.trim().to_string();
                             }
                         }
+                        let mut stale_goals_after_switch: Vec<i64> = Vec::new();
                         if let Err(err) = save_config(&config) {
                             handle.state.lock().last_error =
                                 Some(format!("Failed saving config: {err}"));
@@ -3189,8 +3185,14 @@ async fn run_tracker_loop(
                                 g.session_started_at = anchor_ts;
                                 g.session_baseline_chaos = anchor_base;
                                 recompute_session_from_snapshots(&mut g);
-                                g.goals =
-                                    Arc::new(db.load_goals(&config.league).unwrap_or_default());
+                                let loaded_goals =
+                                    db.load_goals(&config.league).unwrap_or_default();
+                                stale_goals_after_switch = loaded_goals
+                                    .iter()
+                                    .filter(|goal| crate::goals::goal_needs_refresh(goal))
+                                    .map(|goal| goal.id)
+                                    .collect();
+                                g.goals = Arc::new(loaded_goals);
                                 g.last_stash_sync = db.last_stash_sync_time(&config.league);
                                 g.db_stats = db.db_stats(&config.league, Some(&db_p));
                                 rebuild_available_leagues(&mut g);
@@ -3204,6 +3206,9 @@ async fn run_tracker_loop(
                             reload_valuation_from_db(&mut g, &db);
                             g.status_banner = "Settings saved locally.".to_string();
                             g.last_error = None;
+                        }
+                        for gid in stale_goals_after_switch {
+                            spawn_goal_details_fetch(&handle, gid, &http_pool);
                         }
                         if config.client_log_path != prev_log {
                             if let Some(stop) = watcher_stop.take() {
@@ -4161,10 +4166,15 @@ async fn run_tracker_loop(
                                                 None,
                                             ),
                                             properties: Vec::new(),
+                                            enchant_mods: Vec::new(),
                                             implicit_mods: Vec::new(),
                                             explicit_mods: Vec::new(),
+                                            mutated_mods: Vec::new(),
+                                            sec_descr: String::new(),
+                                            corrupted: false,
                                             flavour_text: String::new(),
                                             description: String::new(),
+                                            tooltip_rev: 0,
                                             listing_count: 0,
                                             last_unit_chaos,
                                             history: spark_hist,

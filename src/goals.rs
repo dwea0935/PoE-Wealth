@@ -13,6 +13,8 @@ pub struct GoalHistoryPoint {
     pub listing_count: u32,
 }
 
+pub const GOAL_TOOLTIP_REV: u32 = 2;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackedGoal {
     pub id: i64,
@@ -32,10 +34,20 @@ pub struct TrackedGoal {
     pub level_required: Option<u32>,
     pub item_class: u8,
     pub properties: Vec<String>,
+    #[serde(default)]
+    pub enchant_mods: Vec<String>,
     pub implicit_mods: Vec<String>,
     pub explicit_mods: Vec<String>,
+    #[serde(default)]
+    pub mutated_mods: Vec<String>,
+    #[serde(default)]
+    pub sec_descr: String,
+    #[serde(default)]
+    pub corrupted: bool,
     pub flavour_text: String,
     pub description: String,
+    #[serde(default)]
+    pub tooltip_rev: u32,
     pub listing_count: u32,
     pub last_unit_chaos: f64,
     pub history: Vec<GoalHistoryPoint>,
@@ -51,6 +63,25 @@ impl TrackedGoal {
     }
 }
 
+/// Returns `true` when a persisted goal should be re-hydrated from `poe.ninja` + `poedb.tw`
+/// (older schema revision, missing icon/history/mods, or Foulborn unique lacking mutated mods).
+pub fn goal_needs_refresh(g: &TrackedGoal) -> bool {
+    let is_foulborn = g.name.to_ascii_lowercase().starts_with("foulborn ");
+    let is_currency_or_card = matches!(g.effective_item_class(), 5 | 6);
+    g.tooltip_rev < GOAL_TOOLTIP_REV
+        || g.history.is_empty()
+        || g.icon.is_empty()
+        || (!is_currency_or_card && g.properties.is_empty())
+        || g.last_unit_chaos <= 0.0
+        || (is_foulborn && g.mutated_mods.is_empty())
+        || (g.enchant_mods.is_empty()
+            && g.implicit_mods.is_empty()
+            && g.explicit_mods.is_empty()
+            && g.mutated_mods.is_empty()
+            && g.sec_descr.is_empty()
+            && g.description.is_empty())
+}
+
 #[derive(Debug, Clone)]
 pub struct GoalDetailsPayload {
     pub icon: String,
@@ -58,10 +89,15 @@ pub struct GoalDetailsPayload {
     pub level_required: Option<u32>,
     pub item_class: u8,
     pub properties: Vec<String>,
+    pub enchant_mods: Vec<String>,
     pub implicit_mods: Vec<String>,
     pub explicit_mods: Vec<String>,
+    pub mutated_mods: Vec<String>,
+    pub sec_descr: String,
+    pub corrupted: bool,
     pub flavour_text: String,
     pub description: String,
+    pub tooltip_rev: u32,
     pub listing_count: u32,
     pub last_unit_chaos: f64,
     pub history: Vec<GoalHistoryPoint>,
@@ -355,11 +391,14 @@ fn is_exchange_category(raw_cat: &str) -> bool {
             | "EnshroudingCrystal"
             | "DjinnCoin"
             | "Ducat"
+            | "Astrolabe"
+            | "Thread"
     )
 }
 
-/// Fetches rich item details (icon, properties, implicit/explicit mods, flavour text,
-/// usage description, and full league price history) from `poe.ninja` + `poedb.tw`.
+/// Fetches rich item details (icon, properties, enchant/implicit/explicit/mutated mods,
+/// gem description, flavour text, usage description, and full league price history)
+/// from `poe.ninja` + `poedb.tw` across all 42 trackable Path of Exile item categories.
 pub async fn fetch_goal_item_details_with_client(
     client: &reqwest::Client,
     league: &str,
@@ -384,10 +423,15 @@ pub async fn fetch_goal_item_details_with_client(
         level_required: None,
         item_class: guess_item_class(raw_category),
         properties: Vec::new(),
+        enchant_mods: Vec::new(),
         implicit_mods: Vec::new(),
         explicit_mods: Vec::new(),
+        mutated_mods: Vec::new(),
+        sec_descr: String::new(),
+        corrupted: false,
         flavour_text: String::new(),
         description: String::new(),
+        tooltip_rev: GOAL_TOOLTIP_REV,
         listing_count: 0,
         last_unit_chaos: fallback_entry.map(|e| e.chaos).unwrap_or(0.0),
         history: Vec::new(),
@@ -400,40 +444,105 @@ pub async fn fetch_goal_item_details_with_client(
         }
     }
 
-    // Enrich from PoEDB whenever mods/description/flavour/icon are missing (e.g. currencies,
-    // divination cards, fossils, scarabs, essences, or uniques where poe.ninja omitted text)
-    let needs_poedb = (payload.implicit_mods.is_empty() && payload.explicit_mods.is_empty())
-        || (payload.flavour_text.is_empty() && payload.description.is_empty())
-        || payload.icon.is_empty()
-        || payload.properties.is_empty();
+    let is_foulborn = name.to_ascii_lowercase().starts_with("foulborn ");
+
+    // Enrich from PoEDB whenever mods/description/flavour/icon/properties/sec_descr are missing
+    let skip_poedb = matches!(raw_category, "ClusterJewel" | "ValdoMap")
+        || (raw_category == "Viscera"
+            && !payload.implicit_mods.is_empty()
+            && !payload.icon.is_empty());
+    let needs_poedb = !skip_poedb
+        && ((payload.implicit_mods.is_empty()
+            && payload.explicit_mods.is_empty()
+            && payload.mutated_mods.is_empty())
+            || (is_foulborn && payload.mutated_mods.is_empty())
+            || (matches!(raw_category, "SkillGem" | "ImbuedGem") && payload.sec_descr.is_empty())
+            || (payload.flavour_text.is_empty() && payload.description.is_empty())
+            || payload.icon.is_empty()
+            || payload.properties.is_empty());
+
     if needs_poedb {
-        if let Ok(enr) = fetch_poedb_tooltip(client, name).await {
-            if payload.icon.is_empty() && !enr.icon.is_empty() {
-                payload.icon = enr.icon;
-            }
-            if payload.base_type.is_empty() && !enr.base_type.is_empty() {
-                payload.base_type = enr.base_type;
-            }
-            if payload.level_required.is_none() {
-                payload.level_required = enr.level_required;
-            }
-            if payload.properties.is_empty() && !enr.properties.is_empty() {
-                payload.properties = enr.properties;
-            }
-            if payload.implicit_mods.is_empty() && !enr.implicit_mods.is_empty() {
-                payload.implicit_mods = enr.implicit_mods;
-            }
-            if payload.explicit_mods.is_empty() && !enr.explicit_mods.is_empty() {
-                payload.explicit_mods = enr.explicit_mods;
-            }
-            if payload.flavour_text.is_empty() && !enr.flavour_text.is_empty() {
-                payload.flavour_text = enr.flavour_text;
-            }
-            if payload.description.is_empty() && !enr.description.is_empty() {
-                payload.description = enr.description;
+        let slugs = poedb_candidate_slugs(name, &payload.base_type, raw_category);
+        for slug in slugs {
+            if let Ok(enr) =
+                fetch_poedb_tooltip_by_slug(client, &slug, raw_category, is_foulborn, variant).await
+            {
+                if payload.icon.is_empty() && !enr.icon.is_empty() {
+                    payload.icon = enr.icon;
+                }
+                if payload.base_type.is_empty()
+                    && !enr.base_type.is_empty()
+                    && !enr.base_type.eq_ignore_ascii_case(name)
+                {
+                    payload.base_type = enr.base_type;
+                }
+                if payload.level_required.is_none() {
+                    payload.level_required = enr.level_required;
+                }
+                if payload.properties.is_empty() && !enr.properties.is_empty() {
+                    payload.properties = enr.properties;
+                } else if !enr.properties.is_empty()
+                    && matches!(
+                        raw_category,
+                        "SkillGem" | "ImbuedGem" | "ForbiddenJewel" | "Flask"
+                    )
+                {
+                    let has_gem_lvl = payload.properties.iter().any(|x| x.starts_with("Level:"));
+                    for p in enr.properties {
+                        if has_gem_lvl && p.starts_with("Level:") {
+                            continue;
+                        }
+                        if !payload
+                            .properties
+                            .iter()
+                            .any(|x| x.eq_ignore_ascii_case(&p))
+                        {
+                            payload.properties.push(p);
+                        }
+                    }
+                }
+                if payload.sec_descr.is_empty() && !enr.sec_descr.is_empty() {
+                    payload.sec_descr = enr.sec_descr;
+                }
+                if payload.implicit_mods.is_empty() && !enr.implicit_mods.is_empty() {
+                    payload.implicit_mods = enr.implicit_mods;
+                }
+                if payload.explicit_mods.is_empty() && !enr.explicit_mods.is_empty() {
+                    payload.explicit_mods = enr.explicit_mods;
+                }
+                if is_foulborn && payload.mutated_mods.is_empty() && !enr.mutated_mods.is_empty() {
+                    for rep in &enr.foulborn_replaced_mods {
+                        let rep_low = rep.to_ascii_lowercase();
+                        payload
+                            .explicit_mods
+                            .retain(|m| m.to_ascii_lowercase() != rep_low);
+                    }
+                    payload.mutated_mods = enr.mutated_mods;
+                }
+                if enr.corrupted {
+                    payload.corrupted = true;
+                }
+                if payload.flavour_text.is_empty() && !enr.flavour_text.is_empty() {
+                    payload.flavour_text = enr.flavour_text;
+                }
+                if payload.description.is_empty() && !enr.description.is_empty() {
+                    payload.description = enr.description;
+                }
+                break;
             }
         }
     }
+
+    // Apply category-specific synthesis, variant adaptation, and deduplication
+    apply_category_enrichment(&mut payload, name, variant, raw_category);
+    adapt_flask_count_mods(&mut payload.explicit_mods, variant);
+    adapt_flask_count_mods(&mut payload.mutated_mods, variant);
+    dedup_preserve_order(&mut payload.properties);
+    dedup_preserve_order(&mut payload.enchant_mods);
+    dedup_preserve_order(&mut payload.implicit_mods);
+    dedup_preserve_order(&mut payload.explicit_mods);
+    dedup_preserve_order(&mut payload.mutated_mods);
+    payload.tooltip_rev = GOAL_TOOLTIP_REV;
 
     // Reconstruct 7-day history from poe.ninja's sparkline if detail history was empty
     if payload.history.is_empty() {
@@ -576,9 +685,23 @@ async fn fetch_stash_item_details(
         .and_then(|v| v.as_u64())
         .map(|c| c.min(255) as u8);
     let item_class = canonical_item_class(raw_category, raw_reported);
-    let implicit_mods = extract_mod_texts(src.get("implicitModifiers"));
-    let explicit_mods = extract_mod_texts(src.get("explicitModifiers"));
-    let flavour_text = src
+    let mut enchant_mods = extract_mod_texts(
+        src.get("enchantModifiers")
+            .or_else(|| matched.get("enchantModifiers")),
+    );
+    let mut implicit_mods = extract_mod_texts(
+        src.get("implicitModifiers")
+            .or_else(|| matched.get("implicitModifiers")),
+    );
+    let mut explicit_mods = extract_mod_texts(
+        src.get("explicitModifiers")
+            .or_else(|| matched.get("explicitModifiers")),
+    );
+    let mut mutated_mods = extract_mod_texts(
+        src.get("mutatedModifiers")
+            .or_else(|| matched.get("mutatedModifiers")),
+    );
+    let mut flavour_text = src
         .get("flavourText")
         .or_else(|| matched.get("flavourText"))
         .and_then(|v| v.as_str())
@@ -586,6 +709,63 @@ async fn fetch_stash_item_details(
         .replace('\r', "")
         .trim()
         .to_string();
+
+    // When `poe.ninja` omits modifier arrays on rare / low-listing variants (e.g. `5 Flasks`
+    // Mageblood or `5 Flasks` Foulborn Mageblood), inherit canonical mods from the highest-listing
+    // sibling line with the same item name in the same overview payload!
+    if implicit_mods.is_empty() && explicit_mods.is_empty() && mutated_mods.is_empty() {
+        let var_head = variant
+            .split(',')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let best_sibling = lines
+            .iter()
+            .filter(|l| {
+                l.get("name")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                    && (!extract_mod_texts(l.get("implicitModifiers")).is_empty()
+                        || !extract_mod_texts(l.get("explicitModifiers")).is_empty()
+                        || !extract_mod_texts(l.get("mutatedModifiers")).is_empty())
+            })
+            .max_by_key(|l| {
+                let lv = l
+                    .get("variant")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let var_bonus = u64::from(!var_head.is_empty() && lv == var_head) * 1_000_000;
+                let mut_bonus = u64::from(!extract_mod_texts(l.get("mutatedModifiers")).is_empty())
+                    * 100_000;
+                let listings = l
+                    .get("listingCount")
+                    .or_else(|| l.get("count"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                var_bonus + mut_bonus + listings
+            });
+        if let Some(sib) = best_sibling {
+            if enchant_mods.is_empty() {
+                enchant_mods = extract_mod_texts(sib.get("enchantModifiers"));
+            }
+            implicit_mods = extract_mod_texts(sib.get("implicitModifiers"));
+            explicit_mods = extract_mod_texts(sib.get("explicitModifiers"));
+            mutated_mods = extract_mod_texts(sib.get("mutatedModifiers"));
+            if flavour_text.is_empty() {
+                flavour_text = sib
+                    .get("flavourText")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .replace('\r', "")
+                    .trim()
+                    .to_string();
+            }
+        }
+    }
+
     let listing_count = src
         .get("listingCount")
         .or_else(|| src.get("count"))
@@ -599,32 +779,66 @@ async fn fetch_stash_item_details(
         .unwrap_or(0.0);
 
     let mut properties = Vec::new();
-    if let Some(it_type) = src.get("itemType").and_then(|v| v.as_str()) {
+    if let Some(it_type) = src
+        .get("itemType")
+        .or_else(|| matched.get("itemType"))
+        .and_then(|v| v.as_str())
+    {
         if !it_type.is_empty() && !it_type.eq_ignore_ascii_case(&base_type) {
             properties.push(it_type.to_string());
         }
     }
-    if let Some(gl) = src.get("gemLevel").and_then(|v| v.as_u64()).filter(|&n| n > 0) {
-        let gq = src.get("gemQuality").and_then(|v| v.as_u64()).unwrap_or(0);
-        if gq > 0 {
-            properties.push(format!("Gem Level {gl}, Quality +{gq}%"));
-        } else {
-            properties.push(format!("Gem Level {gl}"));
+    if let Some(meta) = src.get("metadata").or_else(|| matched.get("metadata")) {
+        let base_cls = meta.get("baseClass").and_then(|v| v.as_str()).unwrap_or("");
+        let asc = meta.get("ascendancy").and_then(|v| v.as_str()).unwrap_or("");
+        if !base_cls.is_empty() && !asc.is_empty() {
+            properties.push(format!("Class: {base_cls} ({asc})"));
+        } else if !asc.is_empty() {
+            properties.push(format!("Ascendancy: {asc}"));
         }
     }
-    if let Some(mt) = src.get("mapTier").and_then(|v| v.as_u64()).filter(|&n| n > 0) {
+    if let Some(gl) = src
+        .get("gemLevel")
+        .or_else(|| matched.get("gemLevel"))
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n > 0)
+    {
+        let gq = src
+            .get("gemQuality")
+            .or_else(|| matched.get("gemQuality"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        if gq > 0 {
+            properties.push(format!("Level: {gl}"));
+            properties.push(format!("Quality: +{gq}%"));
+        } else {
+            properties.push(format!("Level: {gl}"));
+        }
+    }
+    if let Some(mt) = src
+        .get("mapTier")
+        .or_else(|| matched.get("mapTier"))
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n > 0)
+    {
         properties.push(format!("Map Tier: {mt}"));
     }
-    if let Some(lk) = src.get("links").and_then(|v| v.as_u64()).filter(|&n| n >= 5) {
+    if let Some(lk) = src
+        .get("links")
+        .or_else(|| matched.get("links"))
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n >= 5)
+    {
         properties.push(format!("{lk}-Link"));
     }
-    if src
+    let corrupted = src
         .get("corrupted")
+        .or_else(|| matched.get("corrupted"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
-    {
-        properties.push("Corrupted".to_string());
-    }
+        || (matches!(raw_category, "SkillGem" | "ImbuedGem")
+            && variant.trim().ends_with('c')
+            && variant.trim().chars().any(|c| c.is_ascii_digit()));
 
     Ok(GoalDetailsPayload {
         icon,
@@ -632,10 +846,15 @@ async fn fetch_stash_item_details(
         level_required,
         item_class,
         properties,
+        enchant_mods,
         implicit_mods,
         explicit_mods,
+        mutated_mods,
+        sec_descr: String::new(),
+        corrupted,
         flavour_text,
         description: String::new(),
+        tooltip_rev: GOAL_TOOLTIP_REV,
         listing_count,
         last_unit_chaos,
         history,
@@ -675,11 +894,6 @@ async fn fetch_exchange_details(
     } else {
         raw_img.to_string()
     };
-    let cat_label = item
-        .get("category")
-        .and_then(|v| v.as_str())
-        .unwrap_or(raw_category)
-        .to_string();
     let details_id = item.get("detailsId").and_then(|v| v.as_str()).unwrap_or("");
 
     let mut history = Vec::new();
@@ -762,14 +976,21 @@ async fn fetch_exchange_details(
 
     Ok(GoalDetailsPayload {
         icon,
-        base_type: cat_label,
+        // Exchange items (Currency, Divination Cards, Fragments, Essences, etc.) use single-line
+        // headers in-game rather than repeating their category name as a baseType subtitle.
+        base_type: String::new(),
         level_required: None,
         item_class: guess_item_class(raw_category),
         properties: Vec::new(),
+        enchant_mods: Vec::new(),
         implicit_mods: Vec::new(),
         explicit_mods: Vec::new(),
+        mutated_mods: Vec::new(),
+        sec_descr: String::new(),
+        corrupted: false,
         flavour_text: String::new(),
         description: String::new(),
+        tooltip_rev: GOAL_TOOLTIP_REV,
         listing_count,
         last_unit_chaos,
         history,
@@ -784,16 +1005,84 @@ struct PoedbTooltipData {
     properties: Vec<String>,
     implicit_mods: Vec<String>,
     explicit_mods: Vec<String>,
+    mutated_mods: Vec<String>,
+    foulborn_replaced_mods: Vec<String>,
+    sec_descr: String,
+    corrupted: bool,
     flavour_text: String,
     description: String,
 }
 
-async fn fetch_poedb_tooltip(client: &reqwest::Client, name: &str) -> Result<PoedbTooltipData> {
-    let slug = poedb_slug(name);
+fn poedb_candidate_slugs(name: &str, base_type: &str, raw_category: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |raw: &str| {
+        let s = poedb_slug(raw);
+        if !s.is_empty() && !out.iter().any(|x| x == &s) {
+            out.push(s);
+        }
+    };
+
+    if raw_category == "ScryingOrb" {
+        push_unique("Scrying Orb");
+        return out;
+    }
+
+    let trimmed = name.trim();
+    if let Some(stripped) = trimmed
+        .strip_prefix("Foulborn ")
+        .or_else(|| trimmed.strip_prefix("foulborn "))
+    {
+        push_unique(stripped);
+    }
+
+    // Transfigured Vaal gems on poe.ninja: `"Vaal Ice Nova (Ice Nova of Deep Freeze)"`
+    if matches!(raw_category, "SkillGem" | "ImbuedGem") {
+        if let Some(open) = trimmed.find('(') {
+            if let Some(close) = trimmed[open + 1..].find(')') {
+                let inner = trimmed[open + 1..open + 1 + close].trim();
+                let outer = trimmed[..open].trim();
+                if !inner.is_empty() {
+                    push_unique(inner);
+                }
+                if !outer.is_empty() {
+                    push_unique(outer);
+                }
+            }
+        }
+    }
+
+    // Incursion Temple rooms: `"Apex of Ascension (Tier 3)"` -> `"Apex of Ascension"`
+    if raw_category == "IncursionTemple" {
+        if let Some(open) = trimmed.find("(Tier") {
+            push_unique(trimmed[..open].trim());
+        }
+        push_unique("Chronicle of Atzoatl");
+    }
+
+    // Conqueror / Guardian Maps: `"Drox Vaal Temple Map"` -> `"Vaal Temple Map"`
+    if raw_category == "Map" && !base_type.is_empty() && !base_type.eq_ignore_ascii_case(trimmed) {
+        push_unique(base_type);
+    }
+
+    if matches!(raw_category, "BlightedMap" | "BlightRavagedMap") {
+        return out;
+    }
+
+    push_unique(trimmed);
+    out
+}
+
+async fn fetch_poedb_tooltip_by_slug(
+    client: &reqwest::Client,
+    slug: &str,
+    raw_category: &str,
+    is_foulborn: bool,
+    variant: &str,
+) -> Result<PoedbTooltipData> {
     if slug.is_empty() {
         anyhow::bail!("Empty PoEDB slug");
     }
-    let url = format!("https://poedb.tw/us/{}", urlencoding::encode(&slug));
+    let url = format!("https://poedb.tw/us/{}", urlencoding::encode(slug));
     let resp = client
         .get(&url)
         .timeout(Duration::from_secs(8))
@@ -803,7 +1092,8 @@ async fn fetch_poedb_tooltip(client: &reqwest::Client, name: &str) -> Result<Poe
         anyhow::bail!("PoEDB returned HTTP {}", resp.status());
     }
     let html = resp.text().await?;
-    parse_poedb_popup_html(&html).context("No newItemPopup in PoEDB HTML")
+    parse_poedb_popup_html_for_category(&html, raw_category, is_foulborn, variant)
+        .context("No usable newItemPopup in PoEDB HTML")
 }
 
 fn poedb_slug(name: &str) -> String {
@@ -818,43 +1108,323 @@ fn poedb_slug(name: &str) -> String {
     out
 }
 
-fn parse_poedb_popup_html(html: &str) -> Option<PoedbTooltipData> {
-    let start = html.find("class=\"newItemPopup")?;
-    let max_end = html.floor_char_boundary(html.len().min(start + 12_000));
-    let slice = &html[start..max_end];
-    let end = slice
+/// Extracts every balanced `<div ... class="newItemPopup ...">...</div>` block in `html`
+/// without ever bleeding across sibling popups or page tables below the tooltip.
+fn extract_all_poedb_popups(html: &str) -> Vec<&str> {
+    let mut popups = Vec::new();
+    let mut search_from = 0usize;
+    while let Some(rel) = html[search_from..].find("class=\"newItemPopup") {
+        let marker_pos = search_from + rel;
+        let div_start = html[..marker_pos].rfind("<div").unwrap_or(marker_pos);
+        let mut depth = 0i32;
+        let mut pos = div_start;
+        let mut found_end = None;
+        while pos < html.len() {
+            let next_open = html[pos..].find("<div").map(|i| pos + i);
+            let next_close = html[pos..].find("</div>").map(|i| pos + i);
+            match (next_open, next_close) {
+                (Some(o), Some(c)) if o < c => {
+                    depth += 1;
+                    pos = o + 4;
+                }
+                (_, Some(c)) => {
+                    depth -= 1;
+                    pos = c + 6;
+                    if depth <= 0 {
+                        found_end = Some(pos);
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        if let Some(end) = found_end {
+            popups.push(&html[div_start..end]);
+            search_from = end;
+        } else {
+            let fallback_end = html.floor_char_boundary(html.len().min(div_start + 4_500));
+            popups.push(&html[div_start..fallback_end]);
+            break;
+        }
+    }
+    popups
+}
+
+fn score_poedb_popup(popup: &str, raw_category: &str) -> i32 {
+    if popup.contains("id=\"craftPopup\"") || popup.contains("Crafting Project") {
+        return -1000;
+    }
+    let header_slice = &popup[..popup.floor_char_boundary(popup.len().min(200))];
+    let is_unique = header_slice.contains("UniquePopup");
+    let is_gem = header_slice.contains("GemPopup");
+    let is_currency = header_slice.contains("CurrencyPopup");
+    let is_monster = header_slice.contains("monster");
+    let is_normal = header_slice.contains("NormalPopup") && !is_monster;
+    let is_normal_item = header_slice.contains("NormalItemPopup");
+    let is_quest = header_slice.contains("QuestPopup");
+    let is_asc = header_slice.contains("ascendancyPassivePopup");
+    let is_magic = header_slice.contains("MagicPopup");
+
+    if raw_category.starts_with("Unique") || raw_category == "ShrineBelt" {
+        if is_unique {
+            return 100;
+        }
+        if is_normal_item {
+            return -50;
+        }
+        return 10;
+    }
+    if matches!(raw_category, "SkillGem" | "ImbuedGem") {
+        if is_gem {
+            return if popup.contains("class=\"property\"") {
+                110
+            } else {
+                60
+            };
+        }
+        return 10;
+    }
+    if raw_category == "Flask" {
+        if is_gem {
+            return -100;
+        }
+        return if is_normal { 100 } else { 20 };
+    }
+    if raw_category == "Corpse" {
+        if is_normal {
+            return 100;
+        }
+        return if is_monster { 30 } else { 10 };
+    }
+    if raw_category == "Invitation" {
+        if is_normal && popup.contains("Misc Map Items") {
+            return 100;
+        }
+        if is_quest {
+            return 40;
+        }
+        return if is_normal { 80 } else { 10 };
+    }
+    if raw_category == "ForbiddenJewel" {
+        return if is_asc { 100 } else { 10 };
+    }
+    if raw_category == "Beast" {
+        return if is_monster { 100 } else { 10 };
+    }
+    if raw_category == "IncursionTemple" {
+        return if is_magic || is_normal { 100 } else { 10 };
+    }
+    if is_exchange_category(raw_category) {
+        if is_currency {
+            return 100;
+        }
+        if is_normal {
+            return 90;
+        }
+        return 10;
+    }
+    if is_unique {
+        60
+    } else if is_currency || is_normal {
+        50
+    } else if is_gem {
+        40
+    } else if is_normal_item {
+        20
+    } else {
+        10
+    }
+}
+
+fn is_poedb_internal_stat(raw_inner_html: &str, cleaned_text: &str) -> bool {
+    let trim_html = raw_inner_html.trim();
+    if trim_html.starts_with("<span class=\"secondary\">")
+        || trim_html.starts_with("<span class='secondary'>")
+    {
+        return true;
+    }
+    // Raw internal snake_case stat keys (e.g. `critical_strike_chance_+%`, `base_movement_velocity_+%`)
+    let t = cleaned_text.trim();
+    !t.contains(' ') && t.contains('_') && t.chars().any(|c| c.is_ascii_lowercase())
+}
+
+fn clean_mod_line(line: &str) -> String {
+    let t = line.trim();
+    if t.starts_with('[') && t.ends_with(']') && t.len() > 2 && !t[1..t.len() - 1].contains('[') {
+        return t[1..t.len() - 1].trim().to_string();
+    }
+    t.to_string()
+}
+
+fn extract_poedb_foulborn_mutations(html: &str, variant: &str) -> (Vec<String>, Vec<String>) {
+    let Some(hdr) = html.find("Foulborn Uniques") else {
+        return (Vec::new(), Vec::new());
+    };
+    let max_end = html.floor_char_boundary(html.len().min(hdr + 12_000));
+    let section = &html[hdr..max_end];
+    let sec_end = section
         .find("class=\"row row-cols-")
-        .or_else(|| slice.find("class=\"itemboximage\""))
-        .map(|idx| slice.floor_char_boundary((idx + 600).min(slice.len())))
-        .unwrap_or(slice.len());
-    let popup = &slice[..end];
+        .unwrap_or(section.len());
+    let table = &section[..sec_end];
+
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut pos = 0usize;
+    while let Some(tr_rel) = table[pos..].find("<tr") {
+        let tr_start = pos + tr_rel;
+        let Some(tr_end_rel) = table[tr_start..].find("</tr>") else {
+            break;
+        };
+        let tr = &table[tr_start..tr_start + tr_end_rel];
+        pos = tr_start + tr_end_rel + 5;
+        if !tr.contains("mutatedMod") {
+            continue;
+        }
+        let replaced = extract_div_blocks(tr, "class=\"explicitMod\">")
+            .into_iter()
+            .flat_map(|b| split_html_lines(&b))
+            .next()
+            .unwrap_or_default();
+        let mutated = if let Some(m_idx) = tr.find("class=\"mutatedMod\"") {
+            let after_marker = &tr[m_idx..];
+            if let Some(gt) = after_marker.find('>') {
+                let inner_start = m_idx + gt + 1;
+                let mut depth = 1i32;
+                let mut p = inner_start;
+                let mut span_end = tr.len();
+                while p < tr.len() {
+                    let next_open = tr[p..].find("<span").map(|i| p + i);
+                    let next_close = tr[p..].find("</span>").map(|i| p + i);
+                    match (next_open, next_close) {
+                        (Some(o), Some(c)) if o < c => {
+                            depth += 1;
+                            p = o + 5;
+                        }
+                        (_, Some(c)) => {
+                            depth -= 1;
+                            if depth <= 0 {
+                                span_end = c;
+                                break;
+                            }
+                            p = c + 7;
+                        }
+                        _ => break,
+                    }
+                }
+                split_html_lines(&tr[inner_start..span_end])
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        if !mutated.is_empty() {
+            pairs.push((replaced, mutated));
+        }
+    }
+
+    if pairs.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    if pairs.len() == 1 {
+        let (rep, mut_txt) = pairs.remove(0);
+        let reps = if rep.is_empty() { Vec::new() } else { vec![rep] };
+        return (reps, vec![mut_txt]);
+    }
+    // Multiple Foulborn variants exist on this unique (e.g. Fleshcrafter / Aegis Aurora):
+    // match by variant keyword tokens when available.
+    let var_tokens: Vec<String> = variant
+        .split(',')
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| t.len() >= 2)
+        .collect();
+    if !var_tokens.is_empty() {
+        if let Some((rep, mut_txt)) = pairs.iter().max_by_key(|(_, m)| {
+            let ml = m.to_ascii_lowercase();
+            var_tokens.iter().filter(|t| ml.contains(t.as_str())).count()
+        }) {
+            let score = var_tokens
+                .iter()
+                .filter(|t| mut_txt.to_ascii_lowercase().contains(t.as_str()))
+                .count();
+            if score > 0 {
+                let reps = if rep.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![rep.clone()]
+                };
+                return (reps, vec![mut_txt.clone()]);
+            }
+        }
+    }
+    let (rep, mut_txt) = pairs.remove(0);
+    let reps = if rep.is_empty() { Vec::new() } else { vec![rep] };
+    (reps, vec![mut_txt])
+}
+
+#[cfg(test)]
+fn parse_poedb_popup_html(html: &str) -> Option<PoedbTooltipData> {
+    parse_poedb_popup_html_for_category(html, "", false, "")
+}
+
+fn parse_poedb_popup_html_for_category(
+    html: &str,
+    raw_category: &str,
+    is_foulborn: bool,
+    variant: &str,
+) -> Option<PoedbTooltipData> {
+    let popups = extract_all_poedb_popups(html);
+    let (_, popup) = popups
+        .into_iter()
+        .enumerate()
+        .filter(|(_, p)| score_poedb_popup(p, raw_category) > -500)
+        .max_by_key(|(idx, p)| {
+            (
+                score_poedb_popup(p, raw_category),
+                p.contains("class=\"property\""),
+                std::cmp::Reverse(*idx),
+            )
+        })?;
 
     let mut data = PoedbTooltipData::default();
 
-    // Base type inside `<div class="itemName typeLine"><span class="lc">...</span></div>`
-    if let Some(bt_idx) = popup.find("itemName typeLine") {
-        if let Some(lc_rel) = popup[bt_idx..].find("class=\"lc\">") {
-            let s = bt_idx + lc_rel + "class=\"lc\">".len();
-            if let Some(e_rel) = popup[s..].find("</span>") {
-                data.base_type = clean_html_text(&popup[s..s + e_rel]);
+    // Header title & base type (single-line popups only have `itemName typeLine` holding the name)
+    let has_separate_name = popup.contains("<div class=\"itemName\">");
+    if has_separate_name {
+        if let Some(bt_idx) = popup.find("itemName typeLine") {
+            if let Some(lc_rel) = popup[bt_idx..].find("class=\"lc\">") {
+                let s = bt_idx + lc_rel + "class=\"lc\">".len();
+                if let Some(e_rel) = popup[s..].find("</span>") {
+                    data.base_type = clean_html_text(&popup[s..s + e_rel]);
+                }
             }
         }
     }
 
-    // Properties
+    // Properties (skip synthetic PoEDB Quality preview and internal `id:` rows)
     for raw in extract_div_blocks(popup, "class=\"property\">") {
         let txt = clean_html_text(&raw);
-        if !txt.is_empty() && !txt.starts_with("Quality:") {
+        let low = txt.to_ascii_lowercase();
+        if !txt.is_empty()
+            && !txt.starts_with("Quality:")
+            && !low.starts_with("id:")
+            && !low.starts_with("act:")
+        {
             data.properties.push(txt);
         }
     }
 
-    // Level requirement
+    // Level requirement (supports both `Requires Level 44` and `Requires Level (12-70)`)
     for raw in extract_div_blocks(popup, "class=\"requirements\">") {
         let txt = clean_html_text(&raw);
         if let Some(rest) = txt.split("Requires Level").nth(1) {
-            let digits: String = rest
-                .trim()
+            let trimmed = rest.trim().trim_start_matches('(');
+            let digits: String = trimmed
                 .chars()
                 .take_while(|c| c.is_ascii_digit())
                 .collect();
@@ -864,22 +1434,45 @@ fn parse_poedb_popup_html(html: &str) -> Option<PoedbTooltipData> {
         }
     }
 
-    // Implicit modifiers
-    for raw in extract_div_blocks(popup, "class=\"implicitMod\">") {
-        for line in split_html_lines(&raw) {
-            if !line.is_empty() {
-                data.implicit_mods.push(line);
+    // Secondary description (Skill Gem / Support Gem / Tincture innate description)
+    for raw in extract_div_blocks(popup, "class=\"secDescrText\">") {
+        let lines = split_html_lines(&raw);
+        let joined = lines.join("\n");
+        if !joined.is_empty() {
+            data.sec_descr = joined;
+            break;
+        }
+    }
+
+    // Implicit & utility modifiers (including single-quoted Flask `class='utilityMod'`,
+    // skipping PoEDB internal datamined stats)
+    for marker in [
+        "class=\"implicitMod\">",
+        "class='implicitMod'>",
+        "class=\"utilityMod\">",
+        "class='utilityMod'>",
+    ] {
+        for raw in extract_div_blocks(popup, marker) {
+            for line in split_html_lines(&raw) {
+                if !line.is_empty() && !is_poedb_internal_stat(&raw, &line) {
+                    data.implicit_mods.push(clean_mod_line(&line));
+                }
             }
         }
     }
 
-    // Explicit modifiers
+    // Explicit modifiers (skipping PoEDB internal datamined stats)
     for raw in extract_div_blocks(popup, "class=\"explicitMod\">") {
         for line in split_html_lines(&raw) {
-            if !line.is_empty() {
-                data.explicit_mods.push(line);
+            if !line.is_empty() && !is_poedb_internal_stat(&raw, &line) {
+                data.explicit_mods.push(clean_mod_line(&line));
             }
         }
+    }
+
+    // Corrupted indicator (e.g. The Adorned)
+    if popup.contains("class=\"corrupted\"") {
+        data.corrupted = true;
     }
 
     // Flavour text
@@ -904,18 +1497,269 @@ fn parse_poedb_popup_html(html: &str) -> Option<PoedbTooltipData> {
         }
     }
 
-    // Fallback official WebP artwork from PoEDB
-    if let Some(img_idx) = popup.find("class=\"itemboximage\"") {
-        let after = &popup[img_idx..];
+    // Foulborn unique mutation table from base unique's PoEDB page
+    if is_foulborn {
+        let (reps, muts) = extract_poedb_foulborn_mutations(html, variant);
+        data.foulborn_replaced_mods = reps;
+        data.mutated_mods = muts;
+    }
+
+    // Fallback official WebP artwork from PoEDB (skip Hidden1x1 placeholder sprites)
+    if let Some(img_idx) = html.find("class=\"itemboximage\"") {
+        let end_img = html.floor_char_boundary(html.len().min(img_idx + 600));
+        let after = &html[img_idx..end_img];
         if let Some(src_idx) = after.find("src=\"https://") {
             let s = src_idx + 5;
             if let Some(q) = after[s..].find('"') {
-                data.icon = after[s..s + q].to_string();
+                let candidate = &after[s..s + q];
+                if !candidate.contains("Hidden1x1") {
+                    data.icon = candidate.to_string();
+                }
             }
         }
     }
 
     Some(data)
+}
+
+fn adapt_flask_count_mods(mods: &mut [String], variant: &str) {
+    let head = variant.split(',').next().unwrap_or("").trim();
+    let Some(num_str) = head.strip_suffix(" Flasks").map(str::trim) else {
+        return;
+    };
+    let Ok(flask_n) = num_str.parse::<u32>() else {
+        return;
+    };
+    if !(1..=5).contains(&flask_n) {
+        return;
+    }
+    for m in mods.iter_mut() {
+        for side in ["Leftmost", "Rightmost"] {
+            for pat in [
+                format!("{side} (2-4) Magic Utility Flasks"),
+                format!("{side} 2 Magic Utility Flasks"),
+                format!("{side} 3 Magic Utility Flasks"),
+                format!("{side} 4 Magic Utility Flasks"),
+            ] {
+                if m.contains(&pat) {
+                    *m = m.replace(&pat, &format!("{side} {flask_n} Magic Utility Flasks"));
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn apply_category_enrichment(
+    payload: &mut GoalDetailsPayload,
+    name: &str,
+    variant: &str,
+    raw_category: &str,
+) {
+    match raw_category {
+        "ClusterJewel" => {
+            if payload.properties.is_empty() {
+                payload.properties.push("Cluster Jewel".to_string());
+            }
+            for part in variant.split(',').map(str::trim) {
+                let low = part.to_ascii_lowercase();
+                if let Some(n_str) = low.strip_suffix(" passives").map(str::trim) {
+                    if let Ok(n) = n_str.parse::<u32>() {
+                        payload
+                            .enchant_mods
+                            .push(format!("Adds {n} Passive Skills"));
+                    }
+                } else if let Ok(ilvl) = part.trim_end_matches('+').parse::<u32>() {
+                    if ilvl >= 50 {
+                        payload.properties.push(format!("Item Level: {ilvl}"));
+                    }
+                }
+            }
+            if !name.is_empty() {
+                payload
+                    .enchant_mods
+                    .push(format!("Added Small Passive Skills grant: {name}"));
+            }
+            if payload.description.is_empty() {
+                payload.description = "Place into an allocated Jewel Socket on the Passive Skill Tree. Added passives do not interact with jewel radiuses. Right click to remove from the Socket.".to_string();
+            }
+        }
+        "ForbiddenJewel" => {
+            let var_low = variant.to_ascii_lowercase();
+            let (this_half, other_half) = if var_low.contains("forbidden flame") {
+                ("Forbidden Flame", "Forbidden Flesh")
+            } else if var_low.contains("forbidden flesh") {
+                ("Forbidden Flesh", "Forbidden Flame")
+            } else {
+                ("Forbidden Jewel", "the matching Forbidden Jewel")
+            };
+            if payload.base_type.is_empty() {
+                payload.base_type = this_half.to_string();
+            } else if !payload.base_type.to_ascii_lowercase().contains("forbidden") {
+                payload.base_type = format!("{this_half} ({})", payload.base_type);
+            }
+            if !payload.properties.iter().any(|p| p.starts_with("Limited To")) {
+                payload.properties.insert(0, "Limited To: 1".to_string());
+            }
+            let alloc = format!(
+                "Allocates {name} if you have the matching modifier on {other_half}"
+            );
+            if !payload
+                .explicit_mods
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(&alloc))
+            {
+                payload.explicit_mods.insert(0, alloc);
+            }
+            if payload.description.is_empty() {
+                payload.description = "Place into an allocated Jewel Socket on the Passive Skill Tree. Right click to remove from the Socket.".to_string();
+            }
+        }
+        "ImbuedGem" => {
+            if !variant.is_empty() {
+                payload
+                    .enchant_mods
+                    .push(format!("Imbued Support: {}", variant.trim()));
+            }
+        }
+        "ScryingOrb" => {
+            payload.base_type = "Scrying Orb".to_string();
+            if !name.is_empty() && !name.eq_ignore_ascii_case("Scrying Orb") {
+                payload
+                    .enchant_mods
+                    .push(format!("Scryed Map: {}", name.trim()));
+            }
+            if payload.explicit_mods.is_empty() {
+                payload
+                    .explicit_mods
+                    .push("Scries a Map on your Atlas".to_string());
+            }
+            if payload.description.is_empty() {
+                payload.description = "Right click on this item then left click on a Map on your Atlas to replace its Divination Card drops with those of the scryed Map.".to_string();
+            }
+        }
+        "Viscera" => {
+            if payload.properties.is_empty() {
+                payload.properties.push("Viscera".to_string());
+            }
+            if payload.description.is_empty() {
+                payload.description =
+                    "Can be placed into a Viscera slot to grant its effects.".to_string();
+            }
+        }
+        "Beast" => {
+            if payload.base_type.contains('|') {
+                let parts: Vec<&str> = payload.base_type.split('|').map(str::trim).collect();
+                if payload.properties.is_empty() {
+                    if let Some(&g) = parts.first().filter(|s| !s.is_empty()) {
+                        payload.properties.push(format!("Genus: {g}"));
+                    }
+                    if let Some(&grp) = parts.get(1).filter(|s| !s.is_empty()) {
+                        payload.properties.push(format!("Group: {grp}"));
+                    }
+                    if let Some(&fam) = parts.get(2).filter(|s| !s.is_empty()) {
+                        payload.properties.push(format!("Family: {fam}"));
+                    }
+                }
+                payload.base_type = "Bestiary Orb".to_string();
+            } else if payload.base_type.is_empty() {
+                payload.base_type = "Bestiary Orb".to_string();
+            }
+            if payload.description.is_empty() {
+                payload.description = "Right-click to add this to your bestiary.".to_string();
+            }
+        }
+        "ValdoMap" => {
+            let trimmed_var = variant.trim();
+            if !trimmed_var.is_empty() && !trimmed_var.eq_ignore_ascii_case("T0") {
+                payload
+                    .enchant_mods
+                    .push(format!("Reward: {trimmed_var}"));
+            }
+            if payload.properties.is_empty() {
+                payload.properties.push("Valdo's Puzzle Map".to_string());
+            }
+            if payload.description.is_empty() {
+                payload.description = "Travel to this Map by using it in a personal Map Device. Maps can only be used once.".to_string();
+            }
+        }
+        "Map" | "BlightedMap" | "BlightRavagedMap" => {
+            if !payload.properties.iter().any(|p| p.starts_with("Map Tier:")) {
+                if let Some(t_idx) = name.find("(Tier ") {
+                    let digits: String = name[t_idx + 6..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect();
+                    if !digits.is_empty() {
+                        payload.properties.push(format!("Map Tier: {digits}"));
+                    }
+                }
+            }
+            for boss in [
+                "Drox",
+                "Al-Hezmin",
+                "Baran",
+                "Veritania",
+                "The Constrictor",
+                "The Enslaver",
+                "The Eradicator",
+                "The Purifier",
+            ] {
+                if name.starts_with(boss) {
+                    payload
+                        .enchant_mods
+                        .push(format!("Area is influenced by {boss}"));
+                    break;
+                }
+            }
+            if raw_category == "BlightedMap" && payload.explicit_mods.is_empty() {
+                payload
+                    .explicit_mods
+                    .push("Area is infested with Fungal Growths".to_string());
+                payload.explicit_mods.push(
+                    "Map's Item Quantity Modifiers also affect Blight Chest count at 20% value"
+                        .to_string(),
+                );
+            } else if raw_category == "BlightRavagedMap" && payload.explicit_mods.is_empty() {
+                payload
+                    .explicit_mods
+                    .push("Area is infested with Fungal Growths".to_string());
+                payload
+                    .explicit_mods
+                    .push("Blight-ravaged Map (up to 9 Oils can be Anointed)".to_string());
+            }
+            if payload.description.is_empty() {
+                payload.description = "Travel to this Map by using it in a personal Map Device. Maps can only be used once.".to_string();
+            }
+        }
+        "IncursionTemple" => {
+            if payload.base_type.is_empty() {
+                payload.base_type = "Chronicle of Atzoatl".to_string();
+            }
+            if payload.description.is_empty() {
+                payload.description = "Open a portal to the Temple of Atzoatl by using this item in a personal Map Device.".to_string();
+            }
+        }
+        "Invitation" if payload.description.is_empty() => {
+            payload.description =
+                "Open portals to this Boss encounter by using this item in a personal Map Device."
+                    .to_string();
+        }
+        _ => {}
+    }
+}
+
+fn dedup_preserve_order(items: &mut Vec<String>) {
+    let mut seen: Vec<String> = Vec::with_capacity(items.len());
+    items.retain(|s| {
+        let key = s.trim().to_ascii_lowercase();
+        if key.is_empty() || seen.iter().any(|x| x == &key) {
+            false
+        } else {
+            seen.push(key);
+            true
+        }
+    });
 }
 
 fn extract_div_blocks(html: &str, open_marker: &str) -> Vec<String> {
@@ -1177,12 +2021,179 @@ mod tests {
         assert_eq!(mb.flavour_text, "Rivers of power course through your veins.");
 
         // Regression test: multi-byte UTF-8 characters (`—` = 3 bytes) straddling byte 600 & 12,000 must never panic
-        let mut padded = String::from("<div class=\"newItemPopup\"><div class=\"itemName typeLine\"><span class=\"lc\">Heavy Belt</span></div><div class=\"itemboximage\">");
+        let mut padded = String::from("<div class=\"newItemPopup UniquePopup\"><div class=\"itemName\"><span class=\"lc\">Mageblood</span></div><div class=\"itemName typeLine\"><span class=\"lc\">Heavy Belt</span></div></div><div class=\"itemboximage\">");
         while padded.len() < 12_050 {
             padded.push('—');
         }
         let parsed_padded = parse_poedb_popup_html(&padded).expect("multibyte boundary safe");
         assert_eq!(parsed_padded.base_type, "Heavy Belt");
+    }
+
+    #[test]
+    fn parses_foulborn_multi_popup_gems_corrupted_and_filters_internal_poedb_stats() {
+        // 1. Mageblood page with Foulborn Uniques table underneath must NOT duplicate Leftmost mod
+        //    on normal Mageblood, AND must extract Foulborn Rightmost mutated mod when is_foulborn=true!
+        let mb_with_foulborn = r#"
+        <div class="newItemPopup UniquePopup  ">
+          <div class="itemHeader doubleLine">
+            <div class="itemName"><span class="lc">Mageblood</span></div>
+            <div class="itemName typeLine"><span class="lc">Heavy Belt</span></div>
+          </div>
+          <div class="content">
+            <div class="Stats">
+              <div class="property">Belts</div>
+              <div class="requirements">Requires Level <span class="colourDefault">44</span></div>
+              <div class="implicitMod">+(25-35) to Strength</div>
+              <div class="explicitMod">Magic Utility Flasks cannot be Used</div>
+              <div class="explicitMod">Leftmost <span class='mod-value'>(2<span class="ndash">—</span>4)</span> Magic Utility Flasks constantly apply their Flask Effects to you</div>
+            </div>
+            <div class="FlavourText">Rivers of power course through your veins.</div>
+          </div>
+        </div>
+        <div class="card mb-2">
+          <h5 class="card-header">Foulborn Uniques /1 </h5>
+          <table><tbody><tr><td>
+            <div class="explicitMod">Leftmost <span class='mod-value'>(2<span class="ndash">—</span>4)</span> Magic Utility Flasks constantly apply their Flask Effects to you</div>
+            <div><span class="mutatedMod"><div>Rightmost <span class='mod-value'>(2<span class="ndash">—</span>4)</span> Magic Utility Flasks constantly apply their Flask Effects to you</div></span></div>
+          </td></tr></tbody></table>
+        </div>
+        "#;
+        let normal_mb = parse_poedb_popup_html_for_category(
+            mb_with_foulborn,
+            "UniqueAccessory",
+            false,
+            "5 Flasks, Heavy Belt",
+        )
+        .expect("normal mageblood");
+        assert_eq!(normal_mb.explicit_mods.len(), 2, "must not scrape Foulborn table into normal popup");
+        assert!(normal_mb.mutated_mods.is_empty());
+
+        let mut foulborn_mb = parse_poedb_popup_html_for_category(
+            mb_with_foulborn,
+            "UniqueAccessory",
+            true,
+            "5 Flasks, Heavy Belt",
+        )
+        .expect("foulborn mageblood");
+        assert_eq!(
+            foulborn_mb.foulborn_replaced_mods,
+            vec!["Leftmost (2-4) Magic Utility Flasks constantly apply their Flask Effects to you"]
+        );
+        adapt_flask_count_mods(&mut foulborn_mb.mutated_mods, "5 Flasks, Heavy Belt");
+        assert_eq!(
+            foulborn_mb.mutated_mods,
+            vec!["Rightmost 5 Magic Utility Flasks constantly apply their Flask Effects to you"]
+        );
+
+        // 2. Multi-popup pages: Diamond Flask skips GemPopup buff; Screaming Invitation skips craftPopup;
+        //    Cortex picks UniquePopup over NormalItemPopup.
+        let flask_html = r#"
+        <div class="newItemPopup GemPopup  "><div class="content"><div class="Stats"><div class="secDescrText">Buff</div><div class="explicitMod">critical_strike_chance_+%</div></div></div></div>
+        <div class="newItemPopup NormalPopup  "><div class="content"><div class="Stats"><div class="property">Utility Flasks</div><div class="property">Lasts 6 Seconds</div><div class="explicitMod">100% increased Global Critical Strike Chance</div></div></div></div>
+        "#;
+        let fl = parse_poedb_popup_html_for_category(flask_html, "Flask", false, "85+")
+            .expect("diamond flask");
+        assert_eq!(fl.properties, vec!["Utility Flasks", "Lasts 6 Seconds"]);
+        assert_eq!(
+            fl.explicit_mods,
+            vec!["100% increased Global Critical Strike Chance"]
+        );
+
+        let inv_html = r#"
+        <div id="craftPopup" class="newItemPopup normalPopup  "><div class="itemName typeLine"><span class="lc">Crafting Project</span></div></div>
+        <div class="newItemPopup NormalPopup  "><div class="content"><div class="Stats"><div class="property">Misc Map Items</div><div class="property">Area Level: 84</div></div><div class="default fst-italic">Open portals to The Eater of Worlds.</div></div></div>
+        "#;
+        let inv = parse_poedb_popup_html_for_category(inv_html, "Invitation", false, "")
+            .expect("screaming invitation");
+        assert_eq!(inv.properties, vec!["Misc Map Items", "Area Level: 84"]);
+        assert!(inv.description.contains("Eater of Worlds"));
+
+        // 3. Tabula Rasa filters internal `<span class="secondary">` stats and cleans `[Six Linked]`
+        let tabula_html = r#"
+        <div class="newItemPopup UniquePopup  ">
+          <div class="itemHeader doubleLine"><div class="itemName"><span class="lc">Tabula Rasa</span></div><div class="itemName typeLine"><span class="lc">Simple Robe</span></div></div>
+          <div class="content"><div class="Stats">
+            <div class="property">Body Armours</div>
+            <div class="explicitMod"><span class="secondary">local six linked white sockets [1]</span></div>
+            <div class="explicitMod">[Six Linked]</div>
+            <div class="explicitMod">[Sockets are White]</div>
+          </div></div>
+        </div>
+        "#;
+        let tab = parse_poedb_popup_html_for_category(tabula_html, "UniqueArmour", false, "")
+            .expect("tabula");
+        assert_eq!(tab.explicit_mods, vec!["Six Linked", "Sockets are White"]);
+
+        // 4. Skill Gem secDescrText & The Adorned corrupted flag
+        let gem_html = r#"
+        <div class="newItemPopup GemPopup  ">
+          <div class="content"><div class="Stats">
+            <div class="property">Spell, AoE, Chaos</div>
+            <div class="requirements">Requires Level (12-70)</div>
+            <div class="secDescrText">Releases a delayed burst of chaos and lightning damage.</div>
+            <div class="explicitMod">Deals 22 to 440 Chaos Damage</div>
+            <div class="corrupted">Corrupted</div>
+          </div></div>
+        </div>
+        "#;
+        let gem = parse_poedb_popup_html_for_category(gem_html, "SkillGem", false, "21/23c")
+            .expect("skill gem");
+        assert_eq!(gem.level_required, Some(12));
+        assert!(gem.sec_descr.contains("delayed burst"));
+        assert!(gem.corrupted);
+
+        // 5. Category synthesis & candidate slugs across all special categories
+        assert!(is_exchange_category("Astrolabe"));
+        assert!(is_exchange_category("Thread"));
+        assert_eq!(
+            poedb_candidate_slugs("Foulborn Mageblood", "Heavy Belt", "UniqueAccessory"),
+            vec!["Mageblood", "Foulborn_Mageblood"]
+        );
+        assert_eq!(
+            poedb_candidate_slugs(
+                "Vaal Ice Nova (Ice Nova of Deep Freeze)",
+                "",
+                "SkillGem"
+            )[0],
+            "Ice_Nova_of_Deep_Freeze"
+        );
+        assert_eq!(
+            poedb_candidate_slugs("Defiled Cathedral", "Scrying Orb", "ScryingOrb"),
+            vec!["Scrying_Orb"]
+        );
+
+        let mut cj = GoalDetailsPayload {
+            icon: String::new(),
+            base_type: "Small Cluster Jewel".to_string(),
+            level_required: None,
+            item_class: 2,
+            properties: Vec::new(),
+            enchant_mods: Vec::new(),
+            implicit_mods: Vec::new(),
+            explicit_mods: Vec::new(),
+            mutated_mods: Vec::new(),
+            sec_descr: String::new(),
+            corrupted: false,
+            flavour_text: String::new(),
+            description: String::new(),
+            tooltip_rev: GOAL_TOOLTIP_REV,
+            listing_count: 0,
+            last_unit_chaos: 500.0,
+            history: Vec::new(),
+        };
+        apply_category_enrichment(
+            &mut cj,
+            "6% increased Mana Reservation Efficiency of Skills",
+            "3 passives, 84",
+            "ClusterJewel",
+        );
+        assert!(cj.properties.iter().any(|p| p == "Item Level: 84"));
+        assert!(cj.enchant_mods.iter().any(|m| m == "Adds 3 Passive Skills"));
+        assert!(cj
+            .enchant_mods
+            .iter()
+            .any(|m| m.contains("Mana Reservation Efficiency")));
+        assert!(cj.description.contains("Passive Skill Tree"));
     }
 
     #[test]
@@ -1211,5 +2222,106 @@ mod tests {
         assert_eq!(canonical_item_class("Currency", None), 5);
         assert_eq!(canonical_item_class("Fragment", None), 5);
         assert_eq!(canonical_item_class("Scarab", None), 5);
+    }
+
+    #[test]
+    #[ignore = "Live network audit against poe.ninja + poedb.tw across all 42 categories"]
+    fn live_smoke_all_categories() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let client = reqwest::Client::builder()
+            .user_agent("PoE-Wealth-LiveAudit/1.0")
+            .build()
+            .unwrap();
+        let cases = [
+            ("UniqueAccessory", "Foulborn Mageblood", "5 Flasks, Heavy Belt"),
+            ("UniqueAccessory", "Foulborn Mageblood", "4 Flasks, Heavy Belt"),
+            ("UniqueAccessory", "Mageblood", "5 Flasks, Heavy Belt"),
+            ("UniqueAccessory", "Curio of Consumption", "Primordial Fragment"),
+            ("UniqueArmour", "Tabula Rasa", "Simple Robe, 6L"),
+            ("UniqueArmour", "Foulborn Aegis Aurora", "No Reflect, Champion Kite Shield"),
+            ("UniqueWeapon", "Foulborn The Squire", "Elegant Round Shield"),
+            ("UniqueJewel", "The Adorned", "Crimson Jewel"),
+            ("UniqueJewel", "Cooperation", "Vaal Aspect"),
+            ("UniqueMap", "Cortex", "T0"),
+            ("UniqueRelic", "The Night Lamp", "Relic"),
+            ("UniqueTincture", "Wildfire Phloem", "Tincture"),
+            ("UniqueFlask", "Progenesis", ""),
+            ("ShrineBelt", "Screams of the Desiccated", "Acceleration, Impenetrable"),
+            ("DivinationCard", "The Apothecary", ""),
+            ("Currency", "Mirror of Kalandra", ""),
+            ("Fragment", "Voidborn Reliquary Key", ""),
+            ("Essence", "Deafening Essence of Greed", ""),
+            ("Fossil", "Faceted Fossil", ""),
+            ("Resonator", "Powerful Chaotic Resonator", ""),
+            ("Oil", "Golden Oil", ""),
+            ("DeliriumOrb", "Cartographer's Delirium Orb", ""),
+            ("Tattoo", "Tattoo of the Hinekora Warmonger", ""),
+            ("Omen", "Omen of Connections", ""),
+            ("Runegraft", "Runegraft of the Angler", ""),
+            ("AllflameEmber", "Allflame Ember of the Divine", ""),
+            ("EnshroudingCrystal", "Maraketh Enshrouding Crystal", ""),
+            ("Artifact", "Exotic Coinage", ""),
+            ("Ducat", "Merrick's Ducat", ""),
+            ("Astrolabe", "Royal Astrolabe", ""),
+            ("Thread", "Abyss Thread", ""),
+            ("Wombgift", "Mysterious Wombgift", "84"),
+            ("Viscera", "Coven Queen's Crown", "+# to maximum number of Spectres"),
+            ("Beast", "Fenumal Plagued Arachnid", ""),
+            ("Corpse", "Perfect Forest Tiger", ""),
+            ("Invitation", "Screaming Invitation", ""),
+            ("Flask", "Diamond Flask", "85+"),
+            ("SkillGem", "Voltaxic Burst", "20/20"),
+            ("SkillGem", "Vaal Ice Nova (Ice Nova of Deep Freeze)", "20/20c"),
+            ("ImbuedGem", "Voltaxic Burst", "Increased Critical Damage"),
+            ("ForbiddenJewel", "Master Surgeon", "Forbidden Flame, Master Surgeon"),
+            ("ClusterJewel", "6% increased Mana Reservation Efficiency of Skills", "3 passives, 84"),
+            ("ScryingOrb", "Defiled Cathedral", ""),
+            ("IncursionTemple", "Apex of Ascension (Tier 3)", "Temple"),
+            ("ValdoMap", "Filthy Frontier", "T0"),
+            ("Map", "Drox Vaal Temple Map", "T0, Atlas"),
+            ("BlightedMap", "Blighted Map (Tier 16)", "T0, Gen-24"),
+            ("BlightRavagedMap", "Blight-ravaged Map (Tier 16)", "T0, Gen-24"),
+        ];
+        rt.block_on(async {
+            let mut failures = Vec::new();
+            for (cat, name, var) in cases {
+                let res = fetch_goal_item_details_with_client(
+                    &client, "Covens", name, var, cat, None, 240.0,
+                )
+                .await
+                .unwrap();
+                let has_body = !res.enchant_mods.is_empty()
+                    || !res.implicit_mods.is_empty()
+                    || !res.explicit_mods.is_empty()
+                    || !res.mutated_mods.is_empty()
+                    || !res.sec_descr.is_empty()
+                    || !res.description.is_empty()
+                    || !res.flavour_text.is_empty();
+                println!(
+                    "[{:4}] {:18} | {:40} | base={:?} props={} ench={} imp={} exp={} mut={} sec={} cor={} desc={} flav={} icon={}",
+                    if has_body { "OK" } else { "MISS" },
+                    cat,
+                    &name[..name.len().min(40)],
+                    res.base_type,
+                    res.properties.len(),
+                    res.enchant_mods.len(),
+                    res.implicit_mods.len(),
+                    res.explicit_mods.len(),
+                    res.mutated_mods.len(),
+                    !res.sec_descr.is_empty(),
+                    res.corrupted,
+                    !res.description.is_empty(),
+                    !res.flavour_text.is_empty(),
+                    !res.icon.is_empty(),
+                );
+                if name.contains("Mageblood") {
+                    println!("       imp={:?}\n       exp={:?}\n       mut={:?}", res.implicit_mods, res.explicit_mods, res.mutated_mods);
+                }
+                if !has_body {
+                    failures.push(format!("{cat}:{name}"));
+                }
+            }
+            assert!(failures.is_empty(), "Items missing tooltip body: {failures:?}");
+        });
     }
 }
