@@ -215,6 +215,37 @@ pub const DEFAULT_WINDOW_HEIGHT: f32 = 940.0;
 pub const MIN_WINDOW_WIDTH: f32 = 1240.0;
 pub const MIN_WINDOW_HEIGHT: f32 = 860.0;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GameMode {
+    #[default]
+    Poe1,
+    Poe2,
+}
+
+impl GameMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GameMode::Poe1 => "poe1",
+            GameMode::Poe2 => "poe2",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "poe2" | "poe 2" | "2" => GameMode::Poe2,
+            _ => GameMode::Poe1,
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            GameMode::Poe1 => "PoE 1",
+            GameMode::Poe2 => "PoE 2",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowGeometry {
     pub width: f32,
@@ -223,6 +254,7 @@ pub struct WindowGeometry {
     pub y: Option<f32>,
     pub maximized: bool,
     pub tab_order: Vec<String>,
+    pub game_mode: GameMode,
 }
 
 impl Default for WindowGeometry {
@@ -234,6 +266,7 @@ impl Default for WindowGeometry {
             y: None,
             maximized: false,
             tab_order: default_tab_order(),
+            game_mode: GameMode::Poe1,
         }
     }
 }
@@ -299,6 +332,9 @@ pub fn parse_window_ini(raw: &str) -> WindowGeometry {
                     .collect();
                 g.tab_order = normalize_tab_order(&parts);
             }
+            "game_mode" => {
+                g.game_mode = GameMode::from_str_lossy(val);
+            }
             _ => {}
         }
     }
@@ -318,6 +354,7 @@ pub fn format_window_ini(g: &WindowGeometry) -> String {
     out.push_str(&format!("maximized={}\n", g.maximized));
     let norm_tabs = normalize_tab_order(&g.tab_order);
     out.push_str(&format!("tab_order={}\n", norm_tabs.join(",")));
+    out.push_str(&format!("game_mode={}\n", g.game_mode.as_str()));
     out
 }
 
@@ -639,6 +676,7 @@ mod tests {
                 "snapshots".to_string(),
                 "settings".to_string(),
             ],
+            game_mode: GameMode::Poe2,
         };
         let ini = format_window_ini(&geom);
         let parsed = parse_window_ini(&ini);
@@ -650,6 +688,7 @@ mod tests {
         );
         assert_eq!(clamped.width, MIN_WINDOW_WIDTH);
         assert_eq!(clamped.height, MIN_WINDOW_HEIGHT);
+        assert_eq!(clamped.game_mode, GameMode::Poe1);
         let def = WindowGeometry::default();
         assert_eq!(def.width, DEFAULT_WINDOW_WIDTH);
         assert_eq!(def.height, DEFAULT_WINDOW_HEIGHT);

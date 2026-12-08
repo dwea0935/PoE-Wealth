@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::{
     default_currency_rate_pairs, guess_client_log_path, save_window_ini, AppConfig,
-    CurrencyRatePair, WindowGeometry,
+    CurrencyRatePair, GameMode, WindowGeometry,
 };
 use crate::goals::{estimate_goal_eta, format_eta_hours, GoalHistoryPoint, TrackedGoal};
 use crate::icons::{
@@ -20,6 +20,8 @@ use crate::tracker::{NetWorthPoint, PricedItemRow, TrackerCommand, TrackerHandle
 
 #[path = "character_ui.rs"]
 mod character_ui;
+#[path = "poe2_ui.rs"]
+mod poe2_ui;
 
 // Restrained obsidian / financial-terminal palette (zero neon, zero emoji)
 const BG_CANVAS: Color32 = Color32::from_rgb(11, 13, 17);
@@ -38,6 +40,9 @@ const TEXT_MUTED: Color32 = Color32::from_rgb(96, 107, 128);
 
 const ACCENT_GOLD: Color32 = Color32::from_rgb(212, 169, 91);
 const ACCENT_GOLD_DIM: Color32 = Color32::from_rgb(94, 76, 44);
+const POE2_ACCENT: Color32 = Color32::from_rgb(224, 138, 86);
+const POE2_ACCENT_DIM: Color32 = Color32::from_rgb(138, 79, 45);
+const POE2_ACCENT_FILL: Color32 = Color32::from_rgb(38, 23, 17);
 const ACCENT_HOVER_BLUE: Color32 = Color32::from_rgb(86, 165, 255);
 const ACCENT_GREEN: Color32 = Color32::from_rgb(78, 184, 137);
 const ACCENT_RED: Color32 = Color32::from_rgb(217, 107, 107);
@@ -174,6 +179,8 @@ struct GoalSearchItem {
 
 pub struct PoeWealthApp {
     handle: TrackerHandle,
+    game_mode: GameMode,
+    poe2_ui: poe2_ui::Poe2UiState,
     active_tab: NavTab,
     chart_unit: CurrencyUnit,
     table_unit: CurrencyUnit,
@@ -1003,8 +1010,11 @@ impl PoeWealthApp {
         };
 
         let tab_order = NavTab::order_from_keys(&window_geom.tab_order);
+        let initial_game_mode = window_geom.game_mode;
         Self {
             handle,
+            game_mode: initial_game_mode,
+            poe2_ui: poe2_ui::Poe2UiState::default(),
             active_tab: initial_tab,
             chart_unit: CurrencyUnit::Divine,
             table_unit: CurrencyUnit::Divine,
@@ -1294,27 +1304,40 @@ impl eframe::App for PoeWealthApp {
                 top: 16 + settle_px,
                 bottom: 16 - settle_px,
             }))
-            .show(ctx, |ui| match self.active_tab {
-                NavTab::Overview => self.render_overview(ui, &state),
-                NavTab::Snapshots => self.render_snapshots(ui, &state),
-                NavTab::Inventory => self.render_inventory(ui, &state),
-                NavTab::Goals => self.render_goals(ui, &state),
-                NavTab::Character => self.render_character(ui, &state),
-                NavTab::Settings => self.render_settings(ui, &state),
+            .show(ctx, |ui| match self.game_mode {
+                GameMode::Poe1 => match self.active_tab {
+                    NavTab::Overview => self.render_overview(ui, &state),
+                    NavTab::Snapshots => self.render_snapshots(ui, &state),
+                    NavTab::Inventory => self.render_inventory(ui, &state),
+                    NavTab::Goals => self.render_goals(ui, &state),
+                    NavTab::Character => self.render_character(ui, &state),
+                    NavTab::Settings => self.render_settings(ui, &state),
+                },
+                GameMode::Poe2 => match self.active_tab {
+                    NavTab::Overview => self.render_poe2_overview(ui),
+                    NavTab::Snapshots => self.render_poe2_snapshots(ui),
+                    NavTab::Inventory => self.render_poe2_inventory(ui),
+                    NavTab::Goals => self.render_poe2_goals(ui),
+                    NavTab::Character => self.render_poe2_character(ui),
+                    NavTab::Settings => self.render_poe2_settings(ui),
+                },
             });
 
         // Render Goals search dropdown AFTER CentralPanel so keystrokes update anchor & matches
         // on the exact same frame with zero 1-frame lag!
-        if self.goal_search_open && self.active_tab == NavTab::Goals {
+        if self.game_mode == GameMode::Poe1
+            && self.goal_search_open
+            && self.active_tab == NavTab::Goals
+        {
             self.render_goal_search_popup(ctx, &state);
-        } else if self.active_tab != NavTab::Goals {
+        } else if self.game_mode != GameMode::Poe1 || self.active_tab != NavTab::Goals {
             self.goal_search_open = false;
             self.goal_search_anim_h = 0.0;
         }
-        if self.active_tab != NavTab::Inventory {
+        if self.game_mode != GameMode::Poe1 || self.active_tab != NavTab::Inventory {
             self.stash_hover_key = None;
         }
-        if self.active_tab != NavTab::Settings {
+        if self.game_mode != GameMode::Poe1 || self.active_tab != NavTab::Settings {
             self.settings_league_open = false;
             self.open_settings_league_next_frame = false;
             self.settings_char_open = false;
@@ -1359,6 +1382,29 @@ impl eframe::App for PoeWealthApp {
 }
 
 impl PoeWealthApp {
+    fn active_mode_accent(&self) -> Color32 {
+        match self.game_mode {
+            GameMode::Poe1 => ACCENT_GOLD,
+            GameMode::Poe2 => POE2_ACCENT,
+        }
+    }
+
+    fn set_game_mode(&mut self, mode: GameMode) {
+        if self.game_mode != mode {
+            self.game_mode = mode;
+            self.window_geom.game_mode = mode;
+            self.window_geom_dirty = true;
+            self.last_window_change = Instant::now();
+            self.char_picker_open = false;
+            self.rates_picker_open = false;
+            self.goal_search_open = false;
+            self.settings_league_open = false;
+            self.open_settings_league_next_frame = false;
+            self.settings_char_open = false;
+            self.tab_anim_start = Instant::now();
+        }
+    }
+
     fn switch_tab(&mut self, next: NavTab) {
         if self.active_tab != next {
             self.tab_lip_from = self.tab_last_bounds;
@@ -1441,12 +1487,15 @@ impl PoeWealthApp {
                 self.render_folder_tabs(ui, state);
             });
 
-        if self.char_picker_open {
+        if self.game_mode == GameMode::Poe1 && self.char_picker_open {
             self.render_char_picker_popup(ctx, state);
         }
-        if self.rates_picker_open && self.active_tab == NavTab::Overview {
+        if self.game_mode == GameMode::Poe1
+            && self.rates_picker_open
+            && self.active_tab == NavTab::Overview
+        {
             self.render_currency_rates_popup(ctx, state);
-        } else if self.active_tab != NavTab::Overview {
+        } else if self.game_mode != GameMode::Poe1 || self.active_tab != NavTab::Overview {
             self.rates_picker_open = false;
         }
     }
@@ -2847,6 +2896,7 @@ impl PoeWealthApp {
             ui.ctx().request_repaint();
         }
 
+        let mode_accent = self.active_mode_accent();
         let paint_tab = |ui: &egui::Ui,
                          tab: NavTab,
                          x: f32,
@@ -2854,7 +2904,7 @@ impl PoeWealthApp {
                          hovered: bool,
                          is_dragged: bool|
          -> (f32, f32, f32) {
-            paint_folder_tab_cap(
+            paint_folder_tab_cap_accent(
                 ui,
                 tab.label(),
                 x,
@@ -2864,6 +2914,7 @@ impl PoeWealthApp {
                 self.active_tab == tab,
                 hovered,
                 is_dragged,
+                mode_accent,
             )
         };
 
@@ -2892,7 +2943,7 @@ impl PoeWealthApp {
             self.tab_lip_from = None;
         }
         if let Some((al, ar, at)) = active_bounds {
-            let animating = paint_folder_shelf_hairline_and_lip(
+            let animating = paint_folder_shelf_hairline_and_lip_accent(
                 ui.painter(),
                 full_rect.left() - 24.0,
                 full_rect.right() + 24.0,
@@ -2901,11 +2952,122 @@ impl PoeWealthApp {
                 self.tab_lip_from,
                 self.tab_anim_start,
                 active_drag_left.is_some(),
+                mode_accent,
             );
             if animating {
                 ui.ctx().request_repaint();
             }
             self.tab_last_bounds = Some((al, ar));
+        }
+
+        // 4. Right-aligned 1-click `[ PoE 1 | PoE 2 ]` game mode segmented toggle on the folder-tab strip
+        let switch_w = 122.0_f32;
+        let switch_h = 24.0_f32;
+        if full_rect.right() - strip_right >= switch_w + 16.0 {
+            let switch_y = ((slot_top + 4.0 + shelf_y - 3.0) * 0.5 - switch_h * 0.5).round();
+            let switch_rect = egui::Rect::from_min_size(
+                egui::pos2((full_rect.right() - switch_w).round(), switch_y),
+                Vec2::new(switch_w, switch_h),
+            );
+            let inner_pad = 2.0_f32;
+            let seg_w = (switch_rect.width() - inner_pad * 2.0) * 0.5;
+            let seg_h = switch_rect.height() - inner_pad * 2.0;
+            let poe1_rect = egui::Rect::from_min_size(
+                egui::pos2(switch_rect.left() + inner_pad, switch_rect.top() + inner_pad),
+                Vec2::new(seg_w, seg_h),
+            );
+            let poe2_rect = egui::Rect::from_min_size(
+                egui::pos2(poe1_rect.right(), switch_rect.top() + inner_pad),
+                Vec2::new(seg_w, seg_h),
+            );
+
+            let r1 = ui.interact(
+                poe1_rect,
+                egui::Id::new("game_mode_switch_poe1"),
+                egui::Sense::click(),
+            );
+            let r2 = ui.interact(
+                poe2_rect,
+                egui::Id::new("game_mode_switch_poe2"),
+                egui::Sense::click(),
+            );
+
+            let slide_t = ui.ctx().animate_bool_with_time(
+                egui::Id::new("game_mode_switch_slide"),
+                self.game_mode == GameMode::Poe2,
+                0.14,
+            );
+            let p = ui.painter();
+            p.rect_filled(switch_rect, CornerRadius::same(4), BG_INPUT);
+            p.rect_stroke(
+                switch_rect,
+                CornerRadius::same(4),
+                Stroke::new(1.0_f32, BORDER_STRONG),
+                egui::StrokeKind::Inside,
+            );
+
+            let thumb_x = egui::lerp(poe1_rect.left()..=poe2_rect.left(), slide_t);
+            let thumb_rect = egui::Rect::from_min_size(
+                egui::pos2(thumb_x, poe1_rect.top()),
+                Vec2::new(seg_w, seg_h),
+            );
+            let thumb_fill = lerp_color(
+                Color32::from_rgb(35, 29, 19),
+                POE2_ACCENT_FILL,
+                slide_t,
+            );
+            let thumb_stroke = lerp_color(ACCENT_GOLD_DIM, POE2_ACCENT_DIM, slide_t);
+            p.rect_filled(thumb_rect, CornerRadius::same(3), thumb_fill);
+            p.rect_stroke(
+                thumb_rect,
+                CornerRadius::same(3),
+                Stroke::new(1.0_f32, thumb_stroke),
+                egui::StrokeKind::Inside,
+            );
+
+            let p1_col = if self.game_mode == GameMode::Poe1 {
+                ACCENT_GOLD
+            } else if r1.hovered() {
+                TEXT_PRIMARY
+            } else {
+                TEXT_MUTED
+            };
+            let p2_col = if self.game_mode == GameMode::Poe2 {
+                POE2_ACCENT
+            } else if r2.hovered() {
+                TEXT_PRIMARY
+            } else {
+                TEXT_MUTED
+            };
+            p.text(
+                poe1_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                GameMode::Poe1.short_label(),
+                Self::font_semibold(10.5),
+                p1_col,
+            );
+            p.text(
+                poe2_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                GameMode::Poe2.short_label(),
+                Self::font_semibold(10.5),
+                p2_col,
+            );
+
+            if r1
+                .on_hover_text("Switch to Path of Exile 1 (live stash, pricing & snapshots)")
+                .clicked()
+            {
+                self.set_game_mode(GameMode::Poe1);
+                ui.ctx().request_repaint();
+            }
+            if r2
+                .on_hover_text("Switch to Path of Exile 2 (UI scaffold, API integration pending)")
+                .clicked()
+            {
+                self.set_game_mode(GameMode::Poe2);
+                ui.ctx().request_repaint();
+            }
         }
 
         if let Some(next) = clicked_tab {
@@ -3083,31 +3245,42 @@ impl PoeWealthApp {
             |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
 
+                let is_poe2 = self.game_mode == GameMode::Poe2;
+                let mode_accent = self.active_mode_accent();
+
                 // --- FAR LEFT: App Icon sized so its visible dark obsidian tile spans EXACTLY `CONTENT_H` (48x48, y=10..58) ---
                 let (logo_rect, _) =
                     ui.allocate_exact_size(Vec2::splat(CONTENT_H), egui::Sense::hover());
-                // `paint_poe_wealth_logo` draws its rounded tile inside `[6..122]` of `128`,
+                // `paint_poe_wealth_logo_tinted` draws its rounded tile inside `[6..122]` of `128`,
                 // so expanding by `CONTENT_H * (6 / 116)` aligns the visible tile edges 1:1 with Row 1 top & Row 2 bottom!
-                paint_poe_wealth_logo(ui.painter(), logo_rect.expand(CONTENT_H * (6.0 / 116.0)));
+                paint_poe_wealth_logo_tinted(
+                    ui.painter(),
+                    logo_rect.expand(CONTENT_H * (6.0 / 116.0)),
+                    mode_accent,
+                );
                 ui.add_space(12.0);
 
                 // --- LEFT 2x2 TYPOGRAPHY BLOCK (pixel-aligned to Row 1 & Row 2) ---
-                let active_league = if self.settings_dirty
-                    && !self.draft_cfg.league.trim().is_empty()
-                {
+                let active_league = if is_poe2 {
+                    self.poe2_ui.league.clone()
+                } else if self.settings_dirty && !self.draft_cfg.league.trim().is_empty() {
                     self.draft_cfg.league.trim().to_string()
                 } else if !state.config.league.trim().is_empty() {
                     state.config.league.trim().to_string()
                 } else {
                     "Select League".to_string()
                 };
-                let char_label = if !state.config.character_name.is_empty() {
+                let char_label = if is_poe2 {
+                    "No PoE 2 character"
+                } else if !state.config.character_name.is_empty() {
                     state.config.character_name.as_str()
                 } else {
                     "Select character"
                 };
 
-                let meta_txt = if !state.config.character_name.is_empty() {
+                let meta_txt = if is_poe2 {
+                    "PoE 2 · UI Scaffold".to_string()
+                } else if !state.config.character_name.is_empty() {
                     let gear_match = state.character_gear.as_ref().filter(|g| {
                         g.character_name
                             .eq_ignore_ascii_case(&state.config.character_name)
@@ -3197,14 +3370,14 @@ impl PoeWealthApp {
                 );
                 let league_hovered = league_resp.hovered();
                 let league_txt_col = if league_hovered {
-                    ACCENT_GOLD
-                } else if state.config.league.trim().is_empty() && !self.settings_dirty {
+                    mode_accent
+                } else if !is_poe2 && state.config.league.trim().is_empty() && !self.settings_dirty {
                     TEXT_MUTED
                 } else {
                     TEXT_SECONDARY
                 };
                 let league_line_col = if league_hovered {
-                    ACCENT_GOLD
+                    mode_accent
                 } else {
                     Color32::from_rgba_unmultiplied(148, 160, 180, 105)
                 };
@@ -3241,19 +3414,27 @@ impl PoeWealthApp {
                 if league_resp.clicked() {
                     self.char_picker_open = false;
                     self.switch_tab(NavTab::Settings);
-                    self.open_settings_league_next_frame = true;
-                    ui.ctx().request_repaint();
+                    if !is_poe2 {
+                        self.open_settings_league_next_frame = true;
+                        ui.ctx().request_repaint();
+                    }
                 }
-                let mut league_tip = format!("Active League: {active_league}");
-                if !state.prices.league.is_empty()
-                    && !state.prices.league.eq_ignore_ascii_case(&active_league)
-                {
-                    league_tip.push_str(&format!(
-                        "\nPricing reference: {} (poe.ninja)",
-                        state.prices.league
-                    ));
-                }
-                league_tip.push_str("\nClick to open League selector in Settings");
+                let mut league_tip = if is_poe2 {
+                    format!("PoE 2 Draft League: {active_league}\nClick to open PoE 2 Settings")
+                } else {
+                    let mut tip = format!("Active League: {active_league}");
+                    if !state.prices.league.is_empty()
+                        && !state.prices.league.eq_ignore_ascii_case(&active_league)
+                    {
+                        tip.push_str(&format!(
+                            "\nPricing reference: {} (poe.ninja)",
+                            state.prices.league
+                        ));
+                    }
+                    tip.push_str("\nClick to open League selector in Settings");
+                    tip
+                };
+                let _ = &mut league_tip;
                 league_resp.on_hover_text(league_tip);
 
                 // Row 2 Col 1: Clickable underscored CharacterName cap-centered on `row2_cy`
@@ -3264,10 +3445,16 @@ impl PoeWealthApp {
                 let char_resp = ui.interact(
                     char_hit_rect,
                     ui.id().with("header_char_link"),
-                    egui::Sense::click(),
+                    if is_poe2 {
+                        egui::Sense::hover()
+                    } else {
+                        egui::Sense::click()
+                    },
                 );
-                let char_active = self.char_picker_open || char_resp.hovered();
-                let char_txt_col = if char_active {
+                let char_active = !is_poe2 && (self.char_picker_open || char_resp.hovered());
+                let char_txt_col = if is_poe2 {
+                    TEXT_MUTED
+                } else if char_active {
                     ACCENT_GOLD
                 } else if state.config.character_name.is_empty() {
                     TEXT_MUTED
@@ -3302,34 +3489,40 @@ impl PoeWealthApp {
                     char_galley,
                     char_txt_col,
                 );
-                ui.painter().line_segment(
-                    [
-                        egui::pos2(col1_x, char_ul_y),
-                        egui::pos2(col1_x + char_text_w, char_ul_y),
-                    ],
-                    Stroke::new(1.0_f32, char_line_col),
-                );
-
-                self.char_trigger_rect = char_hit_rect;
-                self.char_picker_anchor =
-                    egui::pos2((char_hit_rect.left() - 8.0).max(12.0), char_hit_rect.bottom() + 4.0);
-                if char_resp.clicked() {
-                    self.char_picker_open = !self.char_picker_open;
+                if !is_poe2 {
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(col1_x, char_ul_y),
+                            egui::pos2(col1_x + char_text_w, char_ul_y),
+                        ],
+                        Stroke::new(1.0_f32, char_line_col),
+                    );
+                    self.char_trigger_rect = char_hit_rect;
+                    self.char_picker_anchor = egui::pos2(
+                        (char_hit_rect.left() - 8.0).max(12.0),
+                        char_hit_rect.bottom() + 4.0,
+                    );
+                    if char_resp.clicked() {
+                        self.char_picker_open = !self.char_picker_open;
+                    }
+                    char_resp.on_hover_text("Click to switch active character");
+                } else {
+                    char_resp.on_hover_text("PoE 2 character sync will connect once API is wired");
                 }
-                char_resp.on_hover_text("Click to switch active character");
 
-                // Row 2 Col 2: `Lv. XX, Ascendancy` cap-centered on `row2_cy` and aligned to `col2_x`
+                // Row 2 Col 2: `Lv. XX, Ascendancy` (PoE 1) or `PoE 2 · UI Scaffold` (PoE 2)
                 if !meta_txt.is_empty() {
+                    let meta_col = if is_poe2 { POE2_ACCENT } else { TEXT_MUTED };
                     let meta_galley = ui.painter().layout_no_wrap(
                         meta_txt,
                         link_font,
-                        TEXT_MUTED,
+                        meta_col,
                     );
                     let meta_y = (row2_cy - link_cap_off).round();
                     ui.painter().galley(
                         egui::pos2(col2_x, meta_y),
                         meta_galley,
-                        TEXT_MUTED,
+                        meta_col,
                     );
                 }
 
@@ -3384,24 +3577,24 @@ impl PoeWealthApp {
                                                 rect,
                                                 CornerRadius::same(3),
                                                 Color32::from_rgba_unmultiplied(
-                                                    ACCENT_GOLD.r(),
-                                                    ACCENT_GOLD.g(),
-                                                    ACCENT_GOLD.b(),
+                                                    mode_accent.r(),
+                                                    mode_accent.g(),
+                                                    mode_accent.b(),
                                                     fill_alpha,
                                                 ),
                                                 Stroke::new(
                                                     1.0_f32,
                                                     Color32::from_rgba_unmultiplied(
-                                                        ACCENT_GOLD.r(),
-                                                        ACCENT_GOLD.g(),
-                                                        ACCENT_GOLD.b(),
+                                                        mode_accent.r(),
+                                                        mode_accent.g(),
+                                                        mode_accent.b(),
                                                         stroke_alpha,
                                                     ),
                                                 ),
                                                 egui::StrokeKind::Inside,
                                             );
                                         }
-                                        let fg = lerp_color(TEXT_SECONDARY, ACCENT_GOLD, ease);
+                                        let fg = lerp_color(TEXT_SECONDARY, mode_accent, ease);
                                         draw_icon(ui.painter(), rect, fg);
                                         let clicked = resp.on_hover_text(tip).clicked();
                                         (rect, clicked)
@@ -3604,6 +3797,38 @@ impl PoeWealthApp {
                                         enabled && clicked
                                     };
 
+                                    // 4-6. Header Sync & Price action buttons (disabled cleanly in PoE 2 scaffold mode)
+                                    if is_poe2 {
+                                        let _ = render_action_btn(
+                                            ui,
+                                            "Sync Stash",
+                                            96.0,
+                                            false,
+                                            POE2_ACCENT,
+                                            POE2_ACCENT_DIM,
+                                            Some("PoE 2 stash API integration pending"),
+                                        );
+                                        ui.add_space(BTN_GAP);
+                                        let _ = render_action_btn(
+                                            ui,
+                                            "Sync Char",
+                                            92.0,
+                                            false,
+                                            POE2_ACCENT,
+                                            POE2_ACCENT_DIM,
+                                            Some("PoE 2 character API integration pending"),
+                                        );
+                                        ui.add_space(BTN_GAP);
+                                        let _ = render_action_btn(
+                                            ui,
+                                            "Update Prices",
+                                            108.0,
+                                            false,
+                                            POE2_ACCENT,
+                                            POE2_ACCENT_DIM,
+                                            Some("PoE 2 pricing API integration pending"),
+                                        );
+                                    } else {
                                     // 4. Sync Stash button
                                     if sync_running {
                                         if render_action_btn(
@@ -3844,12 +4069,53 @@ impl PoeWealthApp {
                                         self.handle
                                             .send(TrackerCommand::RefreshPrices { force: true });
                                     }
+                                    }
                                 },
                             );
 
                             ui.add_space(ROW_GAP);
 
                             // --- Row 2 (`17px`): Status text + progress counter + [Quota]/[Trade] on EXACT same baseline (`row2_cy`) ---
+                            if is_poe2 {
+                                let (status_row_rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(block_w, BOT_ROW_H),
+                                    egui::Sense::hover(),
+                                );
+                                let tag_galley = ui.painter().layout_no_wrap(
+                                    "[PoE 2 Ready]".to_string(),
+                                    mono_status_font.clone(),
+                                    POE2_ACCENT,
+                                );
+                                let tag_x = (status_row_rect.right() - tag_galley.size().x).round();
+                                let tag_y = (row2_cy - mono_cap_off).round();
+                                ui.painter().galley(
+                                    egui::pos2(tag_x, tag_y),
+                                    tag_galley,
+                                    POE2_ACCENT,
+                                );
+                                let msg_max_w = (tag_x - BTN_GAP - status_row_rect.left()).max(40.0);
+                                let mut msg_job = egui::text::LayoutJob::single_section(
+                                    "PoE 2 mode active  ·  API integration pending".to_string(),
+                                    egui::TextFormat {
+                                        font_id: status_font,
+                                        color: TEXT_SECONDARY,
+                                        ..Default::default()
+                                    },
+                                );
+                                msg_job.wrap = egui::text::TextWrapping {
+                                    max_width: msg_max_w,
+                                    max_rows: 1,
+                                    break_anywhere: true,
+                                    overflow_character: Some('…'),
+                                };
+                                let msg_galley = ui.painter().layout_job(msg_job);
+                                let msg_y = (row2_cy - status_cap_off).round();
+                                ui.painter().galley(
+                                    egui::pos2(status_row_rect.left(), msg_y),
+                                    msg_galley,
+                                    TEXT_SECONDARY,
+                                );
+                            } else {
                             let stash_pacing = state.quota.waiting_secs >= 0.8;
                             let trade_pacing = state.trade_quota.waiting_secs >= 0.8;
                             let trade_active = state.is_trade_query_active();
@@ -4265,6 +4531,7 @@ impl PoeWealthApp {
                             } else {
                                 self.sync_bar_active = false;
                                 self.sync_bar_frac = 0.0;
+                            }
                             }
                         },
                     );
@@ -13435,8 +13702,8 @@ fn column_card(
 }
 
 /// Paints the exact `local.poe.wealth.svg` app emblem (`viewBox="0 0 128 128"`) directly as
-/// anti-aliased vectors so it stays razor-sharp at every display scale factor.
-fn paint_poe_wealth_logo(painter: &egui::Painter, rect: egui::Rect) {
+/// anti-aliased vectors with the active game mode's accent tint.
+fn paint_poe_wealth_logo_tinted(painter: &egui::Painter, rect: egui::Rect, accent: Color32) {
     let side = rect.width().min(rect.height());
     let origin = egui::pos2(rect.center().x - side * 0.5, rect.center().y - side * 0.5);
     let s = side / 128.0;
@@ -13465,7 +13732,7 @@ fn paint_poe_wealth_logo(painter: &egui::Painter, rect: egui::Rect) {
         egui::StrokeKind::Inside,
     );
 
-    // Inner translucent gold diamond (`64,42 82,64 64,86 46,64`, opacity 0.22)
+    // Inner translucent accent diamond (`64,42 82,64 64,86 46,64`, opacity 0.22)
     painter.add(egui::Shape::convex_polygon(
         vec![
             pt(64.0, 42.0),
@@ -13473,11 +13740,11 @@ fn paint_poe_wealth_logo(painter: &egui::Painter, rect: egui::Rect) {
             pt(64.0, 86.0),
             pt(46.0, 64.0),
         ],
-        Color32::from_rgba_unmultiplied(216, 177, 100, 56),
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 56),
         Stroke::NONE,
     ));
 
-    // Outer gold diamond (`64,24 98,64 64,104 30,64`, stroke-width 6)
+    // Outer accent diamond (`64,24 98,64 64,104 30,64`, stroke-width 6)
     painter.add(egui::Shape::closed_line(
         vec![
             pt(64.0, 24.0),
@@ -13485,7 +13752,7 @@ fn paint_poe_wealth_logo(painter: &egui::Painter, rect: egui::Rect) {
             pt(64.0, 104.0),
             pt(30.0, 64.0),
         ],
-        Stroke::new((6.0 * s).max(1.5), Color32::from_rgb(218, 177, 100)),
+        Stroke::new((6.0 * s).max(1.5), accent),
     ));
 
     // Crisp ascending trend polyline (`38,76 54,60 66,70 88,46`, stroke-width 5.5)
@@ -13499,12 +13766,8 @@ fn paint_poe_wealth_logo(painter: &egui::Painter, rect: egui::Rect) {
         Stroke::new((5.5 * s).max(1.35), Color32::from_rgb(236, 239, 244)),
     ));
 
-    // Gold peak dot (`cx=88, cy=46, r=4.5`)
-    painter.circle_filled(
-        pt(88.0, 46.0),
-        (4.5 * s).max(1.4),
-        Color32::from_rgb(212, 169, 91),
-    );
+    // Accent peak dot (`cx=88, cy=46, r=4.5`)
+    painter.circle_filled(pt(88.0, 46.0), (4.5 * s).max(1.4), accent);
 }
 
 /// Softly tones raw Path of Exile tab RGB colors onto deep obsidian so they match
@@ -15828,6 +16091,33 @@ fn paint_folder_tab_cap(
     hovered: bool,
     is_dragged: bool,
 ) -> (f32, f32, f32) {
+    paint_folder_tab_cap_accent(
+        ui,
+        label,
+        x,
+        w,
+        slot_top,
+        shelf_y,
+        active,
+        hovered,
+        is_dragged,
+        ACCENT_GOLD,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_folder_tab_cap_accent(
+    ui: &egui::Ui,
+    label: &str,
+    x: f32,
+    w: f32,
+    slot_top: f32,
+    shelf_y: f32,
+    active: bool,
+    hovered: bool,
+    is_dragged: bool,
+    accent: Color32,
+) -> (f32, f32, f32) {
     let rounding = CornerRadius {
         nw: 4,
         ne: 4,
@@ -15855,7 +16145,7 @@ fn paint_folder_tab_cap(
         BG_CARD_ALT
     };
     let border_col = if is_dragged {
-        ACCENT_GOLD
+        accent
     } else if active {
         BORDER_STRONG
     } else {
@@ -15876,7 +16166,7 @@ fn paint_folder_tab_cap(
         egui::StrokeKind::Inside,
     );
     let text_col = if is_dragged {
-        ACCENT_GOLD
+        accent
     } else if active || hovered {
         TEXT_PRIMARY
     } else {
@@ -15892,7 +16182,7 @@ fn paint_folder_tab_cap(
     (tab_rect.left(), tab_rect.right(), tab_rect.top())
 }
 
-/// Paints the split shelf hairline around an active folder tab plus its animated gold top lip.
+/// Paints the split shelf hairline around an active folder tab plus its animated accent top lip.
 /// Returns `true` while the lip animation is in flight so the caller can request a repaint.
 #[allow(clippy::too_many_arguments)]
 fn paint_folder_shelf_hairline_and_lip(
@@ -15904,6 +16194,31 @@ fn paint_folder_shelf_hairline_and_lip(
     lip_from: Option<(f32, f32)>,
     anim_start: Instant,
     pin_live: bool,
+) -> bool {
+    paint_folder_shelf_hairline_and_lip_accent(
+        p,
+        left_edge,
+        right_edge,
+        shelf_y,
+        active_bounds,
+        lip_from,
+        anim_start,
+        pin_live,
+        ACCENT_GOLD,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_folder_shelf_hairline_and_lip_accent(
+    p: &egui::Painter,
+    left_edge: f32,
+    right_edge: f32,
+    shelf_y: f32,
+    active_bounds: (f32, f32, f32),
+    lip_from: Option<(f32, f32)>,
+    anim_start: Instant,
+    pin_live: bool,
+    accent: Color32,
 ) -> bool {
     let (al, ar, at) = active_bounds;
     if al > left_edge {
@@ -15949,7 +16264,7 @@ fn paint_folder_shelf_hairline_and_lip(
             sw: 0,
             se: 0,
         },
-        ACCENT_GOLD,
+        accent,
     );
     animating
 }
@@ -16596,6 +16911,8 @@ mod tests {
         let handle = TrackerHandle::dummy_for_test();
         PoeWealthApp {
             handle,
+            game_mode: GameMode::Poe1,
+            poe2_ui: poe2_ui::Poe2UiState::default(),
             active_tab: NavTab::Settings,
             chart_unit: CurrencyUnit::Divine,
             table_unit: CurrencyUnit::Divine,
