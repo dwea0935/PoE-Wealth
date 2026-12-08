@@ -4291,7 +4291,21 @@ impl PoeWealthApp {
         } else {
             TEXT_PRIMARY
         };
-        let (last_snap_age_hdr, last_snap_sub, last_snap_sub_tip) = match last_snap {
+        let last_watchdog = if state.snapshots.len() >= 2 {
+            let n_snaps = state.snapshots.len();
+            crate::tracker::analyze_snapshot_divergence(
+                &state.snapshots[n_snaps - 2],
+                &state.snapshots[n_snaps - 1],
+                None,
+            )
+        } else {
+            None
+        };
+        let (last_snap_age_hdr, last_snap_sub, last_snap_sub_tip): (
+            Option<String>,
+            String,
+            Option<String>,
+        ) = match last_snap {
             Some(s) => {
                 // Keep the relative age readout fresh (~0% CPU: at most once every 30s)
                 ui.ctx().request_repaint_after(Duration::from_secs(30));
@@ -4305,12 +4319,20 @@ impl PoeWealthApp {
                 let flow_n = s.effective_flow_count();
                 if s.duration_secs == 0 {
                     (Some(age_hdr), "Baseline snapshot".to_string(), None)
+                } else if let Some(wd) = last_watchdog.as_ref().filter(|w| w.is_sign_inversion)
+                {
+                    (
+                        Some(age_hdr),
+                        wd.short_card_note.clone(),
+                        Some(wd.explanation.clone()),
+                    )
                 } else if flow_n == 0 && s.delta_chaos < -0.05 {
                     (
                         Some(age_hdr),
                         format!("{alt_val} · Loss purely from price changes"),
                         Some(
-                            "No items were lost — this value decrease is entirely from market price shifts on held items.",
+                            "No items were lost — this value decrease is entirely from market price shifts on held items."
+                                .to_string(),
                         ),
                     )
                 } else if flow_n == 0 && s.delta_chaos > 0.05 {
@@ -4318,7 +4340,8 @@ impl PoeWealthApp {
                         Some(age_hdr),
                         format!("{alt_val} · Gain purely from price changes"),
                         Some(
-                            "No item stacks changed — this value increase is entirely from market price shifts on held items.",
+                            "No item stacks changed — this value increase is entirely from market price shifts on held items."
+                                .to_string(),
                         ),
                     )
                 } else if flow_n > 0 {
@@ -4382,7 +4405,7 @@ impl PoeWealthApp {
                             &last_snap_val,
                             last_snap_col,
                             &last_snap_sub,
-                            last_snap_sub_tip,
+                            last_snap_sub_tip.as_deref(),
                         );
                         render_kpi_card(
                             ui,
@@ -4413,7 +4436,7 @@ impl PoeWealthApp {
                             &last_snap_val,
                             last_snap_col,
                             &last_snap_sub,
-                            last_snap_sub_tip,
+                            last_snap_sub_tip.as_deref(),
                         );
                     });
                     ui.add_space(gap);
@@ -5151,7 +5174,14 @@ impl PoeWealthApp {
 
                     let sel_blend = self.snap_dissolve.selection_blend(ui.ctx());
                     for row_idx in row_range {
-                        let snap = &state.snapshots[total_snaps - 1 - row_idx];
+                        let snap_chron_idx = total_snaps - 1 - row_idx;
+                        let snap = &state.snapshots[snap_chron_idx];
+                        let row_watchdog = snap_chron_idx
+                            .checked_sub(1)
+                            .and_then(|pi| state.snapshots.get(pi))
+                            .and_then(|prev_s| {
+                                crate::tracker::analyze_snapshot_divergence(prev_s, snap, None)
+                            });
                         let selected = selected_id == Some(snap.id);
                         let local_t = snap.timestamp.with_timezone(&Local);
                         // Uniform ISO 8601 date-time (`YYYY-MM-DD HH:MM`) across every snapshot
@@ -5269,6 +5299,14 @@ impl PoeWealthApp {
                                         let span_x = ts_x + ts_col_w;
                                         let method_x = span_x + span_col_w;
                                         let delta_x = main_r.right() - delta_g.size().x - 2.0;
+                                        let show_fx_pill = row_watchdog
+                                            .as_ref()
+                                            .is_some_and(|w| w.is_sign_inversion);
+                                        let right_col_x = if show_fx_pill {
+                                            delta_x - 26.0
+                                        } else {
+                                            delta_x
+                                        };
 
                                         // Paint ISO timestamp (always aligned)
                                         p.galley(
@@ -5280,9 +5318,9 @@ impl PoeWealthApp {
                                         // Determine whether span & method columns fit cleanly before net worth + delta
                                         let nw_w = nw_g.size().x;
                                         let show_method =
-                                            method_x + method_col_w + nw_w + 8.0 <= delta_x;
+                                            method_x + method_col_w + nw_w + 8.0 <= right_col_x;
                                         let show_span =
-                                            span_x + span_col_w + nw_w + 8.0 <= delta_x;
+                                            span_x + span_col_w + nw_w + 8.0 <= right_col_x;
 
                                         let nw_x = if show_method {
                                             p.galley(
@@ -5307,11 +5345,35 @@ impl PoeWealthApp {
                                             ts_x + ts_col_w
                                         };
 
-                                        if nw_x + nw_w + 4.0 <= delta_x {
+                                        if nw_x + nw_w + 4.0 <= right_col_x {
                                             p.galley(
                                                 egui::pos2(nw_x, cy - nw_g.size().y * 0.5),
                                                 nw_g,
                                                 TEXT_PRIMARY,
+                                            );
+                                        }
+                                        if show_fx_pill {
+                                            let fx_r = egui::Rect::from_min_size(
+                                                egui::pos2(delta_x - 22.0, cy - 7.5),
+                                                Vec2::new(18.0, 15.0),
+                                            );
+                                            p.rect_filled(
+                                                fx_r,
+                                                CornerRadius::same(3),
+                                                Color32::from_rgb(29, 24, 16),
+                                            );
+                                            p.rect_stroke(
+                                                fx_r,
+                                                CornerRadius::same(3),
+                                                Stroke::new(1.0_f32, ACCENT_GOLD_DIM),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            p.text(
+                                                fx_r.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                "FX",
+                                                Self::font_semibold(8.5),
+                                                ACCENT_AMBER,
                                             );
                                         }
                                         p.galley(
@@ -5322,6 +5384,30 @@ impl PoeWealthApp {
 
                                         if main_resp.clicked() {
                                             row_clicked = true;
+                                        }
+                                        if let Some(ref wd) = row_watchdog {
+                                            main_resp.on_hover_ui(|ui| {
+                                                ui.set_max_width(360.0);
+                                                ui.label(
+                                                    RichText::new("EXCHANGE-RATE WATCHDOG")
+                                                        .font(Self::font_semibold(10.0))
+                                                        .color(ACCENT_GOLD),
+                                                );
+                                                ui.label(
+                                                    RichText::new(&wd.headline)
+                                                        .font(Self::font_mono(10.5))
+                                                        .color(ACCENT_AMBER),
+                                                );
+                                                ui.add_space(3.0);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&wd.explanation)
+                                                            .font(FontId::proportional(11.0))
+                                                            .color(TEXT_SECONDARY),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            });
                                         }
 
                                         // Independent non-overlapping `x` delete button (zero click interception!)
@@ -5429,10 +5515,15 @@ impl PoeWealthApp {
             let mut snap_slots: Vec<(egui::layers::ShapeIdx, egui::layers::ShapeIdx, egui::Rect)> =
                 Vec::with_capacity(2);
             column_card(ui, right_w, list_h, |ui| {
+                let card_inner_top = ui.cursor().top();
                 let c0 = ui.clip_rect();
-                if let Some(snap) = selected_id
-                    .and_then(|id| state.snapshots.iter().find(|s| s.id == id))
-                {
+                if let Some((sel_idx, snap)) = selected_id.and_then(|id| {
+                    state
+                        .snapshots
+                        .iter()
+                        .enumerate()
+                        .find(|(_, s)| s.id == id)
+                }) {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("ECONOMY DIFF BREAKDOWN")
@@ -5565,6 +5656,49 @@ impl PoeWealthApp {
                         )
                         .truncate(),
                     );
+                    if let Some(wd) = sel_idx
+                        .checked_sub(1)
+                        .and_then(|pi| state.snapshots.get(pi))
+                        .and_then(|prev_s| {
+                            crate::tracker::analyze_snapshot_divergence(
+                                prev_s,
+                                snap,
+                                Some(price_deltas),
+                            )
+                        })
+                    {
+                        ui.add_space(6.0);
+                        egui::Frame::new()
+                            .fill(Color32::from_rgb(26, 22, 16))
+                            .stroke(Stroke::new(1.0_f32, ACCENT_GOLD_DIM))
+                            .corner_radius(CornerRadius::same(3))
+                            .inner_margin(egui::Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.label(
+                                        RichText::new("EXCHANGE-RATE WATCHDOG")
+                                            .font(Self::font_semibold(9.5))
+                                            .color(ACCENT_GOLD),
+                                    );
+                                    ui.label(
+                                        RichText::new(&wd.headline)
+                                            .font(Self::font_mono(10.5))
+                                            .color(ACCENT_AMBER),
+                                    );
+                                });
+                                ui.add_space(2.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&wd.explanation)
+                                            .font(FontId::proportional(11.0))
+                                            .color(TEXT_SECONDARY),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    }
                     let item_flow_chaos: f64 = deltas.iter().map(|d| d.total_chaos).sum();
                     let market_shift_chaos = snap.delta_chaos - item_flow_chaos;
                     let price_list_chaos: f64 = price_deltas.iter().map(|d| d.total_chaos).sum();
@@ -5722,7 +5856,8 @@ impl PoeWealthApp {
                     });
                     ui.add_space(8.0);
 
-                    let diff_h = (list_h - 122.0).max(130.0);
+                    let used_header_h = (ui.cursor().top() - card_inner_top).max(0.0);
+                    let diff_h = ((list_h - 30.0) - used_header_h).max(100.0);
                     match self.snapshot_diff_tab {
                         SnapshotDiffTab::ItemFlow => {
                             if archive_loading {
@@ -20776,5 +20911,136 @@ mod tests {
         assert_eq!(app.active_tab, NavTab::Snapshots);
         assert_eq!(app.selected_snapshot_id, Some(102));
         assert_eq!(app.snapshot_diff_tab, SnapshotDiffTab::PriceChanges);
+    }
+
+    #[test]
+    fn exchange_rate_watchdog_renders_fx_badge_breakdown_and_overview_note() {
+        let ctx = egui::Context::default();
+        install_crisp_fonts(&ctx);
+        apply_obsidian_theme(&ctx);
+        let mut app = make_test_app();
+
+        let mut state = app.handle.state.lock().clone();
+        let t0 = Utc::now() - chrono::Duration::hours(18);
+        let s72 = crate::tracker::EconomySnapshot {
+            id: 72,
+            timestamp: t0,
+            duration_secs: 1800,
+            total_chaos: 96_685.3,
+            delta_chaos: 779.6,
+            divine_chaos: 206.0,
+            stash_chaos: 96_685.3,
+            backpack_chaos: 0.0,
+            item_count: 845,
+            trigger_kind: "auto".to_string(),
+            build_chaos: 0.0,
+            build_delta_chaos: 0.0,
+            gear_chaos: 0.0,
+            gems_chaos: 0.0,
+            archive_tier: 0,
+            flow_count: 0,
+            price_count: 0,
+            deltas: Vec::new(),
+            price_deltas: Vec::new(),
+            gear_events: Vec::new(),
+        };
+        let s73 = crate::tracker::EconomySnapshot {
+            id: 73,
+            timestamp: Utc::now(),
+            duration_secs: 66_469,
+            total_chaos: 102_457.1,
+            delta_chaos: 5_771.8,
+            divine_chaos: 232.7,
+            stash_chaos: 102_457.1,
+            backpack_chaos: 0.0,
+            item_count: 832,
+            trigger_kind: "auto".to_string(),
+            build_chaos: 0.0,
+            build_delta_chaos: 0.0,
+            gear_chaos: 0.0,
+            gems_chaos: 0.0,
+            archive_tier: 0,
+            flow_count: 0,
+            price_count: 1,
+            deltas: Vec::new(),
+            price_deltas: vec![crate::tracker::SnapshotPriceDelta {
+                name: "Divine Orb".to_string(),
+                category: "Currency".to_string(),
+                quantity: 153,
+                prev_unit_chaos: 227.1,
+                curr_unit_chaos: 232.7,
+                total_chaos: 856.8,
+                icon: String::new(),
+            }],
+            gear_events: Vec::new(),
+        };
+        state.net_worth_history = std::sync::Arc::new(vec![
+            s72.to_net_worth_point(),
+            s73.to_net_worth_point(),
+        ]);
+        state.snapshots = std::sync::Arc::new(vec![s72, s73]);
+        app.selected_snapshot_id = Some(73);
+
+        let sz = Vec2::new(1280.0, 820.0);
+        fn gather_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+            fn walk(s: &egui::Shape, out: &mut Vec<String>) {
+                match s {
+                    egui::Shape::Text(t) => out.push(t.galley.text().trim().to_string()),
+                    egui::Shape::Vec(v) => {
+                        for ch in v {
+                            walk(ch, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            for cs in shapes {
+                walk(&cs.shape, &mut out);
+            }
+            out
+        }
+
+        // 1. Overview LAST SNAPSHOT shows compact divergence subtitle
+        let out_ov = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, sz)),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_overview(ui, &state);
+                });
+            },
+        );
+        let ov_texts = gather_texts(&out_ov.shapes);
+        assert!(
+            ov_texts
+                .iter()
+                .any(|s| s.contains("but -29.0 div total") || s.contains("but -29.1 div total")),
+            "Overview LAST SNAPSHOT must surface Watchdog divergence note; saw: {ov_texts:?}"
+        );
+
+        // 2. Snapshots view renders FX row pill + inline EXCHANGE-RATE WATCHDOG explanation
+        let out_sn = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, sz)),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_snapshots(ui, &state);
+                });
+            },
+        );
+        let sn_texts = gather_texts(&out_sn.shapes);
+        assert!(
+            sn_texts.iter().any(|s| s == "FX")
+                && sn_texts.iter().any(|s| s == "EXCHANGE-RATE WATCHDOG")
+                && sn_texts
+                    .iter()
+                    .any(|s| s.contains("469.35 div to 440.30 div")),
+            "Snapshots breakdown must display FX badge and EXCHANGE-RATE WATCHDOG explanation; saw: {sn_texts:?}"
+        );
     }
 }

@@ -31,6 +31,19 @@ pub struct ChangelogEntry {
 
 pub const CHANGELOG: &[ChangelogEntry] = &[
     ChangelogEntry {
+        version: "1.2.14",
+        date: "2026-12-08",
+        title: "Local Exchange-Rate & Purchasing-Power Watchdog",
+        changes: &[
+            "Added a built-in Exchange-Rate Watchdog that detects and explains when a swing in the Chaos-to-Divine exchange rate causes your Chaos delta to show a positive gain even though your total Divine net worth dropped (or vice versa).",
+            "Surfaced the Watchdog breakdown inline inside Snapshots -> Economy Diff Breakdown, as an FX badge and hover tooltip on divergent snapshot rows, and on the Overview Last Snapshot card — calculated locally from your snapshot history with zero external API calls.",
+        ],
+        technical_review: &[
+            "Exact currency-decomposition identity: Decomposed each snapshot transition (C0, D0) -> (C1, D1) into its Chaos-denominated delta at the current rate ((C1 - C0) / D1) plus exchange-rate dilution on held Chaos stacks (C0 * (1/D1 - 1/D0) = real_div_delta - nominal_div_delta) in O(1) arithmetic.",
+            "Retroactive inline surfacing: Evaluated divergence across consecutive EconomySnapshot headers without schema changes so historical and newly recorded snapshots display FX badges, Overview Last Snapshot notes, and full arithmetic breakdowns automatically.",
+        ],
+    },
+    ChangelogEntry {
         version: "1.2.13",
         date: "2026-12-08",
         title: "Clickable Overview Snapshot Dots, Faded Italic Search Hints & Unified Spike Gate",
@@ -522,12 +535,13 @@ mod tests {
         assert_eq!(APP_NAME, "PoE Wealth");
         assert_eq!(APP_DEVELOPER, "Dwea");
         assert_eq!(APP_ID, "local.poe.wealth");
-        assert_eq!(APP_VERSION, "1.2.13");
+        assert_eq!(APP_VERSION, "1.2.14");
         assert!(APP_REPO_URL.contains("PoE-Wealth"));
         assert!(APP_PRIVACY_URL.ends_with("/PRIVACY.md"));
         assert!(APP_CODE_SIGNING_URL.ends_with("/CODE_SIGNING.md"));
         assert!(!CHANGELOG.is_empty());
         assert_eq!(CHANGELOG[0].version, APP_VERSION);
+        assert!(CHANGELOG.iter().any(|c| c.version == "1.2.13"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.12"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.11"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.10"));
