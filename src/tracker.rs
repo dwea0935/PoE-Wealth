@@ -5155,6 +5155,12 @@ pub(crate) fn collect_snapshot_filtered_spikes(
         }
 
         if let Some((raw_u, safe_u, kind, reason)) = hit {
+            if guards
+                .get(&key)
+                .is_some_and(|gr| gr.decision == "confirmed" && gr.safe_unit_chaos >= raw_u * 0.9)
+            {
+                continue;
+            }
             map.entry(key)
                 .and_modify(|e| {
                     e.qty = e.qty.saturating_add(item.stack_size);
@@ -5401,6 +5407,11 @@ pub fn build_raw_economy_baseline_guarded(
         if let Some(gr) = guards.get(&key) {
             if gr.decision == "pending" || gr.decision == "rejected" {
                 unit_chaos = gr.safe_unit_chaos.max(0.0);
+            } else if gr.decision == "confirmed"
+                && gr.safe_unit_chaos > unit_chaos
+                && prices.inspect_item_clamp(item, unit_chaos).is_some()
+            {
+                unit_chaos = gr.safe_unit_chaos;
             }
         }
         map.entry(key)
@@ -5648,6 +5659,7 @@ fn sync_price_spike_guards_for_stash(
         icon: String,
         qty: u32,
         matched: PricedMatch,
+        clamp_hit: Option<(f64, &'static str, String)>,
     }
 
     let mut by_key: HashMap<String, StashAgg> = HashMap::new();
@@ -5664,10 +5676,12 @@ fn sync_price_spike_guards_for_stash(
         }
         let Some(m) = g.prices.price_item(item) else {
             continue;
-        };
+        }
+        ;
         if !m.unit_chaos.is_finite() || m.unit_chaos <= 0.0 {
             continue;
         }
+        let clamp_hit = g.prices.inspect_item_clamp(item, m.unit_chaos);
         let (key, _) = raw_baseline_identity_and_label(item);
         let variant_label = compute_item_variant_label(item, &m);
         by_key
@@ -5677,6 +5691,9 @@ fn sync_price_spike_guards_for_stash(
                 if e.icon.is_empty() && !item.icon.is_empty() {
                     e.icon = item.icon.clone();
                 }
+                if e.clamp_hit.is_none() && clamp_hit.is_some() {
+                    e.clamp_hit = clamp_hit.clone();
+                }
             })
             .or_insert_with(|| StashAgg {
                 display_name: item.display_name.clone(),
@@ -5684,6 +5701,7 @@ fn sync_price_spike_guards_for_stash(
                 icon: item.icon.clone(),
                 qty: item.stack_size,
                 matched: m,
+                clamp_hit,
             });
     }
 
@@ -5691,10 +5709,17 @@ fn sync_price_spike_guards_for_stash(
     let mut guards_map = (*g.price_spike_guards).clone();
     let mut dirty_rows: Vec<PriceSpikeGuardRow> = Vec::new();
     let mut pending_list: Vec<PendingPriceSpike> = Vec::new();
-    let mut badge_map: HashMap<String, ItemSpikeBadge> = HashMap::new();
+    let mut badge_map: HashMap<String, ItemSpikeBadge> = Vec::new().into_iter().collect();
 
     for (item_key, agg) in by_key {
-        let live_c = agg.matched.unit_chaos;
+        let clamped_spike = agg.clamp_hit.as_ref().and_then(|(raw_c, _kind, note)| {
+            let avoided = (*raw_c - agg.matched.unit_chaos).max(0.0) * (agg.qty as f64);
+            (avoided >= div_rate.max(20.0)).then_some((*raw_c, agg.matched.unit_chaos, note.clone()))
+        });
+        let live_c = clamped_spike
+            .as_ref()
+            .map(|(raw_c, _, _)| *raw_c)
+            .unwrap_or(agg.matched.unit_chaos);
         let active_days = if !agg.matched.graph_slots.is_empty() {
             agg.matched
                 .graph_slots
@@ -5708,7 +5733,9 @@ fn sync_price_spike_guards_for_stash(
             && active_days <= SPIKE_SPARSE_GRAPH_MAX_DAYS;
 
         let existing = guards_map.get(&item_key).cloned();
-        let historic_safe_c = if let Some(ref gr) = existing {
+        let historic_safe_c = if let Some((_, safe_cap_c, _)) = clamped_spike {
+            safe_cap_c.max(0.0)
+        } else if let Some(ref gr) = existing {
             gr.safe_unit_chaos.max(0.0)
         } else if let Some(pb) = prev_baseline.and_then(|b| b.get(&item_key)) {
             if is_sparse_graph && pb.unit_chaos * (agg.qty as f64) >= min_jump_chaos {
@@ -5734,7 +5761,8 @@ fn sync_price_spike_guards_for_stash(
         } else {
             live_c > 0.0
         };
-        let triggers_spike = stack_jump >= min_jump_chaos && (is_8x_jump || is_sparse_graph);
+        let triggers_spike = clamped_spike.is_some()
+            || (stack_jump >= min_jump_chaos && (is_8x_jump || is_sparse_graph));
 
         let prev_decision = existing
             .as_ref()
@@ -5766,7 +5794,9 @@ fn sync_price_spike_guards_for_stash(
             );
             (historic_safe_c, "rejected", live_c)
         } else {
-            let reason_summary = if is_sparse_graph && historic_safe_c <= 0.0 {
+            let reason_summary = if let Some((_, _, ref cap_note)) = clamped_spike {
+                cap_note.clone()
+            } else if is_sparse_graph && historic_safe_c <= 0.0 {
                 format!("Low liquidity ({active_days}/7 days traded on poe.ninja)")
             } else if is_sparse_graph && is_8x_jump {
                 format!(
@@ -5871,6 +5901,13 @@ fn recompute_valuation(g: &mut TrackerState, stash_items: &[NormalizedItem]) {
         let (effective_unit_chaos, is_guarded_spike) = match g.price_spike_guards.get(&item_key) {
             Some(gr) if gr.decision == "pending" || gr.decision == "rejected" => {
                 (gr.safe_unit_chaos.max(0.0), true)
+            }
+            Some(gr)
+                if gr.decision == "confirmed"
+                    && gr.safe_unit_chaos > m.unit_chaos
+                    && g.prices.inspect_item_clamp(item, m.unit_chaos).is_some() =>
+            {
+                (gr.safe_unit_chaos, false)
             }
             _ => (m.unit_chaos, false),
         };
@@ -7074,5 +7111,112 @@ mod tests {
         assert_eq!(mb_row.paid_chaos, Some(75_000.0));
         assert_eq!(g.character_gem_estimates.len(), 1);
         assert_eq!(g.character_gem_estimates[0].trade_chaos, Some(18_000.0));
+    }
+
+    #[test]
+    fn deterministic_card_and_vendor_spikes_surface_in_confirmation_gate_and_filtered_spikes() {
+        let mut prices = PriceTable {
+            divine_chaos: 200.0,
+            total_entries: 10,
+            ..PriceTable::default()
+        };
+        prices.by_name.insert(
+            "divine orb".into(),
+            vec![PriceEntry {
+                name: "Divine Orb".into(),
+                category: "Currency".into(),
+                variant: String::new(),
+                chaos: 200.0,
+                change_7d_pct: Some(5.0),
+                sparkline: vec![0.0; 7],
+            }],
+        );
+        prices.by_name.insert(
+            "orb of fusing".into(),
+            vec![PriceEntry {
+                name: "Orb of Fusing".into(),
+                category: "Currency".into(),
+                variant: String::new(),
+                chaos: 0.25,
+                change_7d_pct: Some(0.0),
+                sparkline: vec![0.0; 7],
+            }],
+        );
+        prices.by_name.insert(
+            "lucky connections".into(),
+            vec![PriceEntry {
+                name: "Lucky Connections".into(),
+                category: "DivinationCard".into(),
+                variant: String::new(),
+                chaos: 20_000.0,
+                change_7d_pct: Some(0.0),
+                sparkline: vec![0.0],
+            }],
+        );
+
+        let mut lucky = NormalizedItem {
+            id: "lc1".into(),
+            display_name: "Lucky Connections".into(),
+            base_type: "Lucky Connections".into(),
+            stack_size: 5,
+            frame_type: 6,
+            ilvl: 0,
+            corrupted: false,
+            identified: true,
+            links: 0,
+            gem_level: None,
+            gem_quality: None,
+            map_tier: None,
+            map_hint: None,
+            flask_count_hint: None,
+            inventory_id: String::new(),
+            source_tab: "Div".into(),
+            tab_id: "Div".into(),
+            icon: String::new(),
+            tooltip: ItemTooltipData::default(),
+        };
+        lucky.tooltip.properties = vec!["Stack Size: 5/7".into()];
+        lucky.tooltip.card_reward_raw = vec!["<currencyitem>{20x Orb of Fusing}".into()];
+
+        let handle = TrackerHandle::dummy_for_test();
+        let mut g = handle.state.lock().clone();
+        g.prices = Arc::new(prices);
+        g.config.min_item_chaos = 1.0;
+
+        let stash = vec![lucky.clone()];
+        let _ = sync_price_spike_guards_for_stash(&mut g, &stash, None);
+        recompute_valuation(&mut g, &stash);
+
+        // 1. Surfaces in the interactive confirmation gate (`PendingPriceSpike`)
+        assert_eq!(g.pending_price_spikes.len(), 1);
+        assert_eq!(g.pending_price_spikes[0].name, "Lucky Connections");
+        assert!((g.pending_price_spikes[0].spiked_unit_chaos - 20_000.0).abs() < 0.01);
+
+        // 2. Does NOT inflate Net Worth (~3.57c safe turn-in value instead of 100,000c)
+        assert!(
+            g.total_chaos < 10.0,
+            "Unconfirmed card spike must not bloat Net Worth; got {}",
+            g.total_chaos
+        );
+
+        // 3. Recorded in Filtered Spikes for the snapshot
+        let filtered =
+            collect_snapshot_filtered_spikes(&stash, &g.prices, &g.price_spike_guards, 200.0);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].name, "Lucky Connections");
+
+        // 4. Dismissing (`Keep Historic`) clears the prompt while keeping Filtered Spikes populated
+        let (lc_key, _) = raw_baseline_identity_and_label(&lucky);
+        Arc::make_mut(&mut g.price_spike_guards)
+            .get_mut(&lc_key)
+            .unwrap()
+            .decision = "rejected".into();
+        let _ = sync_price_spike_guards_for_stash(&mut g, &stash, None);
+        recompute_valuation(&mut g, &stash);
+        assert!(g.pending_price_spikes.is_empty());
+        assert!(g.total_chaos < 10.0);
+        let filtered_after =
+            collect_snapshot_filtered_spikes(&stash, &g.prices, &g.price_spike_guards, 200.0);
+        assert_eq!(filtered_after.len(), 1);
     }
 }

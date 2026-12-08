@@ -1791,9 +1791,16 @@ impl PoeWealthApp {
                         inp_r,
                         egui::TextEdit::singleline(&mut self.char_ui.upgrade_cost_input)
                             .id_salt(("upg_cost_input", &upg.item_id))
-                            .hint_text("0.0")
                             .font(Self::font_mono(11.5))
                             .margin(Margin::symmetric(6, 3)),
+                    );
+                    super::paint_faded_input_hint(
+                        ui,
+                        &te_resp,
+                        self.char_ui.upgrade_cost_input.is_empty(),
+                        "0.0",
+                        11.5,
+                        6.0,
                     );
                     let parsed_amt = self
                         .char_ui
@@ -3116,9 +3123,16 @@ impl PoeWealthApp {
                                             &mut self.char_ui.editing_cost_input,
                                         )
                                         .id_salt(("edit_cost_in", &est.item_id))
-                                        .hint_text("0.0")
                                         .font(Self::font_mono(10.5))
                                         .margin(Margin::symmetric(5, 2)),
+                                    );
+                                    super::paint_faded_input_hint(
+                                        ui,
+                                        &te_resp,
+                                        self.char_ui.editing_cost_input.is_empty(),
+                                        "0.0",
+                                        10.5,
+                                        5.0,
                                     );
                                     let parsed_edit = self
                                         .char_ui
