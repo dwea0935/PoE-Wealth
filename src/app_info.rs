@@ -28,6 +28,16 @@ pub struct ChangelogEntry {
 
 pub const CHANGELOG: &[ChangelogEntry] = &[
     ChangelogEntry {
+        version: "1.2.8",
+        date: "2026-12-08",
+        title: "Suspicious Price Spike Quarantine Gate, 7-Day Liquidity Verification Graph & 3:1 Vendor Ceilings",
+        changes: &[
+            "Added a persistent Suspicious Price Growth Quarantine Gate (price_spike_guards): sudden poe.ninja spikes (>= 2 Divines stack jump with >= 8x historic unit price or <= 2/7 active trade days in mature leagues) are held at their safe local historic baseline — protecting Total Net Worth, normalized 1-hour Divine/hr (including newly looted Item Flow), and SQLite Snapshots until explicitly confirmed.",
+            "Added an inline 7-day verification check-gate strip on Overview and Snapshots (plotting all 7 day slots against the local historic floor, distinguishing untraded null wash-trade days from multi-day organic climbs, with one-click Confirm Organic and Keep Historic actions) plus interactive SPIKE ? / CLAMPED badges on Stash rows (zero new windows).",
+            "Enforced deterministic Path of Exile 3:1 vendor-upgrade ceilings across the 7 standard Essence tiers (Whispering -> ... -> Deafening) and 13 Blight Oil tiers (Clear -> ... -> Golden), automatically clamping single-trade Faustus Currency Exchange wash-trades on illiquid low-tier Essences and Oils.",
+        ],
+    },
+    ChangelogEntry {
         version: "1.2.7",
         date: "2026-12-07",
         title: "Lossless 4-Tier Compressed SQLite Snapshot Archives, Virtualized Scroll & Bounded LRU Cache",
@@ -397,12 +407,13 @@ mod tests {
         assert_eq!(APP_NAME, "PoE Wealth");
         assert_eq!(APP_DEVELOPER, "Dwea");
         assert_eq!(APP_ID, "local.poe.wealth");
-        assert_eq!(APP_VERSION, "1.2.7");
+        assert_eq!(APP_VERSION, "1.2.8");
         assert!(APP_REPO_URL.contains("PoE-Wealth"));
         assert!(APP_PRIVACY_URL.ends_with("/PRIVACY.md"));
         assert!(APP_CODE_SIGNING_URL.ends_with("/CODE_SIGNING.md"));
         assert!(!CHANGELOG.is_empty());
         assert_eq!(CHANGELOG[0].version, APP_VERSION);
+        assert!(CHANGELOG.iter().any(|c| c.version == "1.2.7"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.6"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.5"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.4"));

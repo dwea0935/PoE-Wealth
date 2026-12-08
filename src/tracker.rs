@@ -14,7 +14,7 @@ use crate::config::{
     database_path, history_path, load_config, load_poesessid, save_config, save_poesessid,
     AppConfig, CurrencyRatePair,
 };
-use crate::db::{CharacterGearEvent, PendingGearUpgrade, WealthDb};
+use crate::db::{CharacterGearEvent, PendingGearUpgrade, PriceSpikeGuardRow, WealthDb};
 use crate::goals::{
     build_history_from_sparkline, send_goal_reached_notification, GoalDetailsPayload, TrackedGoal,
 };
@@ -266,6 +266,45 @@ impl SnapshotArchiveLru {
     }
 }
 
+/// Suspicious price growth item quarantined from Net Worth, `Divine/hr`, and SQLite Snapshots
+/// until the user inspects its 7-day trend graph and confirms or rejects the spike.
+#[derive(Debug, Clone)]
+pub struct PendingPriceSpike {
+    pub item_key: String,
+    pub name: String,
+    pub variant_label: String,
+    pub category: String,
+    pub icon: String,
+    pub quantity: u32,
+    pub historic_unit_chaos: f64,
+    pub spiked_unit_chaos: f64,
+    pub stack_jump_chaos: f64,
+    pub graph_slots: Vec<Option<f32>>,
+    pub change_7d_pct: Option<f64>,
+    pub active_trade_days: usize,
+    pub reason_summary: String,
+}
+
+/// Per-row Stash badge state for items currently quarantined (`is_pending = true` -> `SPIKE ?`)
+/// or user-clamped to historic (`is_pending = false` -> `CLAMPED`).
+#[derive(Debug, Clone)]
+pub struct ItemSpikeBadge {
+    pub item_key: String,
+    pub is_pending: bool,
+    pub historic_unit_chaos: f64,
+    pub spiked_unit_chaos: f64,
+    pub stack_jump_chaos: f64,
+}
+
+pub fn spike_badge_lookup_key(name: &str, category: &str, variant_label: &str) -> String {
+    format!(
+        "{}\x1f{}\x1f{}",
+        name.trim().to_ascii_lowercase(),
+        category,
+        variant_label
+    )
+}
+
 #[derive(Debug, Clone)]
 pub struct BaselineStack {
     pub name: String,
@@ -340,6 +379,12 @@ pub struct TrackerState {
     /// Cached item row count per `tab_id` from SQLite (used to badge tabs & power `Non-empty`).
     pub tab_item_counts: Arc<HashMap<String, usize>>,
     pub prices: Arc<PriceTable>,
+    /// Persisted historic safe unit baselines & user decisions (`pending` / `confirmed` / `rejected`).
+    pub price_spike_guards: Arc<HashMap<String, PriceSpikeGuardRow>>,
+    /// Active unconfirmed suspicious price spikes (`>= 2 div` stack jump) awaiting user confirmation.
+    pub pending_price_spikes: Arc<Vec<PendingPriceSpike>>,
+    /// Fast `O(1)` lookup for Stash row `SPIKE ?` / `CLAMPED` badges.
+    pub active_spike_badges: Arc<HashMap<String, ItemSpikeBadge>>,
     pub items: Arc<Vec<PricedItemRow>>,
     pub category_totals: Arc<Vec<(String, f64)>>,
     pub stash_chaos: f64,
@@ -431,6 +476,11 @@ impl TrackerState {
             })
             .or_else(|| rows.first())
     }
+
+    pub fn spike_badge_for_row(&self, row: &PricedItemRow) -> Option<&ItemSpikeBadge> {
+        let k = spike_badge_lookup_key(&row.name, &row.category, &row.variant_label);
+        self.active_spike_badges.get(&k)
+    }
 }
 
 #[derive(Debug)]
@@ -517,6 +567,11 @@ pub enum TrackerCommand {
     GoalDetailsLoaded { id: i64, payload: GoalDetailsPayload },
     LaunchWebLogin,
     WebLoginCompleted(Result<Option<WebLoginResult>, String>),
+    /// Confirms (`confirm_organic = true`) or rejects/clamps (`confirm_organic = false`) a quarantined price spike.
+    ResolvePriceSpike {
+        item_key: String,
+        confirm_organic: bool,
+    },
     /// Revokes local POESESSID, clears SQLite tables & saved config, and resets back to default state.
     DisconnectAccount,
 }
@@ -887,6 +942,9 @@ impl TrackerHandle {
             ]),
             tab_item_counts: Arc::new(test_tab_counts),
             prices: Arc::new(test_prices),
+            price_spike_guards: Arc::new(HashMap::new()),
+            pending_price_spikes: Arc::new(Vec::new()),
+            active_spike_badges: Arc::new(HashMap::new()),
             items: Arc::new(vec![
                 PricedItemRow {
                     name: "Uzaza's Valley".to_string(),
@@ -1746,6 +1804,9 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         .load_all_character_gear_events(&config.league, 200)
         .unwrap_or_default();
     let init_queued_events = db.count_queued_character_gear_events(&config.league);
+    let init_spike_guards = db
+        .load_price_spike_guards(&config.league)
+        .unwrap_or_default();
     let mut init_state = TrackerState {
         poesessid_configured: !sess.is_empty(),
         league_catalog: init_catalog,
@@ -1775,6 +1836,9 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         stash_tabs: Arc::new(stash_tabs),
         tab_item_counts: Arc::new(tab_item_counts),
         prices: Arc::new(cached_prices),
+        price_spike_guards: Arc::new(init_spike_guards),
+        pending_price_spikes: Arc::new(Vec::new()),
+        active_spike_badges: Arc::new(HashMap::new()),
         items: Arc::new(Vec::new()),
         category_totals: Arc::new(Vec::new()),
         stash_chaos: 0.0,
@@ -1819,19 +1883,26 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
     };
 
     if !stash_items.is_empty() {
+        let existing_base = db
+            .load_snapshot_baseline(&init_state.config.league)
+            .unwrap_or_default();
+        let dirty_guards =
+            sync_price_spike_guards_for_stash(&mut init_state, &stash_items, Some(&existing_base));
+        let _ = db.upsert_price_spike_guards(&init_state.config.league, &dirty_guards);
         recompute_valuation(&mut init_state, &stash_items);
         // Only seed/migrate the rolling baseline when non-empty prices are loaded so cold-cache
         // startups never write `unit_chaos = 0.0` across `snapshot_baseline_items`.
-        if init_state.prices.total_entries > 0 {
-            let existing_base = db
-                .load_snapshot_baseline(&init_state.config.league)
-                .unwrap_or_default();
-            if existing_base.is_empty() || is_legacy_baseline(&existing_base) {
-                let _ = db.replace_snapshot_baseline(
-                    &init_state.config.league,
-                    &build_raw_economy_baseline(&stash_items, &init_state.prices),
-                );
-            }
+        if init_state.prices.total_entries > 0
+            && (existing_base.is_empty() || is_legacy_baseline(&existing_base))
+        {
+            let _ = db.replace_snapshot_baseline(
+                &init_state.config.league,
+                &build_raw_economy_baseline_guarded(
+                    &stash_items,
+                    &init_state.prices,
+                    &init_state.price_spike_guards,
+                ),
+            );
         }
     } else if let Some(last_pt) = init_state.net_worth_history.last() {
         init_state.stash_chaos = last_pt.stash_chaos;
@@ -2024,17 +2095,20 @@ fn reload_valuation_from_db(g: &mut TrackerState, db: &WealthDb) {
     let stash = db
         .load_stash_items_for_tabs(&g.config.league, Some(&allowed))
         .unwrap_or_default();
+    let existing_base = db
+        .load_snapshot_baseline(&g.config.league)
+        .unwrap_or_default();
+    let dirty_guards = sync_price_spike_guards_for_stash(g, &stash, Some(&existing_base));
+    let _ = db.upsert_price_spike_guards(&g.config.league, &dirty_guards);
     recompute_valuation(g, &stash);
-    if !stash.is_empty() && g.prices.total_entries > 0 {
-        let existing_base = db
-            .load_snapshot_baseline(&g.config.league)
-            .unwrap_or_default();
-        if existing_base.is_empty() || is_legacy_baseline(&existing_base) {
-            let _ = db.replace_snapshot_baseline(
-                &g.config.league,
-                &build_raw_economy_baseline(&stash, &g.prices),
-            );
-        }
+    if !stash.is_empty()
+        && g.prices.total_entries > 0
+        && (existing_base.is_empty() || is_legacy_baseline(&existing_base))
+    {
+        let _ = db.replace_snapshot_baseline(
+            &g.config.league,
+            &build_raw_economy_baseline_guarded(&stash, &g.prices, &g.price_spike_guards),
+        );
     }
     check_and_fire_goal_notifications(g, db);
 }
@@ -2651,6 +2725,12 @@ async fn run_tracker_loop(
                             }
                             if league_changed {
                                 let db_p = PathBuf::from(&g.db_path);
+                                g.price_spike_guards = Arc::new(
+                                    db.load_price_spike_guards(&config.league)
+                                        .unwrap_or_default(),
+                                );
+                                g.pending_price_spikes = Arc::new(Vec::new());
+                                g.active_spike_badges = Arc::new(HashMap::new());
                                 g.stash_tabs =
                                     Arc::new(db.load_stash_tabs(&config.league).unwrap_or_default());
                                 g.snapshots = Arc::new(
@@ -3543,7 +3623,11 @@ async fn run_tracker_loop(
                             .unwrap_or_default();
                         let _ = db.replace_snapshot_baseline(
                             &g.config.league,
-                            &build_raw_economy_baseline(&raw_stash, &g.prices),
+                            &build_raw_economy_baseline_guarded(
+                                &raw_stash,
+                                &g.prices,
+                                &g.price_spike_guards,
+                            ),
                         );
                         let playable_cnt = g
                             .stash_tabs
@@ -3841,6 +3925,71 @@ async fn run_tracker_loop(
                         }
                         handle.request_repaint();
                     }
+                    TrackerCommand::ResolvePriceSpike {
+                        item_key,
+                        confirm_organic,
+                    } => {
+                        {
+                            let mut g = handle.state.lock();
+                            let league = g.config.league.clone();
+                            let div_rate = g.divine_chaos();
+                            let pending_info = g
+                                .pending_price_spikes
+                                .iter()
+                                .find(|p| p.item_key == item_key)
+                                .map(|p| {
+                                    (
+                                        p.name.clone(),
+                                        p.category.clone(),
+                                        p.historic_unit_chaos,
+                                        p.spiked_unit_chaos,
+                                    )
+                                })
+                                .or_else(|| {
+                                    g.price_spike_guards.get(&item_key).map(|gr| {
+                                        (
+                                            gr.item_name.clone(),
+                                            gr.category.clone(),
+                                            gr.safe_unit_chaos,
+                                            gr.decided_chaos.max(gr.safe_unit_chaos),
+                                        )
+                                    })
+                                });
+                            if let Some((item_name, category, hist_c, spiked_c)) = pending_info {
+                                let (new_safe_c, decision_str) = if confirm_organic {
+                                    (spiked_c, "confirmed")
+                                } else {
+                                    (hist_c, "rejected")
+                                };
+                                let guard_row = PriceSpikeGuardRow {
+                                    item_key: item_key.clone(),
+                                    item_name: item_name.clone(),
+                                    category,
+                                    safe_unit_chaos: new_safe_c,
+                                    decision: decision_str.to_string(),
+                                    decided_chaos: spiked_c,
+                                    updated_at: Utc::now(),
+                                };
+                                let _ = db.set_price_spike_decision(&league, &guard_row);
+                                Arc::make_mut(&mut g.price_spike_guards)
+                                    .insert(item_key.clone(), guard_row);
+                                reload_valuation_from_db(&mut g, &db);
+                                g.status_banner = if confirm_organic {
+                                    format!(
+                                        "Confirmed organic growth for {item_name} ({}) — included in Net Worth & future Snapshots.",
+                                        format_chaos_or_div(spiked_c, div_rate)
+                                    )
+                                } else {
+                                    format!(
+                                        "Kept historic price for {item_name} ({}) — {} spike excluded from Net Worth & Snapshots.",
+                                        format_chaos_or_div(hist_c, div_rate),
+                                        format_chaos_or_div(spiked_c, div_rate)
+                                    )
+                                };
+                            }
+                        }
+                        handle.request_repaint();
+                    }
                     TrackerCommand::DisconnectAccount => {
                         handle.bump_epoch();
                         handle.cancel_stash_sync();
@@ -3884,6 +4033,9 @@ async fn run_tracker_loop(
                             g.character_unique_error = None;
                             g.stash_tabs = Arc::new(Vec::new());
                             g.tab_item_counts = Arc::new(HashMap::new());
+                            g.price_spike_guards = Arc::new(HashMap::new());
+                            g.pending_price_spikes = Arc::new(Vec::new());
+                            g.active_spike_badges = Arc::new(HashMap::new());
                             g.items = Arc::new(Vec::new());
                             g.category_totals = Arc::new(Vec::new());
                             g.stash_chaos = 0.0;
@@ -3999,7 +4151,7 @@ async fn refresh_tracked_stash_flow(
             let raw_stash = db
                 .load_stash_items_for_tabs(&cfg.league, Some(&allowed))
                 .unwrap_or_default();
-            build_raw_economy_baseline(&raw_stash, &g.prices)
+            build_raw_economy_baseline_guarded(&raw_stash, &g.prices, &g.price_spike_guards)
         } else {
             stored
         };
@@ -4134,6 +4286,9 @@ async fn refresh_tracked_stash_flow(
                 let mut g = handle.state.lock();
                 g.quota = api.limiter().snapshot();
                 g.tab_item_counts = Arc::new(live_counts.clone());
+                let dirty_guards =
+                    sync_price_spike_guards_for_stash(&mut g, &flat, Some(&pre_sync_baseline));
+                let _ = db.upsert_price_spike_guards(&cfg.league, &dirty_guards);
                 recompute_valuation(&mut g, &flat);
                 check_and_fire_goal_notifications(&mut g, db);
                 g.sync_progress = Some(SyncProgress {
@@ -4192,6 +4347,9 @@ async fn refresh_tracked_stash_flow(
                     g.quota = api.limiter().snapshot();
                     g.last_error = None;
                     g.tab_item_counts = Arc::new(live_counts.clone());
+                    let dirty_guards =
+                        sync_price_spike_guards_for_stash(&mut g, &flat, Some(&pre_sync_baseline));
+                    let _ = db.upsert_price_spike_guards(&cfg.league, &dirty_guards);
                     recompute_valuation(&mut g, &flat);
                     check_and_fire_goal_notifications(&mut g, db);
                     g.sync_progress = Some(SyncProgress {
@@ -4235,6 +4393,9 @@ async fn refresh_tracked_stash_flow(
         g.last_stash_sync = Some(Utc::now());
         g.last_error = None;
         g.tab_item_counts = Arc::new(live_counts);
+        let dirty_guards =
+            sync_price_spike_guards_for_stash(&mut g, &flat, Some(&pre_sync_baseline));
+        let _ = db.upsert_price_spike_guards(&cfg.league, &dirty_guards);
         recompute_valuation(&mut g, &flat);
         check_and_fire_goal_notifications(&mut g, db);
         g.status_banner = format!(
@@ -4258,12 +4419,20 @@ async fn refresh_tracked_stash_flow(
             g.last_stash_sync = Some(now);
             g.last_error = None;
             g.tab_item_counts = Arc::new(live_counts);
+            let dirty_guards =
+                sync_price_spike_guards_for_stash(&mut g, &curr_raw_stash, Some(&prev_baseline));
+            let _ = db.upsert_price_spike_guards(&cfg.league, &dirty_guards);
             recompute_valuation(&mut g, &curr_raw_stash);
             check_and_fire_goal_notifications(&mut g, db);
 
             // Build current baseline directly from the synced raw stash stacks (never price-filtered!)
-            // so poe.ninja delistings or threshold dips on untouched items stay at dq == 0.
-            let curr_base = build_raw_economy_baseline(&curr_raw_stash, &g.prices);
+            // while enforcing unconfirmed spike quarantine (`safe_unit_chaos`) so neither `Divine/hr`
+            // (`Item Flow`) nor `EconomySnapshot` SQLite history ever records unconfirmed spikes!
+            let curr_base = build_raw_economy_baseline_guarded(
+                &curr_raw_stash,
+                &g.prices,
+                &g.price_spike_guards,
+            );
             let (deltas, price_deltas) = if prev_baseline.is_empty() {
                 (Vec::new(), Vec::new())
             } else {
@@ -4725,9 +4894,21 @@ fn raw_baseline_identity_and_label(item: &NormalizedItem) -> (String, String) {
 /// across the checked tabs (never filtered by `min_item_chaos` or transient `poe.ninja` delistings),
 /// discriminated by physical item variant dimensions (gem level/quality/corrupted, unique links/flasks/
 /// Voices passives/base, map tier/influence, Viscera implicit).
+#[cfg(test)]
 pub fn build_raw_economy_baseline(
     raw_stash_items: &[NormalizedItem],
     prices: &PriceTable,
+) -> HashMap<String, BaselineStack> {
+    build_raw_economy_baseline_guarded(raw_stash_items, prices, &HashMap::new())
+}
+
+/// Guard-aware economy baseline builder: substitutes `guard.safe_unit_chaos` whenever an item
+/// is quarantined (`pending`) or user-clamped (`rejected`), ensuring neither `Item Flow` (`Divine/hr`)
+/// nor `Price Changes` nor `snapshot_baseline_items` ever records an unconfirmed spike.
+pub fn build_raw_economy_baseline_guarded(
+    raw_stash_items: &[NormalizedItem],
+    prices: &PriceTable,
+    guards: &HashMap<String, PriceSpikeGuardRow>,
 ) -> HashMap<String, BaselineStack> {
     let mut map: HashMap<String, BaselineStack> = HashMap::new();
     for item in raw_stash_items {
@@ -4738,17 +4919,22 @@ pub fn build_raw_economy_baseline(
             continue;
         }
         let (key, label) = raw_baseline_identity_and_label(item);
-        let (category, unit_chaos) = match prices.price_item(item) {
+        let (category, mut unit_chaos) = match prices.price_item(item) {
             Some(m) => (m.category, m.unit_chaos),
             None => (fallback_raw_category(item).to_string(), 0.0),
         };
+        if let Some(gr) = guards.get(&key) {
+            if gr.decision == "pending" || gr.decision == "rejected" {
+                unit_chaos = gr.safe_unit_chaos.max(0.0);
+            }
+        }
         map.entry(key)
             .and_modify(|e| {
                 e.quantity = e.quantity.saturating_add(item.stack_size);
                 if e.icon.is_empty() && !item.icon.is_empty() {
                     e.icon = item.icon.clone();
                 }
-                if unit_chaos > 0.0 {
+                if unit_chaos > 0.0 || e.unit_chaos > unit_chaos {
                     e.unit_chaos = unit_chaos;
                     e.category = category.clone();
                 }
@@ -4961,6 +5147,232 @@ fn compute_item_variant_label(item: &NormalizedItem, matched: &PricedMatch) -> S
     String::new()
 }
 
+const SPIKE_MIN_STACK_DIVINES: f64 = 2.0;
+const SPIKE_HISTORIC_MULTIPLIER: f64 = 8.0;
+const SPIKE_SPARSE_GRAPH_MAX_DAYS: usize = 2;
+const SPIKE_MATURE_LEAGUE_MIN_DAYS: usize = 4;
+
+/// Evaluates all currently held stash items against historic safe unit baselines and 7-day
+/// `poe.ninja` graph liquidity, quarantining sudden spikes (`>= 2 Divines` stack jump AND
+/// (`>= 8x` historic unit price OR `<= 2` active 7d graph days in a mature league)) until confirmed.
+fn sync_price_spike_guards_for_stash(
+    g: &mut TrackerState,
+    stash_items: &[NormalizedItem],
+    prev_baseline: Option<&HashMap<String, BaselineStack>>,
+) -> Vec<PriceSpikeGuardRow> {
+    if g.prices.total_entries == 0 {
+        return Vec::new();
+    }
+    let div_rate = g.divine_chaos().max(1.0);
+    let min_jump_chaos = SPIKE_MIN_STACK_DIVINES * div_rate;
+    let league_horizon = g.prices.league_graph_horizon();
+
+    struct StashAgg {
+        display_name: String,
+        variant_label: String,
+        icon: String,
+        qty: u32,
+        matched: PricedMatch,
+    }
+
+    let mut by_key: HashMap<String, StashAgg> = HashMap::new();
+    for item in stash_items {
+        if item.source_tab == "Backpack"
+            || item.stack_size == 0
+            || crate::poe_api::is_ignored_scroll_item(item)
+        {
+            continue;
+        }
+        let nm_lc = item.display_name.trim().to_ascii_lowercase();
+        if nm_lc == "chaos orb" || nm_lc == "divine orb" {
+            continue;
+        }
+        let Some(m) = g.prices.price_item(item) else {
+            continue;
+        };
+        if !m.unit_chaos.is_finite() || m.unit_chaos <= 0.0 {
+            continue;
+        }
+        let (key, _) = raw_baseline_identity_and_label(item);
+        let variant_label = compute_item_variant_label(item, &m);
+        by_key
+            .entry(key)
+            .and_modify(|e| {
+                e.qty = e.qty.saturating_add(item.stack_size);
+                if e.icon.is_empty() && !item.icon.is_empty() {
+                    e.icon = item.icon.clone();
+                }
+            })
+            .or_insert_with(|| StashAgg {
+                display_name: item.display_name.clone(),
+                variant_label,
+                icon: item.icon.clone(),
+                qty: item.stack_size,
+                matched: m,
+            });
+    }
+
+    let now = Utc::now();
+    let mut guards_map = (*g.price_spike_guards).clone();
+    let mut dirty_rows: Vec<PriceSpikeGuardRow> = Vec::new();
+    let mut pending_list: Vec<PendingPriceSpike> = Vec::new();
+    let mut badge_map: HashMap<String, ItemSpikeBadge> = HashMap::new();
+
+    for (item_key, agg) in by_key {
+        let live_c = agg.matched.unit_chaos;
+        let active_days = if !agg.matched.graph_slots.is_empty() {
+            agg.matched.graph_slots.iter().filter(|s| s.is_some()).count()
+        } else {
+            agg.matched.sparkline.len()
+        };
+        let is_sparse_graph = league_horizon >= SPIKE_MATURE_LEAGUE_MIN_DAYS
+            && active_days <= SPIKE_SPARSE_GRAPH_MAX_DAYS;
+
+        let existing = guards_map.get(&item_key).cloned();
+        let historic_safe_c = if let Some(ref gr) = existing {
+            gr.safe_unit_chaos.max(0.0)
+        } else if let Some(pb) = prev_baseline.and_then(|b| b.get(&item_key)) {
+            if is_sparse_graph && pb.unit_chaos * (agg.qty as f64) >= min_jump_chaos {
+                0.0
+            } else {
+                pb.unit_chaos.max(0.0)
+            }
+        } else if is_sparse_graph {
+            0.0
+        } else if let Some(pct) = agg
+            .matched
+            .change_7d_pct
+            .filter(|&p| p >= (SPIKE_HISTORIC_MULTIPLIER - 1.0) * 100.0)
+        {
+            (live_c / (1.0 + pct / 100.0)).max(0.01)
+        } else {
+            live_c
+        };
+
+        let stack_jump = (live_c - historic_safe_c).max(0.0) * (agg.qty as f64);
+        let is_8x_jump = if historic_safe_c > 0.0 {
+            live_c >= historic_safe_c * SPIKE_HISTORIC_MULTIPLIER
+        } else {
+            live_c > 0.0
+        };
+        let triggers_spike = stack_jump >= min_jump_chaos && (is_8x_jump || is_sparse_graph);
+
+        let prev_decision = existing
+            .as_ref()
+            .map(|r| r.decision.as_str())
+            .unwrap_or("none");
+        let prev_decided_c = existing.as_ref().map(|r| r.decided_chaos).unwrap_or(0.0);
+
+        let (new_safe_c, new_decision, new_decided_c) = if !triggers_spike {
+            (live_c, "none", 0.0)
+        } else if prev_decision == "confirmed"
+            && prev_decided_c > 0.0
+            && live_c < prev_decided_c * SPIKE_HISTORIC_MULTIPLIER
+        {
+            (live_c, "confirmed", prev_decided_c.max(live_c))
+        } else if prev_decision == "rejected" {
+            badge_map.insert(
+                spike_badge_lookup_key(
+                    &agg.display_name,
+                    &agg.matched.category,
+                    &agg.variant_label,
+                ),
+                ItemSpikeBadge {
+                    item_key: item_key.clone(),
+                    is_pending: false,
+                    historic_unit_chaos: historic_safe_c,
+                    spiked_unit_chaos: live_c,
+                    stack_jump_chaos: stack_jump,
+                },
+            );
+            (historic_safe_c, "rejected", live_c)
+        } else {
+            let reason_summary = if is_sparse_graph && historic_safe_c <= 0.0 {
+                format!("Low liquidity ({active_days}/7 days traded on poe.ninja)")
+            } else if is_sparse_graph && is_8x_jump {
+                format!(
+                    "{:.0}× jump + low liquidity ({active_days}/7 days traded)",
+                    live_c / historic_safe_c.max(0.01)
+                )
+            } else if is_8x_jump {
+                format!(
+                    "{:.1}× jump over historic price",
+                    live_c / historic_safe_c.max(0.01)
+                )
+            } else {
+                format!("Low liquidity ({active_days}/7 days traded on poe.ninja)")
+            };
+            let slots = if !agg.matched.graph_slots.is_empty() {
+                agg.matched.graph_slots.clone()
+            } else {
+                agg.matched.sparkline.iter().copied().map(Some).collect()
+            };
+            pending_list.push(PendingPriceSpike {
+                item_key: item_key.clone(),
+                name: agg.display_name.clone(),
+                variant_label: agg.variant_label.clone(),
+                category: agg.matched.category.clone(),
+                icon: agg.icon.clone(),
+                quantity: agg.qty,
+                historic_unit_chaos: historic_safe_c,
+                spiked_unit_chaos: live_c,
+                stack_jump_chaos: stack_jump,
+                graph_slots: slots,
+                change_7d_pct: agg.matched.change_7d_pct,
+                active_trade_days: active_days,
+                reason_summary,
+            });
+            badge_map.insert(
+                spike_badge_lookup_key(
+                    &agg.display_name,
+                    &agg.matched.category,
+                    &agg.variant_label,
+                ),
+                ItemSpikeBadge {
+                    item_key: item_key.clone(),
+                    is_pending: true,
+                    historic_unit_chaos: historic_safe_c,
+                    spiked_unit_chaos: live_c,
+                    stack_jump_chaos: stack_jump,
+                },
+            );
+            (historic_safe_c, "pending", live_c)
+        };
+
+        let changed = match existing {
+            Some(ref gr) => {
+                (gr.safe_unit_chaos - new_safe_c).abs() > 1e-4
+                    || gr.decision != new_decision
+                    || (gr.decided_chaos - new_decided_c).abs() > 1e-4
+            }
+            None => true,
+        };
+        if changed {
+            let row = PriceSpikeGuardRow {
+                item_key: item_key.clone(),
+                item_name: agg.display_name,
+                category: agg.matched.category,
+                safe_unit_chaos: new_safe_c,
+                decision: new_decision.to_string(),
+                decided_chaos: new_decided_c,
+                updated_at: now,
+            };
+            guards_map.insert(item_key, row.clone());
+            dirty_rows.push(row);
+        }
+    }
+
+    pending_list.sort_by(|a, b| {
+        b.stack_jump_chaos
+            .total_cmp(&a.stack_jump_chaos)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    g.price_spike_guards = Arc::new(guards_map);
+    g.pending_price_spikes = Arc::new(pending_list);
+    g.active_spike_badges = Arc::new(badge_map);
+    dirty_rows
+}
+
 fn recompute_valuation(g: &mut TrackerState, stash_items: &[NormalizedItem]) {
     let min_c = g.config.min_item_chaos.max(0.0);
 
@@ -4976,12 +5388,23 @@ fn recompute_valuation(g: &mut TrackerState, stash_items: &[NormalizedItem]) {
         let Some(m) = g.prices.price_item(item) else {
             continue;
         };
-        let row_chaos = m.unit_chaos * (item.stack_size as f64);
-        if row_chaos < min_c {
+        let (item_key, _) = raw_baseline_identity_and_label(item);
+        let (effective_unit_chaos, is_guarded_spike) = match g.price_spike_guards.get(&item_key) {
+            Some(gr) if gr.decision == "pending" || gr.decision == "rejected" => {
+                (gr.safe_unit_chaos.max(0.0), true)
+            }
+            _ => (m.unit_chaos, false),
+        };
+        let row_chaos = effective_unit_chaos * (item.stack_size as f64);
+        // Keep quarantined / clamped rows visible in the Stash table even when their historic floor
+        // is `0.0c` (< `min_item_chaos`) so their `SPIKE ?` / `CLAMPED` badge remains accessible!
+        if row_chaos < min_c && !is_guarded_spike {
             continue;
         }
         stash_chaos += row_chaos;
-        *cat_totals.entry(m.category.clone()).or_insert(0.0) += row_chaos;
+        if row_chaos > 0.0 {
+            *cat_totals.entry(m.category.clone()).or_insert(0.0) += row_chaos;
+        }
 
         let variant_label = compute_item_variant_label(item, &m);
         let key = (
@@ -4998,7 +5421,7 @@ fn recompute_valuation(g: &mut TrackerState, stash_items: &[NormalizedItem]) {
             source_tab: item.source_tab.clone(),
             tab_id: item.tab_id.clone(),
             quantity: 0,
-            unit_chaos: m.unit_chaos,
+            unit_chaos: effective_unit_chaos,
             total_chaos: 0.0,
             change_7d_pct: m.change_7d_pct,
             sparkline: m.sparkline,
@@ -5681,5 +6104,184 @@ mod tests {
             gem_variants,
             vec![("20/20", 190.0), ("19/20c", 30.0), ("1/0", 8.0)]
         );
+    }
+
+    #[test]
+    fn price_spike_quarantine_gates_net_worth_div_hr_and_snapshots_until_confirmed() {
+        let mut prices = PriceTable {
+            divine_chaos: 200.0,
+            total_entries: 100,
+            ..PriceTable::default()
+        };
+        // Mature 7-day league currency horizon
+        prices.by_name.insert(
+            "divine orb".into(),
+            vec![PriceEntry {
+                name: "Divine Orb".into(),
+                category: "Currency".into(),
+                variant: String::new(),
+                chaos: 200.0,
+                change_7d_pct: Some(15.0),
+                sparkline: vec![0.0, 2.0, 5.0, 7.0, 10.0, 12.0, 15.0],
+            }],
+        );
+        // 1. Genuine high-value chase item (7/7 active trade days, +25% 7d change) -> NEVER quarantined!
+        prices.by_name.insert(
+            "the apothecary".into(),
+            vec![PriceEntry {
+                name: "The Apothecary".into(),
+                category: "DivinationCard".into(),
+                variant: String::new(),
+                chaos: 12_000.0,
+                change_7d_pct: Some(25.0),
+                sparkline: vec![0.0, 4.0, 8.0, 11.0, 15.0, 20.0, 25.0],
+            }],
+        );
+        // 2. Illiquid 1-point Faustus wash-trade spike (1/7 active days, 74,000c = 370 div)
+        prices.by_name.insert(
+            "deafening essence of scorn".into(),
+            vec![PriceEntry {
+                name: "Deafening Essence of Scorn".into(),
+                category: "Essence".into(),
+                variant: String::new(),
+                chaos: 74_000.0,
+                change_7d_pct: Some(0.0),
+                sparkline: vec![0.0],
+            }],
+        );
+        prices.graph_slots.insert(
+            "Essence\x1fdeafening essence of scorn\x1f".into(),
+            vec![None, None, None, None, None, None, Some(0.0)],
+        );
+        // 3. 15x overnight jump on a held stack (historic 3.0c -> 45.0c across 20x Scarabs = +840c = +4.2 div)
+        prices.by_name.insert(
+            "containment scarab".into(),
+            vec![PriceEntry {
+                name: "Containment Scarab".into(),
+                category: "Scarab".into(),
+                variant: String::new(),
+                chaos: 45.0,
+                change_7d_pct: Some(1400.0),
+                sparkline: vec![0.0, 10.0, 45.0, 120.0, 380.0, 810.0, 1400.0],
+            }],
+        );
+
+        let mk_stack = |id: &str, name: &str, qty: u32, ft: u8| NormalizedItem {
+            id: id.into(),
+            display_name: name.into(),
+            base_type: name.into(),
+            stack_size: qty,
+            frame_type: ft,
+            ilvl: 0,
+            corrupted: false,
+            identified: true,
+            links: 0,
+            gem_level: None,
+            gem_quality: None,
+            map_tier: None,
+            map_hint: None,
+            flask_count_hint: None,
+            inventory_id: String::new(),
+            source_tab: "Currency".into(),
+            tab_id: "t1".into(),
+            icon: String::new(),
+            tooltip: ItemTooltipData::default(),
+        };
+
+        let apoth = mk_stack("a1", "The Apothecary", 1, 6);
+        let scorn_prev = mk_stack("e1", "Deafening Essence of Scorn", 1, 5);
+        let scorn_looted = mk_stack("e1", "Deafening Essence of Scorn", 2, 5); // +1 looted!
+        let scarab = mk_stack("s1", "Containment Scarab", 20, 5);
+
+        let mut prev_base = HashMap::new();
+        let (scorn_key, scorn_lbl) = raw_baseline_identity_and_label(&scorn_prev);
+        let (scarab_key, scarab_lbl) = raw_baseline_identity_and_label(&scarab);
+        prev_base.insert(
+            scorn_key.clone(),
+            BaselineStack {
+                name: scorn_lbl,
+                category: "Essence".into(),
+                quantity: 1,
+                unit_chaos: 4.0,
+                icon: String::new(),
+            },
+        );
+        prev_base.insert(
+            scarab_key.clone(),
+            BaselineStack {
+                name: scarab_lbl,
+                category: "Scarab".into(),
+                quantity: 20,
+                unit_chaos: 3.0,
+                icon: String::new(),
+            },
+        );
+
+        let handle = TrackerHandle::dummy_for_test();
+        let mut g = handle.state.lock().clone();
+        g.prices = Arc::new(prices);
+        g.config.min_item_chaos = 1.0;
+
+        let stash = vec![apoth.clone(), scorn_looted, scarab];
+        let _ = sync_price_spike_guards_for_stash(&mut g, &stash, Some(&prev_base));
+        recompute_valuation(&mut g, &stash);
+
+        // The Apothecary (12,000c) is liquid & organic -> counted immediately; BOTH spikes are quarantined!
+        assert_eq!(g.pending_price_spikes.len(), 2);
+        assert_eq!(g.pending_price_spikes[0].name, "Deafening Essence of Scorn");
+        assert_eq!(g.pending_price_spikes[1].name, "Containment Scarab");
+
+        // Total Net Worth = 12,000 (Apothecary) + 2 * 4.0 (historic Scorn) + 20 * 3.0 (historic Scarab) = 12,068c (ZERO 74,000c leak!)
+        assert!(
+            (g.total_chaos - 12_068.0).abs() < 0.01,
+            "Unconfirmed spikes must NOT inflate Total Net Worth; got {}",
+            g.total_chaos
+        );
+
+        // Snapshot baseline & Item Flow (`Divine/hr`) ALSO use guarded historic prices:
+        // Looting +1 Scorn records +4.0c (NOT +74,000c!), and Price Changes records 0 fake shift!
+        let curr_base =
+            build_raw_economy_baseline_guarded(&stash, &g.prices, &g.price_spike_guards);
+        let flow = diff_economy_snapshots(&prev_base, &curr_base, 1.0);
+        let price_shifts = diff_economy_price_changes(&prev_base, &curr_base, 1.0);
+        assert!(
+            price_shifts.is_empty(),
+            "Quarantined items must record ZERO price_deltas before confirmation; got {:?}",
+            price_shifts
+        );
+        let scorn_flow = flow
+            .iter()
+            .find(|d| d.name == "Deafening Essence of Scorn")
+            .expect("+1 looted essence still tracked at historic price");
+        assert!(
+            (scorn_flow.total_chaos - 4.0).abs() < 0.01,
+            "Looted quarantined item must value at historic 4.0c (never +74,000c in Divine/hr!); got {}",
+            scorn_flow.total_chaos
+        );
+
+        // Simulate user clicking `Confirm Organic` on Containment Scarab (45.0c) and `Keep Historic` on Scorn (74,000c)
+        {
+            let map = Arc::make_mut(&mut g.price_spike_guards);
+            map.get_mut(&scarab_key).unwrap().decision = "confirmed".into();
+            map.get_mut(&scarab_key).unwrap().safe_unit_chaos = 45.0;
+            map.get_mut(&scarab_key).unwrap().decided_chaos = 45.0;
+            map.get_mut(&scorn_key).unwrap().decision = "rejected".into();
+        }
+        let _ = sync_price_spike_guards_for_stash(&mut g, &stash, Some(&prev_base));
+        recompute_valuation(&mut g, &stash);
+
+        // Pending review banner is now completely empty (zero repeat nagging!)
+        assert!(g.pending_price_spikes.is_empty());
+        // Net Worth now includes confirmed Scarabs (20 * 45 = 900c) while keeping rejected Scorn at historic (2 * 4 = 8c)!
+        assert!((g.total_chaos - 12_908.0).abs() < 0.01);
+        let scorn_row = g
+            .items
+            .iter()
+            .find(|r| r.name == "Deafening Essence of Scorn")
+            .unwrap();
+        let badge = g
+            .spike_badge_for_row(scorn_row)
+            .expect("Rejected spike shows CLAMPED badge on Stash row");
+        assert!(!badge.is_pending);
     }
 }
