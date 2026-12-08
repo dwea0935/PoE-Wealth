@@ -6,25 +6,25 @@ use std::time::SystemTime;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CurrencyRatePair {
-    /// Currency being valued (e.g. "Divine Orb", "Mirror of Kalandra", "Hinekora's Lock")
+    /// Pay / source currency on the left (e.g. "Chaos Orb", "Divine Orb", "Exalted Orb")
     pub base: String,
-    /// Currency to convert into (e.g. "Chaos Orb", "Divine Orb")
+    /// Target currency on the right (`X base -> 1 quote`, e.g. "Divine Orb", "Mirror of Kalandra")
     pub quote: String,
 }
 
 pub fn default_currency_rate_pairs() -> Vec<CurrencyRatePair> {
     vec![
         CurrencyRatePair {
+            base: "Chaos Orb".to_string(),
+            quote: "Divine Orb".to_string(),
+        },
+        CurrencyRatePair {
             base: "Divine Orb".to_string(),
-            quote: "Chaos Orb".to_string(),
+            quote: "Mirror of Kalandra".to_string(),
         },
         CurrencyRatePair {
-            base: "Mirror of Kalandra".to_string(),
-            quote: "Divine Orb".to_string(),
-        },
-        CurrencyRatePair {
-            base: "Hinekora's Lock".to_string(),
-            quote: "Divine Orb".to_string(),
+            base: "Divine Orb".to_string(),
+            quote: "Hinekora's Lock".to_string(),
         },
     ]
 }
@@ -32,16 +32,16 @@ pub fn default_currency_rate_pairs() -> Vec<CurrencyRatePair> {
 pub fn default_poe2_currency_rate_pairs() -> Vec<CurrencyRatePair> {
     vec![
         CurrencyRatePair {
-            base: "Divine Orb".to_string(),
-            quote: "Exalted Orb".to_string(),
-        },
-        CurrencyRatePair {
-            base: "Chaos Orb".to_string(),
-            quote: "Exalted Orb".to_string(),
-        },
-        CurrencyRatePair {
-            base: "Mirror of Kalandra".to_string(),
+            base: "Exalted Orb".to_string(),
             quote: "Divine Orb".to_string(),
+        },
+        CurrencyRatePair {
+            base: "Exalted Orb".to_string(),
+            quote: "Chaos Orb".to_string(),
+        },
+        CurrencyRatePair {
+            base: "Divine Orb".to_string(),
+            quote: "Mirror of Kalandra".to_string(),
         },
     ]
 }
@@ -94,6 +94,10 @@ pub struct AppConfig {
     /// Configurable PoE 2 currency conversion pairs shown on the PoE 2 Overview Rates card (1 to 3 pairs).
     #[serde(default = "default_poe2_currency_rate_pairs")]
     pub poe2_currency_rate_pairs: Vec<CurrencyRatePair>,
+    /// Tracks one-time migration of saved rate pairs from legacy right-to-left (`quote_per_base`)
+    /// ordering to left-to-right (`pay_base -> 1 target_quote`) ordering.
+    #[serde(default)]
+    pub currency_rate_pairs_v2: bool,
 }
 
 fn default_poe2_league() -> String {
@@ -140,6 +144,7 @@ impl Default for AppConfig {
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             poe2_currency_rate_pairs: default_poe2_currency_rate_pairs(),
+            currency_rate_pairs_v2: true,
         }
     }
 }
@@ -490,12 +495,36 @@ pub fn poe2_price_cache_path(league: &str) -> PathBuf {
     app_data_dir().join(format!("poe2_prices_{safe}.json"))
 }
 
+/// Parses `config.json` and migrates legacy v1 (`target -> pay`) currency rate pairs once into
+/// left-to-right (`pay -> target`) order without ever inverting newly defaulted lists.
+pub fn parse_and_migrate_config_json(raw: &str) -> Option<(AppConfig, bool)> {
+    let raw_val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let mut cfg: AppConfig = serde_json::from_value(raw_val.clone()).ok()?;
+    let mut migrated = false;
+    if !cfg.currency_rate_pairs_v2 {
+        let obj = raw_val.as_object();
+        if obj.is_some_and(|m| m.contains_key("currencyRatePairs")) {
+            for p in &mut cfg.currency_rate_pairs {
+                std::mem::swap(&mut p.base, &mut p.quote);
+            }
+        }
+        if obj.is_some_and(|m| m.contains_key("poe2CurrencyRatePairs")) {
+            for p in &mut cfg.poe2_currency_rate_pairs {
+                std::mem::swap(&mut p.base, &mut p.quote);
+            }
+        }
+        cfg.currency_rate_pairs_v2 = true;
+        migrated = true;
+    }
+    Some((cfg, migrated))
+}
+
 pub fn load_config() -> AppConfig {
     let path = config_path();
-    let mut cfg = std::fs::read_to_string(&path)
+    let (mut cfg, migrated) = std::fs::read_to_string(&path)
         .ok()
-        .and_then(|s| serde_json::from_str::<AppConfig>(&s).ok())
-        .unwrap_or_default();
+        .and_then(|s| parse_and_migrate_config_json(&s))
+        .unwrap_or_else(|| (AppConfig::default(), false));
 
     if cfg.client_log_path.trim().is_empty() {
         if let Some(found) = guess_client_log_path() {
@@ -512,6 +541,9 @@ pub fn load_config() -> AppConfig {
     }
     if cfg.poe2_league.trim().is_empty() {
         cfg.poe2_league = default_poe2_league();
+    }
+    if migrated {
+        let _ = save_config(&cfg);
     }
     cfg
 }
@@ -835,5 +867,58 @@ mod tests {
         let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
         assert_eq!(entries.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_legacy_currency_rate_pairs_once_to_left_to_right_order() {
+        // 1. Legacy v1 config with both PoE 1 and PoE 2 pairs explicitly saved
+        let legacy_both = r#"{
+            "accountName": "Exile#1234",
+            "characterName": "Hero",
+            "league": "Covens",
+            "currencyRatePairs": [
+                {"base": "Divine Orb", "quote": "Chaos Orb"},
+                {"base": "Mirror of Kalandra", "quote": "Divine Orb"},
+                {"base": "Hinekora's Lock", "quote": "Divine Orb"}
+            ],
+            "poe2CurrencyRatePairs": [
+                {"base": "Divine Orb", "quote": "Exalted Orb"},
+                {"base": "Chaos Orb", "quote": "Exalted Orb"},
+                {"base": "Mirror of Kalandra", "quote": "Divine Orb"}
+            ]
+        }"#;
+        let (cfg, migrated) = parse_and_migrate_config_json(legacy_both).unwrap();
+        assert!(migrated);
+        assert!(cfg.currency_rate_pairs_v2);
+        assert_eq!(cfg.currency_rate_pairs, default_currency_rate_pairs());
+        assert_eq!(
+            cfg.poe2_currency_rate_pairs,
+            default_poe2_currency_rate_pairs()
+        );
+
+        // 2. Older PoE 1-only config lacking `poe2CurrencyRatePairs` must NOT invert new PoE 2 defaults
+        let legacy_p1_only = r#"{
+            "accountName": "Exile#1234",
+            "characterName": "Hero",
+            "league": "Covens",
+            "currencyRatePairs": [
+                {"base": "Divine Orb", "quote": "Chaos Orb"}
+            ]
+        }"#;
+        let (cfg2, migrated2) = parse_and_migrate_config_json(legacy_p1_only).unwrap();
+        assert!(migrated2);
+        assert_eq!(cfg2.currency_rate_pairs[0].base, "Chaos Orb");
+        assert_eq!(cfg2.currency_rate_pairs[0].quote, "Divine Orb");
+        assert_eq!(
+            cfg2.poe2_currency_rate_pairs,
+            default_poe2_currency_rate_pairs()
+        );
+
+        // 3. Re-parsing a migrated v2 config is a no-op
+        let v2_json = serde_json::to_string(&cfg).unwrap();
+        let (cfg3, migrated3) = parse_and_migrate_config_json(&v2_json).unwrap();
+        assert!(!migrated3);
+        assert_eq!(cfg3.currency_rate_pairs, cfg.currency_rate_pairs);
+        assert_eq!(cfg3.poe2_currency_rate_pairs, cfg.poe2_currency_rate_pairs);
     }
 }

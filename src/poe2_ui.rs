@@ -555,7 +555,7 @@ impl PoeWealthApp {
                             );
                         }
 
-                        let (slot, _) =
+                        let (slot, slot_resp) =
                             ui.allocate_exact_size(Vec2::new(slot_w, slot_h), egui::Sense::hover());
                         let p = ui.painter_at(slot);
 
@@ -655,6 +655,15 @@ impl PoeWealthApp {
                             (r3_cy - val_galley.size().y * 0.5).round(),
                         );
                         p.galley(val_pos, val_galley, val_col);
+                        if rate.is_some() {
+                            slot_resp.on_hover_text(format!(
+                                "{} {} -> 1 {}",
+                                rate.map(crate::poe2_pricing::format_poe2_rate)
+                                    .unwrap_or_default(),
+                                pair.base,
+                                pair.quote
+                            ));
+                        }
                     }
                 },
             );
@@ -2568,8 +2577,8 @@ impl PoeWealthApp {
                     }
                     if rate_pairs.len() < 3 && ui.small_button("+ Add").clicked() {
                         rate_pairs.push(CurrencyRatePair {
-                            base: "Mirror of Kalandra".to_string(),
-                            quote: "Divine Orb".to_string(),
+                            base: "Divine Orb".to_string(),
+                            quote: "Mirror of Kalandra".to_string(),
                         });
                         rates_changed = true;
                     }

@@ -2450,7 +2450,7 @@ impl PoeWealthApp {
                             );
                         }
 
-                        let (slot, _) =
+                        let (slot, slot_resp) =
                             ui.allocate_exact_size(Vec2::new(slot_w, slot_h), egui::Sense::hover());
                         let p = ui.painter_at(slot);
 
@@ -2539,6 +2539,14 @@ impl PoeWealthApp {
                             (r3_cy - val_galley.size().y * 0.5).round(),
                         );
                         p.galley(val_pos, val_galley, val_col);
+                        if rate.is_some() {
+                            slot_resp.on_hover_text(format!(
+                                "{} {} -> 1 {}",
+                                rate.map(format_rate_value).unwrap_or_default(),
+                                pair.base,
+                                pair.quote
+                            ));
+                        }
                     }
                 },
             );
@@ -2682,12 +2690,12 @@ impl PoeWealthApp {
     fn next_default_currency_pair(cur_len: usize) -> CurrencyRatePair {
         match cur_len {
             1 => CurrencyRatePair {
-                base: "Mirror of Kalandra".to_string(),
-                quote: "Divine Orb".to_string(),
+                base: "Divine Orb".to_string(),
+                quote: "Mirror of Kalandra".to_string(),
             },
             _ => CurrencyRatePair {
-                base: "Hinekora's Lock".to_string(),
-                quote: "Divine Orb".to_string(),
+                base: "Divine Orb".to_string(),
+                quote: "Hinekora's Lock".to_string(),
             },
         }
     }
@@ -2799,12 +2807,12 @@ impl PoeWealthApp {
                                 let next = if is_poe2 {
                                     match pairs.len() {
                                         1 => CurrencyRatePair {
-                                            base: "Chaos Orb".to_string(),
-                                            quote: "Exalted Orb".to_string(),
+                                            base: "Exalted Orb".to_string(),
+                                            quote: "Chaos Orb".to_string(),
                                         },
                                         _ => CurrencyRatePair {
-                                            base: "Mirror of Kalandra".to_string(),
-                                            quote: "Divine Orb".to_string(),
+                                            base: "Divine Orb".to_string(),
+                                            quote: "Mirror of Kalandra".to_string(),
                                         },
                                     }
                                 } else {
@@ -23720,16 +23728,16 @@ mod tests {
         state.prices = std::sync::Arc::new(prices);
         state.config.currency_rate_pairs = vec![
             CurrencyRatePair {
-                base: "Mirror of Kalandra".to_string(),
-                quote: "Chaos Orb".to_string(),
+                base: "Chaos Orb".to_string(),
+                quote: "Mirror of Kalandra".to_string(),
+            },
+            CurrencyRatePair {
+                base: "Chaos Orb".to_string(),
+                quote: "Divine Orb".to_string(),
             },
             CurrencyRatePair {
                 base: "Divine Orb".to_string(),
-                quote: "Chaos Orb".to_string(),
-            },
-            CurrencyRatePair {
-                base: "Mirror of Kalandra".to_string(),
-                quote: "Divine Orb".to_string(),
+                quote: "Mirror of Kalandra".to_string(),
             },
         ];
         state.total_chaos = 600_000.0; // 3,000.00 div

@@ -917,14 +917,15 @@ impl Poe2PriceTable {
             .filter(|&v| v.is_finite() && v > 0.0)
     }
 
-    /// Computes live conversion rate `1 <base> = X <quote>` using exact Divine-denominated ratios.
-    pub fn exchange_rate(&self, base: &str, quote: &str) -> Option<f64> {
-        let b = self.divine_value_of(base)?;
-        let q = self.divine_value_of(quote)?;
-        if q <= 0.0 || !b.is_finite() || !q.is_finite() {
+    /// Computes live conversion rate `X <pay_currency> -> 1 <target_currency>`
+    /// (`divine_value(target) / divine_value(pay)`).
+    pub fn exchange_rate(&self, pay_currency: &str, target_currency: &str) -> Option<f64> {
+        let pay = self.divine_value_of(pay_currency)?;
+        let target = self.divine_value_of(target_currency)?;
+        if pay <= 0.0 || !pay.is_finite() || !target.is_finite() {
             return None;
         }
-        Some(b / q)
+        Some(target / pay)
     }
 
     /// Fetches all 14 live `poe.ninja/poe2` exchange categories AND GGG's public Trade 2 static
@@ -1133,15 +1134,17 @@ mod tests {
         }
         table.finalize();
 
-        // Exact cross-currency exchange rates
-        let div_ex = table.exchange_rate("Divine Orb", "Exalted Orb").unwrap();
-        assert!((div_ex - 1208.0).abs() < 0.01);
-        let ch_ex = table.exchange_rate("Chaos Orb", "Exalted Orb").unwrap();
-        assert!((ch_ex - (1208.0 / 6.15)).abs() < 0.01);
-        let mir_div = table
-            .exchange_rate("Mirror of Kalandra", "Divine Orb")
+        // Exact left-to-right cross-currency exchange rates (`X pay -> 1 target`)
+        let ex_to_div = table.exchange_rate("Exalted Orb", "Divine Orb").unwrap();
+        assert!((ex_to_div - 1208.0).abs() < 0.01);
+        let ex_to_ch = table.exchange_rate("Exalted Orb", "Chaos Orb").unwrap();
+        assert!((ex_to_ch - (1208.0 / 6.15)).abs() < 0.01);
+        let div_to_mir = table
+            .exchange_rate("Divine Orb", "Mirror of Kalandra")
             .unwrap();
-        assert!((mir_div - 650.0).abs() < 0.01);
+        assert!((div_to_mir - 650.0).abs() < 0.01);
+        let div_to_ex = table.exchange_rate("Divine Orb", "Exalted Orb").unwrap();
+        assert!((div_to_ex - (1.0 / 1208.0)).abs() < 0.0001);
 
         // Merged official PoE 2 CDN icons from both poe.ninja/poe2 and trade2/data/static
         assert_eq!(

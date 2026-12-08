@@ -685,14 +685,15 @@ impl PriceTable {
             .filter(|v| v.is_finite() && *v > 0.0)
     }
 
-    /// Converts 1 unit of `base` currency into `quote` currency (`base_chaos / quote_chaos`).
-    pub fn convert_currency(&self, base: &str, quote: &str) -> Option<f64> {
-        let b = self.currency_chaos(base)?;
-        let q = self.currency_chaos(quote)?;
-        if q <= 0.0 {
+    /// Returns how many units of `pay_currency` (left icon) are required to get 1 unit of
+    /// `target_currency` (right icon), i.e. `target_chaos / pay_chaos` (`X pay -> 1 target`).
+    pub fn convert_currency(&self, pay_currency: &str, target_currency: &str) -> Option<f64> {
+        let pay = self.currency_chaos(pay_currency)?;
+        let target = self.currency_chaos(target_currency)?;
+        if pay <= 0.0 {
             return None;
         }
-        Some(b / q)
+        Some(target / pay)
     }
 
     fn deterministic_stackable_reward_chaos(&self, reward_name: &str) -> Option<f64> {
