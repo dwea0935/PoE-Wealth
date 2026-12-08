@@ -1264,15 +1264,21 @@ impl eframe::App for PoeWealthApp {
             self.search_query.clear();
             self.filter_tab_id = None;
             self.filter_category = "All".to_string();
-            self.switch_tab(NavTab::Inventory);
+            if self.game_mode == GameMode::Poe1 {
+                self.switch_tab(NavTab::Inventory);
+            }
         }
 
         if !self.settings_dirty {
             if self.draft_cfg != state.config {
                 self.draft_cfg = state.config.clone();
             }
-        } else if self.draft_cfg.account_name.is_empty() && !state.config.account_name.is_empty() {
-            self.draft_cfg.account_name = state.config.account_name.clone();
+        } else if self.draft_cfg.account_name.is_empty() {
+            if !state.config.account_name.is_empty() {
+                self.draft_cfg.account_name = state.config.account_name.clone();
+            } else if !state.oauth_account_name.is_empty() {
+                self.draft_cfg.account_name = state.oauth_account_name.clone();
+            }
         }
 
         // Repaint strictly on demand: native VSync while sync or Trade queries are active,
@@ -1281,6 +1287,8 @@ impl eframe::App for PoeWealthApp {
         if state.busy_message.is_some()
             || state.sync_progress.is_some()
             || state.character_gear_loading
+            || state.oauth_in_flight
+            || state.poe2_characters_loading
             || trade_active
         {
             ctx.request_repaint();
@@ -1323,7 +1331,7 @@ impl eframe::App for PoeWealthApp {
                     NavTab::Inventory => self.render_poe2_inventory(ui),
                     NavTab::Goals => self.render_poe2_goals(ui),
                     NavTab::Character => self.render_poe2_character(ui),
-                    NavTab::Settings => self.render_poe2_settings(ui),
+                    NavTab::Settings => self.render_poe2_settings(ui, &state),
                 },
             });
 
@@ -1343,7 +1351,7 @@ impl eframe::App for PoeWealthApp {
             self.stash_hover_scale = 0.0;
             self.stash_hover_width = 0.0;
         }
-        if self.game_mode != GameMode::Poe1 || self.active_tab != NavTab::Settings {
+        if self.active_tab != NavTab::Settings {
             self.settings_league_open = false;
             self.open_settings_league_next_frame = false;
             self.settings_char_open = false;
@@ -1493,7 +1501,7 @@ impl PoeWealthApp {
                 self.render_folder_tabs(ui, state);
             });
 
-        if self.game_mode == GameMode::Poe1 && self.char_picker_open {
+        if self.char_picker_open {
             self.render_char_picker_popup(ctx, state);
         }
         if self.game_mode == GameMode::Poe1
@@ -1510,7 +1518,7 @@ impl PoeWealthApp {
     #[allow(clippy::too_many_arguments)]
     fn render_character_picker_list(
         ui: &mut egui::Ui,
-        state: &TrackerState,
+        characters: &[crate::poe_api::CharacterSummary],
         target_league: &str,
         current_char_name: &str,
         scroll_id: &str,
@@ -1519,10 +1527,12 @@ impl PoeWealthApp {
         row_rounding: u8,
         empty_width: f32,
         empty_league_label: &str,
+        empty_action_label: &str,
+        allow_fetch: bool,
+        accent: Color32,
     ) -> (Option<String>, bool) {
         Self::apply_compact_popup_scroll_style(ui);
-        let mut league_chars: Vec<&crate::poe_api::CharacterSummary> = state
-            .characters
+        let mut league_chars: Vec<&crate::poe_api::CharacterSummary> = characters
             .iter()
             .filter(|c| c.league.eq_ignore_ascii_case(target_league))
             .collect();
@@ -1532,17 +1542,24 @@ impl PoeWealthApp {
         let mut request_fetch = false;
 
         if league_chars.is_empty() {
-            let (row_r, resp) =
-                ui.allocate_exact_size(Vec2::new(empty_width, row_h), egui::Sense::click());
-            if resp.hovered() && (state.characters.is_empty() || row_rounding >= 4) {
+            let can_click = characters.is_empty() && allow_fetch;
+            let (row_r, resp) = ui.allocate_exact_size(
+                Vec2::new(empty_width, row_h),
+                if can_click {
+                    egui::Sense::click()
+                } else {
+                    egui::Sense::hover()
+                },
+            );
+            if resp.hovered() && (can_click || row_rounding >= 4) {
                 ui.painter().rect_filled(
                     row_r,
                     CornerRadius::same(row_rounding),
-                    Color32::from_rgba_unmultiplied(212, 169, 91, 20),
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 22),
                 );
             }
-            let label = if state.characters.is_empty() {
-                "Load characters from GGG"
+            let label = if characters.is_empty() {
+                empty_action_label
             } else {
                 empty_league_label
             };
@@ -1551,13 +1568,9 @@ impl PoeWealthApp {
                 egui::Align2::LEFT_CENTER,
                 label,
                 FontId::proportional(11.5),
-                if state.characters.is_empty() {
-                    ACCENT_GOLD
-                } else {
-                    TEXT_MUTED
-                },
+                if can_click { accent } else { TEXT_MUTED },
             );
-            if resp.clicked() && state.characters.is_empty() {
+            if resp.clicked() && can_click {
                 request_fetch = true;
             }
             return (None, request_fetch);
@@ -1588,7 +1601,12 @@ impl PoeWealthApp {
                         ui.painter().rect_filled(
                             row_r,
                             CornerRadius::same(row_rounding),
-                            Color32::from_rgba_unmultiplied(212, 169, 91, 28),
+                            Color32::from_rgba_unmultiplied(
+                                accent.r(),
+                                accent.g(),
+                                accent.b(),
+                                28,
+                            ),
                         );
                     } else if resp.hovered() {
                         ui.painter().rect_filled(
@@ -1610,7 +1628,7 @@ impl PoeWealthApp {
                     let meta_x = row_r.right() - 8.0 - meta_galley.size().x;
                     let name_max_w = (meta_x - row_r.left() - 16.0).max(50.0);
 
-                    let name_col = if is_cur { ACCENT_GOLD } else { TEXT_PRIMARY };
+                    let name_col = if is_cur { accent } else { TEXT_PRIMARY };
                     let mut name_job = egui::text::LayoutJob::single_section(
                         ch.name.clone(),
                         egui::TextFormat {
@@ -1664,6 +1682,7 @@ impl PoeWealthApp {
             return;
         }
 
+        let is_poe2 = self.game_mode == GameMode::Poe2;
         let popup_w = 232.0_f32;
         let mut picked_char: Option<String> = None;
         let mut request_fetch = false;
@@ -1671,6 +1690,7 @@ impl PoeWealthApp {
         let area_resp = egui::Area::new(egui::Id::new("char_picker_floating_popup"))
             .order(egui::Order::Foreground)
             .fixed_pos(self.char_picker_anchor)
+            .fade_in(false)
             .interactable(true)
             .show(ctx, |ui| {
                 egui::Frame::new()
@@ -1687,18 +1707,43 @@ impl PoeWealthApp {
                     .show(ui, |ui| {
                         ui.set_min_width(popup_w);
                         ui.set_max_width(popup_w);
-                        let (picked, fetch) = Self::render_character_picker_list(
-                            ui,
-                            state,
-                            &state.config.league,
-                            &state.config.character_name,
-                            "char_picker_list_scroll",
-                            5,
-                            28.0,
-                            4,
-                            popup_w,
-                            "No characters in this league",
-                        );
+                        let (picked, fetch) = if is_poe2 {
+                            Self::render_character_picker_list(
+                                ui,
+                                &state.poe2_characters,
+                                &state.config.poe2_league,
+                                &state.config.poe2_character_name,
+                                "poe2_char_picker_list_scroll",
+                                5,
+                                28.0,
+                                4,
+                                popup_w,
+                                "No PoE 2 characters in this league",
+                                if state.oauth_connected {
+                                    "Load PoE 2 characters from GGG"
+                                } else {
+                                    "Connect OAuth 2.1 in Settings"
+                                },
+                                state.oauth_connected,
+                                POE2_ACCENT,
+                            )
+                        } else {
+                            Self::render_character_picker_list(
+                                ui,
+                                &state.characters,
+                                &state.config.league,
+                                &state.config.character_name,
+                                "char_picker_list_scroll",
+                                5,
+                                28.0,
+                                4,
+                                popup_w,
+                                "No characters in this league",
+                                "Load characters from GGG",
+                                true,
+                                ACCENT_GOLD,
+                            )
+                        };
                         picked_char = picked;
                         request_fetch = fetch;
                     });
@@ -1706,13 +1751,23 @@ impl PoeWealthApp {
 
         if let Some(chosen) = picked_char {
             self.char_picker_open = false;
-            if chosen != state.config.character_name {
+            if is_poe2 {
+                if chosen != state.config.poe2_character_name {
+                    self.draft_cfg.poe2_character_name = chosen.clone();
+                    self.handle
+                        .send(TrackerCommand::SelectPoe2Character(chosen));
+                }
+            } else if chosen != state.config.character_name {
                 self.draft_cfg.character_name = chosen.clone();
                 self.handle.send(TrackerCommand::SelectCharacter(chosen));
             }
         } else if request_fetch {
             self.char_picker_open = false;
-            self.handle.send(TrackerCommand::FetchCharacters);
+            if is_poe2 {
+                self.handle.send(TrackerCommand::FetchPoe2Characters);
+            } else {
+                self.handle.send(TrackerCommand::FetchCharacters);
+            }
         } else {
             let clicked_outside = ctx.input(|i| {
                 i.pointer.primary_clicked()
@@ -3246,7 +3301,13 @@ impl PoeWealthApp {
 
                 // --- LEFT 2x2 TYPOGRAPHY BLOCK (pixel-aligned to Row 1 & Row 2) ---
                 let active_league = if is_poe2 {
-                    self.poe2_ui.league.clone()
+                    if self.settings_dirty && !self.draft_cfg.poe2_league.trim().is_empty() {
+                        self.draft_cfg.poe2_league.trim().to_string()
+                    } else if !state.config.poe2_league.trim().is_empty() {
+                        state.config.poe2_league.trim().to_string()
+                    } else {
+                        "Standard".to_string()
+                    }
                 } else if self.settings_dirty && !self.draft_cfg.league.trim().is_empty() {
                     self.draft_cfg.league.trim().to_string()
                 } else if !state.config.league.trim().is_empty() {
@@ -3255,15 +3316,44 @@ impl PoeWealthApp {
                     "Select League".to_string()
                 };
                 let char_label = if is_poe2 {
-                    "No PoE 2 character"
+                    if !state.config.poe2_character_name.trim().is_empty() {
+                        state.config.poe2_character_name.as_str()
+                    } else if !state.poe2_characters.is_empty() || state.oauth_connected {
+                        "Select character"
+                    } else {
+                        "No PoE 2 character"
+                    }
                 } else if !state.config.character_name.is_empty() {
                     state.config.character_name.as_str()
                 } else {
                     "Select character"
                 };
 
+                let mut poe2_has_char_meta = false;
                 let meta_txt = if is_poe2 {
-                    "PoE 2 · UI Scaffold".to_string()
+                    if !state.config.poe2_character_name.trim().is_empty() {
+                        let char_meta = state.poe2_characters.iter().find(|c| {
+                            c.name
+                                .eq_ignore_ascii_case(&state.config.poe2_character_name)
+                        });
+                        if let Some(ch) = char_meta {
+                            poe2_has_char_meta = true;
+                            match (ch.level > 0, !ch.class.is_empty()) {
+                                (true, true) => format!("Lv. {}, {}", ch.level, ch.class),
+                                (true, false) => format!("Lv. {}", ch.level),
+                                (false, true) => ch.class.clone(),
+                                (false, false) => "PoE 2".to_string(),
+                            }
+                        } else {
+                            "PoE 2".to_string()
+                        }
+                    } else if !state.oauth_account_name.trim().is_empty() {
+                        format!("PoE 2 · {}", state.oauth_account_name.trim())
+                    } else if state.is_account_bound() {
+                        format!("PoE 2 · {}", state.config.account_name.trim())
+                    } else {
+                        "PoE 2 · Account Setup".to_string()
+                    }
                 } else if !state.config.character_name.is_empty() {
                     let gear_match = state.character_gear.as_ref().filter(|g| {
                         g.character_name
@@ -3398,13 +3488,11 @@ impl PoeWealthApp {
                 if league_resp.clicked() {
                     self.char_picker_open = false;
                     self.switch_tab(NavTab::Settings);
-                    if !is_poe2 {
-                        self.open_settings_league_next_frame = true;
-                        ui.ctx().request_repaint();
-                    }
+                    self.open_settings_league_next_frame = true;
+                    ui.ctx().request_repaint();
                 }
                 let mut league_tip = if is_poe2 {
-                    format!("PoE 2 Draft League: {active_league}\nClick to open PoE 2 Settings")
+                    format!("Active PoE 2 League: {active_league}\nClick to open League selector in Settings")
                 } else {
                     let mut tip = format!("Active League: {active_league}");
                     if !state.prices.league.is_empty()
@@ -3429,24 +3517,23 @@ impl PoeWealthApp {
                 let char_resp = ui.interact(
                     char_hit_rect,
                     ui.id().with("header_char_link"),
-                    if is_poe2 {
-                        egui::Sense::hover()
-                    } else {
-                        egui::Sense::click()
-                    },
+                    egui::Sense::click(),
                 );
-                let char_active = !is_poe2 && (self.char_picker_open || char_resp.hovered());
-                let char_txt_col = if is_poe2 {
-                    TEXT_MUTED
-                } else if char_active {
-                    ACCENT_GOLD
-                } else if state.config.character_name.is_empty() {
+                let char_active = self.char_picker_open || char_resp.hovered();
+                let active_char_empty = if is_poe2 {
+                    state.config.poe2_character_name.trim().is_empty()
+                } else {
+                    state.config.character_name.trim().is_empty()
+                };
+                let char_txt_col = if char_active {
+                    mode_accent
+                } else if active_char_empty {
                     TEXT_MUTED
                 } else {
                     TEXT_SECONDARY
                 };
                 let char_line_col = if char_active {
-                    ACCENT_GOLD
+                    mode_accent
                 } else {
                     Color32::from_rgba_unmultiplied(148, 160, 180, 105)
                 };
@@ -3473,30 +3560,34 @@ impl PoeWealthApp {
                     char_galley,
                     char_txt_col,
                 );
-                if !is_poe2 {
-                    ui.painter().line_segment(
-                        [
-                            egui::pos2(col1_x, char_ul_y),
-                            egui::pos2(col1_x + char_text_w, char_ul_y),
-                        ],
-                        Stroke::new(1.0_f32, char_line_col),
-                    );
-                    self.char_trigger_rect = char_hit_rect;
-                    self.char_picker_anchor = egui::pos2(
-                        (char_hit_rect.left() - 8.0).max(12.0),
-                        char_hit_rect.bottom() + 4.0,
-                    );
-                    if char_resp.clicked() {
-                        self.char_picker_open = !self.char_picker_open;
-                    }
-                    char_resp.on_hover_text("Click to switch active character");
-                } else {
-                    char_resp.on_hover_text("PoE 2 character sync will connect once API is wired");
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(col1_x, char_ul_y),
+                        egui::pos2(col1_x + char_text_w, char_ul_y),
+                    ],
+                    Stroke::new(1.0_f32, char_line_col),
+                );
+                self.char_trigger_rect = char_hit_rect;
+                self.char_picker_anchor = egui::pos2(
+                    (char_hit_rect.left() - 8.0).max(12.0),
+                    char_hit_rect.bottom() + 4.0,
+                );
+                if char_resp.clicked() {
+                    self.char_picker_open = !self.char_picker_open;
                 }
+                char_resp.on_hover_text(if is_poe2 {
+                    "Click to switch active PoE 2 character"
+                } else {
+                    "Click to switch active character"
+                });
 
-                // Row 2 Col 2: `Lv. XX, Ascendancy` (PoE 1) or `PoE 2 · UI Scaffold` (PoE 2)
+                // Row 2 Col 2: `Lv. XX, Ascendancy` (PoE 1 & loaded PoE 2 char) or account tag
                 if !meta_txt.is_empty() {
-                    let meta_col = if is_poe2 { POE2_ACCENT } else { TEXT_MUTED };
+                    let meta_col = if is_poe2 && !poe2_has_char_meta {
+                        POE2_ACCENT
+                    } else {
+                        TEXT_MUTED
+                    };
                     let meta_galley = ui.painter().layout_no_wrap(
                         meta_txt,
                         link_font,
@@ -4065,24 +4156,45 @@ impl PoeWealthApp {
                                     Vec2::new(block_w, BOT_ROW_H),
                                     egui::Sense::hover(),
                                 );
+                                let (tag_str, tag_col) = if state.oauth_connected {
+                                    ("[OAuth 2.1]", ACCENT_GREEN)
+                                } else {
+                                    ("[PoE 2 Ready]", POE2_ACCENT)
+                                };
                                 let tag_galley = ui.painter().layout_no_wrap(
-                                    "[PoE 2 Ready]".to_string(),
+                                    tag_str.to_string(),
                                     mono_status_font.clone(),
-                                    POE2_ACCENT,
+                                    tag_col,
                                 );
                                 let tag_x = (status_row_rect.right() - tag_galley.size().x).round();
                                 let tag_y = (row2_cy - mono_cap_off).round();
                                 ui.painter().galley(
                                     egui::pos2(tag_x, tag_y),
                                     tag_galley,
-                                    POE2_ACCENT,
+                                    tag_col,
                                 );
+                                let (p2_msg, p2_col) = if state.oauth_in_flight {
+                                    (
+                                        "Waiting for Path of Exile OAuth 2.1 sign-in...".to_string(),
+                                        POE2_ACCENT,
+                                    )
+                                } else if state.poe2_characters_loading {
+                                    (
+                                        "Fetching PoE 2 profile, leagues, and characters..."
+                                            .to_string(),
+                                        POE2_ACCENT,
+                                    )
+                                } else if let Some(ref err) = state.oauth_error {
+                                    (err.clone(), ACCENT_RED)
+                                } else {
+                                    (state.poe2_status_banner.clone(), TEXT_SECONDARY)
+                                };
                                 let msg_max_w = (tag_x - BTN_GAP - status_row_rect.left()).max(40.0);
                                 let mut msg_job = egui::text::LayoutJob::single_section(
-                                    "PoE 2 mode active  ·  API integration pending".to_string(),
+                                    p2_msg,
                                     egui::TextFormat {
                                         font_id: status_font,
-                                        color: TEXT_SECONDARY,
+                                        color: p2_col,
                                         ..Default::default()
                                     },
                                 );
@@ -4097,7 +4209,7 @@ impl PoeWealthApp {
                                 ui.painter().galley(
                                     egui::pos2(status_row_rect.left(), msg_y),
                                     msg_galley,
-                                    TEXT_SECONDARY,
+                                    p2_col,
                                 );
                             } else {
                             let stash_pacing = state.quota.waiting_secs >= 0.8;
@@ -13279,6 +13391,8 @@ impl PoeWealthApp {
                             selected_league,
                             self.draft_cfg.league.trim().is_empty(),
                             self.settings_league_open,
+                            ACCENT_GOLD,
+                            ACCENT_GOLD_DIM,
                         );
                         self.settings_league_rect = trig_rect;
                         if clicked {
@@ -13321,6 +13435,8 @@ impl PoeWealthApp {
                             &selected_label,
                             is_placeholder,
                             self.settings_char_open,
+                            ACCENT_GOLD,
+                            ACCENT_GOLD_DIM,
                         );
                         self.settings_char_rect = trig_rect;
                         if clicked {
@@ -13476,12 +13592,14 @@ impl PoeWealthApp {
         });
     }
 
-    fn render_settings_dropdown_trigger(
+    pub(super) fn render_settings_dropdown_trigger(
         ui: &mut egui::Ui,
         width: f32,
         label: &str,
         muted: bool,
         is_open: bool,
+        accent: Color32,
+        accent_dim: Color32,
     ) -> (egui::Rect, bool) {
         let h = 28.0_f32;
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, h), egui::Sense::click());
@@ -13492,9 +13610,9 @@ impl PoeWealthApp {
             BG_CARD_ALT
         };
         let stroke = if is_open {
-            ACCENT_GOLD
+            accent
         } else if resp.hovered() {
-            ACCENT_GOLD_DIM
+            accent_dim
         } else {
             BORDER_SUBTLE
         };
@@ -13532,7 +13650,7 @@ impl PoeWealthApp {
         // Crisp vector chevron on the right (flips smoothly when open)
         let cx = rect.right() - 12.0;
         let cy = rect.center().y;
-        let chev_col = if active { ACCENT_GOLD } else { TEXT_SECONDARY };
+        let chev_col = if active { accent } else { TEXT_SECONDARY };
         let (dy_top, dy_bot) = if is_open { (2.0, -2.0) } else { (-2.0, 2.0) };
         p.line_segment(
             [
@@ -13593,15 +13711,31 @@ impl PoeWealthApp {
             return;
         }
 
-        // Show ONLY leagues where the player has >= 1 character when characters are loaded,
-        // sorted strictly by relevance; fall back to available_leagues before login.
-        let dropdown_leagues: Vec<(String, usize)> = if !state.characters.is_empty() {
-            let mut filtered: Vec<(String, usize)> = state
-                .available_leagues
+        let is_poe2 = self.game_mode == GameMode::Poe2;
+        let accent = if is_poe2 { POE2_ACCENT } else { ACCENT_GOLD };
+        let chars_slice = if is_poe2 {
+            state.poe2_characters.as_slice()
+        } else {
+            state.characters.as_slice()
+        };
+        let avail_leagues = if is_poe2 {
+            state.poe2_available_leagues.as_slice()
+        } else {
+            state.available_leagues.as_slice()
+        };
+        let current_league = if is_poe2 {
+            self.draft_cfg.poe2_league.clone()
+        } else {
+            self.draft_cfg.league.clone()
+        };
+
+        // Show ONLY enumerated leagues where the player has >= 1 character when characters are loaded,
+        // sorted strictly by relevance; fall back to available_leagues before login / character sync.
+        let dropdown_leagues: Vec<(String, usize)> = if !chars_slice.is_empty() {
+            let mut filtered: Vec<(String, usize)> = avail_leagues
                 .iter()
                 .filter_map(|l| {
-                    let cnt = state
-                        .characters
+                    let cnt = chars_slice
                         .iter()
                         .filter(|c| c.league.eq_ignore_ascii_case(l))
                         .count();
@@ -13609,19 +13743,11 @@ impl PoeWealthApp {
                 })
                 .collect();
             if filtered.is_empty() {
-                filtered = state
-                    .available_leagues
-                    .iter()
-                    .map(|l| (l.clone(), 0))
-                    .collect();
+                filtered = avail_leagues.iter().map(|l| (l.clone(), 0)).collect();
             }
             filtered
         } else {
-            state
-                .available_leagues
-                .iter()
-                .map(|l| (l.clone(), 0))
-                .collect()
+            avail_leagues.iter().map(|l| (l.clone(), 0)).collect()
         };
 
         const MAX_VISIBLE: usize = 6;
@@ -13641,10 +13767,11 @@ impl PoeWealthApp {
 
         let mut picked: Option<String> = None;
 
-        // Exact same smooth fade-in Area animation as the top-left character picker!
+        // Exact same clean borderless Area as the top-left character picker!
         let area_resp = egui::Area::new(egui::Id::new("settings_league_floating_popup"))
             .order(egui::Order::Foreground)
             .fixed_pos(anchor)
+            .fade_in(false)
             .interactable(true)
             .show(ctx, |ui| {
                 egui::Frame::new()
@@ -13678,7 +13805,7 @@ impl PoeWealthApp {
                                 ui.spacing_mut().item_spacing.y = 0.0;
                                 let row_w = ui.available_width().max(100.0);
                                 for (l, char_cnt) in &dropdown_leagues {
-                                    let is_cur = l.eq_ignore_ascii_case(&self.draft_cfg.league);
+                                    let is_cur = l.eq_ignore_ascii_case(&current_league);
                                     let (row_r, resp) = ui.allocate_exact_size(
                                         Vec2::new(row_w, ROW_H),
                                         egui::Sense::click(),
@@ -13687,7 +13814,12 @@ impl PoeWealthApp {
                                         ui.painter().rect_filled(
                                             row_r,
                                             CornerRadius::same(3),
-                                            Color32::from_rgba_unmultiplied(212, 169, 91, 28),
+                                            Color32::from_rgba_unmultiplied(
+                                                accent.r(),
+                                                accent.g(),
+                                                accent.b(),
+                                                28,
+                                            ),
                                         );
                                     } else if resp.hovered() {
                                         ui.painter().rect_filled(
@@ -13702,7 +13834,7 @@ impl PoeWealthApp {
                                     } else {
                                         l.clone()
                                     };
-                                    let col = if is_cur { ACCENT_GOLD } else { TEXT_PRIMARY };
+                                    let col = if is_cur { accent } else { TEXT_PRIMARY };
                                     let font = if is_cur {
                                         Self::font_semibold(12.0)
                                     } else {
@@ -13741,7 +13873,25 @@ impl PoeWealthApp {
 
         if let Some(chosen) = picked {
             self.settings_league_open = false;
-            if !chosen.eq_ignore_ascii_case(&self.draft_cfg.league) {
+            if is_poe2 {
+                if !chosen.eq_ignore_ascii_case(&self.draft_cfg.poe2_league) {
+                    self.draft_cfg.poe2_league = chosen.clone();
+                    let in_new_league = state.poe2_characters.iter().any(|c| {
+                        c.name == self.draft_cfg.poe2_character_name
+                            && c.league.eq_ignore_ascii_case(&chosen)
+                    });
+                    if !in_new_league {
+                        self.draft_cfg.poe2_character_name = state
+                            .poe2_characters
+                            .iter()
+                            .filter(|c| c.league.eq_ignore_ascii_case(&chosen))
+                            .max_by_key(|c| c.level)
+                            .map(|c| c.name.clone())
+                            .unwrap_or_default();
+                    }
+                    self.handle.send(TrackerCommand::SelectPoe2League(chosen));
+                }
+            } else if !chosen.eq_ignore_ascii_case(&self.draft_cfg.league) {
                 self.draft_cfg.league = chosen.clone();
                 self.settings_dirty = true;
                 let in_new_league = state.characters.iter().any(|c| {
@@ -13782,10 +13932,26 @@ impl PoeWealthApp {
             return;
         }
 
-        let league_count = state
-            .characters
+        let is_poe2 = self.game_mode == GameMode::Poe2;
+        let chars_slice = if is_poe2 {
+            state.poe2_characters.as_slice()
+        } else {
+            state.characters.as_slice()
+        };
+        let target_league = if is_poe2 {
+            self.draft_cfg.poe2_league.as_str()
+        } else {
+            self.draft_cfg.league.as_str()
+        };
+        let current_char = if is_poe2 {
+            self.draft_cfg.poe2_character_name.as_str()
+        } else {
+            self.draft_cfg.character_name.as_str()
+        };
+
+        let league_count = chars_slice
             .iter()
-            .filter(|c| c.league.eq_ignore_ascii_case(&self.draft_cfg.league))
+            .filter(|c| c.league.eq_ignore_ascii_case(target_league))
             .count();
 
         const MAX_VISIBLE: usize = 6;
@@ -13804,11 +13970,16 @@ impl PoeWealthApp {
 
         let mut picked_char: Option<String> = None;
         let mut request_fetch = false;
-        let empty_lbl = format!("No characters in {}", self.draft_cfg.league);
+        let empty_lbl = if is_poe2 {
+            format!("No PoE 2 characters in {target_league}")
+        } else {
+            format!("No characters in {target_league}")
+        };
 
         let area_resp = egui::Area::new(egui::Id::new("settings_char_floating_popup"))
             .order(egui::Order::Foreground)
             .fixed_pos(anchor)
+            .fade_in(false)
             .interactable(true)
             .show(ctx, |ui| {
                 egui::Frame::new()
@@ -13827,15 +13998,30 @@ impl PoeWealthApp {
                         ui.set_max_width(popup_w - 10.0);
                         let (picked, fetch) = Self::render_character_picker_list(
                             ui,
-                            state,
-                            &self.draft_cfg.league,
-                            &self.draft_cfg.character_name,
-                            "settings_char_popup_scroll",
+                            chars_slice,
+                            target_league,
+                            current_char,
+                            if is_poe2 {
+                                "poe2_settings_char_popup_scroll"
+                            } else {
+                                "settings_char_popup_scroll"
+                            },
                             MAX_VISIBLE,
                             ROW_H,
                             3,
                             (popup_w - 10.0).max(100.0),
                             &empty_lbl,
+                            if is_poe2 {
+                                if state.oauth_connected {
+                                    "Load PoE 2 characters from GGG"
+                                } else {
+                                    "Connect OAuth 2.1 to load characters"
+                                }
+                            } else {
+                                "Load characters from GGG"
+                            },
+                            !is_poe2 || state.oauth_connected,
+                            if is_poe2 { POE2_ACCENT } else { ACCENT_GOLD },
                         );
                         picked_char = picked;
                         request_fetch = fetch;
@@ -13844,13 +14030,23 @@ impl PoeWealthApp {
 
         if let Some(chosen) = picked_char {
             self.settings_char_open = false;
-            if chosen != self.draft_cfg.character_name {
+            if is_poe2 {
+                if chosen != self.draft_cfg.poe2_character_name {
+                    self.draft_cfg.poe2_character_name = chosen.clone();
+                    self.handle
+                        .send(TrackerCommand::SelectPoe2Character(chosen));
+                }
+            } else if chosen != self.draft_cfg.character_name {
                 self.draft_cfg.character_name = chosen;
                 self.settings_dirty = true;
             }
         } else if request_fetch {
             self.settings_char_open = false;
-            self.handle.send(TrackerCommand::FetchCharacters);
+            if is_poe2 {
+                self.handle.send(TrackerCommand::FetchPoe2Characters);
+            } else {
+                self.handle.send(TrackerCommand::FetchCharacters);
+            }
         } else {
             let clicked_outside = ctx.input(|i| {
                 i.pointer.primary_clicked()

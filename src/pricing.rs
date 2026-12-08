@@ -121,7 +121,7 @@ pub struct LeagueCatalog {
     pub ninja_old_economy: Vec<String>,
 }
 
-const CURRENT_PRICE_CACHE_SCHEMA_V: u8 = 4;
+const CURRENT_PRICE_CACHE_SCHEMA_V: u8 = 5;
 
 const ESSENCE_VENDOR_TIERS: [&str; 7] = [
     "whispering",
@@ -465,7 +465,25 @@ impl PriceTable {
             ic_resp.json::<serde_json::Value>().await.ok()
         };
 
-        let (dense_res, icons_opt) = tokio::join!(dense_fut, icons_fut);
+        let viscera_icon_url = format!(
+            "https://poe.ninja/poe1/api/economy/stash/current/item/overview?league={}&type=Viscera",
+            urlencoding::encode(league)
+        );
+        let viscera_icons_fut = async {
+            let v_resp = client
+                .get(&viscera_icon_url)
+                .header("User-Agent", crate::app_info::USER_AGENT)
+                .send()
+                .await
+                .ok()?;
+            if !v_resp.status().is_success() {
+                return None;
+            }
+            v_resp.json::<serde_json::Value>().await.ok()
+        };
+
+        let (dense_res, icons_opt, viscera_icons_opt) =
+            tokio::join!(dense_fut, icons_fut, viscera_icons_fut);
         let root = dense_res?;
         let mut table = Self::from_dense_root(league, root);
 
@@ -485,6 +503,40 @@ impl PriceTable {
                             img.to_string()
                         };
                         table.currency_icons.insert(name.to_ascii_lowercase(), full);
+                    }
+                }
+            }
+        }
+        if let Some(val) = viscera_icons_opt {
+            if let Some(lines) = val.get("lines").and_then(|v| v.as_array()) {
+                for line in lines {
+                    let name = line
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let img = line
+                        .get("icon")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if !name.is_empty() && !img.is_empty() {
+                        let full = if img.starts_with('/') {
+                            format!("https://web.poecdn.com{img}")
+                        } else {
+                            img.to_string()
+                        };
+                        table
+                            .currency_icons
+                            .entry(name.to_ascii_lowercase())
+                            .or_insert_with(|| full.clone());
+                        let (base, _) = crate::trade_pricing::split_viscera_trade_type(name);
+                        if !base.is_empty() {
+                            table
+                                .currency_icons
+                                .entry(base.to_ascii_lowercase())
+                                .or_insert(full);
+                        }
                     }
                 }
             }

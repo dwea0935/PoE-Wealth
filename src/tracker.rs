@@ -11,8 +11,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::client_log::{spawn_client_log_watcher, ZoneEvent};
 use crate::config::{
-    database_path, history_path, load_config, load_poesessid, save_config, save_poesessid,
-    AppConfig, CurrencyRatePair,
+    database_path, history_path, load_config, load_oauth_tokens, load_poesessid, save_config,
+    save_oauth_tokens, save_poesessid, AppConfig, CurrencyRatePair,
 };
 use crate::db::{
     CharacterGearEvent, PendingGearUpgrade, PriceSpikeGuardRow, SnapshotFilteredSpike, WealthDb,
@@ -21,6 +21,11 @@ use crate::goals::{
     build_history_from_sparkline, send_goal_reached_notification, GoalDetailsPayload, TrackedGoal,
 };
 use crate::login_window::{spawn_and_await_login_window, WebLoginResult};
+use crate::oauth::OAuthTokenBundle;
+use crate::poe2_api::{
+    build_poe2_sorted_league_list, fetch_oauth_poe2_account_leagues, fetch_oauth_poe2_characters,
+    fetch_oauth_profile, fetch_poe2_public_leagues, GggAccountProfile, Poe2LeagueCatalog,
+};
 use crate::poe_api::{
     CharacterGearSnapshot, CharacterSummary, ItemTooltipData, NormalizedItem, PoeApiClient,
     StashTabMeta, SYNC_CANCELLED_ERR,
@@ -613,6 +618,26 @@ pub struct TrackerState {
     pub onboarding_jump_to_stash_seq: u64,
     /// Incremented whenever DisconnectAccount resets local state -> UI resets cleanly to Settings.
     pub account_reset_seq: u64,
+    /// True when a valid or refreshable GGG OAuth 2.1 token bundle is stored locally.
+    pub oauth_connected: bool,
+    /// True while a GGG OAuth 2.1 PKCE browser sign-in flow is awaiting callback.
+    pub oauth_in_flight: bool,
+    /// Authenticated GGG account tag (`Name#1234`) resolved via OAuth 2.1 `/profile`.
+    pub oauth_account_name: String,
+    /// Latest OAuth 2.1 or PoE 2 account error message shown inline in PoE 2 Settings.
+    pub oauth_error: Option<String>,
+    /// Public + discovered Path of Exile 2 league catalog.
+    pub poe2_league_catalog: Poe2LeagueCatalog,
+    /// Account-accessible PoE 2 leagues returned by OAuth `GET /account/leagues/poe2`.
+    pub poe2_account_leagues: Vec<String>,
+    /// Ordered PoE 2 league dropdown options (leagues with account characters first).
+    pub poe2_available_leagues: Vec<String>,
+    /// Account PoE 2 characters persisted in SQLite (`poe2_characters`) and synced via OAuth 2.1.
+    pub poe2_characters: Arc<Vec<CharacterSummary>>,
+    /// True while fetching PoE 2 profile, leagues, and characters from GGG OAuth API.
+    pub poe2_characters_loading: bool,
+    /// Live status banner shown in the top command bar and Settings while in PoE 2 mode.
+    pub poe2_status_banner: String,
 }
 
 impl TrackerState {
@@ -821,6 +846,38 @@ pub enum TrackerCommand {
     },
     /// Revokes local POESESSID, clears SQLite tables & saved config, and resets back to default state.
     DisconnectAccount,
+    /// Launches official GGG OAuth 2.1 PKCE browser sign-in flow for PoE 2 (and shared GGG profile).
+    LaunchOAuthLogin {
+        client_id: String,
+    },
+    /// Cancels an in-flight GGG OAuth 2.1 loopback sign-in listener.
+    CancelOAuthLogin,
+    /// Internal async completion of `LaunchOAuthLogin`.
+    OAuthLoginCompleted(Result<Box<OAuthTokenBundle>, String>),
+    /// Fetches live public PoE 2 leagues from GGG Trade 2 and `poe.ninja/poe2`.
+    FetchPoe2Leagues,
+    /// Internal async completion of `FetchPoe2Leagues`.
+    Poe2PublicLeaguesLoaded(Result<Poe2LeagueCatalog, String>),
+    /// Fetches GGG OAuth `/profile`, `/account/leagues/poe2`, and `/character/poe2`.
+    FetchPoe2Characters,
+    /// Internal async completion of `FetchPoe2Characters`.
+    Poe2AccountDataLoaded {
+        profile: Result<GggAccountProfile, String>,
+        leagues: Result<Vec<String>, String>,
+        characters: Result<Vec<CharacterSummary>, String>,
+    },
+    /// Selects the active Path of Exile 2 league and auto-selects the highest-level character in it.
+    SelectPoe2League(String),
+    /// Selects the active Path of Exile 2 character.
+    SelectPoe2Character(String),
+    /// Saves PoE 2 Settings fields (shared GGG account tag, OAuth Client ID, PoE 2 league/character/log path).
+    SavePoe2Settings {
+        account_name: String,
+        poe2_league: String,
+        poe2_character_name: String,
+        poe2_client_log_path: String,
+        oauth_client_id: String,
+    },
 }
 
 #[derive(Clone)]
@@ -834,6 +891,7 @@ pub struct TrackerHandle {
     sync_cancel: Arc<AtomicBool>,
     sync_running: Arc<AtomicBool>,
     unique_est_cancel: Arc<AtomicBool>,
+    oauth_cancel: Arc<AtomicBool>,
     account_epoch: Arc<AtomicU64>,
     archive_req_seq: Arc<AtomicU64>,
 }
@@ -864,6 +922,11 @@ impl TrackerHandle {
 
     pub fn cancel_unique_estimates(&self) {
         self.unique_est_cancel.store(true, Ordering::Relaxed);
+        self.request_repaint();
+    }
+
+    pub fn cancel_oauth_login(&self) {
+        self.oauth_cancel.store(true, Ordering::Relaxed);
         self.request_repaint();
     }
 
@@ -1449,6 +1512,20 @@ impl TrackerHandle {
             },
             onboarding_jump_to_stash_seq: 0,
             account_reset_seq: 0,
+            oauth_connected: false,
+            oauth_in_flight: false,
+            oauth_account_name: String::new(),
+            oauth_error: None,
+            poe2_league_catalog: Poe2LeagueCatalog {
+                current_challenge: None,
+                all_leagues: vec!["Standard".to_string(), "Hardcore".to_string()],
+            },
+            poe2_account_leagues: Vec::new(),
+            poe2_available_leagues: vec!["Standard".to_string(), "Hardcore".to_string()],
+            poe2_characters: Arc::new(Vec::new()),
+            poe2_characters_loading: false,
+            poe2_status_banner: "PoE 2 ready. Open Settings to link your Path of Exile account."
+                .to_string(),
         };
         Self {
             state: Arc::new(Mutex::new(state)),
@@ -1460,6 +1537,7 @@ impl TrackerHandle {
             sync_cancel: Arc::new(AtomicBool::new(false)),
             sync_running: Arc::new(AtomicBool::new(false)),
             unique_est_cancel: Arc::new(AtomicBool::new(false)),
+            oauth_cancel: Arc::new(AtomicBool::new(false)),
             account_epoch: Arc::new(AtomicU64::new(0)),
             archive_req_seq: Arc::new(AtomicU64::new(0)),
         }
@@ -2010,6 +2088,7 @@ fn dummy_character_gear_for_test(now: DateTime<Utc>) -> CharacterGearSnapshot {
 pub fn spawn_tracker() -> Result<TrackerHandle> {
     let config = load_config();
     let sess = load_poesessid();
+    let oauth_tokens = load_oauth_tokens();
     let db_file = database_path();
     let db = WealthDb::open(&db_file)?;
     db.migrate_legacy_jsonl(&config.league, &history_path());
@@ -2026,6 +2105,40 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
             ..PriceTable::default()
         });
     let characters = db.load_characters().unwrap_or_default();
+    let poe2_characters = db.load_poe2_characters().unwrap_or_default();
+    let init_oauth_connected = oauth_tokens
+        .as_ref()
+        .map(|b| b.is_access_valid() || b.can_refresh())
+        .unwrap_or(false);
+    let init_oauth_account = oauth_tokens
+        .as_ref()
+        .map(|b| b.account_name.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default();
+    let init_poe2_catalog = Poe2LeagueCatalog::default();
+    let init_poe2_available_leagues = build_poe2_sorted_league_list(
+        &init_poe2_catalog,
+        &poe2_characters,
+        &[],
+        &config.poe2_league,
+    );
+    let init_poe2_banner = if init_oauth_connected {
+        if !poe2_characters.is_empty() {
+            format!(
+                "OAuth 2.1 connected ({} cached PoE 2 characters).",
+                poe2_characters.len()
+            )
+        } else {
+            "OAuth 2.1 connected. Loading PoE 2 leagues and characters...".to_string()
+        }
+    } else if !sess.is_empty() && !config.account_name.trim().is_empty() {
+        format!(
+            "Shared GGG account linked ({}). Loading live PoE 2 leagues...",
+            config.account_name
+        )
+    } else {
+        "Ready. Open PoE 2 Settings to sign in with Path of Exile.".to_string()
+    };
     let stash_tabs = db.load_stash_tabs(&config.league).unwrap_or_default();
     let tab_item_counts = db.load_tab_item_counts(&config.league).unwrap_or_default();
     let allowed_tabs: HashSet<String> = config.tracked_tab_ids.iter().cloned().collect();
@@ -2166,6 +2279,16 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         db_stats,
         onboarding_jump_to_stash_seq: 0,
         account_reset_seq: 0,
+        oauth_connected: init_oauth_connected,
+        oauth_in_flight: false,
+        oauth_account_name: init_oauth_account,
+        oauth_error: None,
+        poe2_league_catalog: init_poe2_catalog,
+        poe2_account_leagues: Vec::new(),
+        poe2_available_leagues: init_poe2_available_leagues,
+        poe2_characters: Arc::new(poe2_characters),
+        poe2_characters_loading: false,
+        poe2_status_banner: init_poe2_banner,
         config,
     };
 
@@ -2210,6 +2333,7 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
     let sync_cancel = Arc::new(AtomicBool::new(false));
     let sync_running = Arc::new(AtomicBool::new(false));
     let unique_est_cancel = Arc::new(AtomicBool::new(false));
+    let oauth_cancel = Arc::new(AtomicBool::new(false));
     let account_epoch = Arc::new(AtomicU64::new(0));
 
     let handle = TrackerHandle {
@@ -2222,19 +2346,24 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         sync_cancel: Arc::clone(&sync_cancel),
         sync_running: Arc::clone(&sync_running),
         unique_est_cancel: Arc::clone(&unique_est_cancel),
+        oauth_cancel: Arc::clone(&oauth_cancel),
         account_epoch: Arc::clone(&account_epoch),
         archive_req_seq: Arc::new(AtomicU64::new(0)),
     };
 
     let worker_handle = handle.clone();
     tokio::spawn(async move {
-        run_tracker_loop(worker_handle, api, db, cmd_rx, sess).await;
+        run_tracker_loop(worker_handle, api, db, cmd_rx, sess, oauth_tokens).await;
     });
 
     // Startup bootstrap: fetch active leagues & poe.ninja prices (1 lightweight request each),
     // and populate characters/stash tabs once into SQLite if signed in and DB is still empty.
     let _ = cmd_tx.send(TrackerCommand::FetchLeagues);
+    let _ = cmd_tx.send(TrackerCommand::FetchPoe2Leagues);
     let _ = cmd_tx.send(TrackerCommand::RefreshPrices { force: false });
+    if init_oauth_connected {
+        let _ = cmd_tx.send(TrackerCommand::FetchPoe2Characters);
+    }
     if should_bootstrap_chars {
         let _ = cmd_tx.send(TrackerCommand::FetchCharacters);
     }
@@ -2252,6 +2381,123 @@ fn rebuild_available_leagues(g: &mut TrackerState) {
     let char_leagues: Vec<String> = g.characters.iter().map(|c| c.league.clone()).collect();
     g.available_leagues =
         build_sorted_league_list(&g.league_catalog, &char_leagues, &g.config.league);
+}
+
+fn rebuild_poe2_available_leagues(g: &mut TrackerState) {
+    g.poe2_available_leagues = build_poe2_sorted_league_list(
+        &g.poe2_league_catalog,
+        &g.poe2_characters,
+        &g.poe2_account_leagues,
+        &g.config.poe2_league,
+    );
+}
+
+fn pick_default_poe2_character(
+    chars: &[CharacterSummary],
+    league: &str,
+    current: &str,
+) -> String {
+    let cur = current.trim();
+    if !cur.is_empty()
+        && chars
+            .iter()
+            .any(|c| c.league.eq_ignore_ascii_case(league) && c.name.eq_ignore_ascii_case(cur))
+    {
+        return cur.to_string();
+    }
+    chars
+        .iter()
+        .filter(|c| c.league.eq_ignore_ascii_case(league))
+        .max_by(|a, b| a.level.cmp(&b.level).then_with(|| b.name.cmp(&a.name)))
+        .map(|c| c.name.clone())
+        .unwrap_or_default()
+}
+
+/// Backfills missing official CDN icon URLs on equipped/manual PoE 1 Viscera rows once
+/// `poe.ninja` `type=Viscera` icons finish loading into `g.prices.currency_icons`.
+fn backfill_viscera_icons_from_prices(g: &mut TrackerState, db: &WealthDb) {
+    let mut updated_manual: Vec<crate::poe_api::CharacterItem> = Vec::new();
+    let mut snap_changed = false;
+    let mut updated_snap: Option<CharacterGearSnapshot> = None;
+
+    if let Some(snap_arc) = g.character_gear.as_ref() {
+        if snap_arc.viscera.iter().any(|v| v.icon.trim().is_empty()) {
+            let mut snap = (**snap_arc).clone();
+            for v in &mut snap.viscera {
+                if v.icon.trim().is_empty() {
+                    resolve_viscera_icon(g, v);
+                    if !v.icon.trim().is_empty() {
+                        snap_changed = true;
+                        if v.id.starts_with("manual_visc:") {
+                            updated_manual.push(v.clone());
+                        }
+                    }
+                }
+            }
+            if snap_changed {
+                updated_snap = Some(snap);
+            }
+        }
+    }
+
+    if let Some(snap) = updated_snap {
+        let league = if snap.league.trim().is_empty() {
+            g.config.league.clone()
+        } else {
+            snap.league.clone()
+        };
+        let ch_name = if snap.character_name.trim().is_empty() {
+            g.config.character_name.clone()
+        } else {
+            snap.character_name.clone()
+        };
+        if !updated_manual.is_empty() && !ch_name.trim().is_empty() {
+            let _ = db.upsert_character_manual_viscera(&league, &ch_name, &updated_manual);
+        }
+        if !ch_name.trim().is_empty() {
+            let _ = db.save_character_equipment_cache(&league, &ch_name, &snap);
+        }
+        let icon_map: HashMap<String, String> = snap
+            .viscera
+            .iter()
+            .filter(|v| !v.icon.trim().is_empty())
+            .map(|v| (v.id.clone(), v.icon.clone()))
+            .collect();
+        g.character_gear = Some(Arc::new(snap));
+        if !icon_map.is_empty() {
+            let ests = Arc::make_mut(&mut g.character_viscera_estimates);
+            for row in ests.iter_mut() {
+                if row.icon.trim().is_empty() {
+                    if let Some(url) = icon_map.get(&row.item_id) {
+                        row.icon = url.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    // Also resolve any Viscera estimate rows whose icons can be matched directly from `prices`
+    if g.character_viscera_estimates
+        .iter()
+        .any(|r| r.icon.trim().is_empty())
+    {
+        let prices = Arc::clone(&g.prices);
+        let ests = Arc::make_mut(&mut g.character_viscera_estimates);
+        for row in ests.iter_mut() {
+            if row.icon.trim().is_empty() {
+                let name_l = row.name.trim().to_ascii_lowercase();
+                let (stripped, _) = crate::trade_pricing::split_viscera_trade_type(&row.name);
+                let stripped_l = stripped.trim().to_ascii_lowercase();
+                if let Some(url) = prices
+                    .currency_icons
+                    .get(&name_l)
+                    .or_else(|| prices.currency_icons.get(&stripped_l))
+                {
+                    row.icon = url.clone();
+                }
+            }
+        }
+    }
 }
 
 fn persist_gear_row_prefs(g: &TrackerState, db: &WealthDb, row: &CharacterItemEstimate) {
@@ -2788,6 +3034,7 @@ async fn run_tracker_loop(
     db: WealthDb,
     mut cmd_rx: mpsc::UnboundedReceiver<TrackerCommand>,
     mut poesessid: String,
+    mut oauth_tokens: Option<OAuthTokenBundle>,
 ) {
     let (zone_tx, mut zone_rx) = mpsc::unbounded_channel::<ZoneEvent>();
     let mut watcher_stop: Option<oneshot::Sender<()>> = None;
@@ -2808,6 +3055,7 @@ async fn run_tracker_loop(
     let mut mins_since_auto_stash: u32 = 0;
     let mut mins_since_price_refresh: u32 = 0;
     let mut login_in_flight = false;
+    let mut oauth_in_flight = false;
     let http_pool = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .pool_idle_timeout(Duration::from_secs(90))
@@ -2926,6 +3174,7 @@ async fn run_tracker_loop(
                                     Utc::now() + chrono::Duration::minutes(price_mins as i64)
                                 });
                                 reload_valuation_from_db(&mut g, &db);
+                                backfill_viscera_icons_from_prices(&mut g, &db);
                                 drop(g);
                                 handle.request_repaint();
                                 continue;
@@ -2989,6 +3238,7 @@ async fn run_tracker_loop(
                                     Utc::now() + chrono::Duration::minutes(price_mins as i64)
                                 });
                                 reload_valuation_from_db(&mut g, &db);
+                                backfill_viscera_icons_from_prices(&mut g, &db);
                             }
                             Err(err) => {
                                 let mut g = handle.state.lock();
@@ -4917,6 +5167,11 @@ async fn run_tracker_loop(
                                         g.status_banner = format!(
                                             "Signed in as {acct_disp}. Select stash tabs to query."
                                         );
+                                        if !g.oauth_connected {
+                                            g.poe2_status_banner = format!(
+                                                "Shared GGG account linked ({acct_disp})."
+                                            );
+                                        }
                                         !g.config.account_name.trim().is_empty()
                                     };
                                     if should_fetch {
@@ -5092,8 +5347,11 @@ async fn run_tracker_loop(
                         handle.bump_epoch();
                         handle.cancel_stash_sync();
                         handle.cancel_unique_estimates();
+                        handle.cancel_oauth_login();
                         poesessid.clear();
+                        oauth_tokens = None;
                         let _ = save_poesessid("");
+                        let _ = save_oauth_tokens(None);
                         let _ = db.clear_all_data();
                         let _ = std::fs::remove_file(history_path());
 
@@ -5103,10 +5361,20 @@ async fn run_tracker_loop(
                             if let Some(cur) = g.league_catalog.current_challenge.clone() {
                                 fresh_cfg.league = cur;
                             }
+                            if let Some(cur2) = g.poe2_league_catalog.current_challenge.clone() {
+                                fresh_cfg.poe2_league = cur2;
+                            }
                             let _ = save_config(&fresh_cfg);
                             let db_p = PathBuf::from(&g.db_path);
                             g.config = fresh_cfg.clone();
                             g.poesessid_configured = false;
+                            g.oauth_connected = false;
+                            g.oauth_in_flight = false;
+                            g.oauth_account_name.clear();
+                            g.oauth_error = None;
+                            g.poe2_account_leagues.clear();
+                            g.poe2_characters = Arc::new(Vec::new());
+                            g.poe2_characters_loading = false;
                             g.characters = Arc::new(Vec::new());
                             g.character_gear = None;
                             g.character_gear_loading = false;
@@ -5162,14 +5430,396 @@ async fn run_tracker_loop(
                             g.last_error = None;
                             g.db_stats = db.db_stats(&fresh_cfg.league, Some(&db_p));
                             rebuild_available_leagues(&mut g);
+                            rebuild_poe2_available_leagues(&mut g);
                             g.account_reset_seq = g.account_reset_seq.saturating_add(1);
                             g.status_banner =
+                                "Account disconnected. Sign in with Path of Exile to begin."
+                                    .to_string();
+                            g.poe2_status_banner =
                                 "Account disconnected. Sign in with Path of Exile to begin."
                                     .to_string();
                         }
                         let _ = handle
                             .cmd_tx
                             .send(TrackerCommand::RefreshPrices { force: false });
+                        handle.request_repaint();
+                    }
+                    TrackerCommand::LaunchOAuthLogin { client_id } => {
+                        if oauth_in_flight {
+                            continue;
+                        }
+                        let cid = crate::oauth::effective_client_id(&client_id);
+                        if cid.is_empty() {
+                            let mut g = handle.state.lock();
+                            g.oauth_error = Some(
+                                "Enter an approved GGG OAuth 2.1 Client ID first to launch OAuth sign-in."
+                                    .to_string(),
+                            );
+                            drop(g);
+                            handle.request_repaint();
+                            continue;
+                        }
+                        oauth_in_flight = true;
+                        handle.oauth_cancel.store(false, Ordering::Relaxed);
+                        {
+                            let mut g = handle.state.lock();
+                            if !client_id.trim().is_empty()
+                                && g.config.oauth_client_id != client_id.trim()
+                            {
+                                g.config.oauth_client_id = client_id.trim().to_string();
+                                let _ = save_config(&g.config);
+                            }
+                            g.oauth_in_flight = true;
+                            g.oauth_error = None;
+                            g.poe2_status_banner =
+                                "Waiting for Path of Exile OAuth 2.1 sign-in in browser..."
+                                    .to_string();
+                        }
+                        handle.request_repaint();
+                        let cancel = Arc::clone(&handle.oauth_cancel);
+                        let tx = handle.cmd_tx.clone();
+                        tokio::spawn(async move {
+                            let res = crate::oauth::run_ggg_oauth_pkce_flow(&cid, cancel)
+                                .await
+                                .map(Box::new)
+                                .map_err(|e| format!("{e:#}"));
+                            let _ = tx.send(TrackerCommand::OAuthLoginCompleted(res));
+                        });
+                    }
+                    TrackerCommand::CancelOAuthLogin => {
+                        handle.cancel_oauth_login();
+                        let mut g = handle.state.lock();
+                        g.poe2_status_banner = "Cancelling Path of Exile OAuth sign-in...".to_string();
+                        drop(g);
+                        handle.request_repaint();
+                    }
+                    TrackerCommand::OAuthLoginCompleted(result) => {
+                        oauth_in_flight = false;
+                        match result {
+                            Ok(bundle_box) => {
+                                let bundle = *bundle_box;
+                                if let Err(err) = save_oauth_tokens(Some(&bundle)) {
+                                    let mut g = handle.state.lock();
+                                    g.oauth_in_flight = false;
+                                    g.oauth_error =
+                                        Some(format!("Failed saving OAuth token file: {err}"));
+                                } else {
+                                    let acct_name = bundle.account_name.trim().to_string();
+                                    oauth_tokens = Some(bundle);
+                                    {
+                                        let mut g = handle.state.lock();
+                                        g.oauth_connected = true;
+                                        g.oauth_in_flight = false;
+                                        g.oauth_error = None;
+                                        if !acct_name.is_empty() {
+                                            g.oauth_account_name = acct_name.clone();
+                                            if g.config.account_name.trim().is_empty() {
+                                                g.config.account_name = acct_name;
+                                                let _ = save_config(&g.config);
+                                            }
+                                        }
+                                        g.poe2_status_banner =
+                                            "OAuth 2.1 connected. Fetching PoE 2 leagues and characters..."
+                                                .to_string();
+                                    }
+                                    let _ = handle.cmd_tx.send(TrackerCommand::FetchPoe2Characters);
+                                }
+                            }
+                            Err(msg) => {
+                                let mut g = handle.state.lock();
+                                g.oauth_in_flight = false;
+                                g.oauth_error = Some(msg);
+                                g.poe2_status_banner =
+                                    "OAuth 2.1 sign-in did not complete.".to_string();
+                            }
+                        }
+                        handle.request_repaint();
+                    }
+                    TrackerCommand::FetchPoe2Leagues => {
+                        let tx = handle.cmd_tx.clone();
+                        tokio::spawn(async move {
+                            let res = fetch_poe2_public_leagues()
+                                .await
+                                .map_err(|e| format!("{e:#}"));
+                            let _ = tx.send(TrackerCommand::Poe2PublicLeaguesLoaded(res));
+                        });
+                    }
+                    TrackerCommand::Poe2PublicLeaguesLoaded(res) => {
+                        if let Ok(catalog) = res {
+                            let mut g = handle.state.lock();
+                            let count = catalog.all_leagues.len();
+                            let chal = catalog.current_challenge.clone();
+                            g.poe2_league_catalog = catalog;
+                            let has_chars_in_current = g
+                                .poe2_characters
+                                .iter()
+                                .any(|c| c.league.eq_ignore_ascii_case(&g.config.poe2_league));
+                            if !has_chars_in_current
+                                && g.config.poe2_league.eq_ignore_ascii_case("Standard")
+                            {
+                                if let Some(ref c) = chal {
+                                    g.config.poe2_league = c.clone();
+                                    let _ = save_config(&g.config);
+                                }
+                            }
+                            rebuild_poe2_available_leagues(&mut g);
+                            if !g.oauth_in_flight && !g.poe2_characters_loading {
+                                if g.oauth_connected {
+                                    g.poe2_status_banner = format!(
+                                        "Loaded {count} PoE 2 leagues ({} account characters).",
+                                        g.poe2_characters.len()
+                                    );
+                                } else if g.is_account_bound() {
+                                    g.poe2_status_banner = format!(
+                                        "Shared GGG account ({}) | {count} live PoE 2 leagues ready.",
+                                        g.config.account_name
+                                    );
+                                } else {
+                                    g.poe2_status_banner = format!(
+                                        "Loaded {count} live PoE 2 leagues. Open Settings to sign in."
+                                    );
+                                }
+                            }
+                        }
+                        handle.request_repaint();
+                    }
+                    TrackerCommand::FetchPoe2Characters => {
+                        let active_token = match oauth_tokens.clone() {
+                            None => {
+                                let mut g = handle.state.lock();
+                                g.poe2_characters_loading = false;
+                                g.poe2_status_banner =
+                                    "Connect GGG OAuth 2.1 in Settings to load PoE 2 characters."
+                                        .to_string();
+                                drop(g);
+                                handle.request_repaint();
+                                continue;
+                            }
+                            Some(bundle) if bundle.is_access_valid() => bundle.access_token,
+                            Some(bundle) if bundle.can_refresh() => {
+                                match crate::oauth::refresh_oauth_token(&bundle).await {
+                                    Ok(refreshed) => {
+                                        let tok = refreshed.access_token.clone();
+                                        let _ = save_oauth_tokens(Some(&refreshed));
+                                        oauth_tokens = Some(refreshed);
+                                        tok
+                                    }
+                                    Err(err) => {
+                                        let mut g = handle.state.lock();
+                                        g.oauth_connected = false;
+                                        g.poe2_characters_loading = false;
+                                        g.oauth_error = Some(format!(
+                                            "OAuth token refresh failed: {err:#}"
+                                        ));
+                                        drop(g);
+                                        handle.request_repaint();
+                                        continue;
+                                    }
+                                }
+                            }
+                            Some(_) => {
+                                let mut g = handle.state.lock();
+                                g.oauth_connected = false;
+                                g.poe2_characters_loading = false;
+                                g.oauth_error = Some(
+                                    "OAuth access token expired. Sign in again in Settings."
+                                        .to_string(),
+                                );
+                                drop(g);
+                                handle.request_repaint();
+                                continue;
+                            }
+                        };
+
+                        {
+                            let mut g = handle.state.lock();
+                            g.poe2_characters_loading = true;
+                            g.oauth_error = None;
+                            g.poe2_status_banner =
+                                "Fetching PoE 2 profile, leagues, and characters from GGG..."
+                                    .to_string();
+                        }
+                        handle.request_repaint();
+                        let tx = handle.cmd_tx.clone();
+                        tokio::spawn(async move {
+                            let (prof_res, leagues_res, chars_res) = tokio::join!(
+                                fetch_oauth_profile(&active_token),
+                                fetch_oauth_poe2_account_leagues(&active_token),
+                                fetch_oauth_poe2_characters(&active_token),
+                            );
+                            let _ = tx.send(TrackerCommand::Poe2AccountDataLoaded {
+                                profile: prof_res.map_err(|e| format!("{e:#}")),
+                                leagues: leagues_res.map_err(|e| format!("{e:#}")),
+                                characters: chars_res.map_err(|e| format!("{e:#}")),
+                            });
+                        });
+                    }
+                    TrackerCommand::Poe2AccountDataLoaded {
+                        profile,
+                        leagues,
+                        characters,
+                    } => {
+                        let mut g = handle.state.lock();
+                        g.poe2_characters_loading = false;
+                        if let Ok(prof) = profile {
+                            let pname = prof.name.trim().to_string();
+                            if !pname.is_empty() {
+                                g.oauth_account_name = pname.clone();
+                                if let Some(ref mut tok) = oauth_tokens {
+                                    if tok.account_name != pname || tok.account_uuid != prof.uuid {
+                                        tok.account_name = pname.clone();
+                                        tok.account_uuid = prof.uuid.clone();
+                                        let _ = save_oauth_tokens(Some(tok));
+                                    }
+                                }
+                                if g.config.account_name.trim().is_empty() {
+                                    g.config.account_name = pname;
+                                }
+                            }
+                        }
+                        if let Ok(acct_leagues) = leagues {
+                            g.poe2_account_leagues = acct_leagues;
+                        }
+                        match characters {
+                            Ok(chars) => {
+                                let _ = db.replace_poe2_characters(&chars);
+                                let total_chars = chars.len();
+                                let distinct_leagues: HashSet<String> = chars
+                                    .iter()
+                                    .map(|c| c.league.to_ascii_lowercase())
+                                    .filter(|l| !l.is_empty())
+                                    .collect();
+                                g.poe2_characters = Arc::new(chars);
+                                rebuild_poe2_available_leagues(&mut g);
+
+                                // Auto-select the highest-priority league that actually has PoE 2 characters
+                                let has_in_cur = g.poe2_characters.iter().any(|c| {
+                                    c.league.eq_ignore_ascii_case(&g.config.poe2_league)
+                                });
+                                if !has_in_cur {
+                                    if let Some(best_lg) = g.poe2_available_leagues.iter().find(|l| {
+                                        g.poe2_characters
+                                            .iter()
+                                            .any(|c| c.league.eq_ignore_ascii_case(l))
+                                    }) {
+                                        g.config.poe2_league = best_lg.clone();
+                                    }
+                                }
+                                g.config.poe2_character_name = pick_default_poe2_character(
+                                    &g.poe2_characters,
+                                    &g.config.poe2_league,
+                                    &g.config.poe2_character_name,
+                                );
+                                let _ = save_config(&g.config);
+                                g.oauth_error = None;
+                                g.poe2_status_banner = if total_chars == 0 {
+                                    "OAuth 2.1 connected. No PoE 2 characters found on this account."
+                                        .to_string()
+                                } else {
+                                    format!(
+                                        "Loaded {total_chars} PoE 2 characters across {} leagues.",
+                                        distinct_leagues.len().max(1)
+                                    )
+                                };
+                            }
+                            Err(err) => {
+                                rebuild_poe2_available_leagues(&mut g);
+                                g.oauth_error = Some(err);
+                                g.poe2_status_banner =
+                                    "Could not load PoE 2 characters from GGG.".to_string();
+                            }
+                        }
+                        drop(g);
+                        handle.request_repaint();
+                    }
+                    TrackerCommand::SelectPoe2League(league) => {
+                        let lg = league.trim().to_string();
+                        if !lg.is_empty() {
+                            let mut g = handle.state.lock();
+                            g.config.poe2_league = lg.clone();
+                            g.config.poe2_character_name = pick_default_poe2_character(
+                                &g.poe2_characters,
+                                &lg,
+                                &g.config.poe2_character_name,
+                            );
+                            rebuild_poe2_available_leagues(&mut g);
+                            let _ = save_config(&g.config);
+                            g.poe2_status_banner = if g.config.poe2_character_name.is_empty() {
+                                format!("Active PoE 2 league: {lg}.")
+                            } else {
+                                format!(
+                                    "Active PoE 2 league: {lg} ({}).",
+                                    g.config.poe2_character_name
+                                )
+                            };
+                        }
+                        handle.request_repaint();
+                    }
+                    TrackerCommand::SelectPoe2Character(name) => {
+                        let ch = name.trim().to_string();
+                        if !ch.is_empty() {
+                            let mut g = handle.state.lock();
+                            if let Some(found) = g
+                                .poe2_characters
+                                .iter()
+                                .find(|c| c.name.eq_ignore_ascii_case(&ch))
+                                .cloned()
+                            {
+                                g.config.poe2_character_name = found.name.clone();
+                                if !found.league.trim().is_empty() {
+                                    g.config.poe2_league = found.league.clone();
+                                }
+                                rebuild_poe2_available_leagues(&mut g);
+                                let _ = save_config(&g.config);
+                                g.poe2_status_banner = format!(
+                                    "Active PoE 2 character: {} (Lv. {} {}, {}).",
+                                    found.name, found.level, found.class, found.league
+                                );
+                            } else {
+                                g.config.poe2_character_name = ch.clone();
+                                let _ = save_config(&g.config);
+                                g.poe2_status_banner = format!("Active PoE 2 character: {ch}.");
+                            }
+                        }
+                        handle.request_repaint();
+                    }
+                    TrackerCommand::SavePoe2Settings {
+                        account_name,
+                        poe2_league,
+                        poe2_character_name,
+                        poe2_client_log_path,
+                        oauth_client_id,
+                    } => {
+                        {
+                            let mut g = handle.state.lock();
+                            let acct = account_name.trim().to_string();
+                            if !acct.is_empty() {
+                                g.config.account_name = acct;
+                            }
+                            let lg = poe2_league.trim().to_string();
+                            if !lg.is_empty() {
+                                g.config.poe2_league = lg;
+                            }
+                            g.config.poe2_character_name = if poe2_character_name.trim().is_empty()
+                            {
+                                pick_default_poe2_character(
+                                    &g.poe2_characters,
+                                    &g.config.poe2_league,
+                                    "",
+                                )
+                            } else {
+                                poe2_character_name.trim().to_string()
+                            };
+                            g.config.poe2_client_log_path = poe2_client_log_path.trim().to_string();
+                            g.config.oauth_client_id = oauth_client_id.trim().to_string();
+                            rebuild_poe2_available_leagues(&mut g);
+                            let _ = save_config(&g.config);
+                            g.oauth_error = None;
+                            g.poe2_status_banner = format!(
+                                "Saved PoE 2 settings (League: {}).",
+                                g.config.poe2_league
+                            );
+                        }
                         handle.request_repaint();
                     }
                 }

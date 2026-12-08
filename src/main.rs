@@ -9,6 +9,8 @@ mod icons;
 #[cfg(target_os = "linux")]
 mod linux_webview;
 mod login_window;
+mod oauth;
+mod poe2_api;
 mod poe_api;
 mod pricing;
 mod rate_limit;

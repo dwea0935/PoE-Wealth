@@ -65,6 +65,22 @@ pub struct AppConfig {
     /// Configurable currency conversion pairs displayed on the Overview Rates card (1 to 3 pairs).
     #[serde(default = "default_currency_rate_pairs")]
     pub currency_rate_pairs: Vec<CurrencyRatePair>,
+    /// Active Path of Exile 2 league (`"Standard"` until discovered or selected).
+    #[serde(default = "default_poe2_league")]
+    pub poe2_league: String,
+    /// Active Path of Exile 2 character name.
+    #[serde(default)]
+    pub poe2_character_name: String,
+    /// Optional explicit path to Path of Exile 2's `Client.txt`; auto-detected when empty.
+    #[serde(default)]
+    pub poe2_client_log_path: String,
+    /// Optional GGG OAuth 2.1 Public Client ID override for testing / self-hosted builds.
+    #[serde(default)]
+    pub oauth_client_id: String,
+}
+
+fn default_poe2_league() -> String {
+    "Standard".to_string()
 }
 
 fn default_realm() -> String {
@@ -101,6 +117,12 @@ impl Default for AppConfig {
             auto_price_refresh_mins: default_auto_price_refresh_mins(),
             include_equipped_gear: false,
             currency_rate_pairs: default_currency_rate_pairs(),
+            poe2_league: default_poe2_league(),
+            poe2_character_name: String::new(),
+            poe2_client_log_path: guess_poe2_client_log_path()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            oauth_client_id: String::new(),
         }
     }
 }
@@ -149,6 +171,10 @@ pub fn config_path() -> PathBuf {
 
 pub fn session_key_path() -> PathBuf {
     app_data_dir().join("session.key")
+}
+
+pub fn oauth_tokens_path() -> PathBuf {
+    app_data_dir().join("oauth-tokens.json")
 }
 
 pub fn database_path() -> PathBuf {
@@ -451,10 +477,63 @@ pub fn load_config() -> AppConfig {
             cfg.client_log_path = found.to_string_lossy().into_owned();
         }
     }
+    if cfg.poe2_client_log_path.trim().is_empty() {
+        if let Some(found) = guess_poe2_client_log_path() {
+            cfg.poe2_client_log_path = found.to_string_lossy().into_owned();
+        }
+    }
     if cfg.league.trim().is_empty() {
         cfg.league = detect_default_league().unwrap_or_else(|| "Covens".to_string());
     }
+    if cfg.poe2_league.trim().is_empty() {
+        cfg.poe2_league = default_poe2_league();
+    }
     cfg
+}
+
+/// Loads persisted GGG OAuth 2.1 tokens from a dedicated `0o600` file (never logged).
+pub fn load_oauth_tokens() -> Option<crate::oauth::OAuthTokenBundle> {
+    let raw = std::fs::read_to_string(oauth_tokens_path()).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Persists GGG OAuth 2.1 tokens atomically with owner-only (`0o600`) permissions.
+pub fn save_oauth_tokens(bundle: Option<&crate::oauth::OAuthTokenBundle>) -> Result<()> {
+    let path = oauth_tokens_path();
+    match bundle {
+        None => {
+            let _ = std::fs::remove_file(&path);
+            Ok(())
+        }
+        Some(b) => {
+            let json = serde_json::to_string_pretty(b)?;
+            atomic_write_bytes(&path, json.as_bytes(), true)
+        }
+    }
+}
+
+/// Best-effort cross-platform auto-detection of Path of Exile 2's `logs/Client.txt`.
+pub fn guess_poe2_client_log_path() -> Option<PathBuf> {
+    let home = home_dir();
+    let mut candidates = Vec::new();
+    for lib in discover_steam_libraries(&home) {
+        candidates.push(lib.join("steamapps/common/Path of Exile 2/logs/Client.txt"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        for drive in ['C', 'D', 'E', 'F', 'G'] {
+            candidates.push(PathBuf::from(format!(
+                "{drive}:\\Program Files (x86)\\Grinding Gear Games\\Path of Exile 2\\logs\\Client.txt"
+            )));
+            candidates.push(PathBuf::from(format!(
+                "{drive}:\\Program Files\\Grinding Gear Games\\Path of Exile 2\\logs\\Client.txt"
+            )));
+            candidates.push(PathBuf::from(format!(
+                "{drive}:\\Program Files (x86)\\Steam\\steamapps\\common\\Path of Exile 2\\logs\\Client.txt"
+            )));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 pub fn save_config(cfg: &AppConfig) -> Result<()> {

@@ -861,6 +861,15 @@ impl WealthDb {
                 PRIMARY KEY (league, character_name, slot_id)
             );
 
+            CREATE TABLE IF NOT EXISTS poe2_characters (
+                league      TEXT NOT NULL,
+                name        TEXT NOT NULL,
+                class       TEXT NOT NULL,
+                level       INTEGER NOT NULL,
+                updated_at  TEXT NOT NULL,
+                PRIMARY KEY (league, name)
+            );
+
             CREATE TABLE IF NOT EXISTS snapshot_filtered_spikes (
                 id              INTEGER PRIMARY KEY AUTOINCREMENT,
                 snapshot_id     INTEGER NOT NULL REFERENCES economy_snapshots(id) ON DELETE CASCADE,
@@ -1037,6 +1046,42 @@ impl WealthDb {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT league, name, class, level FROM characters ORDER BY level DESC, name ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(CharacterSummary {
+                    league: r.get(0)?,
+                    name: r.get(1)?,
+                    class: r.get(2)?,
+                    level: r.get(3)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn replace_poe2_characters(&self, chars: &[CharacterSummary]) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM poe2_characters", [])?;
+        let now = Utc::now().to_rfc3339();
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO poe2_characters (league, name, class, level, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for ch in chars {
+                stmt.execute(params![ch.league, ch.name, ch.class, ch.level, now])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_poe2_characters(&self) -> Result<Vec<CharacterSummary>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT league, name, class, level FROM poe2_characters ORDER BY level DESC, name ASC",
         )?;
         let rows = stmt
             .query_map([], |r| {
@@ -1969,10 +2014,12 @@ impl WealthDb {
                 "stash_items",
                 "stash_tabs",
                 "characters",
+                "poe2_characters",
                 "tracked_goals",
                 "character_gear_events",
                 "character_gear_items",
                 "character_equipment_cache",
+                "character_manual_viscera",
             ] {
                 tx.execute(&format!("DELETE FROM {table}"), [])?;
             }
