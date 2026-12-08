@@ -161,11 +161,19 @@ fn render_poe2_last_snapshot_kpi_card(ui: &mut egui::Ui, width: f32) {
 
         // Row 1 (`16px`): ALL-CAPS `LAST SNAPSHOT`
         let (r1, _) = ui.allocate_exact_size(Vec2::new(inner_w, 16.0), egui::Sense::hover());
+        let (hdr_sz, _) = fit_single_font_size(
+            ui.painter(),
+            "LAST SNAPSHOT",
+            PoeWealthApp::font_semibold,
+            inner_w,
+            10.0,
+            8.0,
+        );
         ui.painter().with_clip_rect(r1).text(
             egui::pos2(r1.left(), r1.center().y),
             egui::Align2::LEFT_CENTER,
             "LAST SNAPSHOT",
-            PoeWealthApp::font_semibold(10.0),
+            PoeWealthApp::font_semibold(hdr_sz),
             TEXT_MUTED,
         );
         ui.add_space(8.0);
@@ -175,33 +183,36 @@ fn render_poe2_last_snapshot_kpi_card(ui: &mut egui::Ui, width: f32) {
         let p = ui.painter();
         let left_val = "+0.00 div";
         let right_val = "0.00 div/hr";
-        let mut val_font_sz = 21.0_f32;
-        for &sz in &[21.0_f32, 19.0, 17.5, 16.0, 14.5, 13.0] {
-            let f = PoeWealthApp::font_mono_bold(sz);
-            let lw = p
-                .layout_no_wrap(left_val.to_string(), f.clone(), TEXT_PRIMARY)
-                .size()
-                .x
-                .ceil();
-            let rw = p
-                .layout_no_wrap(right_val.to_string(), f, TEXT_PRIMARY)
-                .size()
-                .x
-                .ceil();
-            val_font_sz = sz;
-            if lw + rw + col_gap <= inner_w {
-                break;
-            }
-        }
-        let val_font = PoeWealthApp::font_mono_bold(val_font_sz);
-        p.with_clip_rect(r2).text(
-            egui::pos2(r2.left(), r2.center().y),
-            egui::Align2::LEFT_CENTER,
+        let (val_font_sz, left_val_w, right_val_w) = fit_paired_font_size(
+            p,
             left_val,
-            val_font.clone(),
-            TEXT_PRIMARY,
+            right_val,
+            col_gap,
+            inner_w,
+            PoeWealthApp::font_mono_bold,
+            21.0,
+            9.5,
         );
-        p.with_clip_rect(r2).text(
+        let val_font = PoeWealthApp::font_mono_bold(val_font_sz);
+        let (left_w, right_w) = if left_val_w + right_val_w + col_gap <= inner_w {
+            (left_val_w + 2.0, right_val_w + 2.0)
+        } else {
+            let rw = right_val_w.min((inner_w * 0.48).floor());
+            ((inner_w - rw - 6.0).max(40.0), rw)
+        };
+        p.with_clip_rect(egui::Rect::from_min_size(r2.min, Vec2::new(left_w, 28.0)))
+            .text(
+                egui::pos2(r2.left(), r2.center().y),
+                egui::Align2::LEFT_CENTER,
+                left_val,
+                val_font.clone(),
+                TEXT_PRIMARY,
+            );
+        let r2_right = egui::Rect::from_min_max(
+            egui::pos2((r2.right() - right_w).max(r2.left() + left_w), r2.top()),
+            r2.max,
+        );
+        p.with_clip_rect(r2_right).text(
             egui::pos2(r2.right(), r2.center().y),
             egui::Align2::RIGHT_CENTER,
             right_val,
@@ -213,11 +224,19 @@ fn render_poe2_last_snapshot_kpi_card(ui: &mut egui::Ui, width: f32) {
 
         // Row 3 (`16px`): Subtitle aligned directly on `r3.center().y`
         let (r3, _) = ui.allocate_exact_size(Vec2::new(inner_w, 16.0), egui::Sense::hover());
+        let (sub_sz, _) = fit_single_font_size(
+            ui.painter(),
+            "No snapshots yet",
+            FontId::proportional,
+            inner_w,
+            11.0,
+            9.5,
+        );
         ui.painter().with_clip_rect(r3).text(
             egui::pos2(r3.left(), r3.center().y),
             egui::Align2::LEFT_CENTER,
             "No snapshots yet",
-            FontId::proportional(11.0),
+            FontId::proportional(sub_sz),
             TEXT_SECONDARY,
         );
     });
@@ -239,17 +258,27 @@ fn render_poe2_currency_rates_kpi_card(
         let inner_w = ui.available_width();
 
         // Row 1 (16px): CURRENCY RATES | EDIT (ALL-CAPS 10pt semibold matching sibling headers)
+        let (hdr_sz, _, _) = fit_paired_font_size(
+            ui.painter(),
+            "CURRENCY RATES",
+            "EDIT",
+            8.0,
+            inner_w,
+            PoeWealthApp::font_semibold,
+            10.0,
+            8.0,
+        );
         ui.allocate_ui_with_layout(
             Vec2::new(inner_w, 16.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 ui.label(
                     RichText::new("CURRENCY RATES")
-                        .font(PoeWealthApp::font_semibold(10.0))
+                        .font(PoeWealthApp::font_semibold(hdr_sz))
                         .color(TEXT_MUTED),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let font = PoeWealthApp::font_semibold(10.0);
+                    let font = PoeWealthApp::font_semibold(hdr_sz);
                     let galley = ui
                         .painter()
                         .layout_no_wrap("EDIT".to_string(), font.clone(), TEXT_MUTED);
@@ -286,7 +315,7 @@ fn render_poe2_currency_rates_kpi_card(
             .floor()
             .max(38.0);
         let slot_h = 53.0_f32;
-        let (badge_sz, arrow_w, val_font_sz) = if count == 1 {
+        let (raw_badge_sz, arrow_w, base_val_font_sz) = if count == 1 {
             (24.0_f32, 14.0_f32, 18.0_f32)
         } else if slot_w >= 82.0 {
             (22.0, 11.0, 15.0)
@@ -295,6 +324,7 @@ fn render_poe2_currency_rates_kpi_card(
         } else {
             (17.0, 8.0, 12.5)
         };
+        let badge_sz = raw_badge_sz.min(((slot_w - arrow_w - 4.0) * 0.5).max(12.0));
 
         ui.allocate_ui_with_layout(
             Vec2::new(inner_w, slot_h),
@@ -366,12 +396,21 @@ fn render_poe2_currency_rates_kpi_card(
                         Stroke::new(1.2_f32, arr_col),
                     );
 
+                    let val_txt = "--";
+                    let (fitted_val_sz, _) = fit_single_font_size(
+                        &p,
+                        val_txt,
+                        PoeWealthApp::font_mono_bold,
+                        (slot_w - 4.0).max(20.0),
+                        base_val_font_sz,
+                        9.5,
+                    );
                     let val_y = slot.bottom() - 10.5;
                     p.text(
                         egui::pos2(slot.center().x, val_y),
                         egui::Align2::CENTER_CENTER,
-                        "--",
-                        PoeWealthApp::font_mono_bold(val_font_sz),
+                        val_txt,
+                        PoeWealthApp::font_mono_bold(fitted_val_sz),
                         TEXT_MUTED,
                     );
                 }
