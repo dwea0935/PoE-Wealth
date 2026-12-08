@@ -12393,23 +12393,32 @@ impl PoeWealthApp {
             .selectable(false)
             .sense(egui::Sense::click())
             .layout_in_ui(ui);
-        let hovered = resp.hovered();
+        let bounds = if galley.mesh_bounds.is_positive() {
+            galley.mesh_bounds
+        } else {
+            galley.rect
+        };
+        let text_rect = bounds.translate(pos.to_vec2());
+        let pointer_on_text = ui.rect_contains_pointer(text_rect.expand2(Vec2::new(1.0, 2.0)));
+        let hovered = resp.hovered() && pointer_on_text;
         if hovered {
             ui.painter()
                 .galley_with_override_text_color(pos, galley, hover_col);
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             ui.painter().line_segment(
                 [
-                    egui::pos2(resp.rect.left(), resp.rect.bottom() + 0.5),
-                    egui::pos2(resp.rect.right(), resp.rect.bottom() + 0.5),
+                    egui::pos2(text_rect.left(), text_rect.bottom() + 1.5),
+                    egui::pos2(text_rect.right(), text_rect.bottom() + 1.5),
                 ],
                 Stroke::new(1.0_f32, hover_col),
             );
         } else {
             ui.painter().galley(pos, galley, rest_col);
         }
-        let clicked = resp.clicked();
-        resp.on_hover_text(tip);
+        let clicked = resp.clicked() && pointer_on_text;
+        if pointer_on_text {
+            resp.on_hover_text(tip);
+        }
         clicked
     }
 

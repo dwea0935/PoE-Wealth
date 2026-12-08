@@ -1520,11 +1520,6 @@ impl PoeWealthApp {
                                                 "mailto:dwea@poewealth.cc?subject=PoE%202%20Screenshot%20Parser%20Feedback",
                                             ));
                                         }
-                                        ui.label(
-                                            RichText::new(".")
-                                                .font(FontId::proportional(11.5))
-                                                .color(TEXT_SECONDARY),
-                                        );
                                     });
                                 });
 
@@ -2356,11 +2351,6 @@ impl PoeWealthApp {
                                         "mailto:dwea@poewealth.cc?subject=PoE%202%20Screenshot%20Parser%20Feedback",
                                     ));
                                 }
-                                ui.label(
-                                    RichText::new(".")
-                                        .font(FontId::proportional(10.5))
-                                        .color(TEXT_MUTED),
-                                );
                             });
 
                             ui.add_space(6.0);
@@ -2780,11 +2770,6 @@ impl PoeWealthApp {
                                                 "mailto:dwea@poewealth.cc?subject=PoE%202%20Screenshot%20Parser%20Feedback",
                                             ));
                                         }
-                                        ui.label(
-                                            RichText::new(".")
-                                                .font(FontId::proportional(10.5))
-                                                .color(TEXT_MUTED),
-                                        );
                                     });
                                 });
                             } else {
@@ -5554,8 +5539,29 @@ mod tests {
         let consent_texts = collect_texts(&f_partial.shapes);
         assert!(
             consent_texts.iter().any(|s| s == "EXPERIMENTAL FEATURE")
-                && consent_texts.iter().any(|s| s == "dwea@poewealth.cc"),
-            "Consent gate must show experimental disclaimer and feedback email; saw: {consent_texts:?}"
+                && consent_texts.iter().any(|s| s == "dwea@poewealth.cc")
+                && !consent_texts.iter().any(|s| s == "."),
+            "Consent gate must show experimental disclaimer and email without stray period; saw: {consent_texts:?}"
+        );
+        // Hovering the feedback email must draw a compact underline hugging only the email text
+        let email_pos = find_text_center(&f_partial.shapes, "dwea@poewealth.cc")
+            .expect("dwea@poewealth.cc hyperlink must render");
+        let f_hover_email = run_frame(&mut app, &state, vec![egui::Event::PointerMoved(email_pos)]);
+        let gold_lines: Vec<f32> = f_hover_email
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::LineSegment { points, stroke }
+                    if stroke.color == ACCENT_GOLD =>
+                {
+                    Some((points[1].x - points[0].x).abs())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            gold_lines.len() == 1 && gold_lines[0] > 60.0 && gold_lines[0] < 140.0,
+            "Email hover underline must match only the email width (not full card width), got: {gold_lines:?}"
         );
         let enable_pos = find_text_center(&f_partial.shapes, "Enable Screenshot Import")
             .expect("Enable Screenshot Import button must render");
