@@ -1,6 +1,4 @@
-use eframe::egui::{
-    self, Color32, ColorImage, CornerRadius, Rect, TextureFilter, TextureHandle, TextureOptions, Vec2,
-};
+use eframe::egui::{self, Color32, ColorImage, CornerRadius, Rect, TextureHandle, TextureOptions, Vec2};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,8 +9,9 @@ use crate::config::icons_cache_dir;
 
 struct DecodedIconImages {
     full: ColorImage,
-    mip64: Option<ColorImage>,
-    mip36: Option<ColorImage>,
+    mip56: Option<ColorImage>,
+    mip34: Option<ColorImage>,
+    mip22: Option<ColorImage>,
 }
 
 struct DecodedIcon {
@@ -22,18 +21,22 @@ struct DecodedIcon {
 
 struct CachedIconTextures {
     full: TextureHandle,
-    mip64: Option<TextureHandle>,
-    mip36: Option<TextureHandle>,
+    mip56: Option<TextureHandle>,
+    mip34: Option<TextureHandle>,
+    mip22: Option<TextureHandle>,
 }
 
 /// Non-blocking, disk-cached Path of Exile item/currency/UI icon loader.
 ///
-/// - Caches raw bytes permanently in `~/.config/poe-wealth/icons/<fnv64>.img` so restarts
-///   render every icon from local disk in <1ms with zero network traffic.
-/// - Downloads missing icons concurrently from `web.poecdn.com` / `cdn.poedb.tw` and uploads
-///   them with hardware trilinear mipmaps plus linear-light premultiplied Mitchell-Netravali
-///   CPU mip tiers (`64px` and `36px`) so high-res PoE 1 & PoE 2 icons render smoothly at
-///   small sizes on both Linux (OpenGL) and Windows (DirectX 12 / wgpu).
+/// - Automatically upgrades plain GGG `/gen/image/` thumbnails (`47px/slot` PoE 1, `64px` PoE 2)
+///   to native full-resolution game-client art from `cdn.poedb.tw` (`78px/slot`) and
+///   `cdn.poe2db.tw` (`108px/slot`), falling back seamlessly to `web.poecdn.com` for composite
+///   overlays (Shaper/Elder/Foil/Foulborn) or missing assets.
+/// - Caches raw bytes permanently in `~/.config/poe-wealth/icons/` so restarts render from disk
+///   in <1ms with zero network traffic.
+/// - Pre-filters exact crisp Lanczos3 mip tiers (`56px`, `34px`, `22px`) in premultiplied linear
+///   light and uploads with `TextureOptions::LINEAR` (zero GPU box-mipmap double-blurring) for
+///   in-game crispness across both Linux (OpenGL) and Windows (DirectX 12 / wgpu).
 pub struct IconCache {
     textures: HashMap<String, CachedIconTextures>,
     failed_until: HashMap<String, Instant>,
@@ -61,7 +64,7 @@ impl IconCache {
                     .user_agent(crate::app_info::USER_AGENT)
                     .build()
                     .unwrap_or_default();
-                let sem = Arc::new(Semaphore::new(6));
+                let sem = Arc::new(Semaphore::new(8));
 
                 while let Some(url) = req_rx.recv().await {
                     let permit = match sem.clone().acquire_owned().await {
@@ -100,7 +103,8 @@ impl IconCache {
     }
 
     /// Drains freshly decoded icons from background workers into GPU textures.
-    /// Transient network/CDN decode failures back off for 15s rather than poisoning the session.
+    /// Uploads with `TextureOptions::LINEAR` (`mipmap_mode: None`) so OpenGL never double-blurs
+    /// native HD art or pre-filtered Lanczos3 mip tiers with a GPU 2x2 box mipmap.
     pub fn poll(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
         while let Ok(decoded) = self.res_rx.try_recv() {
@@ -108,22 +112,25 @@ impl IconCache {
             if let Some(imgs) = decoded.images {
                 self.failed_until.remove(&decoded.url);
                 let key = icon_cache_key(&decoded.url);
-                // Sprite sheets (`socket.png`) must skip mipmaps to prevent bleeding across cells.
-                let tex_opts = if decoded.url == POE_SOCKET_SPRITE_URL {
-                    TextureOptions::LINEAR
-                } else {
-                    TextureOptions::LINEAR.with_mipmap_mode(Some(TextureFilter::Linear))
-                };
+                let tex_opts = TextureOptions::LINEAR;
                 let full = ctx.load_texture(format!("icon:{key}"), imgs.full, tex_opts);
-                let mip64 = imgs
-                    .mip64
-                    .map(|m| ctx.load_texture(format!("icon:{key}:m64"), m, tex_opts));
-                let mip36 = imgs
-                    .mip36
-                    .map(|m| ctx.load_texture(format!("icon:{key}:m36"), m, tex_opts));
+                let mip56 = imgs
+                    .mip56
+                    .map(|m| ctx.load_texture(format!("icon:{key}:m56"), m, tex_opts));
+                let mip34 = imgs
+                    .mip34
+                    .map(|m| ctx.load_texture(format!("icon:{key}:m34"), m, tex_opts));
+                let mip22 = imgs
+                    .mip22
+                    .map(|m| ctx.load_texture(format!("icon:{key}:m22"), m, tex_opts));
                 self.textures.insert(
                     decoded.url,
-                    CachedIconTextures { full, mip64, mip36 },
+                    CachedIconTextures {
+                        full,
+                        mip56,
+                        mip34,
+                        mip22,
+                    },
                 );
             } else {
                 self.failed_until
@@ -161,14 +168,14 @@ impl IconCache {
     #[cfg(test)]
     pub fn insert_test_texture(&mut self, ctx: &egui::Context, url: &str, w: usize, h: usize) {
         let img = ColorImage::new([w, h], Color32::from_rgb(90, 120, 160));
-        let tex_opts = TextureOptions::LINEAR.with_mipmap_mode(Some(TextureFilter::Linear));
-        let full = ctx.load_texture(format!("test:{url}"), img, tex_opts);
+        let full = ctx.load_texture(format!("test:{url}"), img, TextureOptions::LINEAR);
         self.textures.insert(
             url.to_string(),
             CachedIconTextures {
                 full,
-                mip64: None,
-                mip36: None,
+                mip56: None,
+                mip34: None,
+                mip22: None,
             },
         );
     }
@@ -181,7 +188,7 @@ impl IconCache {
     }
 
     /// Paints an aspect-ratio-preserving transparent icon directly inside `rect` using `painter`,
-    /// picking the closest pre-filtered Mitchell-Netravali mip tier for smooth anti-aliasing.
+    /// picking the closest Lanczos3 mip tier and snapping to physical pixels for 1:1 sharpness.
     pub fn paint_icon_in_rect(&mut self, painter: &egui::Painter, rect: Rect, url: &str) {
         if let Some(entry) = self.get_or_request_entry(url) {
             let tex_sz = entry.full.size_vec2();
@@ -190,23 +197,44 @@ impl IconCache {
                 let draw_sz = tex_sz * scale;
                 let ppp = painter.ctx().pixels_per_point().max(1.0);
                 let phys_max = draw_sz.x.max(draw_sz.y) * ppp;
-                let tex = if phys_max <= 38.0 {
+                let tex = if phys_max <= 25.0 {
                     entry
-                        .mip36
+                        .mip22
                         .as_ref()
-                        .or(entry.mip64.as_ref())
+                        .or(entry.mip34.as_ref())
+                        .or(entry.mip56.as_ref())
                         .unwrap_or(&entry.full)
-                } else if phys_max <= 68.0 {
-                    entry.mip64.as_ref().unwrap_or(&entry.full)
+                } else if phys_max <= 39.0 {
+                    entry
+                        .mip34
+                        .as_ref()
+                        .or(entry.mip56.as_ref())
+                        .unwrap_or(&entry.full)
+                } else if phys_max <= 58.0 {
+                    entry.mip56.as_ref().unwrap_or(&entry.full)
                 } else {
                     &entry.full
                 };
-                let raw_rect = Rect::from_center_size(rect.center(), draw_sz);
-                // Snap min/max to physical pixel grid for crisp, consistent subpixel alignment
-                let snap = |v: f32| (v * ppp).round() / ppp;
-                let draw_rect = Rect::from_min_max(
-                    egui::pos2(snap(raw_rect.min.x), snap(raw_rect.min.y)),
-                    egui::pos2(snap(raw_rect.max.x), snap(raw_rect.max.y)),
+                // Snap origin and dimensions cleanly to integer physical pixels; when within
+                // +-0.75px of the chosen mip's native pixel dimensions, lock to exact 1:1 texels!
+                let mip_sz = tex.size_vec2();
+                let target_phys_w = draw_sz.x * ppp;
+                let target_phys_h = draw_sz.y * ppp;
+                let snapped_phys_w = if (target_phys_w - mip_sz.x).abs() <= 0.75 {
+                    mip_sz.x
+                } else {
+                    target_phys_w.round().max(1.0)
+                };
+                let snapped_phys_h = if (target_phys_h - mip_sz.y).abs() <= 0.75 {
+                    mip_sz.y
+                } else {
+                    target_phys_h.round().max(1.0)
+                };
+                let min_x = ((rect.center().x * ppp) - snapped_phys_w * 0.5).round() / ppp;
+                let min_y = ((rect.center().y * ppp) - snapped_phys_h * 0.5).round() / ppp;
+                let draw_rect = Rect::from_min_size(
+                    egui::pos2(min_x, min_y),
+                    Vec2::new(snapped_phys_w / ppp, snapped_phys_h / ppp),
                 );
                 painter.image(
                     tex.id(),
@@ -436,12 +464,184 @@ fn sprite_uv(tex_size: Vec2, x: f32, y: f32, w: f32, h: f32) -> Rect {
     )
 }
 
+fn decode_base64_flex(input: &str) -> Option<Vec<u8>> {
+    let mut vals: Vec<u8> = Vec::with_capacity(input.len());
+    for b in input.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' | b'\n' | b'\r' | b' ' => continue,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
+    let mut i = 0;
+    while i + 1 < vals.len() {
+        let b0 = vals[i];
+        let b1 = vals[i + 1];
+        out.push((b0 << 2) | (b1 >> 4));
+        if i + 2 < vals.len() {
+            let b2 = vals[i + 2];
+            out.push((b1 << 4) | (b2 >> 2));
+            if i + 3 < vals.len() {
+                let b3 = vals[i + 3];
+                out.push((b2 << 6) | b3);
+            }
+        }
+        i += 4;
+    }
+    Some(out)
+}
+
+/// Decodes a GGG `web.poecdn.com/gen/image/<base64>/...` URL into its native game-client
+/// full-resolution `cdn.poedb.tw` (`78px/slot`) or `cdn.poe2db.tw` (`108px/slot`) asset URL.
+/// Returns `None` for non-GGG URLs or items with GGG-composited visual overlays
+/// (`shaper`, `elder`, `foil`, `relic`, `mutated`, `synthesised`, `gd`, conqueror influences).
+pub fn derive_native_hd_icon_url(url: &str) -> Option<(String, Option<(u32, u32)>)> {
+    if !url.contains("web.poecdn.com") {
+        return None;
+    }
+    let marker = "/gen/image/";
+    let after = &url[url.find(marker)? + marker.len()..];
+    let b64 = after.split('/').next()?;
+    if b64.is_empty() || b64.len() > 2048 {
+        return None;
+    }
+    let decoded = decode_base64_flex(b64)?;
+    let root: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    let obj = root.as_array()?.get(2)?.as_object()?;
+
+    // Keep GGG's composite PNG whenever special visual overlays/tints are baked in
+    const COMPOSITE_FLAGS: &[&str] = &[
+        "shaper",
+        "elder",
+        "relic",
+        "foil",
+        "mutated",
+        "synthesised",
+        "crusader",
+        "redeemer",
+        "hunter",
+        "warlord",
+        "gd",
+        "stackSize",
+    ];
+    for flag in COMPOSITE_FLAGS {
+        if let Some(v) = obj.get(*flag) {
+            let active = v.as_bool().unwrap_or(false)
+                || v.as_u64().is_some_and(|n| n > 0)
+                || v.as_str().is_some_and(|s| !s.is_empty());
+            if active {
+                return None;
+            }
+        }
+    }
+
+    let art_path = obj.get("f")?.as_str()?.trim();
+    if !art_path.starts_with("2DItems/")
+        || art_path.contains("..")
+        || !art_path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.'))
+    {
+        return None;
+    }
+
+    let expected_grid = match (
+        obj.get("w").and_then(|v| v.as_u64()),
+        obj.get("h").and_then(|v| v.as_u64()),
+    ) {
+        (Some(w), Some(h)) if (1..=4).contains(&w) && (1..=4).contains(&h) => {
+            Some((w as u32, h as u32))
+        }
+        _ => None,
+    };
+
+    let is_poe2 = obj
+        .get("realm")
+        .and_then(|v| v.as_str())
+        .is_some_and(|r| r.eq_ignore_ascii_case("poe2"));
+    let host = if is_poe2 {
+        "https://cdn.poe2db.tw"
+    } else {
+        "https://cdn.poedb.tw"
+    };
+    Some((format!("{host}/image/Art/{art_path}.webp"), expected_grid))
+}
+
+fn hd_aspect_matches_grid(img_w: usize, img_h: usize, expected_grid: Option<(u32, u32)>) -> bool {
+    let Some((gw, gh)) = expected_grid else {
+        return true;
+    };
+    if img_w == 0 || img_h == 0 || gw == 0 || gh == 0 {
+        return false;
+    }
+    let got_ratio = img_w as f32 / img_h as f32;
+    let exp_ratio = gw as f32 / gh as f32;
+    let rel = (got_ratio / exp_ratio).max(exp_ratio / got_ratio);
+    rel <= 1.38
+}
+
 async fn load_or_fetch_icon(
     http: &reqwest::Client,
     dir: &Path,
     url: &str,
 ) -> Option<DecodedIconImages> {
     let is_atlas = url == POE_SOCKET_SPRITE_URL;
+    let hd_path = cache_hd_file_path(dir, url);
+    let nohd_path = cache_nohd_marker_path(dir, url);
+
+    // 1. Instant local disk load of cached native game-client HD art (`<key>_hd.img`)
+    if let Ok(bytes) = tokio::fs::read(&hd_path).await {
+        if let Ok(Some(imgs)) =
+            tokio::task::spawn_blocking(move || decode_icon_with_mips(&bytes, !is_atlas)).await
+        {
+            return Some(imgs);
+        }
+    }
+
+    // 2. Try upgrading plain GGG `/gen/image/` thumbnails to native HD (`poedb.tw` / `poe2db.tw`)
+    if !is_atlas && !nohd_path.exists() {
+        if let Some((hd_url, expected_grid)) = derive_native_hd_icon_url(url) {
+            if let Ok(resp) = http
+                .get(&hd_url)
+                .timeout(Duration::from_secs(6))
+                .send()
+                .await
+            {
+                let status = resp.status();
+                if status.is_success() {
+                    if let Ok(bytes) = resp.bytes().await {
+                        let decode_bytes = bytes.clone();
+                        if let Ok(Some(imgs)) = tokio::task::spawn_blocking(move || {
+                            decode_icon_with_mips(&decode_bytes, true)
+                        })
+                        .await
+                        {
+                            let [fw, fh] = imgs.full.size;
+                            if hd_aspect_matches_grid(fw, fh, expected_grid) {
+                                let tmp = hd_path.with_extension("tmp");
+                                if tokio::fs::write(&tmp, &bytes).await.is_ok() {
+                                    let _ = tokio::fs::rename(&tmp, &hd_path).await;
+                                }
+                                return Some(imgs);
+                            } else {
+                                let _ = tokio::fs::write(&nohd_path, b"").await;
+                            }
+                        }
+                    }
+                } else if matches!(status.as_u16(), 403 | 404 | 410) {
+                    let _ = tokio::fs::write(&nohd_path, b"").await;
+                }
+            }
+        }
+    }
+
+    // 3. Standard disk cache & direct CDN fallback (`web.poecdn.com` or direct URL)
     let path = cache_file_path(dir, url);
     if let Ok(bytes) = tokio::fs::read(&path).await {
         if let Ok(Some(imgs)) =
@@ -489,24 +689,27 @@ fn linear_to_srgb_u8(v: f32) -> u8 {
     (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8
 }
 
-/// Mitchell-Netravali cubic reconstruction filter (`B = 1/3`, `C = 1/3`): eliminates moire and
-/// jagged aliasing while preserving fine orb/item highlights without Lanczos ringing halos.
+/// Lanczos3 (`a = 3`) windowed-sinc reconstruction kernel: eliminates high-frequency aliasing
+/// while preserving razor-sharp in-game metallic edges and highlights without Gaussian softness.
 #[inline]
-fn mitchell_weight(x: f32) -> f32 {
+fn lanczos3_weight(x: f32) -> f32 {
+    const A: f32 = 3.0;
     let ax = x.abs();
-    if ax < 1.0 {
-        ((7.0 * ax - 12.0) * ax * ax + (16.0 / 3.0)) / 6.0
-    } else if ax < 2.0 {
-        ((((-7.0 / 3.0) * ax + 12.0) * ax - 20.0) * ax + (32.0 / 3.0)) / 6.0
+    if ax < 1e-6 {
+        1.0
+    } else if ax < A {
+        let px = std::f32::consts::PI * ax;
+        let p_xa = px / A;
+        (px.sin() / px) * (p_xa.sin() / p_xa)
     } else {
         0.0
     }
 }
 
-/// Separable 2-pass linear-light premultiplied-alpha Mitchell-Netravali downsampler.
-/// Filtering in premultiplied linear light prevents dark fringes around glowing transparent edges
-/// and preserves highlight luminance across high downscale ratios (e.g. `128x128` -> `36x36`).
-fn downsample_rgba_mitchell_linear(
+/// Separable 2-pass linear-light premultiplied-alpha Lanczos3 downsampler.
+/// Filtering in premultiplied linear light prevents dark fringes on transparent orb borders
+/// while delivering sharp, crisp downscales for Path of Exile HUD icons.
+fn downsample_rgba_lanczos3_linear(
     src_rgba: &[u8],
     src_w: usize,
     src_h: usize,
@@ -530,9 +733,9 @@ fn downsample_rgba_mitchell_linear(
         ];
     }
 
-    // Pass 1: horizontal Mitchell filter (`src_w x src_h` -> `dst_w x src_h`)
+    // Pass 1: horizontal Lanczos3 filter (`src_w x src_h` -> `dst_w x src_h`)
     let scale_x = (src_w as f32 / dst_w as f32).max(1.0);
-    let support_x = 2.0 * scale_x;
+    let support_x = 3.0 * scale_x;
     let mut tmp = vec![[0.0_f32; 4]; dst_w * src_h];
     for dx in 0..dst_w {
         let center = (dx as f32 + 0.5) * scale_x - 0.5;
@@ -541,7 +744,7 @@ fn downsample_rgba_mitchell_linear(
         let mut weights = Vec::with_capacity(right - left + 1);
         let mut w_sum = 0.0_f32;
         for sx in left..=right {
-            let w = mitchell_weight((sx as f32 - center) / scale_x);
+            let w = lanczos3_weight((sx as f32 - center) / scale_x);
             weights.push(w);
             w_sum += w;
         }
@@ -565,9 +768,9 @@ fn downsample_rgba_mitchell_linear(
         }
     }
 
-    // Pass 2: vertical Mitchell filter (`dst_w x src_h` -> `dst_w x dst_h`) + unpremultiply -> sRGB
+    // Pass 2: vertical Lanczos3 filter (`dst_w x src_h` -> `dst_w x dst_h`) + unpremultiply -> sRGB
     let scale_y = (src_h as f32 / dst_h as f32).max(1.0);
-    let support_y = 2.0 * scale_y;
+    let support_y = 3.0 * scale_y;
     let mut out_bytes = vec![0u8; dst_w * dst_h * 4];
     for dy in 0..dst_h {
         let center = (dy as f32 + 0.5) * scale_y - 0.5;
@@ -576,7 +779,7 @@ fn downsample_rgba_mitchell_linear(
         let mut weights = Vec::with_capacity(bottom - top + 1);
         let mut w_sum = 0.0_f32;
         for sy in top..=bottom {
-            let w = mitchell_weight((sy as f32 - center) / scale_y);
+            let w = lanczos3_weight((sy as f32 - center) / scale_y);
             weights.push(w);
             w_sum += w;
         }
@@ -641,20 +844,31 @@ fn decode_icon_with_mips(bytes: &[u8], generate_mips: bool) -> Option<DecodedIco
     let aspect = max_dim as f32 / min_dim as f32;
     let allow_mips = generate_mips && aspect <= 4.0 && max_dim <= 420;
 
-    let mip64 = if allow_mips && max_dim > 72 {
-        let (dw, dh) = mip_dimensions_for_max_edge(w, h, 64);
-        Some(downsample_rgba_mitchell_linear(raw, w, h, dw, dh))
+    let mip56 = if allow_mips && max_dim > 84 {
+        let (dw, dh) = mip_dimensions_for_max_edge(w, h, 56);
+        Some(downsample_rgba_lanczos3_linear(raw, w, h, dw, dh))
     } else {
         None
     };
-    let mip36 = if allow_mips && max_dim > 40 {
-        let (dw, dh) = mip_dimensions_for_max_edge(w, h, 36);
-        Some(downsample_rgba_mitchell_linear(raw, w, h, dw, dh))
+    let mip34 = if allow_mips && max_dim > 46 {
+        let (dw, dh) = mip_dimensions_for_max_edge(w, h, 34);
+        Some(downsample_rgba_lanczos3_linear(raw, w, h, dw, dh))
+    } else {
+        None
+    };
+    let mip22 = if allow_mips && max_dim > 34 {
+        let (dw, dh) = mip_dimensions_for_max_edge(w, h, 22);
+        Some(downsample_rgba_lanczos3_linear(raw, w, h, dw, dh))
     } else {
         None
     };
 
-    Some(DecodedIconImages { full, mip64, mip36 })
+    Some(DecodedIconImages {
+        full,
+        mip56,
+        mip34,
+        mip22,
+    })
 }
 
 #[cfg(test)]
@@ -664,6 +878,14 @@ fn decode_image_bytes(bytes: &[u8]) -> Option<ColorImage> {
 
 fn cache_file_path(dir: &Path, url: &str) -> PathBuf {
     dir.join(format!("{}.img", icon_cache_key(url)))
+}
+
+fn cache_hd_file_path(dir: &Path, url: &str) -> PathBuf {
+    dir.join(format!("{}_hd.img", icon_cache_key(url)))
+}
+
+fn cache_nohd_marker_path(dir: &Path, url: &str) -> PathBuf {
+    dir.join(format!("{}.nohd", icon_cache_key(url)))
 }
 
 /// Deterministic 64-bit FNV-1a hex key for an icon URL.
@@ -801,14 +1023,35 @@ mod tests {
     }
 
     #[test]
-    fn mitchell_linear_mip_pipeline_generates_smooth_fringe_free_tiers() {
-        // High-res 94x94 PoE 2 orb: bright golden center disk on transparent background
-        let mut rgba = image::RgbaImage::from_pixel(94, 94, image::Rgba([0, 0, 0, 0]));
-        for y in 0..94u32 {
-            for x in 0..94u32 {
-                let dx = x as f32 - 46.5;
-                let dy = y as f32 - 46.5;
-                if dx * dx + dy * dy <= 34.0 * 34.0 {
+    fn lanczos3_linear_mip_pipeline_and_native_hd_url_derivation_work() {
+        // 1. Verify native game-client HD URL derivation for PoE 1, PoE 2, gear, and composite skips
+        let poe2_div = "https://web.poecdn.com/gen/image/WzI1LDE0LHsiZiI6IjJESXRlbXMvQ3VycmVuY3kvQ3VycmVuY3lNb2RWYWx1ZXMiLCJzY2FsZSI6MSwicmVhbG0iOiJwb2UyIn1d/2986e220b3/CurrencyModValues.png";
+        let (hd_p2, grid_p2) = derive_native_hd_icon_url(poe2_div).expect("PoE 2 HD URL");
+        assert_eq!(
+            hd_p2,
+            "https://cdn.poe2db.tw/image/Art/2DItems/Currency/CurrencyModValues.webp"
+        );
+        assert_eq!(grid_p2, None);
+
+        let poe1_belt = "https://web.poecdn.com/gen/image/WzI1LDE0LHsiZiI6IjJESXRlbXMvQmVsdHMvSW5qZWN0b3JCZWx0IiwidyI6MiwiaCI6MSwic2NhbGUiOjF9XQ/abc/InjectorBelt.png";
+        let (hd_p1, grid_p1) = derive_native_hd_icon_url(poe1_belt).expect("PoE 1 HD URL");
+        assert_eq!(
+            hd_p1,
+            "https://cdn.poedb.tw/image/Art/2DItems/Belts/InjectorBelt.webp"
+        );
+        assert_eq!(grid_p1, Some((2, 1)));
+
+        // Foulborn / mutated composite items stay on GGG CDN to preserve custom tinting
+        let foulborn = "https://web.poecdn.com/gen/image/WzI1LDE0LHsiZiI6IjJESXRlbXMvQmVsdHMvSW5qZWN0b3JCZWx0IiwidyI6MiwiaCI6MSwic2NhbGUiOjEsIm11dGF0ZWQiOnRydWV9XQ/abc/InjectorBelt.png";
+        assert!(derive_native_hd_icon_url(foulborn).is_none());
+
+        // 2. High-res 108x108 PoE 2 orb: bright golden center disk on transparent background
+        let mut rgba = image::RgbaImage::from_pixel(108, 108, image::Rgba([0, 0, 0, 0]));
+        for y in 0..108u32 {
+            for x in 0..108u32 {
+                let dx = x as f32 - 53.5;
+                let dy = y as f32 - 53.5;
+                if dx * dx + dy * dy <= 40.0 * 40.0 {
                     rgba.put_pixel(x, y, image::Rgba([232, 186, 98, 255]));
                 }
             }
@@ -817,26 +1060,25 @@ mod tests {
         rgba.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
 
-        let decoded = decode_icon_with_mips(&png, true).expect("decode 94x94 with mips");
-        assert_eq!(decoded.full.size, [94, 94]);
-        let m64 = decoded.mip64.expect("94x94 icon must generate 64px mip");
-        let m36 = decoded.mip36.expect("94x94 icon must generate 36px mip");
-        assert_eq!(m64.size, [64, 64]);
-        assert_eq!(m36.size, [36, 36]);
+        let decoded = decode_icon_with_mips(&png, true).expect("decode 108x108 with Lanczos3 mips");
+        assert_eq!(decoded.full.size, [108, 108]);
+        let m56 = decoded.mip56.expect("108x108 icon must generate 56px mip");
+        let m34 = decoded.mip34.expect("108x108 icon must generate 34px mip");
+        let m22 = decoded.mip22.expect("108x108 icon must generate 22px mip");
+        assert_eq!(m56.size, [56, 56]);
+        assert_eq!(m34.size, [34, 34]);
+        assert_eq!(m22.size, [22, 22]);
 
-        // Center pixel of 36x36 mip must remain exact golden color (no gamma darkening)
-        let center = m36[(18, 18)];
+        let center = m34[(17, 17)];
         assert!(
             (center.r() as i32 - 232).abs() <= 2
                 && (center.g() as i32 - 186).abs() <= 2
                 && (center.b() as i32 - 98).abs() <= 2
                 && center.a() == 255,
-            "Center pixel drifted under linear Mitchell downsample: {center:?}"
+            "Center pixel drifted under linear Lanczos3 downsample: {center:?}"
         );
-        // Corner pixel must remain fully transparent
-        assert_eq!(m36[(0, 0)].a(), 0);
-        // Edge must have smooth semi-transparent anti-aliased pixels (0 < alpha < 255)
-        let has_aa_edge = m36.pixels.iter().any(|p| p.a() > 10 && p.a() < 245);
-        assert!(has_aa_edge, "Expected smooth anti-aliased alpha ramp along orb edge");
+        assert_eq!(m34[(0, 0)].a(), 0);
+        let has_aa_edge = m34.pixels.iter().any(|p| p.a() > 10 && p.a() < 245);
+        assert!(has_aa_edge, "Expected crisp anti-aliased edge ramp along orb boundary");
     }
 }
