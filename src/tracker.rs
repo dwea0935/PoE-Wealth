@@ -847,9 +847,7 @@ pub enum TrackerCommand {
     /// Revokes local POESESSID, clears SQLite tables & saved config, and resets back to default state.
     DisconnectAccount,
     /// Launches official GGG OAuth 2.1 PKCE browser sign-in flow for PoE 2 (and shared GGG profile).
-    LaunchOAuthLogin {
-        client_id: String,
-    },
+    LaunchOAuthLogin,
     /// Cancels an in-flight GGG OAuth 2.1 loopback sign-in listener.
     CancelOAuthLogin,
     /// Internal async completion of `LaunchOAuthLogin`.
@@ -870,13 +868,12 @@ pub enum TrackerCommand {
     SelectPoe2League(String),
     /// Selects the active Path of Exile 2 character.
     SelectPoe2Character(String),
-    /// Saves PoE 2 Settings fields (shared GGG account tag, OAuth Client ID, PoE 2 league/character/log path).
+    /// Saves PoE 2 Settings fields (shared GGG account tag, PoE 2 league/character/log path).
     SavePoe2Settings {
         account_name: String,
         poe2_league: String,
         poe2_character_name: String,
         poe2_client_log_path: String,
-        oauth_client_id: String,
     },
 }
 
@@ -5444,15 +5441,15 @@ async fn run_tracker_loop(
                             .send(TrackerCommand::RefreshPrices { force: false });
                         handle.request_repaint();
                     }
-                    TrackerCommand::LaunchOAuthLogin { client_id } => {
+                    TrackerCommand::LaunchOAuthLogin => {
                         if oauth_in_flight {
                             continue;
                         }
-                        let cid = crate::oauth::effective_client_id(&client_id);
+                        let cid = crate::oauth::effective_client_id();
                         if cid.is_empty() {
                             let mut g = handle.state.lock();
                             g.oauth_error = Some(
-                                "Enter an approved GGG OAuth 2.1 Client ID first to launch OAuth sign-in."
+                                "GGG OAuth 2.1 is not enabled in this build yet."
                                     .to_string(),
                             );
                             drop(g);
@@ -5463,12 +5460,6 @@ async fn run_tracker_loop(
                         handle.oauth_cancel.store(false, Ordering::Relaxed);
                         {
                             let mut g = handle.state.lock();
-                            if !client_id.trim().is_empty()
-                                && g.config.oauth_client_id != client_id.trim()
-                            {
-                                g.config.oauth_client_id = client_id.trim().to_string();
-                                let _ = save_config(&g.config);
-                            }
                             g.oauth_in_flight = true;
                             g.oauth_error = None;
                             g.poe2_status_banner =
@@ -5788,7 +5779,6 @@ async fn run_tracker_loop(
                         poe2_league,
                         poe2_character_name,
                         poe2_client_log_path,
-                        oauth_client_id,
                     } => {
                         {
                             let mut g = handle.state.lock();
@@ -5811,7 +5801,6 @@ async fn run_tracker_loop(
                                 poe2_character_name.trim().to_string()
                             };
                             g.config.poe2_client_log_path = poe2_client_log_path.trim().to_string();
-                            g.config.oauth_client_id = oauth_client_id.trim().to_string();
                             rebuild_poe2_available_leagues(&mut g);
                             let _ = save_config(&g.config);
                             g.oauth_error = None;

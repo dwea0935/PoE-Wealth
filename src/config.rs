@@ -74,9 +74,6 @@ pub struct AppConfig {
     /// Optional explicit path to Path of Exile 2's `Client.txt`; auto-detected when empty.
     #[serde(default)]
     pub poe2_client_log_path: String,
-    /// Optional GGG OAuth 2.1 Public Client ID override for testing / self-hosted builds.
-    #[serde(default)]
-    pub oauth_client_id: String,
 }
 
 fn default_poe2_league() -> String {
@@ -122,7 +119,6 @@ impl Default for AppConfig {
             poe2_client_log_path: guess_poe2_client_log_path()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default(),
-            oauth_client_id: String::new(),
         }
     }
 }

@@ -1845,8 +1845,7 @@ impl PoeWealthApp {
         let avail_h = ui.available_height().max(400.0);
         let gap = 14.0_f32;
         let mut jump_to_stash = false;
-        let eff_client_id = crate::oauth::effective_client_id(&self.draft_cfg.oauth_client_id);
-        let has_oauth_cid = !eff_client_id.is_empty();
+        let has_oauth_cid = !crate::oauth::effective_client_id().is_empty();
         let has_shared_acct = state.is_account_bound();
         let web_busy = state.busy_message.is_some();
 
@@ -1882,18 +1881,18 @@ impl PoeWealthApp {
                                         ui.set_width(text_w);
                                         let (title_txt, body_txt) = if has_oauth_cid {
                                             (
-                                                "GET STARTED · CONNECT PATH OF EXILE 2 (OAUTH 2.1)",
-                                                "Sign in with your Path of Exile account via official GGG OAuth 2.1 PKCE to load all PoE 2 leagues and characters.",
+                                                "GET STARTED · CONNECT PATH OF EXILE 2",
+                                                "Sign in with your Path of Exile account via official GGG OAuth 2.1 to load all PoE 2 leagues and characters.",
                                             )
                                         } else if has_shared_acct {
                                             (
-                                                "GGG ACCOUNT LINKED · OAUTH 2.1 CLIENT ID READY",
-                                                "Your shared Path of Exile account is linked and live PoE 2 leagues are loaded. Enter an approved GGG OAuth 2.1 Client ID below to enable PoE 2 character discovery.",
+                                                "GGG ACCOUNT LINKED · POE 2 OAUTH PENDING APPROVAL",
+                                                "Your shared Path of Exile account is linked and live PoE 2 leagues are loaded. Official GGG OAuth 2.1 character sync will activate once GGG approves the app registration.",
                                             )
                                         } else {
                                             (
                                                 "GET STARTED · BIND YOUR PATH OF EXILE ACCOUNT",
-                                                "Path of Exile 1 and Path of Exile 2 share the same GGG account tag. Sign in to link your account, and enter an approved GGG OAuth 2.1 Client ID below for live PoE 2 character sync.",
+                                                "Path of Exile 1 and Path of Exile 2 share the same GGG account tag. Sign in to link your account and browse live PoE 2 leagues.",
                                             )
                                         };
                                         ui.label(
@@ -1927,7 +1926,7 @@ impl PoeWealthApp {
                                     }
                                 } else if has_oauth_cid {
                                     let cta_btn = egui::Button::new(
-                                        RichText::new("Sign in with OAuth 2.1")
+                                        RichText::new("Sign in with Path of Exile")
                                             .font(Self::font_semibold(12.0))
                                             .color(Color32::from_rgb(16, 18, 24)),
                                     )
@@ -1936,9 +1935,7 @@ impl PoeWealthApp {
                                     .corner_radius(CornerRadius::same(3))
                                     .min_size(Vec2::new(btn_w, 34.0));
                                     if ui.add(cta_btn).clicked() {
-                                        self.handle.send(TrackerCommand::LaunchOAuthLogin {
-                                            client_id: eff_client_id.clone(),
-                                        });
+                                        self.handle.send(TrackerCommand::LaunchOAuthLogin);
                                     }
                                 } else if !has_shared_acct {
                                     let cta_btn = egui::Button::new(
@@ -2033,8 +2030,7 @@ impl PoeWealthApp {
         col_w: f32,
         min_h: f32,
     ) {
-        let eff_client_id = crate::oauth::effective_client_id(&self.draft_cfg.oauth_client_id);
-        let has_oauth_cid = !eff_client_id.is_empty();
+        let has_oauth_cid = !crate::oauth::effective_client_id().is_empty();
         let web_busy = state.busy_message.is_some();
 
         column_card(ui, col_w, min_h, |ui| {
@@ -2078,9 +2074,9 @@ impl PoeWealthApp {
                 }
             } else if has_oauth_cid {
                 let lbl = if state.oauth_connected {
-                    "Re-authenticate with Path of Exile (OAuth 2.1)"
+                    "Re-authenticate with Path of Exile"
                 } else {
-                    "Sign in with Path of Exile (OAuth 2.1)"
+                    "Sign in with Path of Exile"
                 };
                 let login_btn = egui::Button::new(
                     RichText::new(lbl)
@@ -2092,9 +2088,7 @@ impl PoeWealthApp {
                 .corner_radius(CornerRadius::same(3))
                 .min_size(Vec2::new(ui.available_width(), 34.0));
                 if ui.add(login_btn).clicked() {
-                    self.handle.send(TrackerCommand::LaunchOAuthLogin {
-                        client_id: eff_client_id.clone(),
-                    });
+                    self.handle.send(TrackerCommand::LaunchOAuthLogin);
                 }
             } else {
                 let lbl = if state.is_account_bound() {
@@ -2124,9 +2118,9 @@ impl PoeWealthApp {
             }
             ui.add_space(4.0);
             let auth_hint = if has_oauth_cid {
-                "Opens pathofexile.com in your browser using OAuth 2.1 PKCE (S256) with a local loopback callback. Tokens are saved locally with owner-only permissions."
+                "Opens pathofexile.com in your browser using official GGG OAuth 2.1 PKCE. Tokens are saved locally with owner-only permissions."
             } else {
-                "Path of Exile 1 and Path of Exile 2 share the same GGG account tag. Live PoE 2 character discovery uses official GGG OAuth 2.1 PKCE once a Client ID is entered below."
+                "Path of Exile 1 and Path of Exile 2 share the same GGG account tag. Live PoE 2 character sync activates automatically once official GGG OAuth 2.1 is enabled."
             };
             ui.add(
                 egui::Label::new(
@@ -2172,45 +2166,6 @@ impl PoeWealthApp {
                 6.0,
             );
             if acct_resp.changed() {
-                self.settings_dirty = true;
-            }
-
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("GGG OAuth 2.1 Client ID")
-                        .font(Self::font_semibold(11.5))
-                        .color(TEXT_SECONDARY),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (cid_badge, cid_col) = if state.oauth_connected {
-                        ("ACTIVE", ACCENT_GREEN)
-                    } else if has_oauth_cid {
-                        ("READY", POE2_ACCENT)
-                    } else {
-                        ("PENDING GGG ID", TEXT_MUTED)
-                    };
-                    ui.label(
-                        RichText::new(cid_badge)
-                            .font(Self::font_mono_bold(10.0))
-                            .color(cid_col),
-                    );
-                });
-            });
-            ui.add_space(4.0);
-            let cid_resp = ui.add(
-                egui::TextEdit::singleline(&mut self.draft_cfg.oauth_client_id)
-                    .desired_width(f32::INFINITY),
-            );
-            paint_faded_input_hint(
-                ui,
-                &cid_resp,
-                self.draft_cfg.oauth_client_id.is_empty(),
-                "Paste approved GGG OAuth 2.1 Public Client ID",
-                12.0,
-                6.0,
-            );
-            if cid_resp.changed() {
                 self.settings_dirty = true;
             }
 
@@ -2358,7 +2313,6 @@ impl PoeWealthApp {
                         poe2_league: self.draft_cfg.poe2_league.clone(),
                         poe2_character_name: self.draft_cfg.poe2_character_name.clone(),
                         poe2_client_log_path: self.draft_cfg.poe2_client_log_path.clone(),
-                        oauth_client_id: self.draft_cfg.oauth_client_id.clone(),
                     });
                     self.settings_dirty = false;
                 }
@@ -2874,7 +2828,6 @@ mod tests {
         state.oauth_connected = true;
         state.oauth_account_name = "ExileHero#4242".to_string();
         state.config.account_name = "ExileHero#4242".to_string();
-        state.config.oauth_client_id = "poe-wealth-test-id".to_string();
         state.config.poe2_league = "Dawn of the Hunt".to_string();
         state.config.poe2_character_name = "MonkTwo".to_string();
         state.poe2_characters = std::sync::Arc::new(vec![
@@ -3021,17 +2974,26 @@ mod tests {
             other => panic!("Unexpected command: {other:?}"),
         }
 
-        // 5. Clicking OAuth 2.1 re-authenticate dispatches LaunchOAuthLogin with configured client_id
-        let reauth_frame = run_frame(&mut app, &state, Vec::new());
-        let reauth_pos = find_text_center(
-            &reauth_frame.shapes,
-            "Re-authenticate with Path of Exile (OAuth 2.1)",
-        )
-        .expect("OAuth 2.1 primary button must render when client_id is set");
-        let _ = click_at(&mut app, &state, reauth_pos);
-        match cmd_rx.try_recv().expect("LaunchOAuthLogin command expected") {
-            TrackerCommand::LaunchOAuthLogin { client_id } => {
-                assert_eq!(client_id, "poe-wealth-test-id");
+        // 5. Client ID must never be exposed in user Settings UI, and clicking Save Settings dispatches SavePoe2Settings
+        let after_frame = run_frame(&mut app, &state, Vec::new());
+        let after_texts = collect_texts(&after_frame.shapes);
+        assert!(
+            !after_texts.iter().any(|s| s.contains("Client ID")),
+            "OAuth Client ID must remain an internal compiled-in value, never exposed in Settings UI; saw: {after_texts:?}"
+        );
+        let save_pos = find_text_center(&after_frame.shapes, "Save Settings")
+            .expect("Save Settings button must render in PoE 2 Settings");
+        let _ = click_at(&mut app, &state, save_pos);
+        match cmd_rx.try_recv().expect("SavePoe2Settings command expected") {
+            TrackerCommand::SavePoe2Settings {
+                account_name,
+                poe2_league,
+                poe2_character_name,
+                ..
+            } => {
+                assert_eq!(account_name, "ExileHero#4242");
+                assert_eq!(poe2_league, "Dawn of the Hunt");
+                assert_eq!(poe2_character_name, "HuntressOne");
             }
             other => panic!("Unexpected command: {other:?}"),
         }

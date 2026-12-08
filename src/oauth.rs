@@ -16,15 +16,9 @@ pub const GGG_OAUTH_TOKEN_URL: &str = "https://www.pathofexile.com/oauth/token";
 /// Official GGG OAuth 2.1 scopes powering unified PoE 1 + PoE 2 profile, leagues, and characters.
 pub const GGG_OAUTH_SCOPES: &str = "account:profile account:leagues account:characters";
 
-/// Returns the active GGG OAuth 2.1 Client ID (`config.oauth_client_id` override if set,
-/// otherwise the compiled-in `OFFICIAL_OAUTH_CLIENT_ID`).
-pub fn effective_client_id(config_override: &str) -> String {
-    let trimmed = config_override.trim();
-    if !trimmed.is_empty() {
-        trimmed.to_string()
-    } else {
-        OFFICIAL_OAUTH_CLIENT_ID.trim().to_string()
-    }
+/// Returns the compiled-in official GGG OAuth 2.1 Public Client ID (empty until configured).
+pub fn effective_client_id() -> String {
+    OFFICIAL_OAUTH_CLIENT_ID.trim().to_string()
 }
 
 /// Persisted GGG OAuth 2.1 token bundle stored atomically with `0o600` owner-only permissions.
