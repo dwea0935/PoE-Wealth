@@ -4358,13 +4358,22 @@ impl PoeWealthApp {
                     });
                 }
 
-                ui.add_space(16.0);
+                if !state.pending_price_spikes.is_empty() {
+                    ui.add_space(10.0);
+                    self.render_pending_price_spike_strip(ui, state, avail_w, div_rate);
+                    ui.add_space(10.0);
+                } else {
+                    ui.add_space(16.0);
+                }
 
-                // Middle Split: Equal 50/50 cards with identical deterministic height (318px)
-                const MID_CARD_H: f32 = 318.0;
+                // Middle Split: Equal 50/50 cards with identical deterministic height
+                let compact_mid = !state.pending_price_spikes.is_empty() && outer_avail_h < 760.0;
+                let mid_card_h: f32 = if compact_mid { 248.0 } else { 318.0 };
+                let chart_inner_h: f32 = (mid_card_h - 64.0).max(160.0);
+                let alloc_take: usize = if compact_mid { 5 } else { 7 };
                 let split_gap = 14.0;
                 let render_chart_card = |ui: &mut egui::Ui, w: f32, chart_unit: &mut CurrencyUnit| {
-                    column_card(ui, w, MID_CARD_H, |ui| {
+                    column_card(ui, w, mid_card_h, |ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.horizontal(|ui| {
                             ui.label(
@@ -4399,7 +4408,7 @@ impl PoeWealthApp {
                         ui.add_space(10.0);
 
                         if state.net_worth_history.is_empty() {
-                            ui.add_space(96.0);
+                            ui.add_space(if compact_mid { 64.0 } else { 96.0 });
                             ui.vertical_centered(|ui| {
                                 ui.label(
                                     RichText::new(
@@ -4413,14 +4422,14 @@ impl PoeWealthApp {
                                 ui,
                                 &state.net_worth_history,
                                 *chart_unit == CurrencyUnit::Divine,
-                                254.0,
+                                chart_inner_h,
                             );
                         }
                     });
                 };
 
                 let render_alloc_card = |ui: &mut egui::Ui, w: f32| {
-                    column_card(ui, w, MID_CARD_H, |ui| {
+                    column_card(ui, w, mid_card_h, |ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.horizontal(|ui| {
                             ui.set_min_height(22.0);
@@ -4433,7 +4442,7 @@ impl PoeWealthApp {
                         ui.add_space(10.0);
 
                         if state.category_totals.is_empty() {
-                            ui.add_space(96.0);
+                            ui.add_space(if compact_mid { 64.0 } else { 96.0 });
                             ui.vertical_centered(|ui| {
                                 ui.label(
                                     RichText::new("Category breakdown appears after your first sync.")
@@ -4442,7 +4451,7 @@ impl PoeWealthApp {
                             });
                         } else {
                             let denom = state.total_chaos.max(1.0);
-                            let rows: Vec<_> = state.category_totals.iter().take(7).collect();
+                            let rows: Vec<_> = state.category_totals.iter().take(alloc_take).collect();
                             for (idx, (cat, chaos)) in rows.iter().enumerate() {
                                 let share = (*chaos / denom).clamp(0.0, 1.0);
                                 ui.horizontal(|ui| {
@@ -4881,7 +4890,13 @@ impl PoeWealthApp {
             );
         });
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
+        if !state.pending_price_spikes.is_empty() {
+            self.render_pending_price_spike_strip(ui, state, avail_w, div_rate);
+            ui.add_space(10.0);
+        } else {
+            ui.add_space(2.0);
+        }
 
         if state.snapshots.is_empty() {
             column_card(ui, avail_w, 240.0, |ui| {
@@ -6247,6 +6262,217 @@ impl PoeWealthApp {
         });
     }
 
+    /// Compact inline check-gate card rendered on Overview and Snapshots strictly when an item in
+    /// the player's checked Stash tabs exhibits suspicious price growth (`>= 2 div` stack jump AND
+    /// (`>= 8x` historic price OR `<= 2/7` active trade days on `poe.ninja`)).
+    /// Zero new windows: plots the 7-day `poe.ninja` curve + missing-trade gaps against the local
+    /// historic baseline so wash-trades vs. organic meta climbs can be verified in one click.
+    fn render_pending_price_spike_strip(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &TrackerState,
+        outer_w: f32,
+        div_rate: f64,
+    ) {
+        let Some(spike) = state.pending_price_spikes.first() else {
+            return;
+        };
+        let total_pending = state.pending_price_spikes.len();
+        let w = outer_w.max(320.0);
+        let mut action_decision: Option<(String, bool)> = None;
+
+        let frame_resp = ui.allocate_ui_with_layout(
+            Vec2::new(w, 0.0),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                ui.set_min_width(w);
+                ui.set_max_width(w);
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(20, 22, 30))
+                    .corner_radius(CornerRadius::same(3))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(214, 166, 72, 138),
+                    ))
+                    .inner_margin(Margin {
+                        left: 16,
+                        right: 12,
+                        top: 8,
+                        bottom: 8,
+                    })
+                    .show(ui, |ui| {
+                        let inner_w = ui.available_width().max(260.0);
+                        ui.set_min_width(inner_w);
+                        ui.set_max_width(inner_w);
+
+                        let paint_gate_btn = |ui: &mut egui::Ui,
+                                              label: &str,
+                                              size: Vec2,
+                                              fg_col: Color32,
+                                              border_col: Color32,
+                                              hover_border: Color32,
+                                              tip: &str|
+                         -> bool {
+                            let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+                            let hov = resp.hovered();
+                            let down = resp.is_pointer_button_down_on();
+                            if hov {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            let fill = if down {
+                                Color32::from_rgb(28, 32, 42)
+                            } else if hov {
+                                BG_HOVER
+                            } else {
+                                BG_CARD_ALT
+                            };
+                            let stroke_c = if hov || down { hover_border } else { border_col };
+                            let p = ui.painter();
+                            p.rect(
+                                rect,
+                                CornerRadius::same(4),
+                                fill,
+                                Stroke::new(1.0_f32, stroke_c),
+                                egui::StrokeKind::Inside,
+                            );
+                            let galley = p.layout_no_wrap(
+                                label.to_string(),
+                                Self::font_semibold(11.0),
+                                fg_col,
+                            );
+                            let gx = (rect.center().x - galley.size().x * 0.5).round();
+                            let gy = (rect.center().y - galley.size().y * 0.5).round();
+                            p.galley(egui::pos2(gx, gy), galley, fg_col);
+                            let clicked = resp.clicked();
+                            resp.on_hover_text(tip);
+                            clicked
+                        };
+
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(inner_w, 36.0),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+
+                                if paint_gate_btn(
+                                    ui,
+                                    "Keep Historic",
+                                    Vec2::new(100.0, 26.0),
+                                    TEXT_PRIMARY,
+                                    BORDER_STRONG,
+                                    ACCENT_RED,
+                                    "Reject this spike as a wash-trade / outlier — keep clamped to historic price and dismiss alert",
+                                ) {
+                                    action_decision = Some((spike.item_key.clone(), false));
+                                }
+
+                                if paint_gate_btn(
+                                    ui,
+                                    "Confirm Organic",
+                                    Vec2::new(116.0, 26.0),
+                                    ACCENT_GOLD,
+                                    ACCENT_GOLD_DIM,
+                                    ACCENT_GOLD,
+                                    "Confirm this 7-day price growth is genuine — unlock in Net Worth, Stash, and future Snapshots",
+                                ) {
+                                    action_decision = Some((spike.item_key.clone(), true));
+                                }
+
+                                if inner_w >= 680.0 {
+                                    ui.add_space(4.0);
+                                    render_spike_verification_graph(ui, spike, div_rate);
+                                    ui.add_space(4.0);
+                                }
+
+                                let rem_w = ui.available_width().max(120.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(rem_w, 36.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        self.icons.paint_icon(ui, &spike.icon, 24.0);
+                                        let txt_w = ui.available_width().max(80.0);
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(txt_w, 36.0),
+                                            egui::Layout::top_down(egui::Align::LEFT),
+                                            |ui| {
+                                                ui.set_max_width(txt_w);
+                                                ui.spacing_mut().item_spacing.y = 2.0;
+                                                let queue_tag = if total_pending > 1 {
+                                                    format!(" (1/{total_pending})")
+                                                } else {
+                                                    String::new()
+                                                };
+                                                let var_tag = if spike.variant_label.is_empty() {
+                                                    String::new()
+                                                } else {
+                                                    format!(" [{}]", spike.variant_label)
+                                                };
+                                                let line1 = format!(
+                                                    "SUSPICIOUS GROWTH{queue_tag}  ·  {}× {}{var_tag} ({}) — Are you sure this spike is organic?",
+                                                    spike.quantity, spike.name, spike.category
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(line1)
+                                                            .font(Self::font_semibold(11.5))
+                                                            .color(ACCENT_GOLD),
+                                                    )
+                                                    .truncate(),
+                                                );
+
+                                                let hist_s = format_chaos_or_div(
+                                                    spike.historic_unit_chaos,
+                                                    div_rate,
+                                                );
+                                                let spiked_s = format_chaos_or_div(
+                                                    spike.spiked_unit_chaos,
+                                                    div_rate,
+                                                );
+                                                let jump_s = format_chaos_or_div(
+                                                    spike.stack_jump_chaos,
+                                                    div_rate,
+                                                );
+                                                let line2 = format!(
+                                                    "Historic: {hist_s} -> poe.ninja: {spiked_s} (+{jump_s} held out of Net Worth, div/hr & Snapshots) · {}",
+                                                    spike.reason_summary
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(line2)
+                                                            .font(Self::font_mono(10.5))
+                                                            .color(TEXT_SECONDARY),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            },
+                        );
+                    })
+            },
+        );
+
+        let r = frame_resp.inner.response.rect;
+        ui.painter().rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(r.left() + 1.0, r.top() + 4.0),
+                egui::pos2(r.left() + 4.0, r.bottom() - 4.0),
+            ),
+            CornerRadius::same(2),
+            ACCENT_GOLD,
+        );
+
+        if let Some((item_key, confirm_organic)) = action_decision {
+            self.handle.send(TrackerCommand::ResolvePriceSpike {
+                item_key,
+                confirm_organic,
+            });
+        }
+    }
+
     fn render_inventory(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
         let div_rate = state.divine_chaos();
         let avail_w = (ui.available_width() - 2.0).max(320.0);
@@ -7084,6 +7310,41 @@ impl PoeWealthApp {
                                                     || row.category == "Viscera";
                                                 let show_pill =
                                                     !is_viscera && !row.variant_label.is_empty();
+                                                let spike_badge = state.spike_badge_for_row(row);
+                                                let spike_badge_spec = spike_badge.map(|b| {
+                                                    let (lbl, fg, bg, stroke) = if b.is_pending {
+                                                        (
+                                                            "SPIKE ?",
+                                                            ACCENT_GOLD,
+                                                            Color32::from_rgba_unmultiplied(
+                                                                214, 166, 72, 34,
+                                                            ),
+                                                            Color32::from_rgba_unmultiplied(
+                                                                214, 166, 72, 160,
+                                                            ),
+                                                        )
+                                                    } else {
+                                                        (
+                                                            "CLAMPED",
+                                                            TEXT_MUTED,
+                                                            Color32::from_rgba_unmultiplied(
+                                                                40, 46, 60, 120,
+                                                            ),
+                                                            BORDER_STRONG,
+                                                        )
+                                                    };
+                                                    let g = ui.painter().layout_no_wrap(
+                                                        lbl.to_string(),
+                                                        Self::font_mono_bold(10.0),
+                                                        fg,
+                                                    );
+                                                    let w = (g.size().x + 10.0).ceil();
+                                                    (b, g, w, fg, bg, stroke)
+                                                });
+                                                let extra_spike_w = spike_badge_spec
+                                                    .as_ref()
+                                                    .map(|(_, _, w, _, _, _)| *w + 6.0)
+                                                    .unwrap_or(0.0);
 
                                                 if show_pill {
                                                     let (pill_fg, pill_bg, pill_stroke) =
@@ -7149,8 +7410,10 @@ impl PoeWealthApp {
                                                         TEXT_PRIMARY,
                                                     );
                                                     let avail = ui.available_width().max(40.0);
-                                                    let name_w = (name_galley.size().x + 2.0)
-                                                        .min((avail - pill_w - 8.0).max(36.0));
+                                                    let name_w = (name_galley.size().x + 2.0).min(
+                                                        (avail - pill_w - extra_spike_w - 8.0)
+                                                            .max(36.0),
+                                                    );
 
                                                     let lbl_resp = ui
                                                         .allocate_ui_with_layout(
@@ -7206,6 +7469,40 @@ impl PoeWealthApp {
                                                         .union(
                                                             pill_rect.expand2(Vec2::new(2.0, 4.0)),
                                                         );
+                                                } else if extra_spike_w > 0.0 {
+                                                    let name_galley = ui.painter().layout_no_wrap(
+                                                        row.name.clone(),
+                                                        FontId::proportional(12.5),
+                                                        TEXT_PRIMARY,
+                                                    );
+                                                    let avail = ui.available_width().max(40.0);
+                                                    let name_w = (name_galley.size().x + 2.0)
+                                                        .min((avail - extra_spike_w - 4.0).max(36.0));
+                                                    let lbl_resp = ui
+                                                        .allocate_ui_with_layout(
+                                                            Vec2::new(name_w, inv_row_h),
+                                                            egui::Layout::left_to_right(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(&row.name)
+                                                                            .font(
+                                                                                FontId::proportional(
+                                                                                    12.5,
+                                                                                ),
+                                                                            )
+                                                                            .color(TEXT_PRIMARY),
+                                                                    )
+                                                                    .truncate(),
+                                                                )
+                                                            },
+                                                        )
+                                                        .inner;
+                                                    item_hit = icon_r.union(
+                                                        lbl_resp.rect.expand2(Vec2::new(2.0, 5.0)),
+                                                    );
                                                 } else {
                                                     let lbl_resp = ui.add(
                                                         egui::Label::new(
@@ -7218,6 +7515,89 @@ impl PoeWealthApp {
                                                     item_hit = icon_r.union(
                                                         lbl_resp.rect.expand2(Vec2::new(2.0, 5.0)),
                                                     );
+                                                }
+
+                                                if let Some((b, bg_galley, bw, bfg, bbg, bstroke)) =
+                                                    spike_badge_spec
+                                                {
+                                                    ui.add_space(6.0);
+                                                    let (brect, bresp) = ui.allocate_exact_size(
+                                                        Vec2::new(bw, 17.0),
+                                                        egui::Sense::click(),
+                                                    );
+                                                    if bresp.hovered() {
+                                                        ui.ctx().set_cursor_icon(
+                                                            egui::CursorIcon::PointingHand,
+                                                        );
+                                                    }
+                                                    ui.painter().rect(
+                                                        brect,
+                                                        CornerRadius::same(3),
+                                                        bbg,
+                                                        Stroke::new(
+                                                            1.0_f32,
+                                                            if bresp.hovered() {
+                                                                ACCENT_GOLD
+                                                            } else {
+                                                                bstroke
+                                                            },
+                                                        ),
+                                                        egui::StrokeKind::Inside,
+                                                    );
+                                                    ui.painter().galley(
+                                                        egui::pos2(
+                                                            brect.center().x
+                                                                - bg_galley.size().x * 0.5,
+                                                            brect.center().y
+                                                                - bg_galley.size().y * 0.5,
+                                                        ),
+                                                        bg_galley,
+                                                        bfg,
+                                                    );
+                                                    let hist_s = format_chaos_or_div(
+                                                        b.historic_unit_chaos,
+                                                        div_rate,
+                                                    );
+                                                    let spk_s = format_chaos_or_div(
+                                                        b.spiked_unit_chaos,
+                                                        div_rate,
+                                                    );
+                                                    let jmp_s = format_chaos_or_div(
+                                                        b.stack_jump_chaos,
+                                                        div_rate,
+                                                    );
+                                                    if b.is_pending {
+                                                        if bresp.clicked() {
+                                                            self.handle.send(
+                                                                TrackerCommand::ResolvePriceSpike {
+                                                                    item_key: b.item_key.clone(),
+                                                                    confirm_organic: true,
+                                                                },
+                                                            );
+                                                        } else if bresp.secondary_clicked() {
+                                                            self.handle.send(
+                                                                TrackerCommand::ResolvePriceSpike {
+                                                                    item_key: b.item_key.clone(),
+                                                                    confirm_organic: false,
+                                                                },
+                                                            );
+                                                        }
+                                                        bresp.on_hover_text(format!(
+                                                            "Quarantined price spike: {hist_s} -> {spk_s} (+{jmp_s} held out of Net Worth, div/hr & Snapshots).\nLeft-click to Confirm Organic  •  Right-click to Keep Historic."
+                                                        ));
+                                                    } else {
+                                                        if bresp.clicked() {
+                                                            self.handle.send(
+                                                                TrackerCommand::ResolvePriceSpike {
+                                                                    item_key: b.item_key.clone(),
+                                                                    confirm_organic: true,
+                                                                },
+                                                            );
+                                                        }
+                                                        bresp.on_hover_text(format!(
+                                                            "Spike rejected: poe.ninja reports {spk_s}, clamped to historic {hist_s} (+{jmp_s} excluded).\nClick if you want to unlock the live poe.ninja price instead."
+                                                        ));
+                                                    }
                                                 }
                                             });
                                             if !is_scrolling {
@@ -14156,6 +14536,173 @@ fn paint_sparkline_fill_and_stroke(
     ));
 }
 
+/// Renders the 7-day verification mini-graph for the Suspicious Growth check-gate:
+/// plots all 7 day slots (`D-6 .. Today`) alongside the local historic reference line,
+/// highlighting untraded `null` days as hollow circles (`○`) and active trade days as a curve (`●`).
+fn render_spike_verification_graph(
+    ui: &mut egui::Ui,
+    spike: &crate::tracker::PendingPriceSpike,
+    div_rate: f64,
+) {
+    let mut slots: [Option<f32>; 7] = [None; 7];
+    if !spike.graph_slots.is_empty() {
+        let n = spike.graph_slots.len().min(7);
+        let offset = 7 - n;
+        for i in 0..n {
+            slots[offset + i] = spike.graph_slots[spike.graph_slots.len() - n + i];
+        }
+    }
+
+    let last_pct = slots
+        .iter()
+        .rev()
+        .flatten()
+        .copied()
+        .next()
+        .unwrap_or(0.0) as f64;
+    let base_7d_c = (spike.spiked_unit_chaos / (1.0 + last_pct / 100.0).max(0.05)).max(0.01);
+
+    let mut min_c = spike.historic_unit_chaos.max(0.0);
+    let mut max_c = spike.spiked_unit_chaos.max(min_c + 0.01);
+    let mut day_chaos: [Option<f64>; 7] = [None; 7];
+    for (i, sl) in slots.iter().enumerate() {
+        if let Some(pct) = sl {
+            let c = (base_7d_c * (1.0 + (*pct as f64) / 100.0)).max(0.0);
+            min_c = min_c.min(c);
+            max_c = max_c.max(c);
+            day_chaos[i] = Some(c);
+        }
+    }
+    let span = (max_c - min_c).max(0.01);
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+
+        // 2-line 7d summary next to graph (in right_to_left outer layout, allocate summary then graph or horizontal inside exact box)
+        let (box_r, box_resp) =
+            ui.allocate_exact_size(Vec2::new(178.0, 32.0), egui::Sense::hover());
+        let chart_r = egui::Rect::from_min_size(box_r.min, Vec2::new(112.0, 32.0));
+        let meta_r = egui::Rect::from_min_max(
+            egui::pos2(chart_r.right() + 6.0, box_r.top()),
+            box_r.max,
+        );
+
+        let p = ui.painter_at(box_r);
+        p.rect(
+            chart_r,
+            CornerRadius::same(3),
+            Color32::from_rgb(13, 16, 23),
+            Stroke::new(1.0_f32, BORDER_SUBTLE),
+            egui::StrokeKind::Inside,
+        );
+
+        let map_y = |c: f64| -> f32 {
+            let yf = ((c - min_c) / span).clamp(0.0, 1.0) as f32;
+            egui::lerp(chart_r.bottom() - 4.0..=chart_r.top() + 4.0, yf)
+        };
+        let map_x = |i: usize| -> f32 {
+            let xf = i as f32 / 6.0;
+            egui::lerp(chart_r.left() + 6.0..=chart_r.right() - 6.0, xf)
+        };
+
+        // Dashed historic safe reference line
+        let hist_y = map_y(spike.historic_unit_chaos.max(0.0));
+        let mut x_dash = chart_r.left() + 4.0;
+        while x_dash < chart_r.right() - 4.0 {
+            let x_end = (x_dash + 4.0).min(chart_r.right() - 4.0);
+            p.line_segment(
+                [egui::pos2(x_dash, hist_y), egui::pos2(x_end, hist_y)],
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(148, 160, 180, 90)),
+            );
+            x_dash += 7.5;
+        }
+
+        let curve_col = if spike.active_trade_days >= 5 {
+            Color32::from_rgb(46, 196, 146)
+        } else {
+            ACCENT_GOLD
+        };
+
+        // Smooth curve across contiguous active trade days
+        let active_pts: Vec<egui::Pos2> = day_chaos
+            .iter()
+            .enumerate()
+            .filter_map(|(i, opt)| opt.map(|c| egui::pos2(map_x(i), map_y(c))))
+            .collect();
+        if active_pts.len() >= 2 {
+            let curve = subdivide_catmull_rom_curve(
+                &active_pts,
+                4,
+                chart_r.shrink2(Vec2::new(1.0, 2.0)),
+            );
+            paint_sparkline_fill_and_stroke(
+                &p,
+                &curve,
+                chart_r.bottom() - 2.0,
+                curve_col,
+                38,
+                6,
+                1.4,
+            );
+        }
+
+        // Per-day markers: hollow muted circle for `null` (0 trades), solid dot for active trade day
+        for (i, opt_c) in day_chaos.iter().enumerate() {
+            let cx = map_x(i);
+            match opt_c {
+                Some(c) => {
+                    p.circle_filled(egui::pos2(cx, map_y(*c)), 2.3, curve_col);
+                }
+                None => {
+                    p.circle_stroke(
+                        egui::pos2(cx, hist_y),
+                        2.1,
+                        Stroke::new(1.0_f32, TEXT_MUTED),
+                    );
+                }
+            }
+        }
+
+        // Right 2-line readout: 7d % change + active trade days (`7/7d` vs `1/7d`)
+        let pct_txt = match spike.change_7d_pct {
+            Some(v) if v.abs() >= 0.5 => {
+                let s = if v > 0.0 { "+" } else { "" };
+                format!("{s}{v:.0}%")
+            }
+            Some(_) => "0% 7d".to_string(),
+            None => "-- 7d".to_string(),
+        };
+        let days_col = if spike.active_trade_days <= 2 {
+            ACCENT_RED
+        } else if spike.active_trade_days <= 4 {
+            ACCENT_GOLD
+        } else {
+            ACCENT_GREEN
+        };
+        p.text(
+            egui::pos2(meta_r.left(), meta_r.top() + 8.0),
+            egui::Align2::LEFT_CENTER,
+            pct_txt,
+            PoeWealthApp::font_mono_bold(10.5),
+            TEXT_PRIMARY,
+        );
+        p.text(
+            egui::pos2(meta_r.left(), meta_r.bottom() - 8.0),
+            egui::Align2::LEFT_CENTER,
+            format!("{}/7 days", spike.active_trade_days),
+            PoeWealthApp::font_mono(10.0),
+            days_col,
+        );
+
+        let hist_s = format_chaos_or_div(spike.historic_unit_chaos, div_rate);
+        let spk_s = format_chaos_or_div(spike.spiked_unit_chaos, div_rate);
+        box_resp.on_hover_text(format!(
+            "7-Day poe.ninja Verification ({} of 7 days with recorded trades)\nHistoric floor: {hist_s} (dashed line)  •  Current poe.ninja: {spk_s}\nHollow circles mark days with zero trades — isolated 1-day spikes typically indicate Faustus wash-trades.",
+            spike.active_trade_days
+        ));
+    });
+}
+
 /// Renders a smooth `poe.ninja`-style 7-day trend sparkline (Catmull-Rom curve + translucent
 /// teal fill) right next to the crisp colored percentage change.
 fn render_trend_7d(ui: &mut egui::Ui, sparkline: &[f32], pct: Option<f64>) {
@@ -18293,5 +18840,211 @@ mod tests {
         );
         assert!(texts.iter().any(|t| t == "Item Flow (3)"));
         assert!(texts.iter().any(|t| t == "Price Changes (2)"));
+    }
+
+    #[test]
+    fn suspicious_price_spike_strip_renders_7d_graph_and_stash_badges_with_zero_overlap() {
+        let ctx = egui::Context::default();
+        install_crisp_fonts(&ctx);
+        apply_obsidian_theme(&ctx);
+
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = make_test_app();
+        app.handle.cmd_tx = cmd_tx;
+
+        let mut state = app.handle.state.lock().clone();
+        let item_key = "v2|deafening essence of scorn|ft5".to_string();
+        state.pending_price_spikes = std::sync::Arc::new(vec![crate::tracker::PendingPriceSpike {
+            item_key: item_key.clone(),
+            name: "Deafening Essence of Scorn".to_string(),
+            variant_label: String::new(),
+            category: "Essence".to_string(),
+            icon: String::new(),
+            quantity: 1,
+            historic_unit_chaos: 3.6,
+            spiked_unit_chaos: 74_131.0,
+            stack_jump_chaos: 74_127.4,
+            graph_slots: vec![None, None, None, None, None, None, Some(0.0)],
+            change_7d_pct: Some(0.0),
+            active_trade_days: 1,
+            reason_summary: "Low liquidity (1/7 days traded on poe.ninja)".to_string(),
+        }]);
+        let badge_k = crate::tracker::spike_badge_lookup_key(
+            "Deafening Essence of Scorn",
+            "Essence",
+            "",
+        );
+        let mut badges = HashMap::new();
+        badges.insert(
+            badge_k,
+            crate::tracker::ItemSpikeBadge {
+                item_key: item_key.clone(),
+                is_pending: true,
+                historic_unit_chaos: 3.6,
+                spiked_unit_chaos: 74_131.0,
+                stack_jump_chaos: 74_127.4,
+            },
+        );
+        state.active_spike_badges = std::sync::Arc::new(badges);
+        std::sync::Arc::make_mut(&mut state.items).push(crate::tracker::PricedItemRow {
+            name: "Deafening Essence of Scorn".to_string(),
+            base_type: "Deafening Essence of Scorn".to_string(),
+            category: "Essence".to_string(),
+            source_tab: "Currency".to_string(),
+            tab_id: "t1".to_string(),
+            quantity: 1,
+            unit_chaos: 3.6,
+            total_chaos: 3.6,
+            change_7d_pct: Some(0.0),
+            sparkline: vec![0.0],
+            frame_type: 5,
+            links: 0,
+            ilvl: 0,
+            corrupted: false,
+            identified: true,
+            gem_level: None,
+            gem_quality: None,
+            map_tier: None,
+            map_hint: None,
+            variant_label: String::new(),
+            icon: String::new(),
+            tooltip: crate::poe_api::ItemTooltipData::default(),
+        });
+
+        // 1. Verify Overview, Snapshots, and Stash render the inline check-gate & SPIKE ? badge cleanly
+        //    across both 1440x900 and minimum 1024x640 with ZERO text overlap!
+        for tab in [NavTab::Overview, NavTab::Snapshots, NavTab::Inventory] {
+            app.active_tab = tab;
+            for size in [Vec2::new(1440.0, 900.0), Vec2::new(1024.0, 640.0)] {
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| match tab {
+                            NavTab::Overview => app.render_overview(ui, &state),
+                            NavTab::Snapshots => app.render_snapshots(ui, &state),
+                            NavTab::Inventory => app.render_inventory(ui, &state),
+                            _ => unreachable!(),
+                        });
+                    },
+                );
+                let mut rects: Vec<(String, egui::Rect)> = Vec::new();
+                fn gather(
+                    shape: &egui::Shape,
+                    clip: egui::Rect,
+                    out: &mut Vec<(String, egui::Rect)>,
+                ) {
+                    match shape {
+                        egui::Shape::Text(t) => {
+                            let txt = t.galley.text().trim().to_string();
+                            let r = shape.visual_bounding_rect().intersect(clip);
+                            if !txt.is_empty() && r.width() > 1.0 && r.height() > 1.0 {
+                                out.push((txt, r));
+                            }
+                        }
+                        egui::Shape::Vec(v) => {
+                            for s in v {
+                                gather(s, clip, out);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for cs in &out.shapes {
+                    gather(&cs.shape, cs.clip_rect, &mut rects);
+                }
+                for i in 0..rects.len() {
+                    for j in (i + 1)..rects.len() {
+                        let ov = rects[i].1.intersect(rects[j].1);
+                        assert!(
+                            ov.width() <= 2.0 || ov.height() <= 2.0,
+                            "Text overlap on {tab:?} at {size:?} between {:?} ({:?}) and {:?} ({:?})",
+                            rects[i].0,
+                            rects[i].1,
+                            rects[j].0,
+                            rects[j].1
+                        );
+                    }
+                }
+                if matches!(tab, NavTab::Overview | NavTab::Snapshots) {
+                    assert!(
+                        rects.iter().any(|(s, _)| s == "Confirm Organic"),
+                        "Confirm Organic button must render on {tab:?} at {size:?}"
+                    );
+                    assert!(
+                        rects.iter().any(|(s, _)| s == "Keep Historic"),
+                        "Keep Historic button must render on {tab:?} at {size:?}"
+                    );
+                    assert!(
+                        rects.iter().any(|(s, _)| s == "1/7 days"),
+                        "7-day active trade days readout must render on {tab:?} at {size:?}"
+                    );
+                } else {
+                    assert!(
+                        rects.iter().any(|(s, _)| s == "SPIKE ?"),
+                        "SPIKE ? badge must render on Stash row at {size:?}"
+                    );
+                }
+            }
+        }
+
+        // 2. Clicking `Keep Historic` on Snapshots dispatches `ResolvePriceSpike { confirm_organic: false }`
+        app.active_tab = NavTab::Snapshots;
+        let sz = Vec2::new(1280.0, 800.0);
+        let out_snap = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, sz)),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_snapshots(ui, &state);
+                });
+            },
+        );
+        let keep_pos = out_snap
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.text().trim() == "Keep Historic" => {
+                    Some(cs.shape.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("Keep Historic button found");
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, sz)),
+                    events: vec![
+                        egui::Event::PointerMoved(keep_pos),
+                        egui::Event::PointerButton {
+                            pos: keep_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.render_snapshots(ui, &state);
+                    });
+                },
+            );
+        }
+        match cmd_rx.try_recv().expect("Keep Historic must dispatch command") {
+            TrackerCommand::ResolvePriceSpike {
+                item_key: k,
+                confirm_organic,
+            } => {
+                assert_eq!(k, item_key);
+                assert!(!confirm_organic);
+            }
+            other => panic!("Expected ResolvePriceSpike, got {other:?}"),
+        }
     }
 }

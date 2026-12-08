@@ -35,6 +35,20 @@ pub struct GearQueryPrefs {
     pub mods: Vec<GearModPref>,
 }
 
+/// Persistent SQLite record tracking historic safe baseline prices and user confirmation/rejection
+/// decisions for the Suspicious Price Spike Quarantine Gate.
+#[derive(Debug, Clone)]
+pub struct PriceSpikeGuardRow {
+    pub item_key: String,
+    pub item_name: String,
+    pub category: String,
+    pub safe_unit_chaos: f64,
+    /// `"none"`, `"pending"`, `"confirmed"`, or `"rejected"`
+    pub decision: String,
+    pub decided_chaos: f64,
+    pub updated_at: DateTime<Utc>,
+}
+
 /// Persistent cost-basis, query-preference, and Trade-estimate record for an equipped character item or gem.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GearCostRecord {
@@ -699,6 +713,18 @@ impl WealthDb {
                 quantity    INTEGER NOT NULL,
                 unit_chaos  REAL NOT NULL,
                 icon        TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (league, item_key)
+            );
+
+            CREATE TABLE IF NOT EXISTS price_spike_guards (
+                league          TEXT NOT NULL,
+                item_key        TEXT NOT NULL,
+                item_name       TEXT NOT NULL DEFAULT '',
+                category        TEXT NOT NULL DEFAULT '',
+                safe_unit_chaos REAL NOT NULL DEFAULT 0.0,
+                decision        TEXT NOT NULL DEFAULT 'none',
+                decided_chaos   REAL NOT NULL DEFAULT 0.0,
+                updated_at      TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (league, item_key)
             );
 
@@ -1868,6 +1894,7 @@ impl WealthDb {
                 "snapshot_deltas",
                 "economy_snapshots",
                 "snapshot_baseline_items",
+                "price_spike_guards",
                 "run_loot",
                 "runs",
                 "net_worth_snapshots",
@@ -1955,6 +1982,111 @@ impl WealthDb {
             .flatten();
         ts.and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
             .map(|dt| dt.with_timezone(&Utc))
+    }
+
+    pub fn load_price_spike_guards(
+        &self,
+        league: &str,
+    ) -> Result<HashMap<String, PriceSpikeGuardRow>> {
+        let conn = self.conn.lock();
+        let mut st = conn.prepare(
+            "SELECT item_key, item_name, category, safe_unit_chaos, decision, decided_chaos, updated_at
+               FROM price_spike_guards
+              WHERE league = ?1",
+        )?;
+        let mut rows = st.query(params![league])?;
+        let mut map = HashMap::new();
+        while let Some(r) = rows.next()? {
+            let key: String = r.get(0)?;
+            let ts_str: String = r.get(6)?;
+            let updated_at = DateTime::parse_from_rfc3339(&ts_str)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            map.insert(
+                key.clone(),
+                PriceSpikeGuardRow {
+                    item_key: key,
+                    item_name: r.get(1)?,
+                    category: r.get(2)?,
+                    safe_unit_chaos: r.get(3)?,
+                    decision: r.get(4)?,
+                    decided_chaos: r.get(5)?,
+                    updated_at,
+                },
+            );
+        }
+        Ok(map)
+    }
+
+    pub fn upsert_price_spike_guards(
+        &self,
+        league: &str,
+        rows: &[PriceSpikeGuardRow],
+    ) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut st = tx.prepare(
+                "INSERT INTO price_spike_guards
+                    (league, item_key, item_name, category, safe_unit_chaos, decision, decided_chaos, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(league, item_key) DO UPDATE SET
+                    item_name       = excluded.item_name,
+                    category        = excluded.category,
+                    safe_unit_chaos = excluded.safe_unit_chaos,
+                    decision        = excluded.decision,
+                    decided_chaos   = excluded.decided_chaos,
+                    updated_at      = excluded.updated_at",
+            )?;
+            for row in rows {
+                st.execute(params![
+                    league,
+                    row.item_key,
+                    row.item_name,
+                    row.category,
+                    row.safe_unit_chaos,
+                    row.decision,
+                    row.decided_chaos,
+                    row.updated_at.to_rfc3339(),
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_price_spike_decision(
+        &self,
+        league: &str,
+        row: &PriceSpikeGuardRow,
+    ) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO price_spike_guards
+                (league, item_key, item_name, category, safe_unit_chaos, decision, decided_chaos, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(league, item_key) DO UPDATE SET
+                item_name       = excluded.item_name,
+                category        = excluded.category,
+                safe_unit_chaos = excluded.safe_unit_chaos,
+                decision        = excluded.decision,
+                decided_chaos   = excluded.decided_chaos,
+                updated_at      = excluded.updated_at",
+            params![
+                league,
+                row.item_key,
+                row.item_name,
+                row.category,
+                row.safe_unit_chaos,
+                row.decision,
+                row.decided_chaos,
+                row.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
     }
 
     pub fn upsert_tracked_goal(

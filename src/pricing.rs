@@ -31,6 +31,10 @@ pub struct PriceTable {
     /// Official icon URLs for currencies (lowercased name -> `https://web.poecdn.com/...`).
     #[serde(default)]
     pub currency_icons: HashMap<String, String>,
+    /// Exact 7-day `Option<f32>` graph slots (`None` = zero-volume day on `poe.ninja`,
+    /// `Some(pct)` = relative % point) keyed by `"{category}\x1f{lower_name}\x1f{variant}"`.
+    #[serde(default)]
+    pub graph_slots: HashMap<String, Vec<Option<f32>>>,
     pub total_entries: usize,
     /// Precomputed sorted currency names so UI dropdowns never re-scan 60k entries per frame.
     #[serde(skip)]
@@ -43,6 +47,8 @@ pub struct PricedMatch {
     pub category: String,
     pub change_7d_pct: Option<f64>,
     pub sparkline: Vec<f32>,
+    /// Exact 7-day `poe.ninja` slot array (`None` = untraded day, `Some(pct)` = % trajectory).
+    pub graph_slots: Vec<Option<f32>>,
     /// Matched `poe.ninja` variant template when unambiguous (used for Viscera mod display).
     pub variant_hint: Option<String>,
 }
@@ -111,15 +117,149 @@ pub struct LeagueCatalog {
     pub ninja_old_economy: Vec<String>,
 }
 
+const CURRENT_PRICE_CACHE_SCHEMA_V: u8 = 3;
+
+const ESSENCE_VENDOR_TIERS: [&str; 7] = [
+    "whispering",
+    "muttering",
+    "weeping",
+    "wailing",
+    "screaming",
+    "shrieking",
+    "deafening",
+];
+
+const OIL_VENDOR_TIERS: [&str; 13] = [
+    "clear oil",
+    "sepia oil",
+    "amber oil",
+    "verdant oil",
+    "teal oil",
+    "azure oil",
+    "indigo oil",
+    "violet oil",
+    "crimson oil",
+    "black oil",
+    "opalescent oil",
+    "silver oil",
+    "golden oil",
+];
+
+fn graph_slot_map_key(category: &str, name_lower: &str, variant: &str) -> String {
+    format!("{category}\x1f{name_lower}\x1f{variant}")
+}
+
+/// Enforces deterministic Path of Exile 3:1 vendor-upgrade ceilings across the 7 standard Essence
+/// tiers (`Whispering -> ... -> Deafening`) and 13 Blight Oil tiers (`Clear -> ... -> Golden`,
+/// leaving `Reflective Oil` and `Tainted Oil` untouched).
+///
+/// Prevents single-item Faustus Currency Exchange RMT wash-trades on illiquid low-tier Essences
+/// or Oils (such as `Wailing Essence of Loathing` trading 1x for 373 Divines while `Screaming`
+/// is 0.45c and `Deafening` is 10.36c) from poisoning valuation, while leaving genuine top-tier
+/// spikes (`Deafening` / `Golden Oil`) intact for the interactive Suspicious Spike Quarantine Gate.
+fn apply_vendor_tier_ceilings(by_name: &mut HashMap<String, Vec<PriceEntry>>) {
+    // 1. Standard 7-tier Essences (`"{Tier} Essence of {Kind}"`)
+    let mut essence_kinds: Vec<String> = Vec::new();
+    for (k, rows) in by_name.iter() {
+        if rows.iter().any(|r| r.category == "Essence") {
+            if let Some((_, rest)) = k.split_once(" essence of ") {
+                let kind = rest.trim().to_string();
+                if !kind.is_empty() && !essence_kinds.contains(&kind) {
+                    essence_kinds.push(kind);
+                }
+            }
+        }
+    }
+    for kind in essence_kinds {
+        let mut tier_vals: [Option<(f64, usize)>; 7] = [None; 7];
+        for (ti, prefix) in ESSENCE_VENDOR_TIERS.iter().enumerate() {
+            let full_key = format!("{prefix} essence of {kind}");
+            if let Some(rows) = by_name.get(&full_key) {
+                if let Some(e) = rows.iter().find(|r| r.category == "Essence") {
+                    tier_vals[ti] = Some((e.chaos, e.sparkline.len()));
+                }
+            }
+        }
+        clamp_three_to_one_ladder(&tier_vals, |ti, clamped_chaos| {
+            let full_key = format!("{} essence of {kind}", ESSENCE_VENDOR_TIERS[ti]);
+            if let Some(rows) = by_name.get_mut(&full_key) {
+                for r in rows.iter_mut().filter(|r| r.category == "Essence") {
+                    r.chaos = clamped_chaos;
+                }
+            }
+        });
+    }
+
+    // 2. 13-tier Blight Oils (`Clear Oil -> ... -> Golden Oil`)
+    let mut oil_vals: [Option<(f64, usize)>; 13] = [None; 13];
+    for (ti, oil_key) in OIL_VENDOR_TIERS.iter().enumerate() {
+        if let Some(rows) = by_name.get(*oil_key) {
+            if let Some(e) = rows.iter().find(|r| r.category == "Oil") {
+                oil_vals[ti] = Some((e.chaos, e.sparkline.len()));
+            }
+        }
+    }
+    clamp_three_to_one_ladder(&oil_vals, |ti, clamped_chaos| {
+        if let Some(rows) = by_name.get_mut(OIL_VENDOR_TIERS[ti]) {
+            for r in rows.iter_mut().filter(|r| r.category == "Oil") {
+                r.chaos = clamped_chaos;
+            }
+        }
+    });
+}
+
+fn clamp_three_to_one_ladder<const N: usize>(
+    tiers: &[Option<(f64, usize)>; N],
+    mut apply_clamp: impl FnMut(usize, f64),
+) {
+    // Skip using a sparse (`<= 2` active days) upper tier as an anchor if a liquid (`>= 4` days)
+    // lower tier exists and the upper tier exceeds `3^(gap) * 10x` of that liquid lower tier
+    // (so a wash-traded top tier stays un-anchored for the interactive Quarantine Check-Gate).
+    let is_sparse_outlier_above_liquid_lower = |h: usize, h_chaos: f64, h_days: usize| -> bool {
+        if h_days > 2 {
+            return false;
+        }
+        (0..h).any(|l| {
+            tiers[l].is_some_and(|(l_chaos, l_days)| {
+                l_days >= 4
+                    && l_chaos > 0.0
+                    && h_chaos > l_chaos * 3.0_f64.powi((h - l) as i32) * 10.0
+            })
+        })
+    };
+
+    let mut anchor: Option<(usize, f64)> = None;
+    for t in (0..N).rev() {
+        let Some((t_chaos, t_days)) = tiers[t] else {
+            continue;
+        };
+        if let Some((h, h_chaos)) = anchor {
+            let steps = (h - t) as i32;
+            let vendor_equiv = (h_chaos / 3.0_f64.powi(steps)).max(0.01);
+            // 1 unit of a strictly inferior lower tier can never organically exceed 3x a higher tier
+            // when 3 lower units deterministically vendor-upgrade into 1 higher unit.
+            if t_chaos > h_chaos * 3.0 {
+                apply_clamp(t, vendor_equiv);
+                anchor = Some((t, vendor_equiv));
+                continue;
+            }
+        }
+        if !is_sparse_outlier_above_liquid_lower(t, t_chaos, t_days) {
+            anchor = Some((t, t_chaos));
+        }
+    }
+}
+
 impl Default for PriceTable {
     fn default() -> Self {
         Self {
-            schema_v: 2,
+            schema_v: CURRENT_PRICE_CACHE_SCHEMA_V,
             league: "Covens".to_string(),
             fetched_at: Utc::now(),
             divine_chaos: 190.0,
             by_name: HashMap::new(),
             currency_icons: HashMap::new(),
+            graph_slots: HashMap::new(),
             total_entries: 0,
             cached_currency_names: Vec::new(),
         }
@@ -163,7 +303,7 @@ impl PriceTable {
         table.cached_currency_names =
             Self::compute_currency_names(&table.by_name, table.divine_chaos);
         let age = Utc::now().signed_duration_since(table.fetched_at);
-        if table.schema_v >= 2
+        if table.schema_v >= CURRENT_PRICE_CACHE_SCHEMA_V
             && !table.currency_icons.is_empty()
             && age.num_minutes() <= max_age_mins
             && table.total_entries > 0
@@ -251,6 +391,7 @@ impl PriceTable {
 
     fn from_dense_root(league: &str, root: DenseOverviewsRoot) -> Self {
         let mut by_name: HashMap<String, Vec<PriceEntry>> = HashMap::with_capacity(16_000);
+        let mut graph_slots: HashMap<String, Vec<Option<f32>>> = HashMap::with_capacity(16_000);
         let mut divine_chaos = 190.0f64;
         let mut total_entries = 0usize;
 
@@ -279,17 +420,27 @@ impl PriceTable {
                 if block.kind == "Currency" && line.name == "Divine Orb" && chaos >= 1.0 {
                     divine_chaos = chaos;
                 }
-                let sparkline: Vec<f32> = line
+                let raw_slots: Vec<Option<f32>> = line
                     .graph
                     .iter()
-                    .filter_map(|v| v.filter(|x| x.is_finite()).map(|x| x as f32))
+                    .map(|v| v.filter(|x| x.is_finite()).map(|x| x as f32))
                     .collect();
+                let sparkline: Vec<f32> = raw_slots.iter().flatten().copied().collect();
                 let change_7d_pct = sparkline.last().copied().map(|v| v as f64);
                 let key = line.name.to_ascii_lowercase();
+                let variant = line.variant.unwrap_or_default();
+                if !raw_slots.is_empty() {
+                    let tail = if raw_slots.len() > 7 {
+                        raw_slots[raw_slots.len() - 7..].to_vec()
+                    } else {
+                        raw_slots
+                    };
+                    graph_slots.insert(graph_slot_map_key(&block.kind, &key, &variant), tail);
+                }
                 by_name.entry(key).or_default().push(PriceEntry {
                     name: line.name,
                     category: block.kind.clone(),
-                    variant: line.variant.unwrap_or_default(),
+                    variant,
                     chaos,
                     change_7d_pct,
                     sparkline,
@@ -297,6 +448,8 @@ impl PriceTable {
                 total_entries += 1;
             }
         }
+
+        apply_vendor_tier_ceilings(&mut by_name);
 
         // Chaos Orb itself is always exactly 1.0c
         by_name.insert(
@@ -310,18 +463,49 @@ impl PriceTable {
                 sparkline: vec![0.0; 7],
             }],
         );
+        graph_slots.insert(
+            graph_slot_map_key("Currency", "chaos orb", ""),
+            vec![Some(0.0); 7],
+        );
 
         let cached_currency_names = Self::compute_currency_names(&by_name, divine_chaos);
         Self {
-            schema_v: 2,
+            schema_v: CURRENT_PRICE_CACHE_SCHEMA_V,
             league: league.to_string(),
             fetched_at: Utc::now(),
             divine_chaos,
             by_name,
             currency_icons: HashMap::new(),
+            graph_slots,
             total_entries,
             cached_currency_names,
         }
+    }
+
+    /// Maximum active 7-day graph history length among core non-Chaos currencies.
+    /// Returns `4..=7` in a mature league (>= 4 days old) and `0..=3` on Day 1–3 of a new league launch
+    /// (or in synthetic unit tests without 7d currency graphs) so sparse-graph triggers never misfire at launch.
+    pub fn league_graph_horizon(&self) -> usize {
+        self.by_name
+            .iter()
+            .filter(|(k, _)| k.as_str() != "chaos orb")
+            .flat_map(|(_, rows)| rows.iter())
+            .filter(|e| e.category == "Currency")
+            .map(|e| e.sparkline.len())
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn graph_slots_for_entry(&self, entry: &PriceEntry) -> Vec<Option<f32>> {
+        let key = graph_slot_map_key(
+            &entry.category,
+            &entry.name.to_ascii_lowercase(),
+            &entry.variant,
+        );
+        if let Some(slots) = self.graph_slots.get(&key) {
+            return slots.clone();
+        }
+        entry.sparkline.iter().copied().map(Some).collect()
     }
 
     /// Returns the chaos value of a named currency (`"Chaos Orb"` = 1.0, `"Divine Orb"` = `divine_chaos`).
@@ -384,6 +568,7 @@ impl PriceTable {
                 category: "Currency".to_string(),
                 change_7d_pct: Some(0.0),
                 sparkline: vec![0.0; 7],
+                graph_slots: vec![Some(0.0); 7],
                 variant_hint: None,
             });
         }
@@ -435,6 +620,7 @@ impl PriceTable {
                     category: friendly_category(&best.category),
                     change_7d_pct: best.change_7d_pct,
                     sparkline: best.sparkline.clone(),
+                    graph_slots: self.graph_slots_for_entry(best),
                     variant_hint: None,
                 });
             }
@@ -484,6 +670,7 @@ impl PriceTable {
                         category: friendly_category(&m.category),
                         change_7d_pct: m.change_7d_pct,
                         sparkline: m.sparkline.clone(),
+                        graph_slots: self.graph_slots_for_entry(m),
                         variant_hint: Some(m.variant.clone()),
                     });
                 }
@@ -507,6 +694,7 @@ impl PriceTable {
                     category: friendly_category(&e.category),
                     change_7d_pct: e.change_7d_pct,
                     sparkline: e.sparkline.clone(),
+                    graph_slots: self.graph_slots_for_entry(e),
                     variant_hint: explicit_hint,
                 });
             }
@@ -530,6 +718,7 @@ impl PriceTable {
                         category: "Map".to_string(),
                         change_7d_pct: e.change_7d_pct,
                         sparkline: e.sparkline.clone(),
+                        graph_slots: self.graph_slots_for_entry(e),
                         variant_hint: None,
                     });
                 }
@@ -556,6 +745,7 @@ impl PriceTable {
                 category: friendly_category(&best.category),
                 change_7d_pct: best.change_7d_pct,
                 sparkline: best.sparkline.clone(),
+                graph_slots: self.graph_slots_for_entry(best),
                 variant_hint: None,
             });
         }
@@ -578,6 +768,7 @@ impl PriceTable {
                 category: "Skill Gem".to_string(),
                 change_7d_pct: best.change_7d_pct,
                 sparkline: best.sparkline.clone(),
+                graph_slots: self.graph_slots_for_entry(best),
                 variant_hint: Some(best.variant.clone()),
             });
         }
@@ -592,6 +783,7 @@ impl PriceTable {
             category: "Skill Gem".to_string(),
             change_7d_pct: picked.change_7d_pct,
             sparkline: picked.sparkline.clone(),
+            graph_slots: self.graph_slots_for_entry(picked),
             variant_hint: None,
         })
     }
@@ -623,6 +815,7 @@ impl PriceTable {
             category: "Viscera".to_string(),
             change_7d_pct: e.change_7d_pct,
             sparkline: e.sparkline.clone(),
+            graph_slots: self.graph_slots_for_entry(e),
             variant_hint: include_hint
                 .then(|| e.variant.clone())
                 .filter(|s| !s.is_empty()),
@@ -699,6 +892,7 @@ impl PriceTable {
                 category: friendly_category(&picked.category),
                 change_7d_pct: picked.change_7d_pct,
                 sparkline: picked.sparkline.clone(),
+                graph_slots: self.graph_slots_for_entry(picked),
                 variant_hint: None,
             })
         };
@@ -2131,5 +2325,68 @@ mod tests {
         // Must fall back to `Cold Snap of Power` (140c), NEVER `Vaal Cold Snap` (3c)!
         let pm_gem = table.price_item(&vaal_trans_gem).expect("vaal transfigured gem priced");
         assert!((pm_gem.unit_chaos - 140.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn vendor_tier_ceilings_clamp_wailing_essence_and_oil_wash_trades_while_preserving_top_tier_for_gate() {
+        let raw_json = r#"{
+            "currencyOverviews": [
+                {
+                    "type": "Currency",
+                    "lines": [
+                        { "name": "Divine Orb", "chaos": 198.7, "graph": [0.0, 2.0, 4.0, 8.0, 12.0, 15.0, 18.0] }
+                    ]
+                }
+            ],
+            "itemOverviews": [
+                {
+                    "type": "Essence",
+                    "lines": [
+                        { "name": "Deafening Essence of Loathing", "chaos": 10.36, "graph": [10.7, -0.8, 13.9, 3.9, 4.5, 8.7, 25.3] },
+                        { "name": "Shrieking Essence of Loathing", "chaos": 2.32, "graph": [-16.5, -29.7, -19.7, -12.4, -10.3, -15.7, -17.5] },
+                        { "name": "Screaming Essence of Loathing", "chaos": 0.45, "graph": [44.2, -12.3, 71.1, 106.8, 108.3, 82.0, -3.5] },
+                        { "name": "Wailing Essence of Loathing", "chaos": 74275.0, "graph": [null, null, null, null, null, null, 0.0] },
+                        { "name": "Deafening Essence of Scorn", "chaos": 55000.0, "graph": [null, null, null, null, null, null, 0.0] },
+                        { "name": "Shrieking Essence of Scorn", "chaos": 3.6, "graph": [1.0, 2.0, 1.5, 0.5, -1.0, 0.0, 2.5] }
+                    ]
+                },
+                {
+                    "type": "Oil",
+                    "lines": [
+                        { "name": "Golden Oil", "chaos": 81.0, "graph": [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0] },
+                        { "name": "Silver Oil", "chaos": 27.0, "graph": [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0] },
+                        { "name": "Amber Oil", "chaos": 39500.0, "graph": [null, null, null, null, null, null, 0.0] },
+                        { "name": "Reflective Oil", "chaos": 450.0, "graph": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0] }
+                    ]
+                }
+            ]
+        }"#;
+        let root: DenseOverviewsRoot = serde_json::from_str(raw_json).unwrap();
+        let table = PriceTable::from_dense_root("Covens", root);
+        assert_eq!(table.league_graph_horizon(), 7);
+
+        // 1. Wailing Essence of Loathing (74,275c = 373 div) clamped to Screaming (0.45c) / 3 = 0.15c!
+        let wailing = &table.by_name["wailing essence of loathing"][0];
+        assert!(
+            (wailing.chaos - 0.15).abs() < 0.001,
+            "Wailing Essence wash-trade must clamp to 1/3 of Screaming (0.15c); got {}",
+            wailing.chaos
+        );
+
+        // 2. Amber Oil (39,500c) clamped along 3:1 ladder below Silver Oil (27c / 3^(11-2))
+        let amber = &table.by_name["amber oil"][0];
+        assert!(amber.chaos < 1.0, "Amber Oil wash-trade must clamp below 1c; got {}", amber.chaos);
+        // Non-ladder Reflective Oil must remain untouched
+        assert!((table.by_name["reflective oil"][0].chaos - 450.0).abs() < 0.01);
+
+        // 3. Top-tier Deafening Essence of Scorn (55,000c, 1/7 active days) has no higher vendor tier,
+        //    so it remains un-clamped with exact 7-slot `[None, ..., Some(0.0)]` for the Quarantine Check-Gate
+        //    AND does NOT falsely inflate Shrieking Essence of Scorn (3.6c)!
+        let deaf_scorn = &table.by_name["deafening essence of scorn"][0];
+        assert!((deaf_scorn.chaos - 55000.0).abs() < 0.01);
+        let slots = table.graph_slots_for_entry(deaf_scorn);
+        assert_eq!(slots.len(), 7);
+        assert_eq!(slots.iter().filter(|s| s.is_some()).count(), 1);
+        assert!((table.by_name["shrieking essence of scorn"][0].chaos - 3.6).abs() < 0.01);
     }
 }
