@@ -207,7 +207,7 @@ impl ItemTooltipData {
 }
 
 /// Equipped character item, flask, passive-tree jewel, or socketed gem/Abyssal Jewel.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CharacterItem {
     pub id: String,
     /// Clean title (`name` when present, otherwise `typeLine` so Magic/Flask titles stay complete).
