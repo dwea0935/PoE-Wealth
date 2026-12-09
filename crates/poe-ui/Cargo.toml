@@ -14,7 +14,6 @@ anyhow.workspace = true
 chrono.workspace = true
 eframe.workspace = true
 egui.workspace = true
-egui_extras.workspace = true
 image.workspace = true
 parking_lot.workspace = true
 reqwest.workspace = true

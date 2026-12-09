@@ -6,5 +6,6 @@ pub use poe_core::{app_info, config};
 
 pub mod icons;
 pub mod ui;
+pub mod ui_kit;
 
 pub use ui::PoeWealthApp;

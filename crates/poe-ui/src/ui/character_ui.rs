@@ -106,14 +106,6 @@ pub(super) struct CharacterTabUiState {
     pub test_hover_override: Option<(CharItemRef, egui::Rect)>,
 }
 
-fn clean_tooltip_line(raw: &str) -> std::borrow::Cow<'_, str> {
-    if raw.contains('[') || raw.contains('<') || raw.contains('{') {
-        std::borrow::Cow::Owned(crate::poe_api::strip_poe_markup(raw))
-    } else {
-        std::borrow::Cow::Borrowed(raw)
-    }
-}
-
 /// Computes an authentic in-game Path of Exile dynamic tooltip width: standard items stay compact
 /// (`436px`), while tall items or gems with long skill descriptions (e.g. `Cold Snap of Power` /
 /// `Inspiration Support`) expand horizontally up to `740px` so text wraps onto fewer vertical lines.
@@ -3280,157 +3272,106 @@ impl PoeWealthApp {
                                 // Left-side option checkboxes strictly clipped left of the buttons
                                 let opts_max_x = (right_btns_left - 8.0).max(tb_r.left() + 20.0);
                                 let mut opt_x = tb_r.left();
-
-                                if !est.is_viscera {
-                                    let opt1_w = 100.0_f32.min((opts_max_x - opt_x).max(0.0));
-                                    if opt1_w >= 48.0 {
-                                        let opt1_r = egui::Rect::from_min_size(
+                                let mut draw_opt_checkbox =
+                                    |max_w: f32,
+                                     id_key: &str,
+                                     checked: bool,
+                                     active_col: Color32,
+                                     label: &str,
+                                     short_label: Option<&str>|
+                                     -> bool {
+                                        let w = max_w.min((opts_max_x - opt_x).max(0.0));
+                                        if w < 48.0 {
+                                            return false;
+                                        }
+                                        let rect = egui::Rect::from_min_size(
                                             egui::pos2(opt_x, tb_r.center().y - 10.0),
-                                            Vec2::new(opt1_w, 20.0),
+                                            Vec2::new(w, 20.0),
                                         );
-                                        let opt1_resp = ui.interact(
-                                            opt1_r,
-                                            ui.id().with(("est_opt_noncorr", &est.item_id)),
+                                        let resp = ui.interact(
+                                            rect,
+                                            ui.id().with((id_key, &est.item_id)),
                                             egui::Sense::click(),
                                         );
-                                        let box1 = egui::Rect::from_min_size(
-                                            egui::pos2(opt1_r.left(), opt1_r.center().y - 6.0),
+                                        let cb = egui::Rect::from_min_size(
+                                            egui::pos2(rect.left(), rect.center().y - 6.0),
                                             Vec2::splat(12.0),
                                         );
                                         let dp = ui.painter();
-                                        draw_mini_checkbox(
-                                            dp,
-                                            box1,
-                                            est.include_non_corrupted,
-                                            opt1_resp.hovered(),
-                                        );
-                                        dp.with_clip_rect(opt1_r).text(
-                                            egui::pos2(box1.right() + 5.0, opt1_r.center().y),
+                                        draw_mini_checkbox(dp, cb, checked, resp.hovered());
+                                        let txt = match short_label {
+                                            Some(short) if w < 94.0 => short,
+                                            _ => label,
+                                        };
+                                        dp.with_clip_rect(rect).text(
+                                            egui::pos2(cb.right() + 5.0, rect.center().y),
                                             egui::Align2::LEFT_CENTER,
-                                            if opt1_w >= 94.0 {
-                                                "Non-corrupted"
-                                            } else {
-                                                "Non-corr"
-                                            },
+                                            txt,
                                             FontId::proportional(10.5),
-                                            if est.include_non_corrupted {
-                                                TEXT_PRIMARY
-                                            } else {
-                                                TEXT_MUTED
-                                            },
+                                            if checked { active_col } else { TEXT_MUTED },
                                         );
-                                        if opt1_resp.hovered() {
+                                        if resp.hovered() {
                                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                         }
-                                        if opt1_resp.clicked() {
-                                            self.handle.send(
-                                                TrackerCommand::ToggleCharacterItemOption {
-                                                    item_id: est.item_id.clone(),
-                                                    include_non_corrupted: Some(
-                                                        !est.include_non_corrupted,
-                                                    ),
-                                                    match_base_type: None,
-                                                },
-                                            );
-                                        }
-                                        opt_x += opt1_w + 8.0;
-                                    }
+                                        opt_x += w + 8.0;
+                                        resp.clicked()
+                                    };
+
+                                if !est.is_viscera
+                                    && draw_opt_checkbox(
+                                        100.0,
+                                        "est_opt_noncorr",
+                                        est.include_non_corrupted,
+                                        TEXT_PRIMARY,
+                                        "Non-corrupted",
+                                        Some("Non-corr"),
+                                    )
+                                {
+                                    self.handle.send(
+                                        TrackerCommand::ToggleCharacterItemOption {
+                                            item_id: est.item_id.clone(),
+                                            include_non_corrupted: Some(!est.include_non_corrupted),
+                                            match_base_type: None,
+                                        },
+                                    );
                                 }
 
-                                if !est.is_unique() && !est.is_gem {
-                                    let opt2_w = 82.0_f32.min((opts_max_x - opt_x).max(0.0));
-                                    if opt2_w >= 48.0 {
-                                        let opt2_r = egui::Rect::from_min_size(
-                                            egui::pos2(opt_x, tb_r.center().y - 10.0),
-                                            Vec2::new(opt2_w, 20.0),
-                                        );
-                                        let opt2_resp = ui.interact(
-                                            opt2_r,
-                                            ui.id().with(("est_opt_base", &est.item_id)),
-                                            egui::Sense::click(),
-                                        );
-                                        let box2 = egui::Rect::from_min_size(
-                                            egui::pos2(opt2_r.left(), opt2_r.center().y - 6.0),
-                                            Vec2::splat(12.0),
-                                        );
-                                        let dp = ui.painter();
-                                        draw_mini_checkbox(
-                                            dp,
-                                            box2,
-                                            est.match_base_type,
-                                            opt2_resp.hovered(),
-                                        );
-                                        dp.with_clip_rect(opt2_r).text(
-                                            egui::pos2(box2.right() + 5.0, opt2_r.center().y),
-                                            egui::Align2::LEFT_CENTER,
-                                            "Exact base",
-                                            FontId::proportional(10.5),
-                                            if est.match_base_type {
-                                                TEXT_PRIMARY
-                                            } else {
-                                                TEXT_MUTED
-                                            },
-                                        );
-                                        if opt2_resp.hovered() {
-                                            ui.ctx()
-                                                .set_cursor_icon(egui::CursorIcon::PointingHand);
-                                        }
-                                        if opt2_resp.clicked() {
-                                            self.handle.send(
-                                                TrackerCommand::ToggleCharacterItemOption {
-                                                    item_id: est.item_id.clone(),
-                                                    include_non_corrupted: None,
-                                                    match_base_type: Some(!est.match_base_type),
-                                                },
-                                            );
-                                        }
-                                        opt_x += opt2_w + 8.0;
-                                    }
+                                if !est.is_unique()
+                                    && !est.is_gem
+                                    && draw_opt_checkbox(
+                                        82.0,
+                                        "est_opt_base",
+                                        est.match_base_type,
+                                        TEXT_PRIMARY,
+                                        "Exact base",
+                                        None,
+                                    )
+                                {
+                                    self.handle.send(
+                                        TrackerCommand::ToggleCharacterItemOption {
+                                            item_id: est.item_id.clone(),
+                                            include_non_corrupted: None,
+                                            match_base_type: Some(!est.match_base_type),
+                                        },
+                                    );
                                 }
 
                                 if est.has_any_exact_toggle() {
-                                    let opt3_w = 84.0_f32.min((opts_max_x - opt_x).max(0.0));
-                                    if opt3_w >= 48.0 {
-                                        let all_exact = est.all_exact_rolls();
-                                        let opt3_r = egui::Rect::from_min_size(
-                                            egui::pos2(opt_x, tb_r.center().y - 10.0),
-                                            Vec2::new(opt3_w, 20.0),
+                                    let all_exact = est.all_exact_rolls();
+                                    if draw_opt_checkbox(
+                                        84.0,
+                                        "est_opt_exact_all",
+                                        all_exact,
+                                        ACCENT_GOLD,
+                                        "Exact rolls",
+                                        None,
+                                    ) {
+                                        self.handle.send(
+                                            TrackerCommand::SetCharacterItemAllExact {
+                                                item_id: est.item_id.clone(),
+                                                exact: !all_exact,
+                                            },
                                         );
-                                        let opt3_resp = ui.interact(
-                                            opt3_r,
-                                            ui.id().with(("est_opt_exact_all", &est.item_id)),
-                                            egui::Sense::click(),
-                                        );
-                                        let box3 = egui::Rect::from_min_size(
-                                            egui::pos2(opt3_r.left(), opt3_r.center().y - 6.0),
-                                            Vec2::splat(12.0),
-                                        );
-                                        let dp = ui.painter();
-                                        draw_mini_checkbox(
-                                            dp,
-                                            box3,
-                                            all_exact,
-                                            opt3_resp.hovered(),
-                                        );
-                                        dp.with_clip_rect(opt3_r).text(
-                                            egui::pos2(box3.right() + 5.0, opt3_r.center().y),
-                                            egui::Align2::LEFT_CENTER,
-                                            "Exact rolls",
-                                            FontId::proportional(10.5),
-                                            if all_exact { ACCENT_GOLD } else { TEXT_MUTED },
-                                        );
-                                        if opt3_resp.hovered() {
-                                            ui.ctx()
-                                                .set_cursor_icon(egui::CursorIcon::PointingHand);
-                                        }
-                                        if opt3_resp.clicked() {
-                                            self.handle.send(
-                                                TrackerCommand::SetCharacterItemAllExact {
-                                                    item_id: est.item_id.clone(),
-                                                    exact: !all_exact,
-                                                },
-                                            );
-                                        }
                                     }
                                 }
 
@@ -4624,500 +4565,141 @@ impl PoeWealthApp {
         plate_w: f32,
         font_scale: f32,
     ) {
-        let fs = |base: f32| (base * font_scale).max(10.0);
+        let style = TooltipPlateStyle::character(font_scale);
         let item_class = item.effective_item_class();
-        let (title_col, border_col, header_bg) = poe_rarity_palette(item_class);
-        let poe_mod_blue = Color32::from_rgb(136, 136, 255);
-        let poe_gem_desc_col = Color32::from_rgb(112, 198, 190);
-        let poe_enchant_col = Color32::from_rgb(180, 180, 255);
-        let poe_fractured_col = Color32::from_rgb(162, 145, 98);
-        let poe_crafted_col = Color32::from_rgb(184, 218, 242);
-        let poe_veiled_col = Color32::from_rgb(156, 196, 172);
-        let poe_crucible_col = Color32::from_rgb(228, 142, 76);
-        let poe_flavour_col = Color32::from_rgb(175, 96, 37);
-        let poe_corrupt_col = Color32::from_rgb(210, 48, 48);
-        let poe_mirror_col = Color32::from_rgb(154, 210, 236);
-        let poe_bg = Color32::from_rgb(6, 7, 10);
+        let tt = &item.tooltip;
 
-        let compact = font_scale < 0.94;
-        let paint_sep = |ui: &mut egui::Ui, icons: &mut IconCache| {
-            let pad = if compact {
-                (2.2 * font_scale).max(1.0)
+        let mut prop_lines: Vec<crate::poe_api::StyledTooltipLine> =
+            if !tt.styled_properties.is_empty() {
+                tt.styled_properties.clone()
             } else {
-                (3.5 * font_scale).max(2.0)
+                tt.properties
+                    .iter()
+                    .map(|p| crate::poe_api::style_plain_property_line(p))
+                    .filter(|l| !l.is_empty())
+                    .collect()
             };
-            let sep_h = if compact {
-                (7.5 * font_scale).max(5.0)
+        let legacy_ilvl = extract_ilvl_from_styled_props(&mut prop_lines);
+        if let Some(bonuses) = gem_bonuses {
+            prop_lines =
+                crate::poe_api::apply_gem_bonuses_to_styled_properties(prop_lines, bonuses);
+        }
+
+        let ilvl_line: Option<crate::poe_api::StyledTooltipLine> =
+            if item.ilvl > 0 && !matches!(item_class, 4..=6) {
+                Some(crate::poe_api::style_plain_property_line(&format!(
+                    "Item Level: {}",
+                    item.ilvl
+                )))
             } else {
-                (10.0 * font_scale).max(7.0)
+                legacy_ilvl
             };
-            ui.add_space(pad);
-            let w = ui.available_width().max(60.0);
-            let (r, _) = ui.allocate_exact_size(Vec2::new(w, sep_h), egui::Sense::hover());
-            icons.paint_poe_separator(ui.painter(), r, item_class, border_col);
-            ui.add_space(pad);
+        let req_lines: Vec<crate::poe_api::StyledTooltipLine> =
+            if !tt.styled_requirements.is_empty() {
+                tt.styled_requirements.clone()
+            } else {
+                tt.requirements
+                    .iter()
+                    .map(|r| crate::poe_api::style_plain_requirement_line(r))
+                    .filter(|l| !l.is_empty())
+                    .collect()
+            };
+
+        let mut flag_lines: Vec<(String, Color32)> = Vec::new();
+        if !item.identified {
+            flag_lines.push(("Unidentified".to_string(), POE_CORRUPT_COL));
+        }
+        if item.twice_corrupted {
+            flag_lines.push(("Twice Corrupted".to_string(), POE_CORRUPT_COL));
+        } else if item.corrupted {
+            flag_lines.push(("Corrupted".to_string(), POE_CORRUPT_COL));
+        }
+        if item.mirrored {
+            flag_lines.push(("Mirrored".to_string(), POE_MIRROR_COL));
+        }
+        if item.split {
+            flag_lines.push(("Split".to_string(), POE_MIRROR_COL));
+        }
+        if item.synthesised {
+            flag_lines.push(("Synthesised Item".to_string(), POE_CRAFTED_COL));
+        }
+        if item.searing || item.tangled {
+            let mut eld = Vec::new();
+            if item.searing {
+                eld.push("Searing Exarch");
+            }
+            if item.tangled {
+                eld.push("Eater of Worlds");
+            }
+            flag_lines.push((format!("{} Item", eld.join(" · ")), ACCENT_GOLD));
+        }
+        if !item.influences.is_empty() {
+            let names: Vec<&str> = item
+                .influences
+                .iter()
+                .map(|i| influence_display_name(i))
+                .collect();
+            flag_lines.push((format!("{} Item", names.join(" · ")), ACCENT_GOLD));
+        }
+
+        let header_title = if !tt.display_title_override.is_empty() {
+            tt.display_title_override.as_str()
+        } else {
+            item.name.as_str()
+        };
+        let sub_base = if !tt.display_title_override.is_empty() {
+            ""
+        } else {
+            item.subtitle_line()
         };
 
-        egui::Frame::new()
-            .fill(poe_bg)
-            .corner_radius(CornerRadius::same(2))
-            .stroke(Stroke::new(
-                1.0_f32,
-                Color32::from_rgba_unmultiplied(border_col.r(), border_col.g(), border_col.b(), 215),
-            ))
-            .shadow(egui::Shadow {
-                offset: [0, 8],
-                blur: 22,
-                spread: 0,
-                color: Color32::from_rgba_unmultiplied(0, 0, 0, 195),
-            })
-            .inner_margin(Margin::same(0))
-            .show(ui, |ui| {
-                ui.set_min_width(plate_w);
-                ui.set_max_width(plate_w);
+        let plate_data = ItemTooltipPlateData {
+            item_class,
+            header_title,
+            sub_base,
+            top_icon_url: None,
+            prop_lines: &prop_lines,
+            ilvl_line: ilvl_line.as_ref(),
+            req_lines: &req_lines,
+            sec_descr_text: &tt.sec_descr_text,
+            enchant_mods: &tt.enchant_mods,
+            implicit_mods: &tt.implicit_mods,
+            utility_mods: &[],
+            fractured_mods: &tt.fractured_mods,
+            explicit_mods: &tt.explicit_mods,
+            crafted_mods: &tt.crafted_mods,
+            veiled_mods: &tt.veiled_mods,
+            crucible_mods: &tt.crucible_mods,
+            hybrid_title: &tt.hybrid_title,
+            styled_hybrid_properties: &tt.styled_hybrid_properties,
+            hybrid_properties: &tt.hybrid_properties,
+            hybrid_sec_descr: &tt.hybrid_sec_descr,
+            hybrid_explicit_mods: &tt.hybrid_explicit_mods,
+            flag_lines: &flag_lines,
+            flavour_lines: &tt.flavour_text,
+            descr_text: &tt.descr_text,
+        };
 
-                // Official 3-piece GGG rarity header
-                let header_title = if !item.tooltip.display_title_override.is_empty() {
-                    item.tooltip.display_title_override.as_str()
-                } else {
-                    item.name.as_str()
-                };
-                let sub_base = if !item.tooltip.display_title_override.is_empty() {
-                    ""
-                } else {
-                    item.subtitle_line()
-                };
-                let has_sub = !sub_base.is_empty();
-                let endcap_pad = (if has_sub { 50.0_f32 } else { 34.0_f32 }).min(plate_w * 0.24);
-                let title_max_w = (plate_w - endcap_pad * 2.0).max(80.0);
-
-                let layout_centered = |ui: &egui::Ui, text: &str, font: FontId, col: Color32| {
-                    let mut job = egui::text::LayoutJob::single_section(
-                        text.to_string(),
-                        egui::TextFormat {
-                            font_id: font,
-                            color: col,
-                            ..Default::default()
-                        },
+        let sock_summary = format_socket_summary(&item.sockets, item.links);
+        render_item_tooltip_plate_shared(
+            ui,
+            &mut self.icons,
+            plate_w,
+            style,
+            &plate_data,
+            |ui, icons, has_section, paint_sep| {
+                if !sock_summary.is_empty() {
+                    if has_section {
+                        paint_sep(ui, icons);
+                    }
+                    ui.label(
+                        RichText::new(&sock_summary)
+                            .font(Self::font_mono(style.fs(12.0)))
+                            .color(TEXT_SECONDARY),
                     );
-                    job.halign = egui::Align::Center;
-                    job.wrap.max_width = title_max_w;
-                    ui.painter().layout_job(job)
-                };
-
-                let name_g = layout_centered(
-                    ui,
-                    &clean_tooltip_line(header_title),
-                    Self::font_poe_smallcaps(fs(18.5)),
-                    title_col,
-                );
-                let sub_g = has_sub.then(|| {
-                    layout_centered(
-                        ui,
-                        &clean_tooltip_line(sub_base),
-                        Self::font_poe_smallcaps(fs(15.0)),
-                        title_col,
-                    )
-                });
-                let text_block_h =
-                    name_g.size().y + sub_g.as_ref().map(|g| 2.0 + g.size().y).unwrap_or(0.0);
-                let header_h = (text_block_h + 16.0)
-                    .max((if has_sub { 58.0 } else { 40.0 }) * font_scale);
-
-                let (header_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(plate_w, header_h), egui::Sense::hover());
-                self.icons.paint_poe_header(
-                    ui.painter(),
-                    header_rect,
-                    item_class,
-                    header_bg,
-                    border_col,
-                );
-                let mut cur_y = header_rect.center().y - text_block_h * 0.5;
-                let hp = ui.painter_at(header_rect);
-                hp.galley(
-                    egui::pos2(header_rect.center().x, cur_y),
-                    name_g.clone(),
-                    title_col,
-                );
-                cur_y += name_g.size().y + 2.0;
-                if let Some(sg) = sub_g {
-                    hp.galley(egui::pos2(header_rect.center().x, cur_y), sg, title_col);
                 }
-
-                // Tooltip Body
-                let v_margin = if compact {
-                    (6.5 * font_scale).round().max(4.0) as i8
-                } else {
-                    (10.0 * font_scale).round() as i8
-                };
-                egui::Frame::new()
-                    .inner_margin(Margin::symmetric(16, v_margin))
-                    .show(ui, |ui| {
-                        ui.set_min_width((plate_w - 32.0).max(100.0));
-                        ui.vertical_centered(|ui| {
-                            ui.spacing_mut().item_spacing.y = if compact {
-                                (1.4 * font_scale).max(0.8)
-                            } else {
-                                (2.2 * font_scale).max(1.2)
-                            };
-
-                            let mut has_section = false;
-                            let tt = &item.tooltip;
-
-                            // Section 1: Properties (styled with authentic GGG white / augmented-blue / elemental highlights
-                            // and live gem Level/Quality bonus breakdowns for socketed gems!)
-                            let mut prop_lines: Vec<crate::poe_api::StyledTooltipLine> =
-                                if !tt.styled_properties.is_empty() {
-                                    tt.styled_properties.clone()
-                                } else {
-                                    tt.properties
-                                        .iter()
-                                        .map(|p| crate::poe_api::style_plain_property_line(p))
-                                        .filter(|l| !l.is_empty())
-                                        .collect()
-                                };
-                            let legacy_ilvl = extract_ilvl_from_styled_props(&mut prop_lines);
-                            if let Some(bonuses) = gem_bonuses {
-                                prop_lines = crate::poe_api::apply_gem_bonuses_to_styled_properties(
-                                    prop_lines, bonuses,
-                                );
-                            }
-                            if !prop_lines.is_empty() {
-                                for prop in &prop_lines {
-                                    ui.add(
-                                        egui::Label::new(styled_tooltip_layout_job(
-                                            prop,
-                                            Self::font_poe_smallcaps(fs(14.5)),
-                                        ))
-                                        .wrap(),
-                                    );
-                                }
-                                has_section = true;
-                            }
-
-                            // Section 2: Item Level & Requirements (strictly separated from Properties
-                            // by an ornate horizontal divider, matching in-game Path of Exile!)
-                            let ilvl_line: Option<crate::poe_api::StyledTooltipLine> =
-                                if item.ilvl > 0 && !matches!(item_class, 4..=6) {
-                                    Some(crate::poe_api::style_plain_property_line(&format!(
-                                        "Item Level: {}",
-                                        item.ilvl
-                                    )))
-                                } else {
-                                    legacy_ilvl
-                                };
-                            let req_lines: Vec<crate::poe_api::StyledTooltipLine> =
-                                if !tt.styled_requirements.is_empty() {
-                                    tt.styled_requirements.clone()
-                                } else {
-                                    tt.requirements
-                                        .iter()
-                                        .map(|r| crate::poe_api::style_plain_requirement_line(r))
-                                        .filter(|l| !l.is_empty())
-                                        .collect()
-                                };
-                            if ilvl_line.is_some() || !req_lines.is_empty() {
-                                if has_section {
-                                    paint_sep(ui, &mut self.icons);
-                                }
-                                if let Some(ref ilvl) = ilvl_line {
-                                    ui.add(
-                                        egui::Label::new(styled_tooltip_layout_job(
-                                            ilvl,
-                                            Self::font_poe_smallcaps(fs(14.5)),
-                                        ))
-                                        .wrap(),
-                                    );
-                                }
-                                for req in &req_lines {
-                                    ui.add(
-                                        egui::Label::new(styled_tooltip_layout_job(
-                                            req,
-                                            Self::font_poe_smallcaps(fs(14.5)),
-                                        ))
-                                        .wrap(),
-                                    );
-                                }
-                                has_section = true;
-                            }
-
-                            if !tt.sec_descr_text.is_empty() {
-                                if has_section {
-                                    paint_sep(ui, &mut self.icons);
-                                }
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(clean_tooltip_line(&tt.sec_descr_text).as_ref())
-                                            .font(Self::font_poe_smallcaps(fs(14.0)))
-                                            .color(poe_gem_desc_col),
-                                    )
-                                    .wrap(),
-                                );
-                                has_section = true;
-                            }
-
-                            if !tt.enchant_mods.is_empty() {
-                                if has_section {
-                                    paint_sep(ui, &mut self.icons);
-                                }
-                                for m in &tt.enchant_mods {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(clean_tooltip_line(m).as_ref())
-                                                .font(Self::font_poe_smallcaps(fs(15.0)))
-                                                .color(poe_enchant_col),
-                                        )
-                                        .wrap(),
-                                    );
-                                }
-                                has_section = true;
-                            }
-
-                            if !tt.implicit_mods.is_empty() {
-                                if has_section {
-                                    paint_sep(ui, &mut self.icons);
-                                }
-                                for m in &tt.implicit_mods {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(clean_tooltip_line(m).as_ref())
-                                                .font(Self::font_poe_smallcaps(fs(15.0)))
-                                                .color(poe_mod_blue),
-                                        )
-                                        .wrap(),
-                                    );
-                                }
-                                has_section = true;
-                            }
-
-                            if !tt.fractured_mods.is_empty()
-                                || !tt.explicit_mods.is_empty()
-                                || !tt.crafted_mods.is_empty()
-                                || !tt.veiled_mods.is_empty()
-                                || !tt.crucible_mods.is_empty()
-                            {
-                                if has_section {
-                                    paint_sep(ui, &mut self.icons);
-                                }
-                                for m in &tt.fractured_mods {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(clean_tooltip_line(m).as_ref())
-                                                .font(Self::font_poe_smallcaps(fs(15.0)))
-                                                .color(poe_fractured_col),
-                                        )
-                                        .wrap(),
-                                    );
-                                }
-                                for m in &tt.explicit_mods {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(clean_tooltip_line(m).as_ref())
-                                                .font(Self::font_poe_smallcaps(fs(15.0)))
-                                                .color(poe_mod_blue),
-                                        )
-                                        .wrap(),
-                                    );
-                                }
-                                for m in &tt.crafted_mods {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(clean_tooltip_line(m).as_ref())
-                                                .font(Self::font_poe_smallcaps(fs(15.0)))
-                                                .color(poe_crafted_col),
-                                        )
-                                        .wrap(),
-                                    );
-                                }
-                                for m in &tt.veiled_mods {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(clean_tooltip_line(m).as_ref())
-                                                .font(Self::font_poe_smallcaps(fs(15.0)))
-                                                .color(poe_veiled_col),
-                                        )
-                                        .wrap(),
-                                    );
-                                }
-                                for m in &tt.crucible_mods {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(clean_tooltip_line(m).as_ref())
-                                                .font(Self::font_poe_smallcaps(fs(15.0)))
-                                                .color(poe_crucible_col),
-                                        )
-                                        .wrap(),
-                                    );
-                                }
-                                has_section = true;
-                            }
-
-                            if !tt.hybrid_title.is_empty()
-                                && (!tt.styled_hybrid_properties.is_empty()
-                                    || !tt.hybrid_properties.is_empty()
-                                    || !tt.hybrid_sec_descr.is_empty()
-                                    || !tt.hybrid_explicit_mods.is_empty())
-                            {
-                                if has_section {
-                                    paint_sep(ui, &mut self.icons);
-                                }
-                                ui.label(
-                                    RichText::new(clean_tooltip_line(&tt.hybrid_title).as_ref())
-                                        .font(Self::font_poe_smallcaps(fs(16.0)))
-                                        .color(title_col),
-                                );
-                                let h_props: Vec<crate::poe_api::StyledTooltipLine> =
-                                    if !tt.styled_hybrid_properties.is_empty() {
-                                        tt.styled_hybrid_properties.clone()
-                                    } else {
-                                        tt.hybrid_properties
-                                            .iter()
-                                            .map(|p| crate::poe_api::style_plain_property_line(p))
-                                            .filter(|l| !l.is_empty())
-                                            .collect()
-                                    };
-                                if !h_props.is_empty() {
-                                    paint_sep(ui, &mut self.icons);
-                                    for hp in &h_props {
-                                        ui.add(
-                                            egui::Label::new(styled_tooltip_layout_job(
-                                                hp,
-                                                Self::font_poe_smallcaps(fs(14.0)),
-                                            ))
-                                            .wrap(),
-                                        );
-                                    }
-                                }
-                                if !tt.hybrid_sec_descr.is_empty() {
-                                    paint_sep(ui, &mut self.icons);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(clean_tooltip_line(&tt.hybrid_sec_descr).as_ref())
-                                                .font(Self::font_poe_smallcaps(fs(14.0)))
-                                                .color(poe_gem_desc_col),
-                                        )
-                                        .wrap(),
-                                    );
-                                }
-                                if !tt.hybrid_explicit_mods.is_empty() {
-                                    paint_sep(ui, &mut self.icons);
-                                    for hm in &tt.hybrid_explicit_mods {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(clean_tooltip_line(hm).as_ref())
-                                                    .font(Self::font_poe_smallcaps(fs(15.0)))
-                                                    .color(poe_mod_blue),
-                                            )
-                                            .wrap(),
-                                        );
-                                    }
-                                }
-                                has_section = true;
-                            }
-
-                            let mut flag_lines: Vec<(String, Color32)> = Vec::new();
-                            if !item.identified {
-                                flag_lines.push(("Unidentified".to_string(), poe_corrupt_col));
-                            }
-                            if item.twice_corrupted {
-                                flag_lines.push(("Twice Corrupted".to_string(), poe_corrupt_col));
-                            } else if item.corrupted {
-                                flag_lines.push(("Corrupted".to_string(), poe_corrupt_col));
-                            }
-                            if item.mirrored {
-                                flag_lines.push(("Mirrored".to_string(), poe_mirror_col));
-                            }
-                            if item.split {
-                                flag_lines.push(("Split".to_string(), poe_mirror_col));
-                            }
-                            if item.synthesised {
-                                flag_lines.push(("Synthesised Item".to_string(), poe_crafted_col));
-                            }
-                            if item.searing || item.tangled {
-                                let mut eld = Vec::new();
-                                if item.searing {
-                                    eld.push("Searing Exarch");
-                                }
-                                if item.tangled {
-                                    eld.push("Eater of Worlds");
-                                }
-                                flag_lines.push((
-                                    format!("{} Item", eld.join(" · ")),
-                                    ACCENT_GOLD,
-                                ));
-                            }
-                            if !item.influences.is_empty() {
-                                let names: Vec<&str> = item
-                                    .influences
-                                    .iter()
-                                    .map(|i| influence_display_name(i))
-                                    .collect();
-                                flag_lines.push((
-                                    format!("{} Item", names.join(" · ")),
-                                    ACCENT_GOLD,
-                                ));
-                            }
-                            if !flag_lines.is_empty() {
-                                if has_section {
-                                    paint_sep(ui, &mut self.icons);
-                                }
-                                for (txt, col) in flag_lines {
-                                    ui.label(
-                                        RichText::new(txt)
-                                            .font(Self::font_poe_smallcaps(fs(15.0)))
-                                            .color(col),
-                                    );
-                                }
-                                has_section = true;
-                            }
-
-                            if !tt.flavour_text.is_empty() {
-                                if has_section {
-                                    paint_sep(ui, &mut self.icons);
-                                }
-                                for fl in &tt.flavour_text {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(clean_tooltip_line(fl).as_ref())
-                                                .font(Self::font_poe_italic(fs(14.0)))
-                                                .color(poe_flavour_col),
-                                        )
-                                        .wrap(),
-                                    );
-                                }
-                                has_section = true;
-                            }
-
-                            if !tt.descr_text.is_empty() {
-                                if has_section {
-                                    paint_sep(ui, &mut self.icons);
-                                }
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(clean_tooltip_line(&tt.descr_text).as_ref())
-                                            .font(Self::font_poe_italic(fs(13.5)))
-                                            .color(Color32::from_rgb(154, 154, 162)),
-                                    )
-                                    .wrap(),
-                                );
-                                has_section = true;
-                            }
-
-                            let sock_summary = format_socket_summary(&item.sockets, item.links);
-                            if !sock_summary.is_empty() {
-                                if has_section {
-                                    paint_sep(ui, &mut self.icons);
-                                }
-                                ui.label(
-                                    RichText::new(sock_summary)
-                                        .font(Self::font_mono(fs(12.0)))
-                                        .color(TEXT_SECONDARY),
-                                );
-                            }
-                        });
-                    });
-            });
+            },
+        );
     }
 }
 
