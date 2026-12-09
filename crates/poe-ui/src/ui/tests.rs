@@ -5,6 +5,7 @@ pub(super) fn make_test_app() -> PoeWealthApp {
     PoeWealthApp {
         handle,
         build_meta: crate::app_info::BuildMeta::default(),
+        visibility: UiVisibilityConfig::from_build_config(),
         game_mode: GameMode::Poe1,
         poe2_ui: poe2_ui::Poe2UiState::default(),
         active_tab: NavTab::Settings,

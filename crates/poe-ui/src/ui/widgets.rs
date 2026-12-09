@@ -10,33 +10,31 @@ pub(super) fn build_poe_goal_frame_shapes(
     is_selected: bool,
     is_hovered: bool,
     sel_blend: f32,
+    theme: ModeTheme,
 ) -> egui::Shape {
     let mut shapes: Vec<egui::Shape> = Vec::with_capacity(22);
 
     let fill = if is_selected {
-        lerp_color(BG_HOVER_BLUE, Color32::from_rgb(31, 29, 24), sel_blend)
+        lerp_color(BG_HOVER_BLUE, theme.accent_fill, sel_blend)
     } else if is_hovered {
         BG_HOVER_BLUE
     } else {
-        Color32::from_rgb(23, 22, 20)
+        lerp_color(BG_CARD_ALT, theme.accent_fill, 0.45)
     };
     let border_col = if is_selected {
-        lerp_color(ACCENT_HOVER_BLUE, ACCENT_GOLD, sel_blend)
+        lerp_color(ACCENT_HOVER_BLUE, theme.accent, sel_blend)
     } else if is_hovered {
         ACCENT_HOVER_BLUE
     } else {
-        Color32::from_rgb(156, 124, 66)
+        theme.accent_dim
     };
+    let bright_notch = brighten_color(theme.accent, 22);
     let notch_col = if is_selected {
-        lerp_color(
-            Color32::from_rgb(232, 192, 112),
-            Color32::from_rgb(246, 208, 128),
-            sel_blend,
-        )
+        lerp_color(bright_notch, brighten_color(theme.accent, 34), sel_blend)
     } else if is_hovered {
-        Color32::from_rgb(232, 192, 112)
+        bright_notch
     } else {
-        ACCENT_GOLD
+        theme.accent
     };
 
     // Base card fill + main border
@@ -163,6 +161,7 @@ pub(super) fn build_list_card_frame_shapes(
     is_selected: bool,
     is_hovered: bool,
     sel_blend: f32,
+    accent: Color32,
 ) -> egui::Shape {
     let fill = if is_selected {
         lerp_color(BG_HOVER_BLUE, BG_HOVER, sel_blend)
@@ -172,10 +171,7 @@ pub(super) fn build_list_card_frame_shapes(
         BG_CARD_ALT
     };
     let (stroke_w, border) = if is_selected {
-        (
-            1.25_f32,
-            lerp_color(ACCENT_HOVER_BLUE, ACCENT_GOLD, sel_blend),
-        )
+        (1.25_f32, lerp_color(ACCENT_HOVER_BLUE, accent, sel_blend))
     } else if is_hovered {
         (1.25_f32, ACCENT_HOVER_BLUE)
     } else {
@@ -548,11 +544,12 @@ pub(super) fn render_search_input_with_actions(
                             (r, enabled && resp.clicked(), resp.hovered())
                         };
 
+                    let mode_accent = ui.visuals().selection.stroke.color;
                     let (bs_r, bs_clicked, bs_hov) = paint_action_btn(
                         ui,
                         "backspace",
                         has_text,
-                        ACCENT_GOLD,
+                        mode_accent,
                         "Erase one character",
                         &paint_backspace_icon,
                     );
@@ -602,8 +599,9 @@ pub(super) fn render_search_input_with_actions(
 
     let outer_rect = frame_resp.response.rect;
     outer_hovered |= frame_resp.response.hovered();
+    let mode_accent = ui.visuals().selection.stroke.color;
     let border_col = if has_focus {
-        ACCENT_GOLD
+        mode_accent
     } else if outer_hovered {
         BORDER_STRONG
     } else {
@@ -626,17 +624,23 @@ pub(super) fn render_search_input_with_actions(
 }
 
 /// Crisp vector notification bell toggle button (zero emoji):
-/// golden filled bell + sound arcs when armed; muted outline bell + mute slash when off.
-pub(super) fn paint_bell_button(painter: &egui::Painter, rect: egui::Rect, active: bool, hovered: bool) {
+/// mode-accent filled bell + sound arcs when armed; muted outline bell + mute slash when off.
+pub(super) fn paint_bell_button(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    active: bool,
+    hovered: bool,
+    theme: ModeTheme,
+) {
     let bg = if active {
-        Color32::from_rgba_unmultiplied(212, 169, 91, 28)
+        Color32::from_rgba_unmultiplied(theme.accent.r(), theme.accent.g(), theme.accent.b(), 28)
     } else if hovered {
         BG_HOVER
     } else {
         BG_CARD_ALT
     };
     let border = if active {
-        ACCENT_GOLD_DIM
+        theme.accent_dim
     } else if hovered {
         BORDER_STRONG
     } else {
@@ -652,7 +656,7 @@ pub(super) fn paint_bell_button(painter: &egui::Painter, rect: egui::Rect, activ
 
     let c = rect.center();
     let fg = if active {
-        ACCENT_GOLD
+        theme.accent
     } else if hovered {
         TEXT_SECONDARY
     } else {
@@ -679,14 +683,14 @@ pub(super) fn paint_bell_button(painter: &egui::Painter, rect: egui::Rect, activ
                 egui::pos2(c.x - 6.6, c.y - 2.4),
                 egui::pos2(c.x - 6.6, c.y + 0.8),
             ],
-            Stroke::new(1.2_f32, ACCENT_GOLD),
+            Stroke::new(1.2_f32, theme.accent),
         );
         painter.line_segment(
             [
                 egui::pos2(c.x + 6.6, c.y - 2.4),
                 egui::pos2(c.x + 6.6, c.y + 0.8),
             ],
-            Stroke::new(1.2_f32, ACCENT_GOLD),
+            Stroke::new(1.2_f32, theme.accent),
         );
     } else {
         painter.circle_stroke(crown_c, 3.1, Stroke::new(1.2_f32, fg));

@@ -540,7 +540,9 @@ impl PoeWealthApp {
 
 
     pub(super) fn render_goals(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
+        apply_mode_visuals(ui.ctx(), self.game_mode);
         let is_poe2 = self.game_mode == GameMode::Poe2;
+        let theme = ModeTheme::for_mode(self.game_mode);
         let goals = if is_poe2 {
             state.poe2_goals.as_slice()
         } else {
@@ -1038,6 +1040,7 @@ impl PoeWealthApp {
                                             is_visual_sel,
                                             row_hovered,
                                             row_blend,
+                                            theme,
                                         )
                                     } else {
                                         build_list_card_frame_shapes(
@@ -1045,6 +1048,7 @@ impl PoeWealthApp {
                                             is_visual_sel,
                                             row_hovered,
                                             row_blend,
+                                            theme.accent,
                                         )
                                     };
                                     ui.painter().set(bg_idx, frame_shape);
@@ -1189,6 +1193,7 @@ impl PoeWealthApp {
                                         bell_rect,
                                         goal.notify_on_reach,
                                         bell_resp.hovered(),
+                                        theme,
                                     );
                                     if bell_resp.clicked() {
                                         let cmd = if is_poe2 {

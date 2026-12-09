@@ -7,6 +7,14 @@ license.workspace = true
 repository.workspace = true
 description.workspace = true
 
+[features]
+default = []
+# Build-time visibility toggles for PoE 2 GGG API-dependent UI objects (`is_hidden = !cfg!(feature = ...)`).
+poe2-account-auth = []
+poe2-character-tab = []
+poe2-header-sync = []
+poe2-full-api = ["poe2-account-auth", "poe2-character-tab", "poe2-header-sync"]
+
 [dependencies]
 poe-core.workspace = true
 poe-backend.workspace = true

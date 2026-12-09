@@ -481,6 +481,7 @@ pub(super) struct ModeTheme {
     pub accent: Color32,
     pub accent_dim: Color32,
     pub accent_fill: Color32,
+    pub selection_bg: Color32,
 }
 
 impl ModeTheme {
@@ -489,6 +490,7 @@ impl ModeTheme {
             accent: ACCENT_GOLD,
             accent_dim: ACCENT_GOLD_DIM,
             accent_fill: Color32::from_rgb(36, 31, 20),
+            selection_bg: ACCENT_GOLD_DIM,
         }
     }
 
@@ -497,6 +499,7 @@ impl ModeTheme {
             accent: POE2_ACCENT,
             accent_dim: POE2_ACCENT_DIM,
             accent_fill: POE2_ACCENT_FILL,
+            selection_bg: Color32::from_rgb(104, 54, 30),
         }
     }
 
@@ -506,4 +509,25 @@ impl ModeTheme {
             GameMode::Poe2 => Self::poe2(),
         }
     }
+}
+
+/// Synchronizes global egui selection & active-widget accent visuals with the active game mode
+/// so `selectable_label` pills (Divine / Exalted, Chaos), ComboBoxes, and active strokes match
+/// PoE 1 (gold) or PoE 2 (ember copper) without per-widget overrides.
+pub(super) fn apply_mode_visuals(ctx: &egui::Context, mode: GameMode) {
+    let theme = ModeTheme::for_mode(mode);
+    let needs_update = {
+        let style = ctx.style();
+        style.visuals.selection.stroke.color != theme.accent
+            || style.visuals.selection.bg_fill != theme.selection_bg
+            || style.visuals.widgets.active.bg_stroke.color != theme.accent
+    };
+    if !needs_update {
+        return;
+    }
+    ctx.style_mut(|style| {
+        style.visuals.selection.bg_fill = theme.selection_bg;
+        style.visuals.selection.stroke = Stroke::new(1.0_f32, theme.accent);
+        style.visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, theme.accent);
+    });
 }

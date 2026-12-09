@@ -61,6 +61,15 @@ build = "build.rs"
 name = "poe-wealth"
 path = "src/main.rs"
 
+[features]
+default = []
+# Toggle PoE 2 GGG API-dependent UI surfaces at build time without removing code.
+# Add any flag (or "poe2-full-api") to `default` above, or pass `--features poe2-full-api`.
+poe2-account-auth = ["poe-ui/poe2-account-auth"]
+poe2-character-tab = ["poe-ui/poe2-character-tab"]
+poe2-header-sync = ["poe-ui/poe2-header-sync"]
+poe2-full-api = ["poe-ui/poe2-full-api"]
+
 [dependencies]
 poe-core.workspace = true
 poe-backend.workspace = true

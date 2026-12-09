@@ -527,6 +527,8 @@ impl PoeWealthApp {
     /// Overview tab in PoE 2 mode (1:1 structural parity with PoE 1 Overview:
     /// 4 equal KPI cards -> 50/50 Net Worth History & Asset Allocation -> full-width Top Holdings).
     pub(super) fn render_poe2_overview(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
+        apply_mode_visuals(ui.ctx(), GameMode::Poe2);
+        let vis = *self.visibility.for_mode(GameMode::Poe2);
         let outer_avail_w = ui.available_width().max(320.0);
         let outer_avail_h = ui.available_height();
         let mut jump_to_stash = false;
@@ -574,20 +576,22 @@ impl PoeWealthApp {
             let gap = 12.0_f32;
 
             // Row 1: Exact 4 KPI Cards (`NET WORTH` | `LAST SNAPSHOT` + rate | `ACTIVE GOAL` | `CURRENCY RATES`)
-            render_kpi_grid_4(ui, avail_w, gap, |ui, idx, card_w| match idx {
-                0 => render_net_worth_kpi_card(ui, card_w, &nw_val, &nw_sub, None),
-                1 => render_poe2_last_snapshot_kpi_card(ui, &mut self.icons, state, card_w),
-                2 => render_active_goal_kpi_card(
-                    ui,
-                    Some(&mut self.icons),
-                    card_w,
-                    active_goal_info.as_ref(),
-                    POE2_ACCENT,
-                ),
-                _ => self.render_poe2_currency_rates_kpi_card(ui, state, card_w),
-            });
+            if !vis.overview_kpi_row.is_hidden {
+                render_kpi_grid_4(ui, avail_w, gap, |ui, idx, card_w| match idx {
+                    0 => render_net_worth_kpi_card(ui, card_w, &nw_val, &nw_sub, None),
+                    1 => render_poe2_last_snapshot_kpi_card(ui, &mut self.icons, state, card_w),
+                    2 => render_active_goal_kpi_card(
+                        ui,
+                        Some(&mut self.icons),
+                        card_w,
+                        active_goal_info.as_ref(),
+                        POE2_ACCENT,
+                    ),
+                    _ => self.render_poe2_currency_rates_kpi_card(ui, state, card_w),
+                });
 
-            ui.add_space(16.0);
+                ui.add_space(16.0);
+            }
 
             // Row 2: Equal 50/50 split (`NET WORTH HISTORY` + `ASSET ALLOCATION`, exact 318px height)
             let mid_card_h = 318.0_f32;
@@ -668,7 +672,9 @@ impl PoeWealthApp {
                 );
             };
 
-            if avail_w >= 720.0 {
+            let show_chart = !vis.overview_net_worth_chart.is_hidden;
+            let show_alloc = !vis.overview_asset_allocation.is_hidden;
+            if show_chart && show_alloc && avail_w >= 720.0 {
                 let half_w = ((avail_w - split_gap) * 0.5).floor();
                 let right_half_w = (avail_w - split_gap - half_w).floor();
                 ui.horizontal_top(|ui| {
@@ -682,14 +688,20 @@ impl PoeWealthApp {
                     render_alloc_card(ui, right_half_w);
                 });
             } else {
-                render_chart_card(
-                    ui,
-                    avail_w,
-                    &mut self.poe2_ui.chart_unit,
-                    &mut clicked_chart_dot,
-                );
-                ui.add_space(14.0);
-                render_alloc_card(ui, avail_w);
+                if show_chart {
+                    render_chart_card(
+                        ui,
+                        avail_w,
+                        &mut self.poe2_ui.chart_unit,
+                        &mut clicked_chart_dot,
+                    );
+                }
+                if show_chart && show_alloc {
+                    ui.add_space(14.0);
+                }
+                if show_alloc {
+                    render_alloc_card(ui, avail_w);
+                }
             }
             if let Some(dot_idx) = clicked_chart_dot {
                 // `poe2_net_worth_history` is oldest-first while `poe2_snapshots` is newest-first
@@ -703,12 +715,15 @@ impl PoeWealthApp {
                 }
             }
 
-            ui.add_space(16.0);
+            if show_chart || show_alloc {
+                ui.add_space(16.0);
+            }
 
             // Row 3: Full-width `TOP HOLDINGS (N)` stretching to fill remaining window height
-            let used_above_h = (ui.cursor().top() - content_top_y).max(0.0);
-            let remaining_h = (outer_avail_h - used_above_h).floor().max(180.0);
-            column_card(ui, avail_w, remaining_h, |ui| {
+            if !vis.overview_top_holdings.is_hidden {
+                let used_above_h = (ui.cursor().top() - content_top_y).max(0.0);
+                let remaining_h = (outer_avail_h - used_above_h).floor().max(180.0);
+                column_card(ui, avail_w, remaining_h, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!("TOP HOLDINGS ({})", state.poe2_priced_items.len()))
@@ -800,6 +815,7 @@ impl PoeWealthApp {
                         });
                 }
             });
+            }
         });
 
         if let Some(sid) = jump_to_snapshot_id {
@@ -991,6 +1007,7 @@ impl PoeWealthApp {
     ///   drag-and-drop, Ctrl+V paste), interactive bounding-box verification review, manual item entry,
     ///   and live Exalted/Divine valuation table.
     pub(super) fn render_poe2_inventory(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
+        apply_mode_visuals(ui.ctx(), GameMode::Poe2);
         let avail_w = ui.available_width().max(320.0);
         let avail_h = ui.available_height().max(380.0);
         let gap = 14.0_f32;
@@ -2534,6 +2551,7 @@ impl PoeWealthApp {
     /// Snapshots tab in PoE 2 mode: live snapshot recording from virtual tabs, chronological list,
     /// and interactive Item Flow & Held Items breakdown.
     pub(super) fn render_poe2_snapshots(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
+        apply_mode_visuals(ui.ctx(), GameMode::Poe2);
         let avail_w = (ui.available_width() - 2.0).max(320.0);
         let snap_btn_size = Vec2::new(112.0, 24.0);
         let div_rate = state.poe2_divine_exalted();
@@ -3553,6 +3571,8 @@ impl PoeWealthApp {
     /// Settings tab in PoE 2 mode (1:1 structural parity with PoE 1 `render_settings`:
     /// onboarding banner + equal 50/50 Account & Tracking cards + shared About footer bar).
     pub(super) fn render_poe2_settings(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
+        apply_mode_visuals(ui.ctx(), GameMode::Poe2);
+        let vis = *self.visibility.for_mode(GameMode::Poe2);
         let avail_w = ui.available_width().max(320.0);
         let avail_h = ui.available_height().max(400.0);
         let gap = 14.0_f32;
@@ -3566,8 +3586,8 @@ impl PoeWealthApp {
             .auto_shrink([false, false])
             .max_height(avail_h)
             .show(ui, |ui| {
-                // Onboarding banner when OAuth 2.1 is not yet connected
-                if !state.oauth_connected {
+                // Onboarding banner when OAuth 2.1 is enabled and not yet connected
+                if !vis.settings_onboarding_banner.is_hidden && !state.oauth_connected {
                     let (title_txt, body_txt) = if has_oauth_cid {
                         (
                             "GET STARTED · CONNECT PATH OF EXILE 2",
@@ -3664,8 +3684,13 @@ impl PoeWealthApp {
                     }
                 }
 
-                // Equal 50/50 2-column cards (`ACCOUNT & AUTHENTICATION` | `TRACKING & PRICING`)
-                let two_col = avail_w >= 760.0;
+                // Equal 50/50 2-column cards (`ACCOUNT / LEAGUE` | `TRACKING & PRICING`)
+                let show_left_card = !vis.settings_account_auth.is_hidden
+                    || !vis.settings_league_selector.is_hidden
+                    || !vis.settings_character_selector.is_hidden
+                    || !vis.settings_client_log_path.is_hidden;
+                let show_right_card = !vis.settings_tracking_card.is_hidden;
+                let two_col = show_left_card && show_right_card && avail_w >= 760.0;
                 let col_w = if two_col {
                     ((avail_w - gap) / 2.0).floor()
                 } else {
@@ -3675,25 +3700,33 @@ impl PoeWealthApp {
                 if two_col {
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
-                        self.render_poe2_settings_auth_card(ui, state, col_w, 420.0);
+                        self.render_poe2_settings_auth_card(ui, state, vis, col_w, 420.0);
                         self.render_poe2_settings_tracking_card(
                             ui,
                             state,
+                            vis,
                             col_w,
                             420.0,
                             &mut jump_to_stash,
                         );
                     });
                 } else {
-                    self.render_poe2_settings_auth_card(ui, state, col_w, 0.0);
-                    ui.add_space(gap);
-                    self.render_poe2_settings_tracking_card(
-                        ui,
-                        state,
-                        col_w,
-                        0.0,
-                        &mut jump_to_stash,
-                    );
+                    if show_left_card {
+                        self.render_poe2_settings_auth_card(ui, state, vis, col_w, 0.0);
+                    }
+                    if show_left_card && show_right_card {
+                        ui.add_space(gap);
+                    }
+                    if show_right_card {
+                        self.render_poe2_settings_tracking_card(
+                            ui,
+                            state,
+                            vis,
+                            col_w,
+                            0.0,
+                            &mut jump_to_stash,
+                        );
+                    }
                 }
 
                 ui.add_space(14.0);
@@ -3709,188 +3742,216 @@ impl PoeWealthApp {
         &mut self,
         ui: &mut egui::Ui,
         state: &TrackerState,
+        vis: ModeUiVisibility,
         col_w: f32,
         min_h: f32,
     ) {
         let has_oauth_cid = !crate::oauth::effective_client_id().is_empty();
         let web_busy = state.busy_message.is_some();
+        let show_auth = !vis.settings_account_auth.is_hidden;
 
         column_card(ui, col_w, min_h, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("ACCOUNT & AUTHENTICATION")
-                        .font(Self::font_semibold(10.5))
-                        .color(TEXT_MUTED),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (badge_txt, badge_col) = if state.oauth_connected {
-                        ("OAUTH 2.1 CONNECTED", ACCENT_GREEN)
-                    } else if state.oauth_in_flight {
-                        ("WAITING FOR BROWSER", POE2_ACCENT)
-                    } else if state.is_account_bound() {
-                        ("ACCOUNT LINKED", POE2_ACCENT)
+                    RichText::new(if show_auth {
+                        "ACCOUNT & AUTHENTICATION"
                     } else {
-                        ("NOT SIGNED IN", ACCENT_AMBER)
-                    };
-                    ui.label(
-                        RichText::new(badge_txt)
-                            .font(Self::font_mono_bold(10.0))
-                            .color(badge_col),
-                    );
-                });
+                        "LEAGUE & ENVIRONMENT"
+                    })
+                    .font(Self::font_semibold(10.5))
+                    .color(TEXT_MUTED),
+                );
+                if show_auth {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (badge_txt, badge_col) = if state.oauth_connected {
+                            ("OAUTH 2.1 CONNECTED", ACCENT_GREEN)
+                        } else if state.oauth_in_flight {
+                            ("WAITING FOR BROWSER", POE2_ACCENT)
+                        } else if state.is_account_bound() {
+                            ("ACCOUNT LINKED", POE2_ACCENT)
+                        } else {
+                            ("NOT SIGNED IN", ACCENT_AMBER)
+                        };
+                        ui.label(
+                            RichText::new(badge_txt)
+                                .font(Self::font_mono_bold(10.0))
+                                .color(badge_col),
+                        );
+                    });
+                }
             });
             ui.add_space(12.0);
 
-            if state.oauth_in_flight {
-                let cancel_btn = egui::Button::new(
-                    RichText::new("Cancel OAuth 2.1 Sign-in")
-                        .font(Self::font_semibold(12.5))
-                        .color(ACCENT_RED),
-                )
-                .fill(BG_CARD_ALT)
-                .stroke(Stroke::new(1.0_f32, ACCENT_RED))
-                .corner_radius(CornerRadius::same(3))
-                .min_size(Vec2::new(ui.available_width(), 34.0));
-                if ui.add(cancel_btn).clicked() {
-                    self.handle.send(TrackerCommand::CancelOAuthLogin);
-                }
-            } else if has_oauth_cid {
-                let lbl = if state.oauth_connected {
-                    "Re-authenticate with Path of Exile"
-                } else {
-                    "Sign in with Path of Exile"
-                };
-                let login_btn = egui::Button::new(
-                    RichText::new(lbl)
-                        .font(Self::font_semibold(12.5))
-                        .color(POE2_ACCENT),
-                )
-                .fill(BG_CARD_ALT)
-                .stroke(Stroke::new(1.0_f32, POE2_ACCENT_DIM))
-                .corner_radius(CornerRadius::same(3))
-                .min_size(Vec2::new(ui.available_width(), 34.0));
-                if ui.add(login_btn).clicked() {
-                    self.handle.send(TrackerCommand::LaunchOAuthLogin);
-                }
-            } else {
-                let lbl = if state.is_account_bound() {
-                    "Re-authenticate Path of Exile Account"
-                } else {
-                    "Sign in with Path of Exile"
-                };
-                let login_btn = egui::Button::new(
-                    RichText::new(lbl)
-                        .font(Self::font_semibold(12.5))
-                        .color(if web_busy { TEXT_MUTED } else { POE2_ACCENT }),
-                )
-                .fill(BG_CARD_ALT)
-                .stroke(Stroke::new(
-                    1.0_f32,
-                    if web_busy {
-                        BORDER_SUBTLE
+            if show_auth {
+                if state.oauth_in_flight {
+                    let cancel_btn = egui::Button::new(
+                        RichText::new("Cancel OAuth 2.1 Sign-in")
+                            .font(Self::font_semibold(12.5))
+                            .color(ACCENT_RED),
+                    )
+                    .fill(BG_CARD_ALT)
+                    .stroke(Stroke::new(1.0_f32, ACCENT_RED))
+                    .corner_radius(CornerRadius::same(3))
+                    .min_size(Vec2::new(ui.available_width(), 34.0));
+                    if ui.add(cancel_btn).clicked() {
+                        self.handle.send(TrackerCommand::CancelOAuthLogin);
+                    }
+                } else if has_oauth_cid {
+                    let lbl = if state.oauth_connected {
+                        "Re-authenticate with Path of Exile"
                     } else {
-                        POE2_ACCENT_DIM
-                    },
-                ))
-                .corner_radius(CornerRadius::same(3))
-                .min_size(Vec2::new(ui.available_width(), 34.0));
-                if ui.add_enabled(!web_busy, login_btn).clicked() {
-                    self.handle.send(TrackerCommand::LaunchWebLogin);
+                        "Sign in with Path of Exile"
+                    };
+                    let login_btn = egui::Button::new(
+                        RichText::new(lbl)
+                            .font(Self::font_semibold(12.5))
+                            .color(POE2_ACCENT),
+                    )
+                    .fill(BG_CARD_ALT)
+                    .stroke(Stroke::new(1.0_f32, POE2_ACCENT_DIM))
+                    .corner_radius(CornerRadius::same(3))
+                    .min_size(Vec2::new(ui.available_width(), 34.0));
+                    if ui.add(login_btn).clicked() {
+                        self.handle.send(TrackerCommand::LaunchOAuthLogin);
+                    }
+                } else {
+                    let lbl = if state.is_account_bound() {
+                        "Re-authenticate Path of Exile Account"
+                    } else {
+                        "Sign in with Path of Exile"
+                    };
+                    let login_btn = egui::Button::new(
+                        RichText::new(lbl)
+                            .font(Self::font_semibold(12.5))
+                            .color(if web_busy { TEXT_MUTED } else { POE2_ACCENT }),
+                    )
+                    .fill(BG_CARD_ALT)
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if web_busy {
+                            BORDER_SUBTLE
+                        } else {
+                            POE2_ACCENT_DIM
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(3))
+                    .min_size(Vec2::new(ui.available_width(), 34.0));
+                    if ui.add_enabled(!web_busy, login_btn).clicked() {
+                        self.handle.send(TrackerCommand::LaunchWebLogin);
+                    }
                 }
-            }
-            ui.add_space(4.0);
-            let auth_hint = if has_oauth_cid {
-                "Opens pathofexile.com in your browser using official GGG OAuth 2.1 PKCE. Tokens are saved locally with owner-only permissions."
-            } else {
-                "Path of Exile 1 and Path of Exile 2 share the same GGG account tag. Live PoE 2 character sync activates automatically once official GGG OAuth 2.1 is enabled."
-            };
-            ui.add(
-                egui::Label::new(
-                    RichText::new(auth_hint)
-                        .font(FontId::proportional(10.5))
-                        .color(TEXT_MUTED),
-                )
-                .wrap(),
-            );
-
-            if let Some(ref err) = state.oauth_error {
-                ui.add_space(6.0);
+                ui.add_space(4.0);
+                let auth_hint = if has_oauth_cid {
+                    "Opens pathofexile.com in your browser using official GGG OAuth 2.1 PKCE. Tokens are saved locally with owner-only permissions."
+                } else {
+                    "Path of Exile 1 and Path of Exile 2 share the same GGG account tag. Live PoE 2 character sync activates automatically once official GGG OAuth 2.1 is enabled."
+                };
                 ui.add(
                     egui::Label::new(
-                        RichText::new(err)
-                            .font(FontId::proportional(11.0))
-                            .color(ACCENT_RED),
+                        RichText::new(auth_hint)
+                            .font(FontId::proportional(10.5))
+                            .color(TEXT_MUTED),
+                    )
+                    .wrap(),
+                );
+
+                if let Some(ref err) = state.oauth_error {
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(err)
+                                .font(FontId::proportional(11.0))
+                                .color(ACCENT_RED),
+                        )
+                        .wrap(),
+                    );
+                }
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                ui.label(
+                    RichText::new("Account Name")
+                        .font(Self::font_semibold(12.0))
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(4.0);
+                let acct_resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.draft_cfg.account_name)
+                        .desired_width(f32::INFINITY),
+                );
+                paint_faded_input_hint(
+                    ui,
+                    &acct_resp,
+                    self.draft_cfg.account_name.is_empty(),
+                    "Name#1234 (shared across PoE 1 and PoE 2)",
+                    12.5,
+                    6.0,
+                );
+                if acct_resp.changed() {
+                    self.settings_dirty = true;
+                }
+            } else {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Select the active Path of Exile 2 league used for live poe.ninja economy pricing, goals, and offline screenshot stash valuation.",
+                        )
+                        .font(FontId::proportional(11.5))
+                        .color(TEXT_SECONDARY),
                     )
                     .wrap(),
                 );
             }
 
-            ui.add_space(12.0);
-            ui.separator();
-            ui.add_space(10.0);
-
-            ui.label(
-                RichText::new("Account Name")
-                    .font(Self::font_semibold(12.0))
-                    .color(TEXT_PRIMARY),
-            );
-            ui.add_space(4.0);
-            let acct_resp = ui.add(
-                egui::TextEdit::singleline(&mut self.draft_cfg.account_name)
-                    .desired_width(f32::INFINITY),
-            );
-            paint_faded_input_hint(
-                ui,
-                &acct_resp,
-                self.draft_cfg.account_name.is_empty(),
-                "Name#1234 (shared across PoE 1 and PoE 2)",
-                12.5,
-                6.0,
-            );
-            if acct_resp.changed() {
-                self.settings_dirty = true;
+            if !vis.settings_league_selector.is_hidden
+                || !vis.settings_character_selector.is_hidden
+            {
+                let selected_league = if self.draft_cfg.poe2_league.trim().is_empty() {
+                    "Select league".to_string()
+                } else {
+                    self.draft_cfg.poe2_league.clone()
+                };
+                let league_placeholder = self.draft_cfg.poe2_league.trim().is_empty();
+                let has_league_chars = state
+                    .poe2_characters
+                    .iter()
+                    .any(|c| c.league.eq_ignore_ascii_case(&self.draft_cfg.poe2_league));
+                let (selected_char, char_placeholder) = if state.poe2_characters_loading {
+                    ("Loading characters...".to_string(), true)
+                } else if !self.draft_cfg.poe2_character_name.trim().is_empty() {
+                    (self.draft_cfg.poe2_character_name.clone(), false)
+                } else if !state.oauth_connected && state.poe2_characters.is_empty() {
+                    ("Connect OAuth 2.1".to_string(), true)
+                } else if state.poe2_characters.is_empty() {
+                    ("Load characters...".to_string(), true)
+                } else if !has_league_chars {
+                    (format!("No {} characters", self.draft_cfg.poe2_league), true)
+                } else {
+                    ("Select character".to_string(), true)
+                };
+                self.render_settings_league_char_row(
+                    ui,
+                    ModeTheme::poe2(),
+                    &selected_league,
+                    league_placeholder,
+                    &selected_char,
+                    char_placeholder,
+                    !vis.settings_character_selector.is_hidden,
+                );
             }
 
-            let selected_league = if self.draft_cfg.poe2_league.trim().is_empty() {
-                "Select league".to_string()
-            } else {
-                self.draft_cfg.poe2_league.clone()
-            };
-            let league_placeholder = self.draft_cfg.poe2_league.trim().is_empty();
-            let has_league_chars = state
-                .poe2_characters
-                .iter()
-                .any(|c| c.league.eq_ignore_ascii_case(&self.draft_cfg.poe2_league));
-            let (selected_char, char_placeholder) = if state.poe2_characters_loading {
-                ("Loading characters...".to_string(), true)
-            } else if !self.draft_cfg.poe2_character_name.trim().is_empty() {
-                (self.draft_cfg.poe2_character_name.clone(), false)
-            } else if !state.oauth_connected && state.poe2_characters.is_empty() {
-                ("Connect OAuth 2.1".to_string(), true)
-            } else if state.poe2_characters.is_empty() {
-                ("Load characters...".to_string(), true)
-            } else if !has_league_chars {
-                (format!("No {} characters", self.draft_cfg.poe2_league), true)
-            } else {
-                ("Select character".to_string(), true)
-            };
-            self.render_settings_league_char_row(
-                ui,
-                ModeTheme::poe2(),
-                &selected_league,
-                league_placeholder,
-                &selected_char,
-                char_placeholder,
-            );
-
-            Self::render_settings_client_log_row(
-                ui,
-                "PoE 2 Client.txt Path",
-                &mut self.draft_cfg.poe2_client_log_path,
-                Some("Auto-detect Path of Exile 2/logs/Client.txt"),
-                &mut self.settings_dirty,
-                crate::config::guess_poe2_client_log_path,
-            );
+            if !vis.settings_client_log_path.is_hidden {
+                Self::render_settings_client_log_row(
+                    ui,
+                    "PoE 2 Client.txt Path",
+                    &mut self.draft_cfg.poe2_client_log_path,
+                    Some("Auto-detect Path of Exile 2/logs/Client.txt"),
+                    &mut self.settings_dirty,
+                    crate::config::guess_poe2_client_log_path,
+                );
+            }
 
             ui.add_space(18.0);
             ui.horizontal_wrapped(|ui| {
@@ -3920,22 +3981,25 @@ impl PoeWealthApp {
                     self.handle.send(TrackerCommand::FetchPoe2Leagues);
                 }
 
-                let can_load_chars = state.oauth_connected && !state.poe2_characters_loading;
-                let char_btn_resp = ui.add_enabled(
-                    can_load_chars,
-                    egui::Button::new("Load Characters").min_size(Vec2::new(112.0, 30.0)),
-                );
-                if char_btn_resp
-                    .on_disabled_hover_text("Requires GGG OAuth 2.1 sign-in")
-                    .clicked()
-                {
-                    self.handle.send(TrackerCommand::FetchPoe2Characters);
+                if !vis.settings_load_characters_btn.is_hidden {
+                    let can_load_chars = state.oauth_connected && !state.poe2_characters_loading;
+                    let char_btn_resp = ui.add_enabled(
+                        can_load_chars,
+                        egui::Button::new("Load Characters").min_size(Vec2::new(112.0, 30.0)),
+                    );
+                    if char_btn_resp
+                        .on_disabled_hover_text("Requires GGG OAuth 2.1 sign-in")
+                        .clicked()
+                    {
+                        self.handle.send(TrackerCommand::FetchPoe2Characters);
+                    }
                 }
             });
 
-            if state.oauth_connected
-                || state.poesessid_configured
-                || !state.config.account_name.trim().is_empty()
+            if !vis.settings_disconnect_account.is_hidden
+                && (state.oauth_connected
+                    || state.poesessid_configured
+                    || !state.config.account_name.trim().is_empty())
             {
                 self.render_settings_disconnect_section(
                     ui,
@@ -3950,6 +4014,7 @@ impl PoeWealthApp {
         &mut self,
         ui: &mut egui::Ui,
         state: &TrackerState,
+        vis: ModeUiVisibility,
         col_w: f32,
         min_h: f32,
         go_stash: &mut bool,
@@ -4036,30 +4101,34 @@ impl PoeWealthApp {
                     );
                 });
             });
-            ui.add_space(8.0);
-            ui.checkbox(
-                &mut p2.draft_include_gear,
-                RichText::new("Include equipped gear in Net Worth")
-                    .font(FontId::proportional(12.0))
-                    .color(TEXT_SECONDARY),
-            );
+            if !vis.settings_include_gear_toggle.is_hidden {
+                ui.add_space(8.0);
+                ui.checkbox(
+                    &mut p2.draft_include_gear,
+                    RichText::new("Include equipped gear in Net Worth")
+                        .font(FontId::proportional(12.0))
+                        .color(TEXT_SECONDARY),
+                );
+            }
 
-            ui.add_space(14.0);
-            ui.separator();
-            ui.add_space(10.0);
+            if !vis.settings_currency_rates.is_hidden {
+                ui.add_space(14.0);
+                ui.separator();
+                ui.add_space(10.0);
 
-            if Self::render_settings_rates_section(
-                ui,
-                &mut rate_pairs,
-                &cur_names,
-                "poe2_set_rate",
-                crate::config::default_poe2_currency_rate_pairs,
-                |_| CurrencyRatePair {
-                    base: "Divine Orb".to_string(),
-                    quote: "Mirror of Kalandra".to_string(),
-                },
-            ) {
-                rates_changed = true;
+                if Self::render_settings_rates_section(
+                    ui,
+                    &mut rate_pairs,
+                    &cur_names,
+                    "poe2_set_rate",
+                    crate::config::default_poe2_currency_rate_pairs,
+                    |_| CurrencyRatePair {
+                        base: "Divine Orb".to_string(),
+                        quote: "Mirror of Kalandra".to_string(),
+                    },
+                ) {
+                    rates_changed = true;
+                }
             }
 
             ui.add_space(14.0);
@@ -4256,6 +4325,7 @@ mod tests {
 
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = make_test_app();
+        app.visibility = UiVisibilityConfig::all_visible();
         app.handle.cmd_tx = cmd_tx;
         app.active_tab = NavTab::Overview;
         assert_eq!(app.game_mode, GameMode::Poe1);
@@ -4439,6 +4509,7 @@ mod tests {
 
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = make_test_app();
+        app.visibility = UiVisibilityConfig::all_visible();
         app.handle.cmd_tx = cmd_tx;
         app.set_game_mode(GameMode::Poe2);
         app.active_tab = NavTab::Settings;
@@ -5120,12 +5191,12 @@ mod tests {
         let email_pos = find_text_center(&f_partial.shapes, "dwea@poewealth.cc")
             .expect("dwea@poewealth.cc hyperlink must render");
         let f_hover_email = run_frame(&mut app, &state, vec![egui::Event::PointerMoved(email_pos)]);
-        let gold_lines: Vec<f32> = f_hover_email
+        let poe2_lines: Vec<f32> = f_hover_email
             .shapes
             .iter()
             .filter_map(|cs| match &cs.shape {
                 egui::epaint::Shape::LineSegment { points, stroke }
-                    if stroke.color == ACCENT_GOLD =>
+                    if stroke.color == POE2_ACCENT =>
                 {
                     Some((points[1].x - points[0].x).abs())
                 }
@@ -5133,8 +5204,8 @@ mod tests {
             })
             .collect();
         assert!(
-            gold_lines.len() == 1 && gold_lines[0] > 60.0 && gold_lines[0] < 140.0,
-            "Email hover underline must match only the email width (not full card width), got: {gold_lines:?}"
+            poe2_lines.len() == 1 && poe2_lines[0] > 60.0 && poe2_lines[0] < 140.0,
+            "Email hover underline must use PoE 2 accent and match only email width, got: {poe2_lines:?}"
         );
         let enable_pos = find_text_center(&f_partial.shapes, "Enable Screenshot Import")
             .expect("Enable Screenshot Import button must render");
@@ -5324,5 +5395,122 @@ mod tests {
             cmd_rx.try_recv(),
             Ok(TrackerCommand::RevokeScreenshotConsent)
         ));
+    }
+
+    #[test]
+    fn poe2_build_visibility_hides_api_surfaces_keeps_league_and_applies_poe2_theme() {
+        let ctx = egui::Context::default();
+        install_crisp_fonts(&ctx);
+        apply_obsidian_theme(&ctx);
+
+        let mut app = make_test_app();
+        // Verify compile-time build configuration matches Cargo features
+        let p2_vis = *app.visibility.for_mode(GameMode::Poe2);
+        assert_eq!(p2_vis.tab_character.is_hidden, !cfg!(feature = "poe2-character-tab"));
+        assert_eq!(p2_vis.settings_account_auth.is_hidden, !cfg!(feature = "poe2-account-auth"));
+        assert_eq!(p2_vis.header_sync_stash_btn.is_hidden, !cfg!(feature = "poe2-header-sync"));
+        assert!(!p2_vis.settings_league_selector.is_hidden);
+        assert!(!p2_vis.tab_overview.is_hidden);
+        assert!(!p2_vis.tab_stash.is_hidden);
+        assert!(!p2_vis.tab_goals.is_hidden);
+        assert!(!p2_vis.tab_snapshots.is_hidden);
+        assert!(!p2_vis.tab_settings.is_hidden);
+
+        let mut state = app.handle.state.lock().clone();
+        state.config.poe2_league = "Dawn of the Hunt".to_string();
+        state.poe2_available_leagues = vec!["Dawn of the Hunt".to_string(), "Standard".to_string()];
+        app.draft_cfg = state.config.clone();
+
+        // Start in PoE 1 on the Character tab, then switch to PoE 2
+        app.active_tab = NavTab::Character;
+        app.set_game_mode(GameMode::Poe2);
+        if p2_vis.tab_character.is_hidden {
+            assert_eq!(
+                app.active_tab,
+                NavTab::Overview,
+                "Switching from PoE 1 Character tab to PoE 2 must fall back to Overview when Character tab is hidden"
+            );
+        }
+
+        let sz = Vec2::new(1360.0, 860.0);
+        let run_frame = |app: &mut PoeWealthApp| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, sz)),
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.render_top_panels(ctx, &state);
+                    egui::CentralPanel::default().show(ctx, |ui| match app.active_tab {
+                        NavTab::Overview => app.render_poe2_overview(ui, &state),
+                        NavTab::Settings => app.render_poe2_settings(ui, &state),
+                        _ => {}
+                    });
+                },
+            )
+        };
+
+        // 1. Overview in PoE 2 uses PoE 2 copper selection theme on Divine / Exalted toggles
+        app.active_tab = NavTab::Overview;
+        let ov_out = run_frame(&mut app);
+        let ov_texts = collect_texts(&ov_out.shapes);
+        assert!(ov_texts.iter().any(|s| s == "Divine") && ov_texts.iter().any(|s| s == "Exalted"));
+        assert_eq!(ctx.style().visuals.selection.stroke.color, POE2_ACCENT);
+        assert_eq!(
+            ctx.style().visuals.selection.bg_fill,
+            ModeTheme::poe2().selection_bg
+        );
+        let has_poe2_sel_pill = ov_out.shapes.iter().any(|cs| match &cs.shape {
+            egui::epaint::Shape::Rect(rs) => rs.fill == ModeTheme::poe2().selection_bg,
+            _ => false,
+        });
+        let has_gold_sel_pill = ov_out.shapes.iter().any(|cs| match &cs.shape {
+            egui::epaint::Shape::Rect(rs) => rs.fill == ACCENT_GOLD_DIM,
+            _ => false,
+        });
+        assert!(
+            has_poe2_sel_pill && !has_gold_sel_pill,
+            "PoE 2 Overview Divine/Exalted toggle must use PoE 2 ember selection fill, never PoE 1 gold"
+        );
+
+        // 2. Default build hides Character tab, Sync Stash/Char, and Account Auth while keeping League
+        if p2_vis.tab_character.is_hidden {
+            assert!(!ov_texts.iter().any(|s| s == "Character"));
+        }
+        if p2_vis.header_sync_stash_btn.is_hidden {
+            assert!(!ov_texts.iter().any(|s| s == "Sync Stash"));
+            assert!(!ov_texts.iter().any(|s| s == "Sync Char"));
+            assert!(ov_texts.iter().any(|s| s == "Update Prices"));
+        }
+
+        app.active_tab = NavTab::Settings;
+        let set_out = run_frame(&mut app);
+        let set_texts = collect_texts(&set_out.shapes);
+        assert!(set_texts.iter().any(|s| s == "League"));
+        assert!(set_texts.iter().any(|s| s == "Dawn of the Hunt"));
+        assert!(set_texts.iter().any(|s| s == "Refresh Leagues"));
+        if p2_vis.settings_account_auth.is_hidden {
+            assert!(set_texts.iter().any(|s| s == "LEAGUE & ENVIRONMENT"));
+            assert!(!set_texts.iter().any(|s| s == "ACCOUNT & AUTHENTICATION"));
+            assert!(!set_texts.iter().any(|s| s == "Sign in with Path of Exile"));
+            assert!(!set_texts.iter().any(|s| s == "Load Characters"));
+        }
+
+        // 3. Switching back to PoE 1 restores Character tab and gold selection theme
+        app.set_game_mode(GameMode::Poe1);
+        app.active_tab = NavTab::Overview;
+        let p1_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, sz)),
+                ..Default::default()
+            },
+            |ctx| {
+                app.render_top_panels(ctx, &state);
+            },
+        );
+        let p1_texts = collect_texts(&p1_out.shapes);
+        assert!(p1_texts.iter().any(|s| s == "Character"));
+        assert_eq!(ctx.style().visuals.selection.stroke.color, ACCENT_GOLD);
+        assert_eq!(ctx.style().visuals.selection.bg_fill, ACCENT_GOLD_DIM);
     }
 }

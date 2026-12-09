@@ -78,7 +78,7 @@ impl PoeWealthApp {
         ui.add_space(14.0);
     }
 
-    /// Shared side-by-side League & Character dropdown row for PoE 1 & PoE 2 Settings.
+    /// Shared League & optional Character dropdown row for PoE 1 & PoE 2 Settings.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_settings_league_char_row(
         &mut self,
@@ -88,9 +88,35 @@ impl PoeWealthApp {
         league_placeholder: bool,
         selected_char: &str,
         char_placeholder: bool,
+        show_character: bool,
     ) {
         ui.add_space(16.0);
         let inner_w = ui.available_width();
+        if !show_character {
+            self.settings_char_open = false;
+            self.settings_char_rect = egui::Rect::NOTHING;
+            ui.label(
+                RichText::new("League")
+                    .font(Self::font_semibold(12.0))
+                    .color(TEXT_PRIMARY),
+            );
+            ui.add_space(4.0);
+            let trigger_w = (inner_w - 4.0).max(120.0);
+            let (trig_rect, clicked) = Self::render_settings_dropdown_trigger(
+                ui,
+                trigger_w,
+                selected_league,
+                league_placeholder,
+                self.settings_league_open,
+                theme.accent,
+                theme.accent_dim,
+            );
+            self.settings_league_rect = trig_rect;
+            if clicked {
+                self.settings_league_open = !self.settings_league_open;
+            }
+            return;
+        }
         let half_w = ((inner_w - 12.0) / 2.0).floor().max(100.0);
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
@@ -552,6 +578,7 @@ impl PoeWealthApp {
                 league_placeholder,
                 &selected_char,
                 char_placeholder,
+                !self.active_visibility().settings_character_selector.is_hidden,
             );
 
             Self::render_settings_client_log_row(
@@ -707,13 +734,16 @@ impl PoeWealthApp {
         sc.active_handle_opacity = 0.72;
         sc.interact_handle_opacity = 0.96;
 
+        let acc = ui.visuals().selection.stroke.color;
         let vis = ui.visuals_mut();
         vis.extreme_bg_color = Color32::TRANSPARENT;
         vis.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(148, 160, 180, 72);
         vis.widgets.inactive.bg_stroke = Stroke::NONE;
-        vis.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(212, 169, 91, 140);
+        vis.widgets.hovered.bg_fill =
+            Color32::from_rgba_unmultiplied(acc.r(), acc.g(), acc.b(), 145);
         vis.widgets.hovered.bg_stroke = Stroke::NONE;
-        vis.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(212, 169, 91, 195);
+        vis.widgets.active.bg_fill =
+            Color32::from_rgba_unmultiplied(acc.r(), acc.g(), acc.b(), 200);
         vis.widgets.active.bg_stroke = Stroke::NONE;
     }
 

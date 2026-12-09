@@ -691,6 +691,7 @@ impl PoeWealthApp {
                                 is_visual_sel,
                                 row_hovered,
                                 if row_clicked { 0.0 } else { sel_blend },
+                                ACCENT_GOLD,
                             ),
                         );
                         if selected {

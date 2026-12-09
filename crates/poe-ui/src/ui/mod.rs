@@ -13,6 +13,7 @@ mod snapshots;
 mod stash;
 mod theme;
 mod tooltip;
+mod visibility;
 mod widgets;
 
 #[cfg(test)]
@@ -48,6 +49,8 @@ use scroll::*;
 use theme::*;
 #[allow(unused_imports)]
 use tooltip::*;
+#[allow(unused_imports)]
+use visibility::*;
 #[allow(unused_imports)]
 use widgets::*;
 
@@ -194,6 +197,7 @@ struct StashFilterStamp {
 pub struct PoeWealthApp {
     handle: TrackerHandle,
     build_meta: crate::app_info::BuildMeta,
+    visibility: UiVisibilityConfig,
     game_mode: GameMode,
     poe2_ui: poe2_ui::Poe2UiState,
     active_tab: NavTab,
@@ -355,17 +359,30 @@ impl PoeWealthApp {
                 g.account_reset_seq,
             )
         };
-        let initial_tab = if has_sess && !draft_cfg.account_name.is_empty() {
+        let visibility = UiVisibilityConfig::from_build_config();
+        let tab_order = NavTab::order_from_keys(&window_geom.tab_order);
+        let initial_game_mode = window_geom.game_mode;
+        let mut initial_tab = if has_sess && !draft_cfg.account_name.is_empty() {
             NavTab::Overview
         } else {
             NavTab::Settings
         };
-
-        let tab_order = NavTab::order_from_keys(&window_geom.tab_order);
-        let initial_game_mode = window_geom.game_mode;
+        if visibility
+            .for_mode(initial_game_mode)
+            .tab(initial_tab)
+            .is_hidden
+        {
+            initial_tab = tab_order
+                .iter()
+                .copied()
+                .find(|&t| !visibility.for_mode(initial_game_mode).tab(t).is_hidden)
+                .unwrap_or(NavTab::Overview);
+        }
+        apply_mode_visuals(&cc.egui_ctx, initial_game_mode);
         Self {
             handle,
             build_meta,
+            visibility,
             game_mode: initial_game_mode,
             poe2_ui: poe2_ui::Poe2UiState::default(),
             active_tab: initial_tab,
@@ -659,6 +676,8 @@ impl eframe::App for PoeWealthApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
 
+        apply_mode_visuals(ctx, self.game_mode);
+        self.ensure_visible_active_tab();
         self.render_top_panels(ctx, &state);
 
         // Subtle 140ms ease-out content settle when switching folder tabs
@@ -693,7 +712,10 @@ impl eframe::App for PoeWealthApp {
                     NavTab::Snapshots => self.render_poe2_snapshots(ui, &state),
                     NavTab::Inventory => self.render_poe2_inventory(ui, &state),
                     NavTab::Goals => self.render_goals(ui, &state),
-                    NavTab::Character => self.render_poe2_character(ui),
+                    NavTab::Character if !self.is_tab_hidden(NavTab::Character) => {
+                        self.render_poe2_character(ui)
+                    }
+                    NavTab::Character => self.render_poe2_overview(ui, &state),
                     NavTab::Settings => self.render_poe2_settings(ui, &state),
                 },
             });
@@ -731,11 +753,17 @@ impl eframe::App for PoeWealthApp {
                 self.settings_league_open = true;
                 self.settings_char_open = false;
             }
-            if self.settings_league_open {
+            if self.settings_league_open
+                && !self.active_visibility().settings_league_selector.is_hidden
+            {
                 self.render_settings_league_popup(ctx, &state);
             }
-            if self.settings_char_open {
+            if self.settings_char_open
+                && !self.active_visibility().settings_character_selector.is_hidden
+            {
                 self.render_settings_char_popup(ctx, &state);
+            } else {
+                self.settings_char_open = false;
             }
         }
 
@@ -773,6 +801,28 @@ impl PoeWealthApp {
         }
     }
 
+    fn active_visibility(&self) -> ModeUiVisibility {
+        *self.visibility.for_mode(self.game_mode)
+    }
+
+    fn is_tab_hidden(&self, tab: NavTab) -> bool {
+        self.visibility.for_mode(self.game_mode).tab(tab).is_hidden
+    }
+
+    fn ensure_visible_active_tab(&mut self) {
+        if self.is_tab_hidden(self.active_tab) {
+            let fallback = self
+                .tab_order
+                .iter()
+                .copied()
+                .find(|&t| !self.is_tab_hidden(t))
+                .unwrap_or(NavTab::Overview);
+            self.active_tab = fallback;
+            self.tab_lip_from = None;
+            self.tab_last_bounds = None;
+        }
+    }
+
     fn set_game_mode(&mut self, mode: GameMode) {
         if self.game_mode != mode {
             self.game_mode = mode;
@@ -791,11 +841,18 @@ impl PoeWealthApp {
             self.settings_league_open = false;
             self.open_settings_league_next_frame = false;
             self.settings_char_open = false;
+            self.tab_x_smooth.clear();
+            self.tab_lip_from = None;
+            self.tab_last_bounds = None;
+            self.ensure_visible_active_tab();
             self.tab_anim_start = Instant::now();
         }
     }
 
     fn switch_tab(&mut self, next: NavTab) {
+        if self.is_tab_hidden(next) {
+            return;
+        }
         if self.active_tab != next {
             self.snap_dissolve.clear_snapshot();
             self.goal_dissolve.clear_snapshot();
