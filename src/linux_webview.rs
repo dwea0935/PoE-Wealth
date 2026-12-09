@@ -242,15 +242,64 @@ struct DynWebKitApi {
     gtk_spec: GtkSpecificApi,
 }
 
-unsafe fn open_lib(soname: &str, global: bool) -> Option<*mut c_void> {
+struct DlHandleGuard {
+    handles: Vec<*mut c_void>,
+    disarmed: bool,
+}
+
+impl DlHandleGuard {
+    fn new() -> Self {
+        Self {
+            handles: Vec::with_capacity(7),
+            disarmed: false,
+        }
+    }
+
+    unsafe fn open(&mut self, soname: &str) -> Option<*mut c_void> {
+        let h = open_lib_local(soname)?;
+        self.handles.push(h);
+        Some(h)
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for DlHandleGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            for h in self.handles.drain(..).rev() {
+                unsafe {
+                    libc::dlclose(h);
+                }
+            }
+        }
+    }
+}
+
+unsafe fn open_lib_local(soname: &str) -> Option<*mut c_void> {
     let c = CString::new(soname).ok()?;
-    let flags = libc::RTLD_NOW | if global { libc::RTLD_GLOBAL } else { libc::RTLD_LOCAL };
-    let h = libc::dlopen(c.as_ptr(), flags);
+    let h = libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
     if h.is_null() {
         None
     } else {
         Some(h)
     }
+}
+
+unsafe fn promote_lib_global(soname: &str) -> bool {
+    let Ok(c) = CString::new(soname) else {
+        return false;
+    };
+    let h = libc::dlopen(
+        c.as_ptr(),
+        libc::RTLD_NOW | libc::RTLD_GLOBAL | libc::RTLD_NOLOAD,
+    );
+    if !h.is_null() {
+        return true;
+    }
+    !libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL).is_null()
 }
 
 unsafe fn load_sym<T: Copy>(handles: &[*mut c_void], name: &str) -> Option<T> {
@@ -265,18 +314,23 @@ unsafe fn load_sym<T: Copy>(handles: &[*mut c_void], name: &str) -> Option<T> {
     None
 }
 
-unsafe fn load_candidate_api(cand: &WebKitCandidate, global: bool) -> Option<DynWebKitApi> {
-    // Open the top-level WebKit `.so` FIRST so we never load `libgtk-4.so.1` into the process
-    // on systems that only have `libwebkit2gtk-4.1.so.0` (GTK3) installed!
-    let wk = open_lib(cand.webkit_so, global)?;
-    let gtk = open_lib(cand.gtk_so, global)?;
-    let jsc = open_lib(cand.jsc_so, global)?;
-    let soup = open_lib(cand.soup_so, global)?;
-    let gio = open_lib("libgio-2.0.so.0", global)?;
-    let gobj = open_lib("libgobject-2.0.so.0", global)?;
-    let glib = open_lib("libglib-2.0.so.0", global)?;
-
-    let hs = [wk, gtk, jsc, soup, gio, gobj, glib];
+unsafe fn load_candidate_api(cand: &WebKitCandidate, promote_global: bool) -> Option<DynWebKitApi> {
+    // Open the top-level WebKit `.so` FIRST with RTLD_LOCAL so missing libraries or symbol
+    // mismatches never pollute global scope, and partial opens are cleanly closed on failure.
+    let sonames = [
+        cand.webkit_so,
+        cand.gtk_so,
+        cand.jsc_so,
+        cand.soup_so,
+        "libgio-2.0.so.0",
+        "libgobject-2.0.so.0",
+        "libglib-2.0.so.0",
+    ];
+    let mut guard = DlHandleGuard::new();
+    let mut hs = [null_mut(); 7];
+    for (slot, soname) in hs.iter_mut().zip(sonames.iter()) {
+        *slot = guard.open(soname)?;
+    }
 
     let js_eval = if let (Some(evaluate), Some(finish)) = (
         load_sym(&hs, "webkit_web_view_evaluate_javascript"),
@@ -347,7 +401,7 @@ unsafe fn load_candidate_api(cand: &WebKitCandidate, global: bool) -> Option<Dyn
         },
     };
 
-    Some(DynWebKitApi {
+    let api = DynWebKitApi {
         label: cand.label,
         g_free: load_sym(&hs, "g_free")?,
         g_error_free: load_sym(&hs, "g_error_free"),
@@ -402,7 +456,17 @@ unsafe fn load_candidate_api(cand: &WebKitCandidate, global: bool) -> Option<Dyn
         soup_cookie_free: load_sym(&hs, "soup_cookie_free")?,
         js_eval,
         gtk_spec,
-    })
+    };
+
+    if promote_global {
+        for soname in sonames {
+            if !promote_lib_global(soname) {
+                return None;
+            }
+        }
+        guard.disarm();
+    }
+    Some(api)
 }
 
 /// Non-GUI symbol probe used by unit tests to verify installed WebKitGTK generations resolve cleanly.
@@ -1167,10 +1231,7 @@ pub fn try_run_webkit_login() -> anyhow::Result<bool> {
         if loaded_gtk4 && cand.gtk_gen != GtkGen::Gtk4 {
             break;
         }
-        // Probe with RTLD_LOCAL first so missing libraries or symbol mismatches do not pollute global scope.
-        if unsafe { load_candidate_api(cand, false) }.is_none() {
-            continue;
-        }
+        // Probe with RTLD_LOCAL first, then promote loaded handles to RTLD_GLOBAL once all symbols resolve.
         let Some(api) = (unsafe { load_candidate_api(cand, true) }) else {
             continue;
         };

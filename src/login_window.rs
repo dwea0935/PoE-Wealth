@@ -378,7 +378,7 @@ mod win_cdp {
         all(target_os = "windows", not(target_env = "msvc"))
     ))]
     pub struct LoopbackWs {
-        stream: TcpStream,
+        reader: std::io::BufReader<TcpStream>,
         next_id: u64,
     }
 
@@ -402,7 +402,8 @@ mod win_cdp {
             stream.write_all(req.as_bytes())?;
             stream.flush()?;
 
-            // Read HTTP 101 handshake headers via buffered reader so we do not issue ~200 1-byte syscalls
+            // Keep the BufReader on LoopbackWs so any coalesced WebSocket frame bytes
+            // already read into its buffer after the HTTP 101 headers are never discarded.
             let mut reader = std::io::BufReader::new(stream);
             let mut hdr_buf = Vec::with_capacity(256);
             loop {
@@ -416,12 +417,11 @@ mod win_cdp {
                     break;
                 }
             }
-            let stream = reader.into_inner();
             let hdr_str = String::from_utf8_lossy(&hdr_buf);
             if !hdr_str.contains("101") {
                 anyhow::bail!("CDP WebSocket upgrade failed: {hdr_str}");
             }
-            Ok(Self { stream, next_id: 1 })
+            Ok(Self { reader, next_id: 1 })
         }
 
         pub fn call(
@@ -444,11 +444,11 @@ mod win_cdp {
                 0xC3,
             ];
             let frame = ws_encode_masked_text_frame(&body, mask);
-            self.stream.write_all(&frame)?;
-            self.stream.flush()?;
+            self.reader.get_mut().write_all(&frame)?;
+            self.reader.get_mut().flush()?;
 
             for _ in 0..32 {
-                let (opcode, data) = ws_read_frame(&mut self.stream)?;
+                let (opcode, data) = ws_read_frame(&mut self.reader)?;
                 match opcode {
                     0x1 => {
                         if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&data) {
@@ -464,7 +464,7 @@ mod win_cdp {
                         pong.push(0x80 | (data.len().min(125) as u8));
                         pong.extend_from_slice(&[0u8; 4]);
                         pong.extend_from_slice(&data[..data.len().min(125)]);
-                        let _ = self.stream.write_all(&pong);
+                        let _ = self.reader.get_mut().write_all(&pong);
                     }
                     _ => {}
                 }
@@ -974,5 +974,47 @@ mod tests {
         let probe = win_cdp::extract_dom_probe_from_cdp(&dom_resp).unwrap();
         assert!(probe.logged_in);
         assert_eq!(probe.account, "Exile#4242");
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        all(target_os = "windows", not(target_env = "msvc"))
+    ))]
+    #[test]
+    fn loopback_ws_preserves_frame_coalesced_with_101_headers() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf);
+            // Coalesce the HTTP 101 response and an unsolicited event frame in one TCP write.
+            let event = br#"{"method":"Network.loadingFinished"}"#;
+            let mut coalesced = Vec::from(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+                    .as_slice(),
+            );
+            coalesced.push(0x81);
+            coalesced.push(event.len() as u8);
+            coalesced.extend_from_slice(event);
+            sock.write_all(&coalesced).unwrap();
+            sock.flush().unwrap();
+
+            // Read the client's masked RPC request and send matching id=1 reply.
+            let (_op, _req) = win_cdp::ws_read_frame(&mut sock).unwrap();
+            let reply = br#"{"id":1,"result":{"ok":true}}"#;
+            let mut out = vec![0x81, reply.len() as u8];
+            out.extend_from_slice(reply);
+            sock.write_all(&out).unwrap();
+            sock.flush().unwrap();
+        });
+
+        let mut ws = win_cdp::LoopbackWs::connect(port, "/devtools/page/TEST").unwrap();
+        let resp = ws.call("Test.ping", serde_json::json!({})).unwrap();
+        assert_eq!(resp["result"]["ok"], serde_json::json!(true));
+        server.join().unwrap();
     }
 }

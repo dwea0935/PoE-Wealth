@@ -248,6 +248,21 @@ pub fn parse_oauth_callback_request(
     (code, state, err)
 }
 
+fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn open_system_browser(url: &str) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -259,10 +274,25 @@ fn open_system_browser(url: &str) -> Result<()> {
     }
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn()
-            .context("Failed launching system browser on Windows")?;
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let verb: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        let rc = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                verb.as_ptr(),
+                target.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        } as isize;
+        if rc <= 32 {
+            bail!("Failed launching system browser on Windows (ShellExecuteW code {rc})");
+        }
         Ok(())
     }
     #[cfg(target_os = "macos")]
@@ -334,9 +364,10 @@ pub async fn run_ggg_oauth_pkce_flow(
                 }
 
                 let (status_line, body_msg) = if let Some(ref e) = err_opt {
+                    let safe_err = html_escape(e);
                     (
                         "HTTP/1.1 400 Bad Request",
-                        format!("Path of Exile authorization failed: {e}. You can close this tab."),
+                        format!("Path of Exile authorization failed: {safe_err}. You can close this tab."),
                     )
                 } else if state_opt.as_deref() != Some(expected_state.as_str()) {
                     (
@@ -522,5 +553,13 @@ mod tests {
         assert!(code2.is_none());
         assert_eq!(state2.as_deref(), Some("st_9988"));
         assert_eq!(err2.as_deref(), Some("access_denied"));
+    }
+
+    #[test]
+    fn html_escape_neutralizes_special_characters() {
+        assert_eq!(
+            html_escape("<script>alert(\"x\" & 'y')</script>"),
+            "&lt;script&gt;alert(&quot;x&quot; &amp; &#39;y&#39;)&lt;/script&gt;"
+        );
     }
 }
