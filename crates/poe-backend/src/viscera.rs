@@ -179,7 +179,7 @@ const WICKERMAN_BASE_SLOTS: &[(&str, &str)] = &[
 /// Resolves the canonical GGG Wickerman slot (`VisceraHead`, `VisceraBody`, `VisceraArm`,
 /// `VisceraLeg`) for any Viscera name (handling `Greater ` and `Lesser ` prefixes automatically).
 pub fn viscera_slot_for_name(raw_name: &str) -> Option<&'static str> {
-    let (base, _) = crate::trade_pricing::split_viscera_trade_type(raw_name);
+    let (base, _) = poe_core::item_helpers::split_viscera_trade_type(raw_name);
     let key = base.trim().to_ascii_lowercase();
     if let Ok(idx) = WICKERMAN_BASE_SLOTS.binary_search_by_key(&key.as_str(), |(k, _)| *k) {
         return Some(WICKERMAN_BASE_SLOTS[idx].1);
@@ -247,7 +247,7 @@ pub fn search_viscera_catalog(
                 continue;
             }
             let slot_id = viscera_slot_for_name(&e.name).unwrap_or("Viscera");
-            let slot_label = crate::trade_pricing::friendly_slot_label(slot_id);
+            let slot_label = poe_core::item_helpers::friendly_slot_label(slot_id);
             let name_l = e.name.to_ascii_lowercase();
             let var_l = e.variant.to_ascii_lowercase();
             let slot_l = slot_label.to_ascii_lowercase();

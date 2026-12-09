@@ -1,5 +1,4 @@
 use anyhow::{Context, Result};
-use eframe::egui::ColorImage;
 use image::RgbaImage;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -8,8 +7,8 @@ use std::sync::{Arc, OnceLock};
 use tokio::sync::Semaphore;
 
 use crate::config::{atomic_write_cache_bytes, icons_cache_dir};
-use crate::icons::{derive_native_hd_icon_url, icon_cache_key};
 use crate::poe2_pricing::Poe2PriceTable;
+use poe_core::icon_keys::{derive_native_hd_icon_url, icon_cache_key};
 
 pub const POE2_TAB_KINDS: &[&str] = &[
     "Currency",
@@ -45,7 +44,8 @@ pub struct ScreenshotParseResult {
     pub tab_id: String,
     pub tab_kind: String,
     pub source_label: String,
-    pub preview_image: ColorImage,
+    pub preview_rgba: Vec<u8>,
+    pub preview_size: [usize; 2],
     pub slots: Vec<ParsedScreenshotSlot>,
     pub detected_slot_count: usize,
     pub template_count: usize,
@@ -2244,22 +2244,19 @@ pub fn parse_poe2_stash_screenshot_bytes(
     let prev_h = ((ch as f32 * prev_side as f32) / cw.max(ch) as f32)
         .round()
         .max(1.0) as u32;
-    let preview_rgba = image::imageops::resize(
+    let preview_img = image::imageops::resize(
         &canvas,
         prev_w,
         prev_h,
         image::imageops::FilterType::Triangle,
-    );
-    let preview_image = ColorImage::from_rgba_unmultiplied(
-        [prev_w as usize, prev_h as usize],
-        preview_rgba.as_raw(),
     );
 
     Ok(ScreenshotParseResult {
         tab_id: tab_id.to_string(),
         tab_kind: tab_kind.to_string(),
         source_label: source_label.to_string(),
-        preview_image,
+        preview_rgba: preview_img.into_raw(),
+        preview_size: [prev_w as usize, prev_h as usize],
         slots,
         detected_slot_count,
         template_count,

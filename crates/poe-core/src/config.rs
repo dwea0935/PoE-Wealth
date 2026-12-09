@@ -638,13 +638,13 @@ pub fn load_config() -> AppConfig {
 }
 
 /// Loads persisted GGG OAuth 2.1 tokens from a dedicated `0o600` file (never logged).
-pub fn load_oauth_tokens() -> Option<crate::oauth::OAuthTokenBundle> {
+pub fn load_oauth_tokens() -> Option<crate::models::auth::OAuthTokenBundle> {
     let raw = std::fs::read_to_string(oauth_tokens_path()).ok()?;
     serde_json::from_str(&raw).ok()
 }
 
 /// Persists GGG OAuth 2.1 tokens atomically with owner-only (`0o600`) permissions.
-pub fn save_oauth_tokens(bundle: Option<&crate::oauth::OAuthTokenBundle>) -> Result<()> {
+pub fn save_oauth_tokens(bundle: Option<&crate::models::auth::OAuthTokenBundle>) -> Result<()> {
     let path = oauth_tokens_path();
     match bundle {
         None => {

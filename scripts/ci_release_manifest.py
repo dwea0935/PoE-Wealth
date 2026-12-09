@@ -57,7 +57,7 @@ def _extract_rust_str_list(raw_block: str) -> list[str]:
 
 
 def parse_changelog_from_app_info(app_info_path: Path, version: str) -> tuple[str, list[str], list[str]]:
-    """Extracts `(title, highlights, technical_review)` for `version` directly from `src/app_info.rs`."""
+    """Extracts `(title, highlights, technical_review)` for `version` directly from `crates/poe-core/src/app_info.rs`."""
     if not app_info_path.is_file():
         return ("", [], [])
     src = app_info_path.read_text(encoding="utf-8")
@@ -366,7 +366,7 @@ def main() -> int:
     parser.add_argument("--commit", type=str)
     parser.add_argument("--run-id", type=str)
     parser.add_argument("--assets-dir", type=Path, default=Path("release-assets"))
-    parser.add_argument("--app-info", type=Path, default=Path("src/app_info.rs"))
+    parser.add_argument("--app-info", type=Path, default=Path("crates/poe-core/src/app_info.rs"))
     parser.add_argument("--notes-out", type=Path, default=Path("release-notes.md"))
     parser.add_argument("--scan-virustotal", action="store_true")
     args = parser.parse_args()

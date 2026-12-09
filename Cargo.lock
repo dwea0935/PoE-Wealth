@@ -3173,7 +3173,54 @@ dependencies = [
 ]
 
 [[package]]
-name = "poe-wealth"
+name = "poe-backend"
+version = "1.2.16"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "flate2",
+ "image",
+ "libc",
+ "notify",
+ "parking_lot",
+ "poe-core",
+ "poe-storage",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tao",
+ "tokio",
+ "urlencoding",
+ "windows-sys 0.59.0",
+ "wry",
+]
+
+[[package]]
+name = "poe-core"
+version = "1.2.16"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "poe-storage"
+version = "1.2.16"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "flate2",
+ "parking_lot",
+ "poe-core",
+ "rusqlite",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "poe-ui"
 version = "1.2.16"
 dependencies = [
  "anyhow",
@@ -3181,21 +3228,30 @@ dependencies = [
  "eframe",
  "egui",
  "egui_extras",
- "flate2",
  "image",
- "libc",
- "notify",
  "parking_lot",
+ "poe-backend",
+ "poe-core",
  "reqwest",
- "rusqlite",
  "serde",
  "serde_json",
- "tao",
  "tokio",
- "urlencoding",
+]
+
+[[package]]
+name = "poe-wealth"
+version = "1.2.16"
+dependencies = [
+ "anyhow",
+ "eframe",
+ "egui",
+ "image",
+ "poe-backend",
+ "poe-core",
+ "poe-ui",
+ "tokio",
  "wgpu",
  "windows-sys 0.59.0",
- "wry",
 ]
 
 [[package]]

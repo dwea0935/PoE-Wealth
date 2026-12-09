@@ -190,6 +190,7 @@ struct StashFilterStamp {
 
 pub struct PoeWealthApp {
     handle: TrackerHandle,
+    build_meta: crate::app_info::BuildMeta,
     game_mode: GameMode,
     poe2_ui: poe2_ui::Poe2UiState,
     active_tab: NavTab,
@@ -1012,10 +1013,12 @@ impl PoeWealthApp {
         cc: &eframe::CreationContext<'_>,
         handle: TrackerHandle,
         window_geom: WindowGeometry,
+        build_meta: crate::app_info::BuildMeta,
     ) -> Self {
         install_crisp_fonts(&cc.egui_ctx);
         apply_obsidian_theme(&cc.egui_ctx);
-        handle.set_repaint_ctx(cc.egui_ctx.clone());
+        let repaint_ctx = cc.egui_ctx.clone();
+        handle.set_repaint_callback(move || repaint_ctx.request_repaint());
         let icons = IconCache::new();
         icons.set_repaint_ctx(cc.egui_ctx.clone());
 
@@ -1038,6 +1041,7 @@ impl PoeWealthApp {
         let initial_game_mode = window_geom.game_mode;
         Self {
             handle,
+            build_meta,
             game_mode: initial_game_mode,
             poe2_ui: poe2_ui::Poe2UiState::default(),
             active_tab: initial_tab,
@@ -12836,7 +12840,7 @@ impl PoeWealthApp {
                     "· {} · {} License ({})",
                     crate::app_info::APP_CREDIT,
                     crate::app_info::APP_LICENSE,
-                    crate::app_info::BUILD_GIT_SHA
+                    self.build_meta.git_sha
                 ))
                 .font(Self::font_mono(10.5))
                 .color(TEXT_MUTED),
@@ -18953,20 +18957,20 @@ fn install_crisp_fonts(ctx: &egui::Context) {
     // Bundle authentic in-game Path of Exile Fontin typefaces (embedded at compile time)
     fonts.font_data.insert(
         "poe_fontin_regular".into(),
-        FontData::from_static(include_bytes!("../assets/fonts/Fontin-Regular-Hinted.ttf")).into(),
+        FontData::from_static(include_bytes!("../../../assets/fonts/Fontin-Regular-Hinted.ttf")).into(),
     );
     fonts.font_data.insert(
         "poe_fontin_bold".into(),
-        FontData::from_static(include_bytes!("../assets/fonts/Fontin-Bold-Hinted.ttf")).into(),
+        FontData::from_static(include_bytes!("../../../assets/fonts/Fontin-Bold-Hinted.ttf")).into(),
     );
     fonts.font_data.insert(
         "poe_fontin_italic".into(),
-        FontData::from_static(include_bytes!("../assets/fonts/Fontin-Italic-Hinted.ttf")).into(),
+        FontData::from_static(include_bytes!("../../../assets/fonts/Fontin-Italic-Hinted.ttf")).into(),
     );
     fonts.font_data.insert(
         "poe_fontin_smallcaps".into(),
         FontData::from_static(include_bytes!(
-            "../assets/fonts/Fontin-SmallCaps-Hinted.ttf"
+            "../../../assets/fonts/Fontin-SmallCaps-Hinted.ttf"
         ))
         .into(),
     );
@@ -19070,6 +19074,7 @@ mod tests {
         let handle = TrackerHandle::dummy_for_test();
         PoeWealthApp {
             handle,
+            build_meta: crate::app_info::BuildMeta::default(),
             game_mode: GameMode::Poe1,
             poe2_ui: poe2_ui::Poe2UiState::default(),
             active_tab: NavTab::Settings,

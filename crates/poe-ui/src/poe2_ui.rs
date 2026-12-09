@@ -1348,7 +1348,10 @@ impl PoeWealthApp {
                 self.poe2_ui.review_hovered_idx = None;
                 self.poe2_ui.review_preview_tex = Some(ctx.load_texture(
                     format!("poe2_screenshot_preview_{}", state.poe2_parse_seq),
-                    parsed.preview_image.clone(),
+                    egui::ColorImage::from_rgba_unmultiplied(
+                        parsed.preview_size,
+                        &parsed.preview_rgba,
+                    ),
                     egui::TextureOptions::LINEAR,
                 ));
             }
@@ -5764,7 +5767,8 @@ mod tests {
                 tab_id: "p2_curr".to_string(),
                 tab_kind: "Currency".to_string(),
                 source_label: "currency_tab.png".to_string(),
-                preview_image: egui::ColorImage::new([64, 64], Color32::from_rgb(18, 20, 26)),
+                preview_rgba: [18, 20, 26, 255].repeat(64 * 64),
+                preview_size: [64, 64],
                 slots: vec![
                     crate::poe2_screenshot::ParsedScreenshotSlot {
                         name: "Divine Orb".to_string(),

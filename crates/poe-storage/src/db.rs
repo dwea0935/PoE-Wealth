@@ -5,230 +5,21 @@ use rusqlite::{params, Connection};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::goals::{GoalDetailsPayload, TrackedGoal};
-use crate::poe_api::{
-    CharacterGearSnapshot, CharacterSummary, ItemTooltipData, NormalizedItem, StashTabMeta,
-    TabColour,
+use poe_core::item_helpers::friendly_slot_label;
+use poe_core::models::goal::{GoalDetailsPayload, TrackedGoal, GOAL_TOOLTIP_REV};
+use poe_core::models::poe_item::{
+    is_ignored_scroll_name, viscera_slot_order, CharacterGearSnapshot, CharacterItem,
+    CharacterSummary, ItemTooltipData, NormalizedItem, StashTabMeta, TabColour,
 };
-use crate::tracker::{
+use poe_core::models::snapshot::{
     ArchivedSnapshotPayload, BaselineStack, DbMaintenanceStats, EconomySnapshot, NetWorthPoint,
     SnapshotItemDelta, SnapshotPriceDelta,
 };
+pub use poe_core::models::storage::*;
 use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
-use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::PathBuf;
-
-/// Persisted user query selections for a single gear item (saved across restarts in SQLite).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GearModPref {
-    pub id: String,
-    pub selected: bool,
-    pub exact_roll: bool,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct GearQueryPrefs {
-    pub include_non_corrupted: bool,
-    pub match_base_type: bool,
-    pub mods: Vec<GearModPref>,
-}
-
-/// User-created virtual PoE 2 stash tab populated via opt-in screenshot import or manual entry.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Poe2VirtualTab {
-    pub id: String,
-    pub league: String,
-    pub name: String,
-    pub tab_kind: String,
-    pub sort_order: i64,
-    pub included: bool,
-    pub last_scanned_at: Option<DateTime<Utc>>,
-}
-
-/// Item row persisted inside a user-created PoE 2 virtual stash tab.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Poe2VirtualItem {
-    pub id: i64,
-    pub tab_id: String,
-    pub league: String,
-    pub name: String,
-    pub category: String,
-    pub quantity: u32,
-    pub icon: String,
-    pub confidence: f32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Poe2SnapshotItemEntry {
-    pub name: String,
-    pub category: String,
-    pub quantity: u32,
-    pub unit_exalted: f64,
-    pub icon: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct Poe2SnapshotItemFlow {
-    pub name: String,
-    pub category: String,
-    pub icon: String,
-    pub qty_delta: i64,
-    pub unit_exalted: f64,
-    pub value_delta_exalted: f64,
-}
-
-#[derive(Debug, Clone)]
-pub struct Poe2Snapshot {
-    pub id: i64,
-    pub league: String,
-    pub timestamp: DateTime<Utc>,
-    pub total_exalted: f64,
-    pub divine_exalted: f64,
-    pub delta_exalted: f64,
-    pub item_count: usize,
-    pub trigger_kind: String,
-    pub items: Vec<Poe2SnapshotItemEntry>,
-    pub flows: Vec<Poe2SnapshotItemFlow>,
-}
-
-/// Persistent SQLite record tracking historic safe baseline prices and user confirmation/rejection
-/// decisions for the Suspicious Price Spike Quarantine Gate.
-#[derive(Debug, Clone)]
-pub struct PriceSpikeGuardRow {
-    pub item_key: String,
-    pub item_name: String,
-    pub category: String,
-    pub safe_unit_chaos: f64,
-    /// `"none"`, `"pending"`, `"confirmed"`, or `"rejected"`
-    pub decision: String,
-    pub decided_chaos: f64,
-    pub updated_at: DateTime<Utc>,
-}
-
-/// Persistent cost-basis, query-preference, and Trade-estimate record for an equipped character item or gem.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GearCostRecord {
-    pub item_id: String,
-    /// `"gear"` or `"gem"`
-    #[serde(default = "default_item_kind")]
-    pub item_kind: String,
-    pub slot_id: String,
-    pub name: String,
-    pub base_type: String,
-    pub frame_type: u8,
-    pub icon: String,
-    pub paid_amount: Option<f64>,
-    /// `None` = pending user prompt, `"baseline"` = seeded on initial sync, `"divine"` / `"chaos"` = recorded purchase,
-    /// `"self_found"` = self-found/crafted, `"dismissed"` = skipped.
-    pub paid_currency: Option<String>,
-    pub paid_chaos: Option<f64>,
-    pub replaced_name: Option<String>,
-    pub trade_chaos: Option<f64>,
-    pub trade_listing_count: u32,
-    pub trade_query_url: Option<String>,
-    pub trade_note: Option<String>,
-    pub ninja_chaos: Option<f64>,
-    pub query_prefs: Option<GearQueryPrefs>,
-}
-
-fn default_item_kind() -> String {
-    "gear".to_string()
-}
-
-/// Newly equipped item or gem ID detected on `Sync Char` awaiting a cost-basis answer from the user.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PendingGearUpgrade {
-    pub item_id: String,
-    /// `"gear"` or `"gem"`
-    #[serde(default = "default_item_kind")]
-    pub item_kind: String,
-    pub slot_id: String,
-    pub slot_label: String,
-    pub name: String,
-    pub base_type: String,
-    pub frame_type: u8,
-    pub icon: String,
-    pub replaced_name: Option<String>,
-}
-
-/// Append-only build upgrade event (equipment or socketed skill gem) detected on `Sync Char`,
-/// queued (`snapshot_id = None`) until bound to the next global `economy_snapshots` record.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CharacterGearEvent {
-    pub id: i64,
-    pub league: String,
-    pub character_name: String,
-    pub timestamp: DateTime<Utc>,
-    /// `"upgraded"` | `"equipped"` | `"unequipped"`
-    pub event_kind: String,
-    /// `"gear"` | `"gem"` | `"viscera"`
-    pub item_kind: String,
-    pub slot_id: String,
-    pub slot_label: String,
-    pub new_item_id: String,
-    pub new_name: String,
-    pub new_base_type: String,
-    pub new_frame_type: u8,
-    pub new_icon: String,
-    pub old_item_id: String,
-    pub old_name: String,
-    pub old_est_chaos: f64,
-    pub new_est_chaos: f64,
-    pub paid_chaos: Option<f64>,
-    pub paid_currency: Option<String>,
-    pub divine_chaos: f64,
-    pub snapshot_id: Option<i64>,
-}
-
-/// Breakdown of equipped character build value across primary gear, active socketed gems, and Viscera.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
-pub struct BuildApproxBreakdown {
-    pub gear_chaos: f64,
-    pub gear_priced: usize,
-    pub gear_total: usize,
-    pub gems_chaos: f64,
-    pub gems_priced: usize,
-    pub gems_total: usize,
-    #[serde(default)]
-    pub viscera_chaos: f64,
-    #[serde(default)]
-    pub viscera_priced: usize,
-    #[serde(default)]
-    pub viscera_total: usize,
-}
-
-impl BuildApproxBreakdown {
-    pub fn total_chaos(self) -> f64 {
-        self.gear_chaos + self.gems_chaos + self.viscera_chaos
-    }
-
-    pub fn total_priced(self) -> usize {
-        self.gear_priced + self.gems_priced + self.viscera_priced
-    }
-
-    pub fn total_items(self) -> usize {
-        self.gear_total + self.gems_total + self.viscera_total
-    }
-}
-
-/// Persisted per-snapshot audit entry recording an anomalous or speculative API price that was
-/// capped, quarantined, rejected, or reverted so `Snapshots -> Price Changes` stays transparent.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct SnapshotFilteredSpike {
-    pub name: String,
-    pub category: String,
-    pub quantity: u32,
-    pub raw_unit_chaos: f64,
-    pub safe_unit_chaos: f64,
-    pub avoided_chaos: f64,
-    /// `"vendor_cap"` | `"card_cap"` | `"quarantined"` | `"rejected"` | `"reverted"`
-    pub action_kind: String,
-    pub reason: String,
-    #[serde(default)]
-    pub icon: String,
-}
 
 const POE_CDN_ICON_PREFIX: &str = "https://web.poecdn.com/gen/image/";
 const ARCHIVE_MAGIC_V1: &[u8; 4] = b"PWA1";
@@ -614,14 +405,9 @@ impl WealthDb {
         Self::init_conn_with_path(conn, Some(path.to_path_buf()))
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
-        Self::init_conn(conn)
-    }
-
-    #[cfg(test)]
-    fn init_conn(conn: Connection) -> Result<Self> {
         Self::init_conn_with_path(conn, None)
     }
 
@@ -1980,7 +1766,7 @@ impl WealthDb {
         while let Some(r) = rows.next()? {
             let key: String = r.get(0)?;
             let name: String = r.get(1)?;
-            if crate::poe_api::is_ignored_scroll_name(&name) {
+            if is_ignored_scroll_name(&name) {
                 continue;
             }
             out.insert(
@@ -3405,7 +3191,7 @@ impl WealthDb {
         let mut_json =
             serde_json::to_string(&payload.mutated_mods).unwrap_or_else(|_| "[]".into());
         let hist_json = serde_json::to_string(&payload.history).unwrap_or_else(|_| "[]".into());
-        let is_full_refresh = payload.tooltip_rev >= crate::goals::GOAL_TOOLTIP_REV;
+        let is_full_refresh = payload.tooltip_rev >= GOAL_TOOLTIP_REV;
         let conn = self.conn.lock();
         conn.execute(
             "UPDATE tracked_goals
@@ -3731,7 +3517,7 @@ impl WealthDb {
         struct TrackedEntry<'a> {
             item_kind: &'static str,
             slot_id: String,
-            item: &'a crate::poe_api::CharacterItem,
+            item: &'a CharacterItem,
         }
         let mut current_entries: Vec<TrackedEntry<'_>> = Vec::new();
         for it in &snap.equipped {
@@ -4034,15 +3820,15 @@ impl WealthDb {
                     slot_label: if rec.item_kind == "gem" {
                         format!(
                             "{} · Gem",
-                            crate::trade_pricing::friendly_slot_label(&rec.slot_id)
+                            friendly_slot_label(&rec.slot_id)
                         )
                     } else if rec.item_kind == "viscera" {
                         format!(
                             "{} · Viscera",
-                            crate::trade_pricing::friendly_slot_label(&rec.slot_id)
+                            friendly_slot_label(&rec.slot_id)
                         )
                     } else {
-                        crate::trade_pricing::friendly_slot_label(&rec.slot_id).to_string()
+                        friendly_slot_label(&rec.slot_id).to_string()
                     },
                     slot_id: rec.slot_id.clone(),
                     name: rec.name.clone(),
@@ -4325,7 +4111,7 @@ impl WealthDb {
         &self,
         league: &str,
         character_name: &str,
-        snap: &crate::poe_api::CharacterGearSnapshot,
+        snap: &CharacterGearSnapshot,
     ) -> Result<()> {
         let lg = league.trim();
         let ch = character_name.trim();
@@ -4355,7 +4141,7 @@ impl WealthDb {
         &self,
         league: &str,
         character_name: &str,
-    ) -> Option<crate::poe_api::CharacterGearSnapshot> {
+    ) -> Option<CharacterGearSnapshot> {
         let lg = league.trim();
         let ch = character_name.trim();
         if lg.is_empty() || ch.is_empty() {
@@ -4381,8 +4167,8 @@ impl WealthDb {
         &self,
         league: &str,
         character_name: &str,
-        items: &[crate::poe_api::CharacterItem],
-    ) -> Result<Vec<crate::poe_api::CharacterItem>> {
+        items: &[CharacterItem],
+    ) -> Result<Vec<CharacterItem>> {
         let lg = league.trim();
         let ch = character_name.trim();
         if lg.is_empty() || ch.is_empty() {
@@ -4424,7 +4210,7 @@ impl WealthDb {
         league: &str,
         character_name: &str,
         slot_id: &str,
-    ) -> Result<Vec<crate::poe_api::CharacterItem>> {
+    ) -> Result<Vec<CharacterItem>> {
         let lg = league.trim();
         let ch = character_name.trim();
         if !lg.is_empty() && !ch.is_empty() {
@@ -4446,7 +4232,7 @@ impl WealthDb {
         &self,
         league: &str,
         character_name: &str,
-    ) -> Vec<crate::poe_api::CharacterItem> {
+    ) -> Vec<CharacterItem> {
         let lg = league.trim();
         let ch = character_name.trim();
         if lg.is_empty() || ch.is_empty() {
@@ -4463,13 +4249,13 @@ impl WealthDb {
         let Ok(rows) = stmt.query_map(params![lg, ch], |r| r.get::<_, String>(0)) else {
             return Vec::new();
         };
-        let mut out: Vec<crate::poe_api::CharacterItem> = rows
+        let mut out: Vec<CharacterItem> = rows
             .flatten()
-            .filter_map(|raw| serde_json::from_str::<crate::poe_api::CharacterItem>(&raw).ok())
+            .filter_map(|raw| serde_json::from_str::<CharacterItem>(&raw).ok())
             .collect();
         out.sort_by(|a, b| {
-            crate::poe_api::viscera_slot_order(&a.inventory_id)
-                .cmp(&crate::poe_api::viscera_slot_order(&b.inventory_id))
+            viscera_slot_order(&a.inventory_id)
+                .cmp(&viscera_slot_order(&b.inventory_id))
                 .then_with(|| a.name.cmp(&b.name))
         });
         out
@@ -4811,15 +4597,15 @@ fn row_to_gear_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<CharacterGearEve
     let slot_label = if item_kind == "gem" {
         format!(
             "{} · Gem",
-            crate::trade_pricing::friendly_slot_label(&slot_id)
+            friendly_slot_label(&slot_id)
         )
     } else if item_kind == "viscera" {
         format!(
             "{} · Viscera",
-            crate::trade_pricing::friendly_slot_label(&slot_id)
+            friendly_slot_label(&slot_id)
         )
     } else {
-        crate::trade_pricing::friendly_slot_label(&slot_id).to_string()
+        friendly_slot_label(&slot_id).to_string()
     };
     Ok(CharacterGearEvent {
         id: r.get(0)?,
@@ -4849,7 +4635,7 @@ fn row_to_gear_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<CharacterGearEve
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::goals::GoalHistoryPoint;
+    use poe_core::models::goal::GoalHistoryPoint;
 
     #[test]
     fn persists_tabs_items_snapshots_and_runs_atomically() {
@@ -5239,7 +5025,7 @@ mod tests {
                 corrupted: false,
                 flavour_text: "Rivers of power course through your veins.".into(),
                 description: String::new(),
-                tooltip_rev: crate::goals::GOAL_TOOLTIP_REV,
+                tooltip_rev: GOAL_TOOLTIP_REV,
                 listing_count: 142,
                 last_unit_chaos: 55000.0,
                 history: vec![GoalHistoryPoint {
@@ -5308,7 +5094,7 @@ mod tests {
 
     #[test]
     fn character_gear_ledger_detects_new_item_ids_and_persists_paid_costs() {
-        use crate::poe_api::CharacterItem;
+        use poe_core::models::poe_item::CharacterItem;
 
         let db = WealthDb::open_in_memory().expect("open memory db");
         let mk = |id: &str, slot: &str, name: &str, base: &str, frame: u8| CharacterItem {
@@ -5677,7 +5463,8 @@ mod tests {
         )
         .unwrap();
 
-        let db = WealthDb::init_conn(conn).expect("v1.2.3 schema should upgrade cleanly to v1.2.4");
+        let db = WealthDb::init_conn_with_path(conn, None)
+            .expect("v1.2.3 schema should upgrade cleanly to v1.2.4");
         assert_eq!(db.count_queued_character_gear_events("Mirage"), 1);
         let idx_exists: i64 = db
             .conn
@@ -5840,10 +5627,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_dir);
 
         // Verify 32-slot LRU hard memory bound across 3,000 simulated historical snapshot visits
-        let mut lru = crate::tracker::SnapshotArchiveLru::default();
+        let mut lru = poe_core::models::snapshot::SnapshotArchiveLru::default();
         for id in 1..=3_000_i64 {
             lru.insert(id, Arc::new(ArchivedSnapshotPayload::default()));
-            assert!(lru.len() <= crate::tracker::MAX_ARCHIVED_SNAPSHOT_CACHE);
+            assert!(lru.len() <= poe_core::models::snapshot::MAX_ARCHIVED_SNAPSHOT_CACHE);
         }
         assert_eq!(lru.len(), 32);
         assert!(!lru.contains(1) && !lru.contains(2_968));
@@ -6080,43 +5867,67 @@ mod tests {
     #[test]
     fn per_character_snapshot_builds_isolate_character_switches_and_auto_repair_legacy_deltas() {
         let db = WealthDb::open_in_memory().unwrap();
-        let char_a_json = r#"{
-            "character": {"name": "DweatideBrand", "league": "Covens", "class": "Elementalist", "level": 97},
-            "items": [
-                {
-                    "id": "mb_a",
-                    "name": "Mageblood",
-                    "typeLine": "Heavy Belt",
-                    "baseType": "Heavy Belt",
-                    "frameType": 3,
-                    "ilvl": 85,
-                    "w": 2,
-                    "h": 1,
-                    "inventoryId": "Belt"
-                }
-            ]
-        }"#;
-        let char_b_json = r#"{
-            "character": {"name": "TurboblastingRainer", "league": "Covens", "class": "Deadeye", "level": 89},
-            "items": [
-                {
-                    "id": "bow_b",
-                    "name": "Storm Scratch",
-                    "typeLine": "Spine Bow",
-                    "baseType": "Spine Bow",
-                    "frameType": 2,
-                    "ilvl": 82,
-                    "w": 2,
-                    "h": 4,
-                    "inventoryId": "Weapon"
-                }
-            ]
-        }"#;
-        let snap_a =
-            crate::poe_api::parse_character_items_response(char_a_json, "DweatideBrand").unwrap();
-        let snap_b =
-            crate::poe_api::parse_character_items_response(char_b_json, "TurboblastingRainer")
-                .unwrap();
+        let mk_item = |id: &str, name: &str, base: &str, ft: u8, ilvl: u16, w: u8, h: u8, inv: &str| {
+            CharacterItem {
+                id: id.into(),
+                name: name.into(),
+                type_line: base.into(),
+                base_type: base.into(),
+                frame_type: ft,
+                ilvl,
+                w,
+                h,
+                x: 0,
+                y: 0,
+                inventory_id: inv.into(),
+                corrupted: false,
+                twice_corrupted: false,
+                identified: true,
+                mirrored: false,
+                split: false,
+                fractured: false,
+                synthesised: false,
+                is_relic: false,
+                searing: false,
+                tangled: false,
+                influences: Vec::new(),
+                sockets: Vec::new(),
+                links: 0,
+                socket_index: None,
+                gem_colour: String::new(),
+                is_support: false,
+                is_abyss_jewel: false,
+                gem_level: None,
+                gem_quality: None,
+                icon: String::new(),
+                tooltip: ItemTooltipData::default(),
+                socketed_items: Vec::new(),
+            }
+        };
+        let snap_a = CharacterGearSnapshot {
+            character_name: "DweatideBrand".into(),
+            league: "Covens".into(),
+            class: "Elementalist".into(),
+            level: 97,
+            fetched_at: Utc::now(),
+            equipped: vec![mk_item("mb_a", "Mageblood", "Heavy Belt", 3, 85, 2, 1, "Belt")],
+            passive_jewels: Vec::new(),
+            viscera: Vec::new(),
+            passive_global_mods: Vec::new(),
+            has_third_ring_slot: false,
+        };
+        let snap_b = CharacterGearSnapshot {
+            character_name: "TurboblastingRainer".into(),
+            league: "Covens".into(),
+            class: "Deadeye".into(),
+            level: 89,
+            fetched_at: Utc::now(),
+            equipped: vec![mk_item("bow_b", "Storm Scratch", "Spine Bow", 2, 82, 2, 4, "Weapon")],
+            passive_jewels: Vec::new(),
+            viscera: Vec::new(),
+            passive_global_mods: Vec::new(),
+            has_third_ring_slot: false,
+        };
 
         db.sync_character_gear_ledger("Covens", "DweatideBrand", &snap_a, 200.0)
             .unwrap();
@@ -6220,7 +6031,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let db = WealthDb::open(&dir.join("test.db")).unwrap();
 
-        let mk_visc = |id: &str, slot: &str, name: &str| crate::poe_api::CharacterItem {
+        let mk_visc = |id: &str, slot: &str, name: &str| CharacterItem {
             id: id.into(),
             name: name.into(),
             type_line: name.into(),
@@ -6252,12 +6063,12 @@ mod tests {
             gem_level: None,
             gem_quality: None,
             icon: String::new(),
-            tooltip: crate::poe_api::ItemTooltipData::default(),
+            tooltip: ItemTooltipData::default(),
             socketed_items: Vec::new(),
         };
 
         // 1. First sync seeds Viscera baseline with zero upgrade prompts
-        let snap1 = crate::poe_api::CharacterGearSnapshot {
+        let snap1 = CharacterGearSnapshot {
             character_name: "WickExile".into(),
             league: "Covens".into(),
             class: "Elementalist".into(),

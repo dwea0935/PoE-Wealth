@@ -15,7 +15,7 @@ use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CStr, CString};
 use std::io::Write;
 use std::ptr::{null, null_mut};
 
-use crate::login_window::{
+use super::{
     emit_login_result, is_login_or_auth_path, is_poe_host, DomProbe, WebLoginResult, AUTH_PROBE_JS,
     POE_ACCOUNT_URL, POE_LOGIN_URL,
 };

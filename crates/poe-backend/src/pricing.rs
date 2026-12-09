@@ -532,7 +532,7 @@ impl PriceTable {
                             .currency_icons
                             .entry(name.to_ascii_lowercase())
                             .or_insert_with(|| full.clone());
-                        let (base, _) = crate::trade_pricing::split_viscera_trade_type(name);
+                        let (base, _) = poe_core::item_helpers::split_viscera_trade_type(name);
                         if !base.is_empty() {
                             table
                                 .currency_icons
@@ -1356,22 +1356,10 @@ fn permanent_league_rank(lc: &str) -> Option<u8> {
     }
 }
 
+pub use poe_core::league::is_private_league_name;
+
 pub fn is_private_league(name: &str) -> bool {
     is_private_league_name(name)
-}
-
-pub(crate) fn is_private_league_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    for i in 0..bytes.len().saturating_sub(4) {
-        if bytes[i] == b'('
-            && bytes[i + 1].eq_ignore_ascii_case(&b'p')
-            && bytes[i + 2].eq_ignore_ascii_case(&b'l')
-            && bytes[i + 3].is_ascii_digit()
-        {
-            return true;
-        }
-    }
-    false
 }
 
 fn is_hardcore_league(lc: &str) -> bool {
@@ -1734,7 +1722,7 @@ pub(crate) fn match_unique_entry_in_rows<'a>(
         }
     }
     if is_voices {
-        if let Some(passives) = crate::trade_pricing::extract_voices_passive_count(explicit_mods) {
+        if let Some(passives) = poe_core::item_helpers::extract_voices_passive_count(explicit_mods) {
             let needle = if passives == 1 {
                 "1 Passive".to_string()
             } else {

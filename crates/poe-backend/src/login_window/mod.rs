@@ -1,6 +1,9 @@
 use std::io::Write;
 use serde::{Deserialize, Serialize};
 
+#[cfg(target_os = "linux")]
+mod linux_webview;
+
 const AUTH_LINE_PREFIX: &str = "POE_WEALTH_AUTH:";
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) const POE_LOGIN_URL: &str = "https://www.pathofexile.com/login";
@@ -113,7 +116,7 @@ pub fn run_login_window() -> anyhow::Result<()> {
     let proxy_tick = event_loop.create_proxy();
 
     let win_icon = {
-        const PNG_BYTES: &[u8] = include_bytes!("../assets/poe-wealth-64.png");
+        const PNG_BYTES: &[u8] = include_bytes!("../../../../assets/poe-wealth-64.png");
         image::load_from_memory(PNG_BYTES).ok().and_then(|img| {
             let rgba = img.to_rgba8();
             let (w, h) = rgba.dimensions();
@@ -591,7 +594,7 @@ mod win_cdp {
 pub fn run_login_window() -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        if crate::linux_webview::try_run_webkit_login()? {
+        if linux_webview::try_run_webkit_login()? {
             return Ok(());
         }
     }

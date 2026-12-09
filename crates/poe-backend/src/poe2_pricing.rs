@@ -8,7 +8,7 @@ use crate::poe2_api::{is_private_poe2_league, Poe2LeagueCatalog};
 
 pub const CURRENT_POE2_PRICE_CACHE_SCHEMA_V: u8 = 3;
 pub const GGG_TRADE2_STATIC_URL: &str = "https://www.pathofexile.com/api/trade2/data/static";
-pub const POE2SCOUT_API_BASE: &str = "https://api.poe2scout.com";
+pub use poe_core::league::POE2SCOUT_API_BASE;
 
 /// All live public `poe2scout` PoE 2 unique categories paired with canonical PoE category names
 /// (all starting with `"Unique"` so `canonical_item_class` resolves authentic Unique frame class `3`).

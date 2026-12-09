@@ -1,0 +1,39 @@
+[package]
+name = "poe-backend"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description.workspace = true
+
+[features]
+test-fixtures = []
+
+[dependencies]
+poe-core.workspace = true
+poe-storage.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+flate2.workspace = true
+image.workspace = true
+notify.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+urlencoding.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[target.'cfg(all(windows, target_env = "msvc"))'.dependencies]
+tao.workspace = true
+wry.workspace = true
+
+[dev-dependencies]
+poe-storage = { path = "../poe-storage", features = ["test-fixtures"] }

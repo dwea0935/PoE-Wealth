@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-use crate::poe_api::CharacterSummary;
+use poe_core::models::poe_item::CharacterSummary;
 
 pub const GGG_OAUTH_API_BASE: &str = "https://api.pathofexile.com";
 pub const GGG_TRADE2_LEAGUES_URL: &str = "https://www.pathofexile.com/api/trade2/data/leagues";
@@ -114,7 +114,7 @@ pub fn is_permanent_poe2_league(league: &str) -> bool {
 
 /// Returns `true` when `league` is a player-hosted private league (e.g. `"... (PL88735)"`).
 pub fn is_private_poe2_league(league: &str) -> bool {
-    crate::pricing::is_private_league_name(league)
+    poe_core::league::is_private_league_name(league)
 }
 
 /// Parses GGG Trade 2 `/api/trade2/data/leagues` JSON into official active PoE 2 league IDs.
