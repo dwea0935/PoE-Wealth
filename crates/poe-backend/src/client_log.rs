@@ -69,6 +69,26 @@ fn drain_complete_utf8_lines(
     }
 }
 
+const TAIL_WINDOW_BYTES: u64 = 512 * 1024;
+
+struct OpenLog {
+    file: tokio::fs::File,
+    len: u64,
+    #[cfg(unix)]
+    file_id: (u64, u64),
+}
+
+async fn open_log_file(path: &std::path::Path) -> Option<OpenLog> {
+    let file = tokio::fs::File::open(path).await.ok()?;
+    let meta = file.metadata().await.ok()?;
+    Some(OpenLog {
+        file,
+        len: meta.len(),
+        #[cfg(unix)]
+        file_id: metadata_file_id(&meta),
+    })
+}
+
 pub fn spawn_client_log_watcher(
     path: PathBuf,
     event_tx: mpsc::UnboundedSender<ZoneEvent>,
@@ -83,31 +103,27 @@ pub fn spawn_client_log_watcher(
         let mut file_id: Option<(u64, u64)> = None;
 
         // If Client.txt already exists at startup, inspect its last 512 KB to initialize current zone.
-        if let Ok(mut f) = tokio::fs::File::open(&path).await {
-            if let Ok(meta) = f.metadata().await {
-                offset = meta.len();
-                #[cfg(unix)]
-                {
-                    file_id = Some(metadata_file_id(&meta));
-                }
-                let tail_start = offset.saturating_sub(512 * 1024);
-                if f.seek(SeekFrom::Start(tail_start)).await.is_ok() {
-                    let mut tail_bytes = Vec::new();
-                    if f.read_to_end(&mut tail_bytes).await.is_ok() {
-                        let text = String::from_utf8_lossy(&tail_bytes);
-                        let mut last_ev = None;
-                        for ln in text.lines() {
-                            if let Some(ev) = parser.parse_line(ln.trim(), false) {
-                                last_ev = Some(ev);
-                            }
-                        }
-                        if let Some(ev) = last_ev {
-                            let _ = event_tx.send(ev);
-                        }
+        if let Some(mut opened) = open_log_file(&path).await {
+            offset = opened.len;
+            #[cfg(unix)]
+            {
+                file_id = Some(opened.file_id);
+            }
+            let tail_start = offset.saturating_sub(TAIL_WINDOW_BYTES);
+            if opened.file.seek(SeekFrom::Start(tail_start)).await.is_ok() {
+                let mut tail_bytes = Vec::new();
+                if opened.file.read_to_end(&mut tail_bytes).await.is_ok() {
+                    let text = String::from_utf8_lossy(&tail_bytes);
+                    if let Some(ev) = text
+                        .lines()
+                        .filter_map(|ln| parser.parse_line(ln.trim(), false))
+                        .last()
+                    {
+                        let _ = event_tx.send(ev);
                     }
                 }
-                file_opt = Some(f);
             }
+            file_opt = Some(opened.file);
         }
 
         let (notify_tx, notify_rx) = mpsc::unbounded_channel::<()>();
@@ -123,11 +139,10 @@ pub fn spawn_client_log_watcher(
             .filter(|p| !p.as_os_str().is_empty())
             .map(std::path::Path::to_path_buf)
             .unwrap_or_else(|| path.clone());
-        let mut watched_ok = false;
-        if let Some(w) = watcher.as_mut() {
-            watched_ok = w.watch(&watch_target, RecursiveMode::NonRecursive).is_ok()
-                || w.watch(&path, RecursiveMode::NonRecursive).is_ok();
-        }
+        let watched_ok = watcher.as_mut().is_some_and(|w| {
+            w.watch(&watch_target, RecursiveMode::NonRecursive).is_ok()
+                || w.watch(&path, RecursiveMode::NonRecursive).is_ok()
+        });
         let fallback_ms = if watched_ok { 5_000 } else { 1_000 };
         let mut fallback_tick = tokio::time::interval(Duration::from_millis(fallback_ms));
         fallback_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -163,30 +178,23 @@ pub fn spawn_client_log_watcher(
                 continue;
             };
 
-            let mut need_reopen = file_opt.is_none();
+            let mut need_reopen = file_opt.is_none() || path_meta.len() < offset;
             #[cfg(unix)]
-            {
-                if Some(metadata_file_id(&path_meta)) != file_id {
-                    need_reopen = true;
-                }
-            }
-            if path_meta.len() < offset {
+            if Some(metadata_file_id(&path_meta)) != file_id {
                 need_reopen = true;
             }
 
             if need_reopen {
-                match tokio::fs::File::open(&path).await {
-                    Ok(f) => {
-                        #[cfg(unix)]
-                        {
-                            file_id = Some(metadata_file_id(&path_meta));
-                        }
-                        offset = path_meta.len().saturating_sub(512 * 1024);
-                        partial.clear();
-                        file_opt = Some(f);
-                    }
-                    Err(_) => continue,
+                let Some(opened) = open_log_file(&path).await else {
+                    continue;
+                };
+                #[cfg(unix)]
+                {
+                    file_id = Some(opened.file_id);
                 }
+                offset = opened.len.saturating_sub(TAIL_WINDOW_BYTES);
+                partial.clear();
+                file_opt = Some(opened.file);
             } else if path_meta.len() == offset {
                 continue;
             }

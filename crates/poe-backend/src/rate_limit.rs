@@ -67,102 +67,62 @@ impl Default for GggRateLimiter {
     }
 }
 
+fn window_effective_used(
+    win: &RateLimitWindow,
+    local_hits: &VecDeque<Instant>,
+    now: Instant,
+    decay_ref: Option<Instant>,
+) -> (u32, u32, bool) {
+    let cutoff = now
+        .checked_sub(Duration::from_secs(win.period_secs))
+        .unwrap_or(now);
+    let local_count = local_hits.iter().filter(|&&t| t > cutoff).count() as u32;
+    let srv_expired = decay_ref
+        .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(win.period_secs));
+    let effective = local_count.max(if srv_expired { 0 } else { win.server_hits });
+    (local_count, effective, srv_expired)
+}
+
 impl GggRateLimiter {
-    pub fn new() -> Self {
-        // Conservative initial defaults matching GGG's character-window endpoints before the
-        // first real response headers arrive and overwrite them with exact server limits.
-        let defaults = vec![
-            RateLimitWindow {
-                max_hits: 15,
-                period_secs: 10,
-                server_hits: 0,
-            },
-            RateLimitWindow {
-                max_hits: 40,
-                period_secs: 60,
-                server_hits: 0,
-            },
-        ];
+    fn with_defaults(windows: &[(u32, u64)], min_spacing: Duration) -> Self {
         Self {
             inner: Arc::new(Mutex::new(LimiterInner {
-                windows: defaults,
+                windows: windows
+                    .iter()
+                    .map(|&(max_hits, period_secs)| RateLimitWindow {
+                        max_hits,
+                        period_secs,
+                        server_hits: 0,
+                    })
+                    .collect(),
                 local_hits: VecDeque::new(),
                 blocked_until: None,
                 pacing_until: None,
                 pacing_reason: None,
                 last_request_at: None,
                 last_server_update: None,
-                min_spacing: Duration::from_millis(850),
+                min_spacing,
                 total_requests_sent: 0,
                 total_429s: 0,
             })),
         }
+    }
+
+    pub fn new() -> Self {
+        // Conservative initial defaults matching GGG's character-window endpoints before the
+        // first real response headers arrive and overwrite them with exact server limits.
+        Self::with_defaults(&[(15, 10), (40, 60)], Duration::from_millis(850))
     }
 
     /// Dedicated conservative pacer for GGG Trade Search API (`POST /api/trade/search/...`),
     /// matching GGG's `5:10:60, 15:60:300, 30:300:1800` IP limits until real headers arrive.
     pub fn new_trade_search() -> Self {
-        let defaults = vec![
-            RateLimitWindow {
-                max_hits: 5,
-                period_secs: 10,
-                server_hits: 0,
-            },
-            RateLimitWindow {
-                max_hits: 15,
-                period_secs: 60,
-                server_hits: 0,
-            },
-            RateLimitWindow {
-                max_hits: 30,
-                period_secs: 300,
-                server_hits: 0,
-            },
-        ];
-        Self {
-            inner: Arc::new(Mutex::new(LimiterInner {
-                windows: defaults,
-                local_hits: VecDeque::new(),
-                blocked_until: None,
-                pacing_until: None,
-                pacing_reason: None,
-                last_request_at: None,
-                last_server_update: None,
-                min_spacing: Duration::from_millis(2200),
-                total_requests_sent: 0,
-                total_429s: 0,
-            })),
-        }
+        Self::with_defaults(&[(5, 10), (15, 60), (30, 300)], Duration::from_millis(2200))
     }
 
     /// Dedicated conservative pacer for GGG Trade Fetch API (`GET /api/trade/fetch/...`).
     pub fn new_trade_fetch() -> Self {
-        let defaults = vec![
-            RateLimitWindow {
-                max_hits: 6,
-                period_secs: 4,
-                server_hits: 0,
-            },
-            RateLimitWindow {
-                max_hits: 16,
-                period_secs: 12,
-                server_hits: 0,
-            },
-        ];
-        Self {
-            inner: Arc::new(Mutex::new(LimiterInner {
-                windows: defaults,
-                local_hits: VecDeque::new(),
-                blocked_until: None,
-                pacing_until: None,
-                pacing_reason: None,
-                last_request_at: None,
-                last_server_update: None,
-                min_spacing: Duration::from_millis(850),
-                total_requests_sent: 0,
-                total_429s: 0,
-            })),
-        }
+        Self::with_defaults(&[(6, 4), (16, 12)], Duration::from_millis(850))
     }
 
     /// Slow-mode cancellable wait: sleeps cleanly until any active 429 penalty or GGG rolling window
@@ -209,22 +169,15 @@ impl GggRateLimiter {
 
                     let mut wait: Option<(Duration, String)> = None;
                     for win in windows.iter_mut() {
-                        let cutoff = now
-                            .checked_sub(Duration::from_secs(win.period_secs))
-                            .unwrap_or(now);
-                        let local_count = local_hits.iter().filter(|&&t| t > cutoff).count() as u32;
-
-                        // Decay stale server_hits once the full rolling window has passed since the last response.
-                        if last_srv.is_some_and(|t| {
-                            now.saturating_duration_since(t) >= Duration::from_secs(win.period_secs)
-                        }) {
+                        let (local_count, effective_used, srv_expired) =
+                            window_effective_used(win, local_hits, now, last_srv);
+                        if srv_expired {
                             win.server_hits = 0;
                         }
                         // Leave a 2-request safety buffer on larger windows (or 1 on tiny windows)
                         // so simultaneous trading/browser activity on the same account never trips 429.
                         let safety = if win.max_hits >= 10 { 2 } else { 1 };
                         let budget = win.max_hits.saturating_sub(safety).max(1);
-                        let effective_used = local_count.max(win.server_hits);
                         if effective_used >= budget {
                             let release_wait = if local_count >= budget {
                                 // Exact timestamp whose expiry brings `local_count` below `budget`.
@@ -396,20 +349,9 @@ impl GggRateLimiter {
         prune_local_hits(local_hits, windows, now);
 
         let mut rules = Vec::with_capacity(windows.len());
+        let decay_ref = last_srv.or(last_req);
         for win in windows {
-            let cutoff = now
-                .checked_sub(Duration::from_secs(win.period_secs))
-                .unwrap_or(now);
-            let local_count = local_hits.iter().filter(|&&t| t > cutoff).count() as u32;
-            // Decay server_hits once the window has fully elapsed since the last server response
-            let srv_expired = last_srv
-                .or(last_req)
-                .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(win.period_secs));
-            let used = if local_count == 0 && srv_expired {
-                0
-            } else {
-                local_count.max(if srv_expired { 0 } else { win.server_hits })
-            };
+            let (_, used, _) = window_effective_used(win, local_hits, now, decay_ref);
             rules.push((used, win.max_hits, win.period_secs));
         }
 

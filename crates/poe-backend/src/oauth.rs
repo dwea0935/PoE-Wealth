@@ -385,6 +385,32 @@ pub async fn run_ggg_oauth_pkce_flow(
     exchange_oauth_code(client, cid, &auth_code, &redirect_uri, &code_verifier).await
 }
 
+async fn post_token_endpoint(
+    client: &reqwest::Client,
+    form: &[(&str, &str)],
+    action: &str,
+) -> Result<TokenEndpointResponse> {
+    let resp = client
+        .post(GGG_OAUTH_TOKEN_URL)
+        .header("User-Agent", crate::app_info::GGG_USER_AGENT)
+        .timeout(std::time::Duration::from_secs(20))
+        .form(form)
+        .send()
+        .await
+        .with_context(|| format!("Failed reaching GGG OAuth {action} endpoint"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        bail!(
+            "GGG OAuth token {action} failed (HTTP {}): {}",
+            status.as_u16(),
+            text.chars().take(180).collect::<String>()
+        );
+    }
+    serde_json::from_str(&text)
+        .with_context(|| format!("Invalid JSON from GGG OAuth {action} endpoint"))
+}
+
 async fn exchange_oauth_code(
     client: &reqwest::Client,
     client_id: &str,
@@ -392,32 +418,19 @@ async fn exchange_oauth_code(
     redirect_uri: &str,
     code_verifier: &str,
 ) -> Result<OAuthTokenBundle> {
-    let resp = client
-        .post(GGG_OAUTH_TOKEN_URL)
-        .header("User-Agent", crate::app_info::GGG_USER_AGENT)
-        .timeout(std::time::Duration::from_secs(20))
-        .form(&[
+    let parsed = post_token_endpoint(
+        client,
+        &[
             ("client_id", client_id),
             ("grant_type", "authorization_code"),
             ("code", code),
             ("redirect_uri", redirect_uri),
             ("scope", GGG_OAUTH_SCOPES),
             ("code_verifier", code_verifier),
-        ])
-        .send()
-        .await
-        .context("Failed reaching GGG OAuth token endpoint")?;
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        bail!(
-            "GGG OAuth token exchange failed (HTTP {}): {}",
-            status.as_u16(),
-            text.chars().take(180).collect::<String>()
-        );
-    }
-    let parsed: TokenEndpointResponse =
-        serde_json::from_str(&text).context("Invalid JSON from GGG OAuth token endpoint")?;
+        ],
+        "exchange",
+    )
+    .await?;
     let ttl = parsed.expires_in.unwrap_or(3600).max(60);
     Ok(OAuthTokenBundle {
         client_id: client_id.to_string(),
@@ -438,47 +451,29 @@ pub async fn refresh_oauth_token(
     if !bundle.can_refresh() {
         bail!("OAuth refresh token unavailable; sign in again.");
     }
-    let resp = client
-        .post(GGG_OAUTH_TOKEN_URL)
-        .header("User-Agent", crate::app_info::GGG_USER_AGENT)
-        .timeout(std::time::Duration::from_secs(20))
-        .form(&[
+    let parsed = post_token_endpoint(
+        client,
+        &[
             ("client_id", bundle.client_id.as_str()),
             ("grant_type", "refresh_token"),
             ("refresh_token", bundle.refresh_token.as_str()),
-        ])
-        .send()
-        .await
-        .context("Failed reaching GGG OAuth refresh endpoint")?;
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        bail!(
-            "GGG OAuth token refresh failed (HTTP {}): {}",
-            status.as_u16(),
-            text.chars().take(180).collect::<String>()
-        );
-    }
-    let parsed: TokenEndpointResponse =
-        serde_json::from_str(&text).context("Invalid JSON from GGG OAuth refresh endpoint")?;
+        ],
+        "refresh",
+    )
+    .await?;
     let ttl = parsed.expires_in.unwrap_or(3600).max(60);
+    let non_empty = |v: Option<String>, fallback: &str| {
+        v.filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| fallback.to_string())
+    };
     Ok(OAuthTokenBundle {
         client_id: bundle.client_id.clone(),
         access_token: parsed.access_token,
-        refresh_token: parsed
-            .refresh_token
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| bundle.refresh_token.clone()),
+        refresh_token: non_empty(parsed.refresh_token, &bundle.refresh_token),
         expires_at: Utc::now() + Duration::seconds(ttl),
         scope: parsed.scope.unwrap_or_else(|| bundle.scope.clone()),
-        account_name: parsed
-            .username
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| bundle.account_name.clone()),
-        account_uuid: parsed
-            .sub
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| bundle.account_uuid.clone()),
+        account_name: non_empty(parsed.username, &bundle.account_name),
+        account_uuid: non_empty(parsed.sub, &bundle.account_uuid),
     })
 }
 

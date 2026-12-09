@@ -74,13 +74,72 @@ pub(crate) fn emit_login_result(payload: &WebLoginResult) {
     }
 }
 
-#[cfg(all(target_os = "windows", target_env = "msvc"))]
-fn remove_profile_dir_with_retry(dir: &std::path::Path) {
-    for _ in 0..10 {
-        if !dir.exists() || std::fs::remove_dir_all(dir).is_ok() {
-            break;
+pub(crate) enum CaptureStep {
+    Wait,
+    NavigateAccount(&'static str),
+    Complete(WebLoginResult),
+}
+
+/// Shared session-capture state machine used by WebKitGTK, WebView2, and Chromium CDP backends.
+pub(crate) fn decide_capture_step(
+    poesessid: Option<String>,
+    account_raw: &str,
+    navigated_to_account: &mut bool,
+    force_manual_nav: bool,
+) -> CaptureStep {
+    let Some(poesessid) = poesessid else {
+        if !*navigated_to_account || force_manual_nav {
+            *navigated_to_account = true;
+            return CaptureStep::NavigateAccount(
+                "Signed in, loading account profile to capture session...",
+            );
         }
-        std::thread::sleep(std::time::Duration::from_millis(80));
+        return CaptureStep::Wait;
+    };
+    let account = account_raw.trim();
+    if account.is_empty() && !*navigated_to_account {
+        *navigated_to_account = true;
+        return CaptureStep::NavigateAccount(
+            "Authenticated, resolving Path of Exile account name...",
+        );
+    }
+    CaptureStep::Complete(WebLoginResult {
+        poesessid,
+        account_name: (!account.is_empty()).then(|| account.to_string()),
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+struct TempProfileGuard {
+    dir: std::path::PathBuf,
+    retries: usize,
+    delay_ms: u64,
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+impl TempProfileGuard {
+    fn new(dir: std::path::PathBuf, retries: usize, delay_ms: u64) -> Self {
+        Self {
+            dir,
+            retries,
+            delay_ms,
+        }
+    }
+
+    fn cleanup(&self) {
+        for _ in 0..self.retries {
+            if !self.dir.exists() || std::fs::remove_dir_all(&self.dir).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(self.delay_ms));
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+impl Drop for TempProfileGuard {
+    fn drop(&mut self) {
+        self.cleanup();
     }
 }
 
@@ -109,6 +168,7 @@ pub fn run_login_window() -> anyhow::Result<()> {
         std::process::id()
     ));
     let _ = std::fs::create_dir_all(&profile_dir);
+    let profile_guard = TempProfileGuard::new(profile_dir.clone(), 10, 80);
 
     let event_loop = EventLoopBuilder::<LoginEvent>::with_user_event().build();
     let proxy_load = event_loop.create_proxy();
@@ -125,7 +185,7 @@ pub fn run_login_window() -> anyhow::Result<()> {
     };
 
     let window = WindowBuilder::new()
-        .with_title("Sign in to Path of Exile — PoE Wealth")
+        .with_title("Sign in to Path of Exile - PoE Wealth")
         .with_inner_size(LogicalSize::new(980.0, 740.0))
         .with_theme(Some(Theme::Dark))
         .with_window_icon(win_icon)
@@ -147,7 +207,7 @@ pub fn run_login_window() -> anyhow::Result<()> {
         })
         .build(&window)
         .map_err(|e| {
-            remove_profile_dir_with_retry(&profile_dir);
+            profile_guard.cleanup();
             anyhow::anyhow!("Failed initializing Microsoft Edge WebView2: {e}")
         })?;
 
@@ -186,13 +246,13 @@ pub fn run_login_window() -> anyhow::Result<()> {
                 // `msedgewebview2.exe` releases its exclusive Win32 locks cleanly.
                 drop(webview_opt.take());
                 drop(web_context_opt.take());
-                remove_profile_dir_with_retry(&profile_dir);
+                profile_guard.cleanup();
                 *control_flow = ControlFlow::Exit;
             }
             Event::LoopDestroyed => {
                 drop(webview_opt.take());
                 drop(web_context_opt.take());
-                remove_profile_dir_with_retry(&profile_dir);
+                profile_guard.cleanup();
             }
             Event::UserEvent(LoginEvent::PageFinished(url)) if !emitted => {
                 if let Some(ref wv) = webview_opt {
@@ -230,30 +290,20 @@ pub fn run_login_window() -> anyhow::Result<()> {
                     }
                 }
 
-                let Some(poesessid) = found_sess else {
-                    if !navigated_to_account {
-                        navigated_to_account = true;
+                match decide_capture_step(found_sess, &probe.account, &mut navigated_to_account, false) {
+                    CaptureStep::Wait => {}
+                    CaptureStep::NavigateAccount(_) => {
                         let _ = wv.load_url(POE_ACCOUNT_URL);
                     }
-                    return;
-                };
-
-                let account = probe.account.trim().to_string();
-                if account.is_empty() && !navigated_to_account {
-                    navigated_to_account = true;
-                    let _ = wv.load_url(POE_ACCOUNT_URL);
-                    return;
+                    CaptureStep::Complete(result) => {
+                        emitted = true;
+                        emit_login_result(&result);
+                        drop(webview_opt.take());
+                        drop(web_context_opt.take());
+                        profile_guard.cleanup();
+                        *control_flow = ControlFlow::Exit;
+                    }
                 }
-
-                emitted = true;
-                emit_login_result(&WebLoginResult {
-                    poesessid,
-                    account_name: (!account.is_empty()).then_some(account),
-                });
-                drop(webview_opt.take());
-                drop(web_context_opt.take());
-                remove_profile_dir_with_retry(&profile_dir);
-                *control_flow = ControlFlow::Exit;
             }
             _ => {}
         }
@@ -270,7 +320,7 @@ pub fn run_login_window() -> anyhow::Result<()> {
     all(target_os = "windows", not(target_env = "msvc")),
     test
 ))]
-mod win_cdp {
+mod chromium_cdp {
     use super::*;
     use std::io::Read;
     #[cfg(any(
@@ -602,7 +652,7 @@ pub fn run_login_window() -> anyhow::Result<()> {
     #[cfg(target_os = "windows")]
     use std::os::windows::process::CommandExt;
 
-    let browser = win_cdp::find_chromium_browser().ok_or_else(|| {
+    let browser = chromium_cdp::find_chromium_browser().ok_or_else(|| {
         #[cfg(target_os = "linux")]
         {
             anyhow::anyhow!(
@@ -623,18 +673,6 @@ pub fn run_login_window() -> anyhow::Result<()> {
         listener.local_addr()?.port()
     };
 
-    struct TempProfileGuard(std::path::PathBuf);
-    impl Drop for TempProfileGuard {
-        fn drop(&mut self) {
-            for _ in 0..8 {
-                if !self.0.exists() || std::fs::remove_dir_all(&self.0).is_ok() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(120));
-            }
-        }
-    }
-
     let profile_dir = std::env::temp_dir().join(format!(
         "poe-wealth-login-{}-{}",
         std::process::id(),
@@ -646,7 +684,7 @@ pub fn run_login_window() -> anyhow::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&profile_dir, std::fs::Permissions::from_mode(0o700));
     }
-    let _profile_guard = TempProfileGuard(profile_dir.clone());
+    let _profile_guard = TempProfileGuard::new(profile_dir.clone(), 8, 120);
 
     let mut cmd = std::process::Command::new(&browser);
     cmd.arg(format!("--app={POE_LOGIN_URL}"))
@@ -687,7 +725,7 @@ pub fn run_login_window() -> anyhow::Result<()> {
     let mut ever_connected = false;
     let mut disconnected_ticks = 0u32;
     let mut navigated_to_account = false;
-    let mut cached_ws: Option<(String, win_cdp::LoopbackWs)> = None;
+    let mut cached_ws: Option<(String, chromium_cdp::LoopbackWs)> = None;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
 
     while std::time::Instant::now() < deadline {
@@ -697,7 +735,7 @@ pub fn run_login_window() -> anyhow::Result<()> {
             break;
         }
 
-        let targets = match win_cdp::http_get_localhost_json(port, "/json/list") {
+        let targets = match chromium_cdp::http_get_localhost_json(port, "/json/list") {
             Ok(val) => {
                 ever_connected = true;
                 disconnected_ticks = 0;
@@ -731,7 +769,7 @@ pub fn run_login_window() -> anyhow::Result<()> {
         let Some(ws_url) = target.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) else {
             continue;
         };
-        let Some(ws_path) = win_cdp::extract_ws_path(ws_url) else {
+        let Some(ws_path) = chromium_cdp::extract_ws_path(ws_url) else {
             continue;
         };
 
@@ -740,7 +778,7 @@ pub fn run_login_window() -> anyhow::Result<()> {
             .as_ref()
             .is_none_or(|(p, _)| p.as_str() != ws_path)
         {
-            match win_cdp::LoopbackWs::connect(port, ws_path) {
+            match chromium_cdp::LoopbackWs::connect(port, ws_path) {
                 Ok(ws) => cached_ws = Some((ws_path.to_string(), ws)),
                 Err(_) => {
                     cached_ws = None;
@@ -762,7 +800,7 @@ pub fn run_login_window() -> anyhow::Result<()> {
             cached_ws = None;
             continue;
         };
-        let Some(probe) = win_cdp::extract_dom_probe_from_cdp(&eval_json) else {
+        let Some(probe) = chromium_cdp::extract_dom_probe_from_cdp(&eval_json) else {
             continue;
         };
         if !probe.logged_in {
@@ -777,48 +815,38 @@ pub fn run_login_window() -> anyhow::Result<()> {
                 }),
             )
             .ok()
-            .and_then(|v| win_cdp::extract_poesessid_from_cdp(&v));
+            .and_then(|v| chromium_cdp::extract_poesessid_from_cdp(&v));
 
         if sess_opt.is_none() {
             sess_opt = ws
                 .call("Storage.getCookies", serde_json::json!({}))
                 .ok()
-                .and_then(|v| win_cdp::extract_poesessid_from_cdp(&v));
+                .and_then(|v| chromium_cdp::extract_poesessid_from_cdp(&v));
         }
 
-        let Some(poesessid) = sess_opt else {
-            if !navigated_to_account {
-                navigated_to_account = true;
+        let had_sess = sess_opt.is_some();
+        match decide_capture_step(sess_opt, &probe.account, &mut navigated_to_account, false) {
+            CaptureStep::Wait => continue,
+            CaptureStep::NavigateAccount(_) => {
                 let _ = ws.call(
                     "Page.navigate",
                     serde_json::json!({ "url": POE_ACCOUNT_URL }),
                 );
+                if had_sess {
+                    std::thread::sleep(std::time::Duration::from_millis(900));
+                }
+                continue;
             }
-            continue;
-        };
-
-        let account = probe.account.trim().to_string();
-        if account.is_empty() && !navigated_to_account {
-            navigated_to_account = true;
-            let _ = ws.call(
-                "Page.navigate",
-                serde_json::json!({ "url": POE_ACCOUNT_URL }),
-            );
-            std::thread::sleep(std::time::Duration::from_millis(900));
-            continue;
+            CaptureStep::Complete(result) => {
+                // Gracefully close the isolated browser window before emitting auth result
+                let _ = ws.call("Browser.close", serde_json::json!({}));
+                std::thread::sleep(std::time::Duration::from_millis(180));
+                drop(cached_ws);
+                drop(child_guard);
+                emit_login_result(&result);
+                return Ok(());
+            }
         }
-
-        // Gracefully close the isolated browser window before emitting auth result
-        let _ = ws.call("Browser.close", serde_json::json!({}));
-        std::thread::sleep(std::time::Duration::from_millis(180));
-        drop(cached_ws);
-        drop(child_guard);
-
-        emit_login_result(&WebLoginResult {
-            poesessid,
-            account_name: (!account.is_empty()).then_some(account),
-        });
-        return Ok(());
     }
 
     Ok(())
@@ -940,14 +968,14 @@ mod tests {
     #[test]
     fn windows_cdp_websocket_framing_and_cookie_extraction_work() {
         let payload = br#"{"id":1,"method":"Network.getCookies"}"#;
-        let frame = win_cdp::ws_encode_masked_text_frame(payload, [0x12, 0x34, 0x56, 0x78]);
+        let frame = chromium_cdp::ws_encode_masked_text_frame(payload, [0x12, 0x34, 0x56, 0x78]);
         let mut cursor = std::io::Cursor::new(frame);
-        let (opcode, decoded) = win_cdp::ws_read_frame(&mut cursor).unwrap();
+        let (opcode, decoded) = chromium_cdp::ws_read_frame(&mut cursor).unwrap();
         assert_eq!(opcode, 0x1);
         assert_eq!(decoded, payload);
 
         assert_eq!(
-            win_cdp::extract_ws_path("ws://127.0.0.1:51234/devtools/page/ABC123"),
+            chromium_cdp::extract_ws_path("ws://127.0.0.1:51234/devtools/page/ABC123"),
             Some("/devtools/page/ABC123")
         );
 
@@ -961,7 +989,7 @@ mod tests {
             }
         });
         assert_eq!(
-            win_cdp::extract_poesessid_from_cdp(&cookie_resp).as_deref(),
+            chromium_cdp::extract_poesessid_from_cdp(&cookie_resp).as_deref(),
             Some("0123456789abcdef0123456789abcdef")
         );
 
@@ -974,7 +1002,7 @@ mod tests {
                 }
             }
         });
-        let probe = win_cdp::extract_dom_probe_from_cdp(&dom_resp).unwrap();
+        let probe = chromium_cdp::extract_dom_probe_from_cdp(&dom_resp).unwrap();
         assert!(probe.logged_in);
         assert_eq!(probe.account, "Exile#4242");
     }
@@ -1007,7 +1035,7 @@ mod tests {
             sock.flush().unwrap();
 
             // Read the client's masked RPC request and send matching id=1 reply.
-            let (_op, _req) = win_cdp::ws_read_frame(&mut sock).unwrap();
+            let (_op, _req) = chromium_cdp::ws_read_frame(&mut sock).unwrap();
             let reply = br#"{"id":1,"result":{"ok":true}}"#;
             let mut out = vec![0x81, reply.len() as u8];
             out.extend_from_slice(reply);
@@ -1015,7 +1043,7 @@ mod tests {
             sock.flush().unwrap();
         });
 
-        let mut ws = win_cdp::LoopbackWs::connect(port, "/devtools/page/TEST").unwrap();
+        let mut ws = chromium_cdp::LoopbackWs::connect(port, "/devtools/page/TEST").unwrap();
         let resp = ws.call("Test.ping", serde_json::json!({})).unwrap();
         assert_eq!(resp["result"]["ok"], serde_json::json!(true));
         server.join().unwrap();

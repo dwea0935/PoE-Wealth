@@ -388,6 +388,10 @@ impl Default for WindowGeometry {
     }
 }
 
+fn parse_finite_f32(val: &str) -> Option<f32> {
+    val.parse::<f32>().ok().filter(|n| n.is_finite())
+}
+
 pub fn parse_window_ini(raw: &str) -> WindowGeometry {
     let mut g = WindowGeometry::default();
     let mut in_window = true;
@@ -396,8 +400,7 @@ pub fn parse_window_ini(raw: &str) -> WindowGeometry {
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
             continue;
         }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            let sec = &trimmed[1..trimmed.len() - 1];
+        if let Some(sec) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
             in_window = sec.trim().eq_ignore_ascii_case("window");
             continue;
         }
@@ -407,36 +410,23 @@ pub fn parse_window_ini(raw: &str) -> WindowGeometry {
         let Some((k, v)) = trimmed.split_once('=') else {
             continue;
         };
-        let key = k.trim().to_ascii_lowercase();
         let val = v.trim();
-        match key.as_str() {
+        match k.trim().to_ascii_lowercase().as_str() {
             "width" => {
-                if let Ok(n) = val.parse::<f32>() {
-                    if n.is_finite() {
-                        g.width = n.clamp(MIN_WINDOW_WIDTH, 16384.0);
-                    }
+                if let Some(n) = parse_finite_f32(val) {
+                    g.width = n.clamp(MIN_WINDOW_WIDTH, 16384.0);
                 }
             }
             "height" => {
-                if let Ok(n) = val.parse::<f32>() {
-                    if n.is_finite() {
-                        g.height = n.clamp(MIN_WINDOW_HEIGHT, 16384.0);
-                    }
+                if let Some(n) = parse_finite_f32(val) {
+                    g.height = n.clamp(MIN_WINDOW_HEIGHT, 16384.0);
                 }
             }
             "x" => {
-                if let Ok(n) = val.parse::<f32>() {
-                    if n.is_finite() && (-16384.0..=16384.0).contains(&n) {
-                        g.x = Some(n);
-                    }
-                }
+                g.x = parse_finite_f32(val).filter(|n| (-16384.0..=16384.0).contains(n));
             }
             "y" => {
-                if let Ok(n) = val.parse::<f32>() {
-                    if n.is_finite() && (-16384.0..=16384.0).contains(&n) {
-                        g.y = Some(n);
-                    }
-                }
+                g.y = parse_finite_f32(val).filter(|n| (-16384.0..=16384.0).contains(n));
             }
             "maximized" => {
                 g.maximized = matches!(val.to_ascii_lowercase().as_str(), "true" | "1" | "yes");
@@ -459,19 +449,24 @@ pub fn parse_window_ini(raw: &str) -> WindowGeometry {
 }
 
 pub fn format_window_ini(g: &WindowGeometry) -> String {
-    let mut out = String::from("[window]\n");
-    out.push_str(&format!("width={}\n", g.width.round() as i32));
-    out.push_str(&format!("height={}\n", g.height.round() as i32));
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(160);
+    let _ = writeln!(out, "[window]");
+    let _ = writeln!(out, "width={}", g.width.round() as i32);
+    let _ = writeln!(out, "height={}", g.height.round() as i32);
     if let Some(x) = g.x {
-        out.push_str(&format!("x={}\n", x.round() as i32));
+        let _ = writeln!(out, "x={}", x.round() as i32);
     }
     if let Some(y) = g.y {
-        out.push_str(&format!("y={}\n", y.round() as i32));
+        let _ = writeln!(out, "y={}", y.round() as i32);
     }
-    out.push_str(&format!("maximized={}\n", g.maximized));
-    let norm_tabs = normalize_tab_order(&g.tab_order);
-    out.push_str(&format!("tab_order={}\n", norm_tabs.join(",")));
-    out.push_str(&format!("game_mode={}\n", g.game_mode.as_str()));
+    let _ = writeln!(out, "maximized={}", g.maximized);
+    let _ = writeln!(
+        out,
+        "tab_order={}",
+        normalize_tab_order(&g.tab_order).join(",")
+    );
+    let _ = writeln!(out, "game_mode={}", g.game_mode.as_str());
     out
 }
 
@@ -568,20 +563,22 @@ pub fn history_path() -> PathBuf {
     app_data_dir().join("net_worth_history.jsonl")
 }
 
-pub fn price_cache_path(league: &str) -> PathBuf {
-    let safe: String = league
+fn sanitize_league_cache_key(league: &str) -> String {
+    league
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
-    app_data_dir().join(format!("prices_{safe}.json"))
+        .collect()
+}
+
+pub fn price_cache_path(league: &str) -> PathBuf {
+    app_data_dir().join(format!("prices_{}.json", sanitize_league_cache_key(league)))
 }
 
 pub fn poe2_price_cache_path(league: &str) -> PathBuf {
-    let safe: String = league
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
-    app_data_dir().join(format!("poe2_prices_{safe}.json"))
+    app_data_dir().join(format!(
+        "poe2_prices_{}.json",
+        sanitize_league_cache_key(league)
+    ))
 }
 
 /// Parses `config.json` and migrates legacy v1 (`target -> pay`) currency rate pairs once into
@@ -660,26 +657,7 @@ pub fn save_oauth_tokens(bundle: Option<&crate::models::auth::OAuthTokenBundle>)
 
 /// Best-effort cross-platform auto-detection of Path of Exile 2's `logs/Client.txt`.
 pub fn guess_poe2_client_log_path() -> Option<PathBuf> {
-    let home = home_dir();
-    let mut candidates = Vec::new();
-    for lib in discover_steam_libraries(&home) {
-        candidates.push(lib.join("steamapps/common/Path of Exile 2/logs/Client.txt"));
-    }
-    #[cfg(target_os = "windows")]
-    {
-        for drive in ['C', 'D', 'E', 'F', 'G'] {
-            candidates.push(PathBuf::from(format!(
-                "{drive}:\\Program Files (x86)\\Grinding Gear Games\\Path of Exile 2\\logs\\Client.txt"
-            )));
-            candidates.push(PathBuf::from(format!(
-                "{drive}:\\Program Files\\Grinding Gear Games\\Path of Exile 2\\logs\\Client.txt"
-            )));
-            candidates.push(PathBuf::from(format!(
-                "{drive}:\\Program Files (x86)\\Steam\\steamapps\\common\\Path of Exile 2\\logs\\Client.txt"
-            )));
-        }
-    }
-    candidates.into_iter().find(|p| p.is_file())
+    guess_game_client_log_path("Path of Exile 2", false)
 }
 
 pub fn save_config(cfg: &AppConfig) -> Result<()> {
@@ -749,54 +727,20 @@ pub fn parse_library_folders_vdf(vdf_text: &str) -> Vec<PathBuf> {
 
 fn discover_steam_libraries(home: &Path) -> Vec<PathBuf> {
     #[cfg(target_os = "windows")]
-    let vdf_candidates: Vec<PathBuf> = {
-        let _ = home;
-        let mut v = Vec::new();
-        for env_key in ["ProgramFiles(x86)", "ProgramFiles"] {
-            if let Some(pf) = std::env::var_os(env_key) {
-                v.push(PathBuf::from(pf).join("Steam").join("steamapps").join("libraryfolders.vdf"));
-            }
-        }
-        for drive in ["C:", "D:", "E:", "F:"] {
-            v.push(PathBuf::from(format!("{drive}\\Program Files (x86)\\Steam\\steamapps\\libraryfolders.vdf")));
-            v.push(PathBuf::from(format!("{drive}\\Steam\\steamapps\\libraryfolders.vdf")));
-            v.push(PathBuf::from(format!("{drive}\\SteamLibrary\\steamapps\\libraryfolders.vdf")));
-        }
-        v
-    };
-    #[cfg(not(target_os = "windows"))]
-    let vdf_candidates: Vec<PathBuf> = vec![
-        home.join(".local/share/Steam/steamapps/libraryfolders.vdf"),
-        home.join(".steam/steam/steamapps/libraryfolders.vdf"),
-        home.join(
-            ".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/libraryfolders.vdf",
-        ),
-    ];
-
-    let mut libs = Vec::new();
-    for vdf_path in vdf_candidates {
-        if let Ok(contents) = std::fs::read_to_string(&vdf_path) {
-            for lib in parse_library_folders_vdf(&contents) {
-                if !libs.contains(&lib) {
-                    libs.push(lib);
-                }
-            }
-        }
-    }
-
-    #[cfg(target_os = "windows")]
     let default_roots: Vec<PathBuf> = {
-        let mut r = Vec::new();
+        let _ = home;
+        let mut roots = Vec::new();
         for env_key in ["ProgramFiles(x86)", "ProgramFiles"] {
             if let Some(pf) = std::env::var_os(env_key) {
-                r.push(PathBuf::from(pf).join("Steam"));
+                roots.push(PathBuf::from(pf).join("Steam"));
             }
         }
-        for drive in ["C:", "D:", "E:", "F:"] {
-            r.push(PathBuf::from(format!("{drive}\\Steam")));
-            r.push(PathBuf::from(format!("{drive}\\SteamLibrary")));
+        for drive in ['C', 'D', 'E', 'F'] {
+            roots.push(PathBuf::from(format!("{drive}:\\Program Files (x86)\\Steam")));
+            roots.push(PathBuf::from(format!("{drive}:\\Steam")));
+            roots.push(PathBuf::from(format!("{drive}:\\SteamLibrary")));
         }
-        r
+        roots
     };
     #[cfg(not(target_os = "windows"))]
     let default_roots: Vec<PathBuf> = vec![
@@ -805,6 +749,17 @@ fn discover_steam_libraries(home: &Path) -> Vec<PathBuf> {
         home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
     ];
 
+    let mut libs = Vec::new();
+    for root in &default_roots {
+        let vdf_path = root.join("steamapps").join("libraryfolders.vdf");
+        if let Ok(contents) = std::fs::read_to_string(&vdf_path) {
+            for lib in parse_library_folders_vdf(&contents) {
+                if !libs.contains(&lib) {
+                    libs.push(lib);
+                }
+            }
+        }
+    }
     for root in default_roots {
         if !libs.contains(&root) {
             libs.push(root);
@@ -813,14 +768,14 @@ fn discover_steam_libraries(home: &Path) -> Vec<PathBuf> {
     libs
 }
 
-pub fn guess_client_log_path() -> Option<PathBuf> {
+fn guess_game_client_log_path(game_dir: &str, include_poe1_extras: bool) -> Option<PathBuf> {
     let home = home_dir();
     let mut candidates: Vec<PathBuf> = discover_steam_libraries(&home)
         .into_iter()
         .map(|lib| {
             lib.join("steamapps")
                 .join("common")
-                .join("Path of Exile")
+                .join(game_dir)
                 .join("logs")
                 .join("Client.txt")
         })
@@ -834,36 +789,38 @@ pub fn guess_client_log_path() -> Option<PathBuf> {
                 candidates.push(
                     pf_path
                         .join("Grinding Gear Games")
-                        .join("Path of Exile")
+                        .join(game_dir)
                         .join("logs")
                         .join("Client.txt"),
                 );
-                candidates.push(
-                    pf_path
-                        .join("Epic Games")
-                        .join("PathOfExile")
-                        .join("logs")
-                        .join("Client.txt"),
-                );
+                if include_poe1_extras {
+                    candidates.push(
+                        pf_path
+                            .join("Epic Games")
+                            .join("PathOfExile")
+                            .join("logs")
+                            .join("Client.txt"),
+                    );
+                }
             }
         }
-        for drive in ["C:", "D:", "E:", "F:"] {
-            candidates.push(PathBuf::from(format!(
-                "{drive}\\Grinding Gear Games\\Path of Exile\\logs\\Client.txt"
-            )));
-            candidates.push(PathBuf::from(format!(
-                "{drive}\\Games\\Path of Exile\\logs\\Client.txt"
-            )));
-            candidates.push(PathBuf::from(format!(
-                "{drive}\\Path of Exile\\logs\\Client.txt"
-            )));
+        for drive in ['C', 'D', 'E', 'F', 'G'] {
+            for rel in [
+                format!("Program Files (x86)\\Grinding Gear Games\\{game_dir}"),
+                format!("Program Files\\Grinding Gear Games\\{game_dir}"),
+                format!("Grinding Gear Games\\{game_dir}"),
+                format!("Games\\{game_dir}"),
+                game_dir.to_string(),
+            ] {
+                candidates.push(PathBuf::from(format!("{drive}:\\{rel}\\logs\\Client.txt")));
+            }
         }
     }
     #[cfg(not(target_os = "windows"))]
-    {
-        candidates.push(home.join(
-            ".wine/drive_c/Program Files (x86)/Grinding Gear Games/Path of Exile/logs/Client.txt",
-        ));
+    if include_poe1_extras {
+        candidates.push(home.join(format!(
+            ".wine/drive_c/Program Files (x86)/Grinding Gear Games/{game_dir}/logs/Client.txt"
+        )));
     }
 
     let mut best: Option<(PathBuf, SystemTime)> = None;
@@ -871,14 +828,17 @@ pub fn guess_client_log_path() -> Option<PathBuf> {
         if let Ok(meta) = std::fs::metadata(&path) {
             if meta.is_file() {
                 let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                match &best {
-                    Some((_, bt)) if mtime <= *bt => {}
-                    _ => best = Some((path, mtime)),
+                if best.as_ref().is_none_or(|(_, bt)| mtime > *bt) {
+                    best = Some((path, mtime));
                 }
             }
         }
     }
     best.map(|(p, _)| p)
+}
+
+pub fn guess_client_log_path() -> Option<PathBuf> {
+    guess_game_client_log_path("Path of Exile", true)
 }
 
 #[cfg(test)]

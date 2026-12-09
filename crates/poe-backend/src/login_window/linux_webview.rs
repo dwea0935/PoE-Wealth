@@ -16,8 +16,8 @@ use std::io::Write;
 use std::ptr::{null, null_mut};
 
 use super::{
-    emit_login_result, is_login_or_auth_path, is_poe_host, DomProbe, WebLoginResult, AUTH_PROBE_JS,
-    POE_ACCOUNT_URL, POE_LOGIN_URL,
+    decide_capture_step, emit_login_result, is_login_or_auth_path, is_poe_host, CaptureStep,
+    DomProbe, AUTH_PROBE_JS, POE_ACCOUNT_URL, POE_LOGIN_URL,
 };
 
 const G_APPLICATION_NON_UNIQUE: c_int = 1 << 5;
@@ -107,45 +107,73 @@ const CANDIDATES: &[WebKitCandidate] = &[
     },
 ];
 
-enum GtkSpecificApi {
-    Gtk4 {
-        init_check: unsafe extern "C" fn() -> c_int,
-        window_set_child: unsafe extern "C" fn(*mut c_void, *mut c_void),
-        window_present: unsafe extern "C" fn(*mut c_void),
-        box_append: unsafe extern "C" fn(*mut c_void, *mut c_void),
-        widget_add_css_class: unsafe extern "C" fn(*mut c_void, *const c_char),
-        css_load_from_data: unsafe extern "C" fn(*mut c_void, *const c_char, isize),
-        gdk_display_get_default: unsafe extern "C" fn() -> *mut c_void,
-        style_add_provider_for_display:
-            unsafe extern "C" fn(*mut c_void, *mut c_void, c_uint),
-        webkit_network_session_new_ephemeral: unsafe extern "C" fn() -> *mut c_void,
-        webkit_network_session_get_cookie_manager:
-            unsafe extern "C" fn(*mut c_void) -> *mut c_void,
-        webkit_web_view_get_type: unsafe extern "C" fn() -> usize,
-    },
-    Gtk3 {
-        init_check: unsafe extern "C" fn(*mut c_int, *mut *mut *mut c_char) -> c_int,
-        container_add: unsafe extern "C" fn(*mut c_void, *mut c_void),
-        widget_show_all: unsafe extern "C" fn(*mut c_void),
-        box_pack_start: unsafe extern "C" fn(*mut c_void, *mut c_void, c_int, c_int, c_uint),
-        widget_get_style_context: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
-        style_context_add_class: unsafe extern "C" fn(*mut c_void, *const c_char),
-        css_load_from_data:
-            unsafe extern "C" fn(*mut c_void, *const c_char, isize, *mut *mut c_void) -> c_int,
-        gdk_screen_get_default: unsafe extern "C" fn() -> *mut c_void,
-        style_add_provider_for_screen:
-            unsafe extern "C" fn(*mut c_void, *mut c_void, c_uint),
-        webkit_web_context_new_ephemeral: unsafe extern "C" fn() -> *mut c_void,
-        webkit_web_context_get_cookie_manager:
-            unsafe extern "C" fn(*mut c_void) -> *mut c_void,
-        webkit_web_view_new_with_context: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
-        webkit_web_view_new_with_related_view: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
-    },
+/// Declares a dynamically-loaded C function table and generates its `load(&[*mut c_void]) -> Option<Self>`
+/// resolver in one place, avoiding field/type/symbol-name triplication across GTK3/GTK4/WebKit tables.
+macro_rules! define_dyn_table {
+    (
+        struct $name:ident {
+            $( $req:ident ($req_sym:literal) : $req_ty:ty, )*
+            $( ; optional: $( $opt:ident ($opt_sym:literal) : $opt_ty:ty, )* )?
+        }
+    ) => {
+        struct $name {
+            $( $req: $req_ty, )*
+            $( $( $opt: Option<$opt_ty>, )* )?
+        }
+
+        impl $name {
+            unsafe fn load(hs: &[*mut c_void]) -> Option<Self> {
+                Some(Self {
+                    $( $req: load_sym(hs, $req_sym)?, )*
+                    $( $( $opt: load_sym(hs, $opt_sym), )* )?
+                })
+            }
+        }
+    };
 }
 
-enum JsEvalApi {
-    Modern {
-        evaluate: unsafe extern "C" fn(
+define_dyn_table! {
+    struct Gtk4Api {
+        init_check("gtk_init_check"): unsafe extern "C" fn() -> c_int,
+        window_set_child("gtk_window_set_child"): unsafe extern "C" fn(*mut c_void, *mut c_void),
+        window_present("gtk_window_present"): unsafe extern "C" fn(*mut c_void),
+        box_append("gtk_box_append"): unsafe extern "C" fn(*mut c_void, *mut c_void),
+        widget_add_css_class("gtk_widget_add_css_class"): unsafe extern "C" fn(*mut c_void, *const c_char),
+        css_load_from_data("gtk_css_provider_load_from_data"): unsafe extern "C" fn(*mut c_void, *const c_char, isize),
+        gdk_display_get_default("gdk_display_get_default"): unsafe extern "C" fn() -> *mut c_void,
+        style_add_provider_for_display("gtk_style_context_add_provider_for_display"): unsafe extern "C" fn(*mut c_void, *mut c_void, c_uint),
+        webkit_network_session_new_ephemeral("webkit_network_session_new_ephemeral"): unsafe extern "C" fn() -> *mut c_void,
+        webkit_network_session_get_cookie_manager("webkit_network_session_get_cookie_manager"): unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+        webkit_web_view_get_type("webkit_web_view_get_type"): unsafe extern "C" fn() -> usize,
+    }
+}
+
+define_dyn_table! {
+    struct Gtk3Api {
+        init_check("gtk_init_check"): unsafe extern "C" fn(*mut c_int, *mut *mut *mut c_char) -> c_int,
+        container_add("gtk_container_add"): unsafe extern "C" fn(*mut c_void, *mut c_void),
+        widget_show_all("gtk_widget_show_all"): unsafe extern "C" fn(*mut c_void),
+        box_pack_start("gtk_box_pack_start"): unsafe extern "C" fn(*mut c_void, *mut c_void, c_int, c_int, c_uint),
+        widget_get_style_context("gtk_widget_get_style_context"): unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+        style_context_add_class("gtk_style_context_add_class"): unsafe extern "C" fn(*mut c_void, *const c_char),
+        css_load_from_data("gtk_css_provider_load_from_data"): unsafe extern "C" fn(*mut c_void, *const c_char, isize, *mut *mut c_void) -> c_int,
+        gdk_screen_get_default("gdk_screen_get_default"): unsafe extern "C" fn() -> *mut c_void,
+        style_add_provider_for_screen("gtk_style_context_add_provider_for_screen"): unsafe extern "C" fn(*mut c_void, *mut c_void, c_uint),
+        webkit_web_context_new_ephemeral("webkit_web_context_new_ephemeral"): unsafe extern "C" fn() -> *mut c_void,
+        webkit_web_context_get_cookie_manager("webkit_web_context_get_cookie_manager"): unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+        webkit_web_view_new_with_context("webkit_web_view_new_with_context"): unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+        webkit_web_view_new_with_related_view("webkit_web_view_new_with_related_view"): unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    }
+}
+
+enum GtkSpecificApi {
+    Gtk4(Gtk4Api),
+    Gtk3(Gtk3Api),
+}
+
+define_dyn_table! {
+    struct JsEvalModern {
+        evaluate("webkit_web_view_evaluate_javascript"): unsafe extern "C" fn(
             *mut c_void,
             *const c_char,
             isize,
@@ -155,91 +183,330 @@ enum JsEvalApi {
             GAsyncReadyCallback,
             *mut c_void,
         ),
-        finish: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> *mut c_void,
-    },
-    Legacy {
-        run: unsafe extern "C" fn(
+        finish("webkit_web_view_evaluate_javascript_finish"): unsafe extern "C" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> *mut c_void,
+    }
+}
+
+define_dyn_table! {
+    struct JsEvalLegacy {
+        run("webkit_web_view_run_javascript"): unsafe extern "C" fn(
             *mut c_void,
             *const c_char,
             *mut c_void,
             GAsyncReadyCallback,
             *mut c_void,
         ),
-        finish: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> *mut c_void,
-        result_get_js_value: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
-        result_unref: unsafe extern "C" fn(*mut c_void),
-    },
+        finish("webkit_web_view_run_javascript_finish"): unsafe extern "C" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> *mut c_void,
+        result_get_js_value("webkit_javascript_result_get_js_value"): unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+        result_unref("webkit_javascript_result_unref"): unsafe extern "C" fn(*mut c_void),
+    }
+}
+
+enum JsEvalApi {
+    Modern(JsEvalModern),
+    Legacy(JsEvalLegacy),
+}
+
+define_dyn_table! {
+    struct CommonApi {
+        g_free("g_free"): unsafe extern "C" fn(*mut c_void),
+        g_timeout_add("g_timeout_add"): unsafe extern "C" fn(c_uint, GSourceFunc, *mut c_void) -> c_uint,
+        g_list_free_full("g_list_free_full"): unsafe extern "C" fn(*mut GList, GDestroyNotify),
+        g_object_unref("g_object_unref"): unsafe extern "C" fn(*mut c_void),
+        g_object_new_with_properties("g_object_new_with_properties"): unsafe extern "C" fn(usize, c_uint, *mut *const c_char, *const GValue) -> *mut c_void,
+        g_object_set_property("g_object_set_property"): unsafe extern "C" fn(*mut c_void, *const c_char, *const GValue),
+        g_value_init("g_value_init"): unsafe extern "C" fn(*mut GValue, usize) -> *mut GValue,
+        g_value_set_boolean("g_value_set_boolean"): unsafe extern "C" fn(*mut GValue, c_int),
+        g_value_set_object("g_value_set_object"): unsafe extern "C" fn(*mut GValue, *mut c_void),
+        g_value_unset("g_value_unset"): unsafe extern "C" fn(*mut GValue),
+        g_signal_connect_data("g_signal_connect_data"): unsafe extern "C" fn(*mut c_void, *const c_char, GCallback, *mut c_void, GClosureNotify, c_int) -> c_ulong,
+        g_application_run("g_application_run"): unsafe extern "C" fn(*mut c_void, c_int, *mut *mut c_char) -> c_int,
+        g_application_quit("g_application_quit"): unsafe extern "C" fn(*mut c_void),
+        gtk_application_new("gtk_application_new"): unsafe extern "C" fn(*const c_char, c_int) -> *mut c_void,
+        gtk_application_window_new("gtk_application_window_new"): unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+        gtk_settings_get_default("gtk_settings_get_default"): unsafe extern "C" fn() -> *mut c_void,
+        gtk_css_provider_new("gtk_css_provider_new"): unsafe extern "C" fn() -> *mut c_void,
+        gtk_window_set_title("gtk_window_set_title"): unsafe extern "C" fn(*mut c_void, *const c_char),
+        gtk_window_set_default_size("gtk_window_set_default_size"): unsafe extern "C" fn(*mut c_void, c_int, c_int),
+        gtk_window_close("gtk_window_close"): unsafe extern "C" fn(*mut c_void),
+        gtk_box_new("gtk_box_new"): unsafe extern "C" fn(c_int, c_int) -> *mut c_void,
+        gtk_label_new("gtk_label_new"): unsafe extern "C" fn(*const c_char) -> *mut c_void,
+        gtk_label_set_text("gtk_label_set_text"): unsafe extern "C" fn(*mut c_void, *const c_char),
+        gtk_label_set_xalign("gtk_label_set_xalign"): unsafe extern "C" fn(*mut c_void, f32),
+        gtk_label_set_ellipsize("gtk_label_set_ellipsize"): unsafe extern "C" fn(*mut c_void, c_int),
+        gtk_button_new_with_label("gtk_button_new_with_label"): unsafe extern "C" fn(*const c_char) -> *mut c_void,
+        gtk_widget_set_hexpand("gtk_widget_set_hexpand"): unsafe extern "C" fn(*mut c_void, c_int),
+        gtk_widget_set_vexpand("gtk_widget_set_vexpand"): unsafe extern "C" fn(*mut c_void, c_int),
+        webkit_web_view_load_uri("webkit_web_view_load_uri"): unsafe extern "C" fn(*mut c_void, *const c_char),
+        webkit_web_view_get_uri("webkit_web_view_get_uri"): unsafe extern "C" fn(*mut c_void) -> *const c_char,
+        webkit_web_view_get_settings("webkit_web_view_get_settings"): unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+        webkit_settings_set_enable_javascript("webkit_settings_set_enable_javascript"): unsafe extern "C" fn(*mut c_void, c_int),
+        webkit_settings_set_javascript_can_open_windows_automatically("webkit_settings_set_javascript_can_open_windows_automatically"): unsafe extern "C" fn(*mut c_void, c_int),
+        webkit_cookie_manager_get_cookies("webkit_cookie_manager_get_cookies"): unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void, GAsyncReadyCallback, *mut c_void),
+        webkit_cookie_manager_get_cookies_finish("webkit_cookie_manager_get_cookies_finish"): unsafe extern "C" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> *mut GList,
+        jsc_value_is_string("jsc_value_is_string"): unsafe extern "C" fn(*mut c_void) -> c_int,
+        jsc_value_to_string("jsc_value_to_string"): unsafe extern "C" fn(*mut c_void) -> *mut c_char,
+        soup_cookie_get_name("soup_cookie_get_name"): unsafe extern "C" fn(*mut c_void) -> *const c_char,
+        soup_cookie_get_value("soup_cookie_get_value"): unsafe extern "C" fn(*mut c_void) -> *const c_char,
+        soup_cookie_free("soup_cookie_free"): GDestroyNotify,
+        ; optional:
+        g_error_free("g_error_free"): unsafe extern "C" fn(*mut c_void),
+        g_source_remove("g_source_remove"): unsafe extern "C" fn(c_uint) -> c_int,
+    }
 }
 
 struct DynWebKitApi {
     label: &'static str,
-    // GLib / GObject / GIO
-    g_free: unsafe extern "C" fn(*mut c_void),
-    g_error_free: Option<unsafe extern "C" fn(*mut c_void)>,
-    g_timeout_add: unsafe extern "C" fn(c_uint, GSourceFunc, *mut c_void) -> c_uint,
-    g_source_remove: Option<unsafe extern "C" fn(c_uint) -> c_int>,
-    g_list_free_full: unsafe extern "C" fn(*mut GList, GDestroyNotify),
-    g_object_unref: unsafe extern "C" fn(*mut c_void),
-    g_object_new_with_properties: unsafe extern "C" fn(
-        usize,
-        c_uint,
-        *mut *const c_char,
-        *const GValue,
-    ) -> *mut c_void,
-    g_object_set_property: unsafe extern "C" fn(*mut c_void, *const c_char, *const GValue),
-    g_value_init: unsafe extern "C" fn(*mut GValue, usize) -> *mut GValue,
-    g_value_set_boolean: unsafe extern "C" fn(*mut GValue, c_int),
-    g_value_set_object: unsafe extern "C" fn(*mut GValue, *mut c_void),
-    g_value_unset: unsafe extern "C" fn(*mut GValue),
-    g_signal_connect_data: unsafe extern "C" fn(
-        *mut c_void,
-        *const c_char,
-        GCallback,
-        *mut c_void,
-        GClosureNotify,
-        c_int,
-    ) -> c_ulong,
-    g_application_run: unsafe extern "C" fn(*mut c_void, c_int, *mut *mut c_char) -> c_int,
-    g_application_quit: unsafe extern "C" fn(*mut c_void),
-    // Common GTK
-    gtk_application_new: unsafe extern "C" fn(*const c_char, c_int) -> *mut c_void,
-    gtk_application_window_new: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
-    gtk_settings_get_default: unsafe extern "C" fn() -> *mut c_void,
-    gtk_css_provider_new: unsafe extern "C" fn() -> *mut c_void,
-    gtk_window_set_title: unsafe extern "C" fn(*mut c_void, *const c_char),
-    gtk_window_set_default_size: unsafe extern "C" fn(*mut c_void, c_int, c_int),
-    gtk_window_close: unsafe extern "C" fn(*mut c_void),
-    gtk_box_new: unsafe extern "C" fn(c_int, c_int) -> *mut c_void,
-    gtk_label_new: unsafe extern "C" fn(*const c_char) -> *mut c_void,
-    gtk_label_set_text: unsafe extern "C" fn(*mut c_void, *const c_char),
-    gtk_label_set_xalign: unsafe extern "C" fn(*mut c_void, f32),
-    gtk_label_set_ellipsize: unsafe extern "C" fn(*mut c_void, c_int),
-    gtk_button_new_with_label: unsafe extern "C" fn(*const c_char) -> *mut c_void,
-    gtk_widget_set_hexpand: unsafe extern "C" fn(*mut c_void, c_int),
-    gtk_widget_set_vexpand: unsafe extern "C" fn(*mut c_void, c_int),
-    // Common WebKit + JSC + Soup
-    webkit_web_view_load_uri: unsafe extern "C" fn(*mut c_void, *const c_char),
-    webkit_web_view_get_uri: unsafe extern "C" fn(*mut c_void) -> *const c_char,
-    webkit_web_view_get_settings: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
-    webkit_settings_set_enable_javascript: unsafe extern "C" fn(*mut c_void, c_int),
-    webkit_settings_set_javascript_can_open_windows_automatically:
-        unsafe extern "C" fn(*mut c_void, c_int),
-    webkit_cookie_manager_get_cookies: unsafe extern "C" fn(
-        *mut c_void,
-        *const c_char,
-        *mut c_void,
-        GAsyncReadyCallback,
-        *mut c_void,
-    ),
-    webkit_cookie_manager_get_cookies_finish:
-        unsafe extern "C" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> *mut GList,
-    jsc_value_is_string: unsafe extern "C" fn(*mut c_void) -> c_int,
-    jsc_value_to_string: unsafe extern "C" fn(*mut c_void) -> *mut c_char,
-    soup_cookie_get_name: unsafe extern "C" fn(*mut c_void) -> *const c_char,
-    soup_cookie_get_value: unsafe extern "C" fn(*mut c_void) -> *const c_char,
-    soup_cookie_free: GDestroyNotify,
+    c: CommonApi,
     js_eval: JsEvalApi,
-    gtk_spec: GtkSpecificApi,
+    gtk: GtkSpecificApi,
+}
+
+impl DynWebKitApi {
+    unsafe fn init_display(&self) -> bool {
+        match &self.gtk {
+            GtkSpecificApi::Gtk4(g4) => (g4.init_check)() != 0,
+            GtkSpecificApi::Gtk3(g3) => (g3.init_check)(null_mut(), null_mut()) != 0,
+        }
+    }
+
+    unsafe fn free_error(&self, err: *mut c_void) {
+        if !err.is_null() {
+            if let Some(f) = self.c.g_error_free {
+                f(err);
+            }
+        }
+    }
+
+    unsafe fn connect_signal<F: Copy>(
+        &self,
+        instance: *mut c_void,
+        signal: &CStr,
+        callback: F,
+        data: *mut c_void,
+        destroy: GClosureNotify,
+    ) {
+        debug_assert_eq!(std::mem::size_of::<F>(), std::mem::size_of::<GCallback>());
+        let cb: GCallback = std::mem::transmute_copy(&callback);
+        (self.c.g_signal_connect_data)(instance, signal.as_ptr(), cb, data, destroy, 0);
+    }
+
+    unsafe fn construct_object_with_obj_prop(
+        &self,
+        gtype: usize,
+        prop_name: &CStr,
+        obj_val: *mut c_void,
+    ) -> *mut c_void {
+        let mut gval = GValue {
+            g_type: 0,
+            data: [0, 0],
+        };
+        (self.c.g_value_init)(&mut gval, G_TYPE_OBJECT);
+        (self.c.g_value_set_object)(&mut gval, obj_val);
+        let mut names = [prop_name.as_ptr()];
+        let obj = (self.c.g_object_new_with_properties)(gtype, 1, names.as_mut_ptr(), &gval);
+        (self.c.g_value_unset)(&mut gval);
+        obj
+    }
+
+    unsafe fn add_css_class(&self, widget: *mut c_void, class_c: &CStr) {
+        match &self.gtk {
+            GtkSpecificApi::Gtk4(g4) => (g4.widget_add_css_class)(widget, class_c.as_ptr()),
+            GtkSpecificApi::Gtk3(g3) => {
+                let ctx = (g3.widget_get_style_context)(widget);
+                if !ctx.is_null() {
+                    (g3.style_context_add_class)(ctx, class_c.as_ptr());
+                }
+            }
+        }
+    }
+
+    unsafe fn apply_css(&self) {
+        let css = (self.c.gtk_css_provider_new)();
+        let css_len = (LOGIN_CSS.len() - 1) as isize;
+        let css_ptr = LOGIN_CSS.as_ptr() as *const c_char;
+        match &self.gtk {
+            GtkSpecificApi::Gtk4(g4) => {
+                (g4.css_load_from_data)(css, css_ptr, css_len);
+                let display = (g4.gdk_display_get_default)();
+                if !display.is_null() {
+                    (g4.style_add_provider_for_display)(
+                        display,
+                        css,
+                        GTK_STYLE_PROVIDER_PRIORITY_APPLICATION,
+                    );
+                }
+            }
+            GtkSpecificApi::Gtk3(g3) => {
+                let mut err: *mut c_void = null_mut();
+                let _ = (g3.css_load_from_data)(css, css_ptr, css_len, &mut err);
+                self.free_error(err);
+                let screen = (g3.gdk_screen_get_default)();
+                if !screen.is_null() {
+                    (g3.style_add_provider_for_screen)(
+                        screen,
+                        css,
+                        GTK_STYLE_PROVIDER_PRIORITY_APPLICATION,
+                    );
+                }
+            }
+        }
+        (self.c.g_object_unref)(css);
+    }
+
+    unsafe fn create_ephemeral_webview(&self) -> (*mut c_void, *mut c_void, *mut c_void) {
+        match &self.gtk {
+            GtkSpecificApi::Gtk4(g4) => {
+                let sess = (g4.webkit_network_session_new_ephemeral)();
+                let cm = (g4.webkit_network_session_get_cookie_manager)(sess);
+                let wv = self.construct_object_with_obj_prop(
+                    (g4.webkit_web_view_get_type)(),
+                    c"network-session",
+                    sess,
+                );
+                (sess, cm, wv)
+            }
+            GtkSpecificApi::Gtk3(g3) => {
+                let ctx = (g3.webkit_web_context_new_ephemeral)();
+                let cm = (g3.webkit_web_context_get_cookie_manager)(ctx);
+                let wv = (g3.webkit_web_view_new_with_context)(ctx);
+                (ctx, cm, wv)
+            }
+        }
+    }
+
+    unsafe fn create_popup_webview(&self, parent_view: *mut c_void) -> *mut c_void {
+        match &self.gtk {
+            GtkSpecificApi::Gtk4(g4) => self.construct_object_with_obj_prop(
+                (g4.webkit_web_view_get_type)(),
+                c"related-view",
+                parent_view,
+            ),
+            GtkSpecificApi::Gtk3(g3) => (g3.webkit_web_view_new_with_related_view)(parent_view),
+        }
+    }
+
+    unsafe fn set_window_child(&self, window: *mut c_void, child: *mut c_void) {
+        match &self.gtk {
+            GtkSpecificApi::Gtk4(g4) => (g4.window_set_child)(window, child),
+            GtkSpecificApi::Gtk3(g3) => (g3.container_add)(window, child),
+        }
+    }
+
+    unsafe fn present_window(&self, window: *mut c_void) {
+        match &self.gtk {
+            GtkSpecificApi::Gtk4(g4) => (g4.window_present)(window),
+            GtkSpecificApi::Gtk3(g3) => (g3.widget_show_all)(window),
+        }
+    }
+
+    unsafe fn box_append(&self, container: *mut c_void, child: *mut c_void, expand: bool) {
+        match &self.gtk {
+            GtkSpecificApi::Gtk4(g4) => (g4.box_append)(container, child),
+            GtkSpecificApi::Gtk3(g3) => {
+                let flag = c_int::from(expand);
+                (g3.box_pack_start)(container, child, flag, flag, 0);
+            }
+        }
+    }
+
+    unsafe fn read_jsc_string(&self, jsc_val: *mut c_void) -> Option<String> {
+        if jsc_val.is_null() || (self.c.jsc_value_is_string)(jsc_val) == 0 {
+            return None;
+        }
+        let s_ptr = (self.c.jsc_value_to_string)(jsc_val);
+        if s_ptr.is_null() {
+            return None;
+        }
+        let s = CStr::from_ptr(s_ptr).to_string_lossy().into_owned();
+        (self.c.g_free)(s_ptr as *mut c_void);
+        Some(s)
+    }
+
+    unsafe fn eval_js(
+        &self,
+        webview: *mut c_void,
+        script_c: &CStr,
+        script_len: usize,
+        cb_data: *mut c_void,
+    ) {
+        match &self.js_eval {
+            JsEvalApi::Modern(m) => {
+                (m.evaluate)(
+                    webview,
+                    script_c.as_ptr(),
+                    script_len as isize,
+                    null(),
+                    null(),
+                    null_mut(),
+                    on_js_evaluated,
+                    cb_data,
+                );
+            }
+            JsEvalApi::Legacy(l) => {
+                (l.run)(
+                    webview,
+                    script_c.as_ptr(),
+                    null_mut(),
+                    on_js_evaluated,
+                    cb_data,
+                );
+            }
+        }
+    }
+
+    unsafe fn finish_js_string(
+        &self,
+        source_obj: *mut c_void,
+        res: *mut c_void,
+        err: &mut *mut c_void,
+    ) -> Option<String> {
+        match &self.js_eval {
+            JsEvalApi::Modern(m) => {
+                let jsc_val = (m.finish)(source_obj, res, err);
+                let out = self.read_jsc_string(jsc_val);
+                if !jsc_val.is_null() {
+                    (self.c.g_object_unref)(jsc_val);
+                }
+                out
+            }
+            JsEvalApi::Legacy(l) => {
+                let js_res = (l.finish)(source_obj, res, err);
+                if js_res.is_null() {
+                    return None;
+                }
+                let out = self.read_jsc_string((l.result_get_js_value)(js_res));
+                (l.result_unref)(js_res);
+                out
+            }
+        }
+    }
+
+    unsafe fn load_uri(&self, webview: *mut c_void, url: &str) {
+        if let Ok(u) = CString::new(url) {
+            (self.c.webkit_web_view_load_uri)(webview, u.as_ptr());
+        }
+    }
+
+    unsafe fn close_and_quit(&self, win: *mut c_void, app: *mut c_void) {
+        if !win.is_null() {
+            (self.c.gtk_window_close)(win);
+        }
+        if !app.is_null() {
+            (self.c.g_application_quit)(app);
+        }
+    }
+
+    unsafe fn query_cookies(&self, cm: *mut c_void, url: &CStr, cb: CookieCbData) {
+        let ptr = Box::into_raw(Box::new(cb));
+        (self.c.webkit_cookie_manager_get_cookies)(
+            cm,
+            url.as_ptr(),
+            null_mut(),
+            on_cookies_ready,
+            ptr as *mut c_void,
+        );
+    }
 }
 
 struct DlHandleGuard {
@@ -256,7 +523,11 @@ impl DlHandleGuard {
     }
 
     unsafe fn open(&mut self, soname: &str) -> Option<*mut c_void> {
-        let h = open_lib_local(soname)?;
+        let c = CString::new(soname).ok()?;
+        let h = libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+        if h.is_null() {
+            return None;
+        }
         self.handles.push(h);
         Some(h)
     }
@@ -275,16 +546,6 @@ impl Drop for DlHandleGuard {
                 }
             }
         }
-    }
-}
-
-unsafe fn open_lib_local(soname: &str) -> Option<*mut c_void> {
-    let c = CString::new(soname).ok()?;
-    let h = libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
-    if h.is_null() {
-        None
-    } else {
-        Some(h)
     }
 }
 
@@ -332,131 +593,16 @@ unsafe fn load_candidate_api(cand: &WebKitCandidate, promote_global: bool) -> Op
         *slot = guard.open(soname)?;
     }
 
-    let js_eval = if let (Some(evaluate), Some(finish)) = (
-        load_sym(&hs, "webkit_web_view_evaluate_javascript"),
-        load_sym(&hs, "webkit_web_view_evaluate_javascript_finish"),
-    ) {
-        JsEvalApi::Modern { evaluate, finish }
+    let js_eval = if let Some(modern) = JsEvalModern::load(&hs) {
+        JsEvalApi::Modern(modern)
     } else {
-        JsEvalApi::Legacy {
-            run: load_sym(&hs, "webkit_web_view_run_javascript")?,
-            finish: load_sym(&hs, "webkit_web_view_run_javascript_finish")?,
-            result_get_js_value: load_sym(&hs, "webkit_javascript_result_get_js_value")?,
-            result_unref: load_sym(&hs, "webkit_javascript_result_unref")?,
-        }
+        JsEvalApi::Legacy(JsEvalLegacy::load(&hs)?)
     };
-
-    let gtk_spec = match cand.gtk_gen {
-        GtkGen::Gtk4 => GtkSpecificApi::Gtk4 {
-            init_check: load_sym(&hs, "gtk_init_check")?,
-            window_set_child: load_sym(&hs, "gtk_window_set_child")?,
-            window_present: load_sym(&hs, "gtk_window_present")?,
-            box_append: load_sym(&hs, "gtk_box_append")?,
-            widget_add_css_class: load_sym(&hs, "gtk_widget_add_css_class")?,
-            css_load_from_data: load_sym(&hs, "gtk_css_provider_load_from_data")?,
-            gdk_display_get_default: load_sym(&hs, "gdk_display_get_default")?,
-            style_add_provider_for_display: load_sym(
-                &hs,
-                "gtk_style_context_add_provider_for_display",
-            )?,
-            webkit_network_session_new_ephemeral: load_sym(
-                &hs,
-                "webkit_network_session_new_ephemeral",
-            )?,
-            webkit_network_session_get_cookie_manager: load_sym(
-                &hs,
-                "webkit_network_session_get_cookie_manager",
-            )?,
-            webkit_web_view_get_type: load_sym(&hs, "webkit_web_view_get_type")?,
-        },
-        GtkGen::Gtk3 => GtkSpecificApi::Gtk3 {
-            init_check: load_sym(&hs, "gtk_init_check")?,
-            container_add: load_sym(&hs, "gtk_container_add")?,
-            widget_show_all: load_sym(&hs, "gtk_widget_show_all")?,
-            box_pack_start: load_sym(&hs, "gtk_box_pack_start")?,
-            widget_get_style_context: load_sym(&hs, "gtk_widget_get_style_context")?,
-            style_context_add_class: load_sym(&hs, "gtk_style_context_add_class")?,
-            css_load_from_data: load_sym(&hs, "gtk_css_provider_load_from_data")?,
-            gdk_screen_get_default: load_sym(&hs, "gdk_screen_get_default")?,
-            style_add_provider_for_screen: load_sym(
-                &hs,
-                "gtk_style_context_add_provider_for_screen",
-            )?,
-            webkit_web_context_new_ephemeral: load_sym(
-                &hs,
-                "webkit_web_context_new_ephemeral",
-            )?,
-            webkit_web_context_get_cookie_manager: load_sym(
-                &hs,
-                "webkit_web_context_get_cookie_manager",
-            )?,
-            webkit_web_view_new_with_context: load_sym(
-                &hs,
-                "webkit_web_view_new_with_context",
-            )?,
-            webkit_web_view_new_with_related_view: load_sym(
-                &hs,
-                "webkit_web_view_new_with_related_view",
-            )?,
-        },
+    let gtk = match cand.gtk_gen {
+        GtkGen::Gtk4 => GtkSpecificApi::Gtk4(Gtk4Api::load(&hs)?),
+        GtkGen::Gtk3 => GtkSpecificApi::Gtk3(Gtk3Api::load(&hs)?),
     };
-
-    let api = DynWebKitApi {
-        label: cand.label,
-        g_free: load_sym(&hs, "g_free")?,
-        g_error_free: load_sym(&hs, "g_error_free"),
-        g_timeout_add: load_sym(&hs, "g_timeout_add")?,
-        g_source_remove: load_sym(&hs, "g_source_remove"),
-        g_list_free_full: load_sym(&hs, "g_list_free_full")?,
-        g_object_unref: load_sym(&hs, "g_object_unref")?,
-        g_object_new_with_properties: load_sym(&hs, "g_object_new_with_properties")?,
-        g_object_set_property: load_sym(&hs, "g_object_set_property")?,
-        g_value_init: load_sym(&hs, "g_value_init")?,
-        g_value_set_boolean: load_sym(&hs, "g_value_set_boolean")?,
-        g_value_set_object: load_sym(&hs, "g_value_set_object")?,
-        g_value_unset: load_sym(&hs, "g_value_unset")?,
-        g_signal_connect_data: load_sym(&hs, "g_signal_connect_data")?,
-        g_application_run: load_sym(&hs, "g_application_run")?,
-        g_application_quit: load_sym(&hs, "g_application_quit")?,
-        gtk_application_new: load_sym(&hs, "gtk_application_new")?,
-        gtk_application_window_new: load_sym(&hs, "gtk_application_window_new")?,
-        gtk_settings_get_default: load_sym(&hs, "gtk_settings_get_default")?,
-        gtk_css_provider_new: load_sym(&hs, "gtk_css_provider_new")?,
-        gtk_window_set_title: load_sym(&hs, "gtk_window_set_title")?,
-        gtk_window_set_default_size: load_sym(&hs, "gtk_window_set_default_size")?,
-        gtk_window_close: load_sym(&hs, "gtk_window_close")?,
-        gtk_box_new: load_sym(&hs, "gtk_box_new")?,
-        gtk_label_new: load_sym(&hs, "gtk_label_new")?,
-        gtk_label_set_text: load_sym(&hs, "gtk_label_set_text")?,
-        gtk_label_set_xalign: load_sym(&hs, "gtk_label_set_xalign")?,
-        gtk_label_set_ellipsize: load_sym(&hs, "gtk_label_set_ellipsize")?,
-        gtk_button_new_with_label: load_sym(&hs, "gtk_button_new_with_label")?,
-        gtk_widget_set_hexpand: load_sym(&hs, "gtk_widget_set_hexpand")?,
-        gtk_widget_set_vexpand: load_sym(&hs, "gtk_widget_set_vexpand")?,
-        webkit_web_view_load_uri: load_sym(&hs, "webkit_web_view_load_uri")?,
-        webkit_web_view_get_uri: load_sym(&hs, "webkit_web_view_get_uri")?,
-        webkit_web_view_get_settings: load_sym(&hs, "webkit_web_view_get_settings")?,
-        webkit_settings_set_enable_javascript: load_sym(
-            &hs,
-            "webkit_settings_set_enable_javascript",
-        )?,
-        webkit_settings_set_javascript_can_open_windows_automatically: load_sym(
-            &hs,
-            "webkit_settings_set_javascript_can_open_windows_automatically",
-        )?,
-        webkit_cookie_manager_get_cookies: load_sym(&hs, "webkit_cookie_manager_get_cookies")?,
-        webkit_cookie_manager_get_cookies_finish: load_sym(
-            &hs,
-            "webkit_cookie_manager_get_cookies_finish",
-        )?,
-        jsc_value_is_string: load_sym(&hs, "jsc_value_is_string")?,
-        jsc_value_to_string: load_sym(&hs, "jsc_value_to_string")?,
-        soup_cookie_get_name: load_sym(&hs, "soup_cookie_get_name")?,
-        soup_cookie_get_value: load_sym(&hs, "soup_cookie_get_value")?,
-        soup_cookie_free: load_sym(&hs, "soup_cookie_free")?,
-        js_eval,
-        gtk_spec,
-    };
+    let c = CommonApi::load(&hs)?;
 
     if promote_global {
         for soname in sonames {
@@ -466,7 +612,12 @@ unsafe fn load_candidate_api(cand: &WebKitCandidate, promote_global: bool) -> Op
         }
         guard.disarm();
     }
-    Some(api)
+    Some(DynWebKitApi {
+        label: cand.label,
+        c,
+        js_eval,
+        gtk,
+    })
 }
 
 /// Non-GUI symbol probe used by unit tests to verify installed WebKitGTK generations resolve cleanly.
@@ -511,7 +662,7 @@ unsafe fn set_status(st: &LoginState, msg: &str) {
     let lbl = st.status_lbl.get();
     if !lbl.is_null() {
         if let Ok(c) = CString::new(msg) {
-            (st.api.gtk_label_set_text)(lbl, c.as_ptr());
+            (st.api.c.gtk_label_set_text)(lbl, c.as_ptr());
         }
     }
 }
@@ -521,7 +672,7 @@ unsafe fn current_uri(st: &LoginState) -> String {
     if wv.is_null() {
         return String::new();
     }
-    let ptr = (st.api.webkit_web_view_get_uri)(wv);
+    let ptr = (st.api.c.webkit_web_view_get_uri)(wv);
     if ptr.is_null() {
         String::new()
     } else {
@@ -529,61 +680,13 @@ unsafe fn current_uri(st: &LoginState) -> String {
     }
 }
 
-unsafe fn add_css_class(api: &DynWebKitApi, widget: *mut c_void, class_c: &CStr) {
-    match api.gtk_spec {
-        GtkSpecificApi::Gtk4 {
-            widget_add_css_class,
-            ..
-        } => widget_add_css_class(widget, class_c.as_ptr()),
-        GtkSpecificApi::Gtk3 {
-            widget_get_style_context,
-            style_context_add_class,
-            ..
-        } => {
-            let ctx = widget_get_style_context(widget);
-            if !ctx.is_null() {
-                style_context_add_class(ctx, class_c.as_ptr());
-            }
-        }
-    }
-}
-
-unsafe fn connect_signal(
-    api: &DynWebKitApi,
-    instance: *mut c_void,
-    signal: &CStr,
-    callback: GCallback,
-    data: *mut c_void,
-) {
-    (api.g_signal_connect_data)(instance, signal.as_ptr(), callback, data, None, 0);
-}
-
-unsafe fn construct_object_with_obj_prop(
-    api: &DynWebKitApi,
-    gtype: usize,
-    prop_name: &CStr,
-    obj_val: *mut c_void,
-) -> *mut c_void {
-    let mut gval = GValue {
-        g_type: 0,
-        data: [0, 0],
-    };
-    (api.g_value_init)(&mut gval, G_TYPE_OBJECT);
-    (api.g_value_set_object)(&mut gval, obj_val);
-    let mut names = [prop_name.as_ptr()];
-    let obj = (api.g_object_new_with_properties)(gtype, 1, names.as_mut_ptr(), &gval);
-    (api.g_value_unset)(&mut gval);
-    obj
-}
-
 unsafe fn extract_poesessid_from_glist(api: &DynWebKitApi, list: *mut GList) -> Option<String> {
     let mut cur = list;
-    let mut found = None;
     while !cur.is_null() {
         let cookie = (*cur).data;
         if !cookie.is_null() {
-            let n_ptr = (api.soup_cookie_get_name)(cookie);
-            let v_ptr = (api.soup_cookie_get_value)(cookie);
+            let n_ptr = (api.c.soup_cookie_get_name)(cookie);
+            let v_ptr = (api.c.soup_cookie_get_value)(cookie);
             if !n_ptr.is_null()
                 && !v_ptr.is_null()
                 && CStr::from_ptr(n_ptr).to_bytes() == b"POESESSID"
@@ -591,62 +694,13 @@ unsafe fn extract_poesessid_from_glist(api: &DynWebKitApi, list: *mut GList) -> 
                 let val = CStr::from_ptr(v_ptr).to_string_lossy();
                 let trimmed = val.trim();
                 if !trimmed.is_empty() {
-                    found = Some(trimmed.to_string());
-                    break;
+                    return Some(trimmed.to_string());
                 }
             }
         }
         cur = (*cur).next;
     }
-    found
-}
-
-unsafe fn finish_cookie_step(
-    st: &LoginState,
-    found: Option<String>,
-    account_name: Option<String>,
-    manual: bool,
-) {
-    if st.emitted.get() {
-        return;
-    }
-    let Some(poesessid) = found else {
-        if !st.navigated_to_account.replace(true) || manual {
-            set_status(
-                st,
-                "Signed in — loading account profile to capture session...",
-            );
-            if let Ok(u) = CString::new(POE_ACCOUNT_URL) {
-                (st.api.webkit_web_view_load_uri)(st.webview.get(), u.as_ptr());
-            }
-        }
-        return;
-    };
-
-    if account_name.is_none() && !st.navigated_to_account.replace(true) {
-        set_status(
-            st,
-            "Authenticated — resolving Path of Exile account name...",
-        );
-        if let Ok(u) = CString::new(POE_ACCOUNT_URL) {
-            (st.api.webkit_web_view_load_uri)(st.webview.get(), u.as_ptr());
-        }
-        return;
-    }
-
-    st.emitted.set(true);
-    emit_login_result(&WebLoginResult {
-        poesessid,
-        account_name,
-    });
-    let win = st.window.get();
-    if !win.is_null() {
-        (st.api.gtk_window_close)(win);
-    }
-    let app = st.app.get();
-    if !app.is_null() {
-        (st.api.g_application_quit)(app);
-    }
+    None
 }
 
 unsafe extern "C" fn on_cookies_ready(
@@ -661,54 +715,50 @@ unsafe extern "C" fn on_cookies_ready(
     }
 
     let mut err: *mut c_void = null_mut();
-    let list = (st.api.webkit_cookie_manager_get_cookies_finish)(source_obj, res, &mut err);
-    if !err.is_null() {
-        if let Some(free_err) = st.api.g_error_free {
-            free_err(err);
+    let list = (st.api.c.webkit_cookie_manager_get_cookies_finish)(source_obj, res, &mut err);
+    let found = if !err.is_null() {
+        st.api.free_error(err);
+        if cb.checked_apex {
+            set_status(st, "Could not read browser cookies. Try Verify Login again.");
+            return;
         }
-        if !cb.checked_apex {
-            let next = Box::into_raw(Box::new(CookieCbData {
+        None
+    } else {
+        let f = extract_poesessid_from_glist(&st.api, list);
+        if !list.is_null() {
+            (st.api.c.g_list_free_full)(list, st.api.c.soup_cookie_free);
+        }
+        f
+    };
+
+    if found.is_none() && !cb.checked_apex {
+        st.api.query_cookies(
+            source_obj,
+            c"https://pathofexile.com/",
+            CookieCbData {
                 st: cb.st,
                 manual: cb.manual,
                 account_name: cb.account_name,
                 checked_apex: true,
-            }));
-            (st.api.webkit_cookie_manager_get_cookies)(
-                source_obj,
-                c"https://pathofexile.com/".as_ptr(),
-                null_mut(),
-                on_cookies_ready,
-                next as *mut c_void,
-            );
-        } else {
-            set_status(st, "Could not read browser cookies. Try Verify Login again.");
-        }
-        return;
-    }
-
-    let found = extract_poesessid_from_glist(&st.api, list);
-    if !list.is_null() {
-        (st.api.g_list_free_full)(list, st.api.soup_cookie_free);
-    }
-
-    if found.is_none() && !cb.checked_apex {
-        let next = Box::into_raw(Box::new(CookieCbData {
-            st: cb.st,
-            manual: cb.manual,
-            account_name: cb.account_name,
-            checked_apex: true,
-        }));
-        (st.api.webkit_cookie_manager_get_cookies)(
-            source_obj,
-            c"https://pathofexile.com/".as_ptr(),
-            null_mut(),
-            on_cookies_ready,
-            next as *mut c_void,
+            },
         );
         return;
     }
 
-    finish_cookie_step(st, found, cb.account_name, cb.manual);
+    let mut nav = st.navigated_to_account.get();
+    match decide_capture_step(found, cb.account_name.as_deref().unwrap_or(""), &mut nav, cb.manual) {
+        CaptureStep::Wait => {}
+        CaptureStep::NavigateAccount(status_msg) => {
+            st.navigated_to_account.set(nav);
+            set_status(st, status_msg);
+            st.api.load_uri(st.webview.get(), POE_ACCOUNT_URL);
+        }
+        CaptureStep::Complete(result) => {
+            st.emitted.set(true);
+            emit_login_result(&result);
+            st.api.close_and_quit(st.window.get(), st.app.get());
+        }
+    }
 }
 
 unsafe extern "C" fn on_js_evaluated(
@@ -724,47 +774,9 @@ unsafe extern "C" fn on_js_evaluated(
     }
 
     let mut err: *mut c_void = null_mut();
-    let mut json_str: Option<String> = None;
-
-    match st.api.js_eval {
-        JsEvalApi::Modern { finish, .. } => {
-            let jsc_val = finish(source_obj, res, &mut err);
-            if !jsc_val.is_null() {
-                if (st.api.jsc_value_is_string)(jsc_val) != 0 {
-                    let s_ptr = (st.api.jsc_value_to_string)(jsc_val);
-                    if !s_ptr.is_null() {
-                        json_str = Some(CStr::from_ptr(s_ptr).to_string_lossy().into_owned());
-                        (st.api.g_free)(s_ptr as *mut c_void);
-                    }
-                }
-                (st.api.g_object_unref)(jsc_val);
-            }
-        }
-        JsEvalApi::Legacy {
-            finish,
-            result_get_js_value,
-            result_unref,
-            ..
-        } => {
-            let js_res = finish(source_obj, res, &mut err);
-            if !js_res.is_null() {
-                let jsc_val = result_get_js_value(js_res);
-                if !jsc_val.is_null() && (st.api.jsc_value_is_string)(jsc_val) != 0 {
-                    let s_ptr = (st.api.jsc_value_to_string)(jsc_val);
-                    if !s_ptr.is_null() {
-                        json_str = Some(CStr::from_ptr(s_ptr).to_string_lossy().into_owned());
-                        (st.api.g_free)(s_ptr as *mut c_void);
-                    }
-                }
-                result_unref(js_res);
-            }
-        }
-    }
-
+    let json_str = st.api.finish_js_string(source_obj, res, &mut err);
     if !err.is_null() {
-        if let Some(free_err) = st.api.g_error_free {
-            free_err(err);
-        }
+        st.api.free_error(err);
         return;
     }
 
@@ -778,26 +790,22 @@ unsafe extern "C" fn on_js_evaluated(
         return;
     }
 
-    set_status(st, "Authenticated — capturing session cookie...");
-    let account_name =
-        (!probe.account.trim().is_empty()).then(|| probe.account.trim().to_string());
+    set_status(st, "Authenticated, capturing session cookie...");
     let cm = st.cookie_mgr.get();
     if cm.is_null() {
         return;
     }
-
-    let cookie_cb = Box::into_raw(Box::new(CookieCbData {
-        st: cb.st,
-        manual: cb.manual,
-        account_name,
-        checked_apex: false,
-    }));
-    (st.api.webkit_cookie_manager_get_cookies)(
+    let account_name =
+        (!probe.account.trim().is_empty()).then(|| probe.account.trim().to_string());
+    st.api.query_cookies(
         cm,
-        c"https://www.pathofexile.com/".as_ptr(),
-        null_mut(),
-        on_cookies_ready,
-        cookie_cb as *mut c_void,
+        c"https://www.pathofexile.com/",
+        CookieCbData {
+            st: cb.st,
+            manual: cb.manual,
+            account_name,
+            checked_apex: false,
+        },
     );
 }
 
@@ -828,23 +836,7 @@ unsafe fn run_auth_probe(st_ptr: *const LoginState, manual: bool) {
     };
     st.probe_in_flight.set(true);
     let cb = Box::into_raw(Box::new(EvalCbData { st: st_ptr, manual }));
-    match st.api.js_eval {
-        JsEvalApi::Modern { evaluate, .. } => {
-            evaluate(
-                wv,
-                script_c.as_ptr(),
-                AUTH_PROBE_JS.len() as isize,
-                null(),
-                null(),
-                null_mut(),
-                on_js_evaluated,
-                cb as *mut c_void,
-            );
-        }
-        JsEvalApi::Legacy { run, .. } => {
-            run(wv, script_c.as_ptr(), null_mut(), on_js_evaluated, cb as *mut c_void);
-        }
-    }
+    st.api.eval_js(wv, &script_c, AUTH_PROBE_JS.len(), cb as *mut c_void);
 }
 
 unsafe extern "C" fn on_load_changed(
@@ -863,21 +855,14 @@ unsafe extern "C" fn on_verify_clicked(_btn: *mut c_void, user_data: *mut c_void
     let uri = current_uri(st);
     if is_poe_host(&uri) && !is_login_or_auth_path(&uri) {
         run_auth_probe(st_ptr, true);
-    } else if let Ok(u) = CString::new(POE_ACCOUNT_URL) {
-        (st.api.webkit_web_view_load_uri)(st.webview.get(), u.as_ptr());
+    } else {
+        st.api.load_uri(st.webview.get(), POE_ACCOUNT_URL);
     }
 }
 
 unsafe extern "C" fn on_cancel_clicked(_btn: *mut c_void, user_data: *mut c_void) {
     let st = &*(user_data as *const LoginState);
-    let win = st.window.get();
-    if !win.is_null() {
-        (st.api.gtk_window_close)(win);
-    }
-    let app = st.app.get();
-    if !app.is_null() {
-        (st.api.g_application_quit)(app);
-    }
+    st.api.close_and_quit(st.window.get(), st.app.get());
 }
 
 unsafe extern "C" fn on_periodic_tick(user_data: *mut c_void) -> c_int {
@@ -897,20 +882,13 @@ struct PopupWinCtx {
 
 unsafe extern "C" fn on_popup_ready_to_show(_wv: *mut c_void, user_data: *mut c_void) {
     let ctx = &*(user_data as *const PopupWinCtx);
-    let st = &*ctx.st;
-    match st.api.gtk_spec {
-        GtkSpecificApi::Gtk4 { window_present, .. } => window_present(ctx.popup_win),
-        GtkSpecificApi::Gtk3 {
-            widget_show_all, ..
-        } => widget_show_all(ctx.popup_win),
-    }
+    (&*ctx.st).api.present_window(ctx.popup_win);
 }
 
 unsafe extern "C" fn on_popup_close(_wv: *mut c_void, user_data: *mut c_void) {
     let ctx = &*(user_data as *const PopupWinCtx);
-    let st = &*ctx.st;
     if !ctx.popup_win.is_null() {
-        (st.api.gtk_window_close)(ctx.popup_win);
+        ((&*ctx.st).api.c.gtk_window_close)(ctx.popup_win);
     }
 }
 
@@ -929,296 +907,159 @@ unsafe extern "C" fn on_create_popup(
 ) -> *mut c_void {
     let st_ptr = user_data as *const LoginState;
     let st = &*st_ptr;
-    let popup_view = match st.api.gtk_spec {
-        GtkSpecificApi::Gtk4 {
-            webkit_web_view_get_type,
-            ..
-        } => construct_object_with_obj_prop(
-            &st.api,
-            webkit_web_view_get_type(),
-            c"related-view",
-            parent_view,
-        ),
-        GtkSpecificApi::Gtk3 {
-            webkit_web_view_new_with_related_view,
-            ..
-        } => webkit_web_view_new_with_related_view(parent_view),
-    };
+    let popup_view = st.api.create_popup_webview(parent_view);
     if popup_view.is_null() {
         return null_mut();
     }
-    (st.api.gtk_widget_set_hexpand)(popup_view, 1);
-    (st.api.gtk_widget_set_vexpand)(popup_view, 1);
+    (st.api.c.gtk_widget_set_hexpand)(popup_view, 1);
+    (st.api.c.gtk_widget_set_vexpand)(popup_view, 1);
 
-    let popup_win = (st.api.gtk_application_window_new)(st.app.get());
-    (st.api.gtk_window_set_title)(popup_win, c"Sign in".as_ptr());
-    (st.api.gtk_window_set_default_size)(popup_win, 640, 720);
-    match st.api.gtk_spec {
-        GtkSpecificApi::Gtk4 {
-            window_set_child, ..
-        } => window_set_child(popup_win, popup_view),
-        GtkSpecificApi::Gtk3 { container_add, .. } => container_add(popup_win, popup_view),
-    }
+    let popup_win = (st.api.c.gtk_application_window_new)(st.app.get());
+    (st.api.c.gtk_window_set_title)(popup_win, c"Sign in".as_ptr());
+    (st.api.c.gtk_window_set_default_size)(popup_win, 640, 720);
+    st.api.set_window_child(popup_win, popup_view);
 
     let pctx = Box::into_raw(Box::new(PopupWinCtx {
         st: st_ptr,
         popup_win,
-    }));
+    })) as *mut c_void;
     // Free `PopupWinCtx` strictly via `GClosureNotify` when `popup_win` is destroyed so neither
     // WM-close nor JS `window.close()` can leak or double-free it.
-    (st.api.g_signal_connect_data)(
+    st.api.connect_signal(
         popup_win,
-        c"destroy".as_ptr(),
-        std::mem::transmute::<
-            unsafe extern "C" fn(*mut c_void, *mut c_void),
-            GCallback,
-        >(on_popup_destroy),
-        pctx as *mut c_void,
+        c"destroy",
+        on_popup_destroy as unsafe extern "C" fn(*mut c_void, *mut c_void),
+        pctx,
         Some(free_popup_ctx),
-        0,
     );
-    connect_signal(
-        &st.api,
+    st.api.connect_signal(
         popup_view,
         c"ready-to-show",
-        std::mem::transmute::<
-            unsafe extern "C" fn(*mut c_void, *mut c_void),
-            GCallback,
-        >(on_popup_ready_to_show),
-        pctx as *mut c_void,
+        on_popup_ready_to_show as unsafe extern "C" fn(*mut c_void, *mut c_void),
+        pctx,
+        None,
     );
-    connect_signal(
-        &st.api,
+    st.api.connect_signal(
         popup_view,
         c"close",
-        std::mem::transmute::<
-            unsafe extern "C" fn(*mut c_void, *mut c_void),
-            GCallback,
-        >(on_popup_close),
-        pctx as *mut c_void,
+        on_popup_close as unsafe extern "C" fn(*mut c_void, *mut c_void),
+        pctx,
+        None,
     );
     popup_view
 }
 
 unsafe extern "C" fn on_app_activate(app: *mut c_void, user_data: *mut c_void) {
-    let st_ptr = user_data as *const LoginState;
-    let st = &*st_ptr;
+    let st = &*(user_data as *const LoginState);
     st.app.set(app);
 
-    let settings = (st.api.gtk_settings_get_default)();
+    let settings = (st.api.c.gtk_settings_get_default)();
     if !settings.is_null() {
         let mut gval = GValue {
             g_type: 0,
             data: [0, 0],
         };
-        (st.api.g_value_init)(&mut gval, G_TYPE_BOOLEAN);
-        (st.api.g_value_set_boolean)(&mut gval, 1);
-        (st.api.g_object_set_property)(
+        (st.api.c.g_value_init)(&mut gval, G_TYPE_BOOLEAN);
+        (st.api.c.g_value_set_boolean)(&mut gval, 1);
+        (st.api.c.g_object_set_property)(
             settings,
             c"gtk-application-prefer-dark-theme".as_ptr(),
             &gval,
         );
-        (st.api.g_value_unset)(&mut gval);
+        (st.api.c.g_value_unset)(&mut gval);
     }
 
-    let css = (st.api.gtk_css_provider_new)();
-    let css_bytes = &LOGIN_CSS.as_bytes()[..LOGIN_CSS.len() - 1];
-    match st.api.gtk_spec {
-        GtkSpecificApi::Gtk4 {
-            css_load_from_data,
-            gdk_display_get_default,
-            style_add_provider_for_display,
-            ..
-        } => {
-            css_load_from_data(css, LOGIN_CSS.as_ptr() as *const c_char, css_bytes.len() as isize);
-            let display = gdk_display_get_default();
-            if !display.is_null() {
-                style_add_provider_for_display(
-                    display,
-                    css,
-                    GTK_STYLE_PROVIDER_PRIORITY_APPLICATION,
-                );
-            }
-        }
-        GtkSpecificApi::Gtk3 {
-            css_load_from_data,
-            gdk_screen_get_default,
-            style_add_provider_for_screen,
-            ..
-        } => {
-            let mut err: *mut c_void = null_mut();
-            let _ = css_load_from_data(
-                css,
-                LOGIN_CSS.as_ptr() as *const c_char,
-                css_bytes.len() as isize,
-                &mut err,
-            );
-            if !err.is_null() {
-                if let Some(free_err) = st.api.g_error_free {
-                    free_err(err);
-                }
-            }
-            let screen = gdk_screen_get_default();
-            if !screen.is_null() {
-                style_add_provider_for_screen(
-                    screen,
-                    css,
-                    GTK_STYLE_PROVIDER_PRIORITY_APPLICATION,
-                );
-            }
-        }
-    }
-    (st.api.g_object_unref)(css);
+    st.api.apply_css();
 
-    let (ephemeral_owner, cookie_mgr, webview) = match st.api.gtk_spec {
-        GtkSpecificApi::Gtk4 {
-            webkit_network_session_new_ephemeral,
-            webkit_network_session_get_cookie_manager,
-            webkit_web_view_get_type,
-            ..
-        } => {
-            let sess = webkit_network_session_new_ephemeral();
-            let cm = webkit_network_session_get_cookie_manager(sess);
-            let wv = construct_object_with_obj_prop(
-                &st.api,
-                webkit_web_view_get_type(),
-                c"network-session",
-                sess,
-            );
-            (sess, cm, wv)
-        }
-        GtkSpecificApi::Gtk3 {
-            webkit_web_context_new_ephemeral,
-            webkit_web_context_get_cookie_manager,
-            webkit_web_view_new_with_context,
-            ..
-        } => {
-            let ctx = webkit_web_context_new_ephemeral();
-            let cm = webkit_web_context_get_cookie_manager(ctx);
-            let wv = webkit_web_view_new_with_context(ctx);
-            (ctx, cm, wv)
-        }
-    };
+    let (ephemeral_owner, cookie_mgr, webview) = st.api.create_ephemeral_webview();
     st.ephemeral_owner.set(ephemeral_owner);
     st.cookie_mgr.set(cookie_mgr);
     st.webview.set(webview);
 
-    (st.api.gtk_widget_set_hexpand)(webview, 1);
-    (st.api.gtk_widget_set_vexpand)(webview, 1);
+    (st.api.c.gtk_widget_set_hexpand)(webview, 1);
+    (st.api.c.gtk_widget_set_vexpand)(webview, 1);
 
-    let wk_settings = (st.api.webkit_web_view_get_settings)(webview);
+    let wk_settings = (st.api.c.webkit_web_view_get_settings)(webview);
     if !wk_settings.is_null() {
-        (st.api.webkit_settings_set_enable_javascript)(wk_settings, 1);
+        (st.api.c.webkit_settings_set_enable_javascript)(wk_settings, 1);
         (st.api
+            .c
             .webkit_settings_set_javascript_can_open_windows_automatically)(wk_settings, 1);
     }
 
-    connect_signal(
-        &st.api,
+    st.api.connect_signal(
         webview,
         c"create",
-        std::mem::transmute::<
-            unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void,
-            GCallback,
-        >(on_create_popup),
+        on_create_popup as unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void,
         user_data,
+        None,
     );
 
-    let bar = (st.api.gtk_box_new)(GTK_ORIENTATION_HORIZONTAL, 10);
-    add_css_class(&st.api, bar, c"login-bar");
+    let bar = (st.api.c.gtk_box_new)(GTK_ORIENTATION_HORIZONTAL, 10);
+    st.api.add_css_class(bar, c"login-bar");
 
-    let badge = (st.api.gtk_label_new)(c"POE WEALTH".as_ptr());
-    add_css_class(&st.api, badge, c"login-title");
+    let badge = (st.api.c.gtk_label_new)(c"POE WEALTH".as_ptr());
+    st.api.add_css_class(badge, c"login-title");
 
-    let status_lbl = (st.api.gtk_label_new)(
+    let status_lbl = (st.api.c.gtk_label_new)(
         c"Sign in with Steam, Epic, or Path of Exile credentials. Window closes automatically once authenticated.".as_ptr(),
     );
-    add_css_class(&st.api, status_lbl, c"login-status");
-    (st.api.gtk_widget_set_hexpand)(status_lbl, 1);
-    (st.api.gtk_label_set_xalign)(status_lbl, 0.0);
-    (st.api.gtk_label_set_ellipsize)(status_lbl, PANGO_ELLIPSIZE_END);
+    st.api.add_css_class(status_lbl, c"login-status");
+    (st.api.c.gtk_widget_set_hexpand)(status_lbl, 1);
+    (st.api.c.gtk_label_set_xalign)(status_lbl, 0.0);
+    (st.api.c.gtk_label_set_ellipsize)(status_lbl, PANGO_ELLIPSIZE_END);
     st.status_lbl.set(status_lbl);
 
-    let check_btn = (st.api.gtk_button_new_with_label)(c"Verify Login".as_ptr());
-    add_css_class(&st.api, check_btn, c"login-btn");
+    let check_btn = (st.api.c.gtk_button_new_with_label)(c"Verify Login".as_ptr());
+    st.api.add_css_class(check_btn, c"login-btn");
 
-    let cancel_btn = (st.api.gtk_button_new_with_label)(c"Cancel".as_ptr());
-    add_css_class(&st.api, cancel_btn, c"login-btn");
+    let cancel_btn = (st.api.c.gtk_button_new_with_label)(c"Cancel".as_ptr());
+    st.api.add_css_class(cancel_btn, c"login-btn");
 
-    let root = (st.api.gtk_box_new)(GTK_ORIENTATION_VERTICAL, 0);
-    match st.api.gtk_spec {
-        GtkSpecificApi::Gtk4 { box_append, .. } => {
-            box_append(bar, badge);
-            box_append(bar, status_lbl);
-            box_append(bar, check_btn);
-            box_append(bar, cancel_btn);
-            box_append(root, bar);
-            box_append(root, webview);
-        }
-        GtkSpecificApi::Gtk3 { box_pack_start, .. } => {
-            box_pack_start(bar, badge, 0, 0, 0);
-            box_pack_start(bar, status_lbl, 1, 1, 0);
-            box_pack_start(bar, check_btn, 0, 0, 0);
-            box_pack_start(bar, cancel_btn, 0, 0, 0);
-            box_pack_start(root, bar, 0, 0, 0);
-            box_pack_start(root, webview, 1, 1, 0);
-        }
+    let root = (st.api.c.gtk_box_new)(GTK_ORIENTATION_VERTICAL, 0);
+    for (widget, expand) in [
+        (badge, false),
+        (status_lbl, true),
+        (check_btn, false),
+        (cancel_btn, false),
+    ] {
+        st.api.box_append(bar, widget, expand);
     }
+    st.api.box_append(root, bar, false);
+    st.api.box_append(root, webview, true);
 
-    let window = (st.api.gtk_application_window_new)(app);
-    (st.api.gtk_window_set_title)(window, c"Sign in to Path of Exile — PoE Wealth".as_ptr());
-    (st.api.gtk_window_set_default_size)(window, 980, 740);
+    let window = (st.api.c.gtk_application_window_new)(app);
+    (st.api.c.gtk_window_set_title)(window, c"Sign in to Path of Exile - PoE Wealth".as_ptr());
+    (st.api.c.gtk_window_set_default_size)(window, 980, 740);
     st.window.set(window);
+    st.api.set_window_child(window, root);
 
-    match st.api.gtk_spec {
-        GtkSpecificApi::Gtk4 {
-            window_set_child, ..
-        } => window_set_child(window, root),
-        GtkSpecificApi::Gtk3 { container_add, .. } => container_add(window, root),
-    }
-
-    connect_signal(
-        &st.api,
+    st.api.connect_signal(
         webview,
         c"load-changed",
-        std::mem::transmute::<
-            unsafe extern "C" fn(*mut c_void, c_int, *mut c_void),
-            GCallback,
-        >(on_load_changed),
+        on_load_changed as unsafe extern "C" fn(*mut c_void, c_int, *mut c_void),
         user_data,
+        None,
     );
-    connect_signal(
-        &st.api,
+    st.api.connect_signal(
         check_btn,
         c"clicked",
-        std::mem::transmute::<unsafe extern "C" fn(*mut c_void, *mut c_void), GCallback>(
-            on_verify_clicked,
-        ),
+        on_verify_clicked as unsafe extern "C" fn(*mut c_void, *mut c_void),
         user_data,
+        None,
     );
-    connect_signal(
-        &st.api,
+    st.api.connect_signal(
         cancel_btn,
         c"clicked",
-        std::mem::transmute::<unsafe extern "C" fn(*mut c_void, *mut c_void), GCallback>(
-            on_cancel_clicked,
-        ),
+        on_cancel_clicked as unsafe extern "C" fn(*mut c_void, *mut c_void),
         user_data,
+        None,
     );
 
-    let tid = (st.api.g_timeout_add)(1200, on_periodic_tick, user_data);
-    st.timeout_id.set(tid);
-
-    if let Ok(login_u) = CString::new(POE_LOGIN_URL) {
-        (st.api.webkit_web_view_load_uri)(webview, login_u.as_ptr());
-    }
-
-    match st.api.gtk_spec {
-        GtkSpecificApi::Gtk4 { window_present, .. } => window_present(window),
-        GtkSpecificApi::Gtk3 {
-            widget_show_all, ..
-        } => widget_show_all(window),
-    }
+    st.timeout_id
+        .set((st.api.c.g_timeout_add)(1200, on_periodic_tick, user_data));
+    st.api.load_uri(webview, POE_LOGIN_URL);
+    st.api.present_window(window);
 }
 
 /// Probes installed WebKitGTK generations (`6.0` -> `5.0` -> `4.1` -> `4.0`) at runtime via
@@ -1238,14 +1079,7 @@ pub fn try_run_webkit_login() -> anyhow::Result<bool> {
         if cand.gtk_gen == GtkGen::Gtk4 {
             loaded_gtk4 = true;
         }
-
-        let display_ok = unsafe {
-            match api.gtk_spec {
-                GtkSpecificApi::Gtk4 { init_check, .. } => init_check() != 0,
-                GtkSpecificApi::Gtk3 { init_check, .. } => init_check(null_mut(), null_mut()) != 0,
-            }
-        };
-        if !display_ok {
+        if !unsafe { api.init_display() } {
             continue;
         }
 
@@ -1270,7 +1104,7 @@ pub fn try_run_webkit_login() -> anyhow::Result<bool> {
         });
 
         unsafe {
-            let app = (state.api.gtk_application_new)(
+            let app = (state.api.c.gtk_application_new)(
                 c"local.poe.wealth.login".as_ptr(),
                 G_APPLICATION_NON_UNIQUE,
             );
@@ -1278,28 +1112,25 @@ pub fn try_run_webkit_login() -> anyhow::Result<bool> {
                 continue;
             }
             let st_ptr = (&*state as *const LoginState) as *mut c_void;
-            connect_signal(
-                &state.api,
+            state.api.connect_signal(
                 app,
                 c"activate",
-                std::mem::transmute::<
-                    unsafe extern "C" fn(*mut c_void, *mut c_void),
-                    GCallback,
-                >(on_app_activate),
+                on_app_activate as unsafe extern "C" fn(*mut c_void, *mut c_void),
                 st_ptr,
+                None,
             );
-            (state.api.g_application_run)(app, 0, null_mut());
+            (state.api.c.g_application_run)(app, 0, null_mut());
             let tid = state.timeout_id.get();
             if tid != 0 {
-                if let Some(remove_src) = state.api.g_source_remove {
+                if let Some(remove_src) = state.api.c.g_source_remove {
                     remove_src(tid);
                 }
             }
             let eph = state.ephemeral_owner.get();
             if !eph.is_null() {
-                (state.api.g_object_unref)(eph);
+                (state.api.c.g_object_unref)(eph);
             }
-            (state.api.g_object_unref)(app);
+            (state.api.c.g_object_unref)(app);
         }
         return Ok(true);
     }
@@ -1316,10 +1147,7 @@ mod tests {
         let backends = probe_available_webkit_backends();
         // Verify every discovered backend resolved its complete GObject + GTK + JSC + Soup + WebKit symbol table
         for b in &backends {
-            assert!(
-                b.contains("WebKit"),
-                "Unexpected backend label: {b}"
-            );
+            assert!(b.contains("WebKit"), "Unexpected backend label: {b}");
         }
         unsafe {
             let h6 = libc::dlopen(
