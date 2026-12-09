@@ -149,21 +149,7 @@ pub struct ParsedPoe2Category {
     pub icons: Vec<(String, String)>,
 }
 
-pub fn normalize_poecdn_url(raw: &str) -> String {
-    let t = raw.trim();
-    if t.is_empty() {
-        return String::new();
-    }
-    if t.starts_with("https://") || t.starts_with("http://") {
-        t.to_string()
-    } else if t.starts_with("//") {
-        format!("https:{t}")
-    } else if t.starts_with('/') {
-        format!("https://web.poecdn.com{t}")
-    } else {
-        format!("https://web.poecdn.com/{t}")
-    }
-}
+pub use crate::http_util::normalize_poecdn_url;
 
 /// Maps a PoE 2 league name (including SSF or Private League) to its closest trade economy league.
 pub fn resolve_poe2_pricing_league(league: &str, catalog: &Poe2LeagueCatalog) -> String {
@@ -454,8 +440,7 @@ pub fn parse_poe2scout_leagues_json(body: &str) -> Result<Vec<Poe2ScoutLeague>> 
 }
 
 fn is_poe2_hardcore_league(name: &str) -> bool {
-    let lc = name.trim().to_ascii_lowercase();
-    lc == "hardcore" || lc.starts_with("hc ") || lc.contains("hardcore")
+    crate::leagues::is_hardcore_league(&name.trim().to_ascii_lowercase())
 }
 
 fn is_poe2_permanent_league(name: &str) -> bool {
@@ -915,9 +900,7 @@ impl Poe2PriceTable {
     }
 
     pub fn load_cached(league: &str, max_age_mins: i64) -> Option<Self> {
-        let path = poe2_price_cache_path(league);
-        let raw = std::fs::read_to_string(path).ok()?;
-        let mut table: Self = serde_json::from_str(&raw).ok()?;
+        let mut table: Self = crate::http_util::read_cache_json_sync(&poe2_price_cache_path(league))?;
         let age = Utc::now().signed_duration_since(table.fetched_at);
         if table.schema_v >= CURRENT_POE2_PRICE_CACHE_SCHEMA_V
             && age.num_minutes() <= max_age_mins
@@ -932,10 +915,7 @@ impl Poe2PriceTable {
     }
 
     pub fn save_cache(&self) {
-        let path = poe2_price_cache_path(&self.league);
-        if let Ok(json) = serde_json::to_vec(self) {
-            let _ = crate::config::atomic_write_cache_bytes(&path, &json);
-        }
+        crate::http_util::write_cache_json_sync(&poe2_price_cache_path(&self.league), self);
     }
 
     /// Returns the official PoE 2 CDN icon URL for `name` if available.

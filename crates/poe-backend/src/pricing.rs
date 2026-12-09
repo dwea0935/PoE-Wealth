@@ -402,9 +402,7 @@ impl PriceTable {
 
     /// Loads a cached price table from disk if it's younger than `max_age_mins` and has sparklines (`schema_v >= 2`).
     pub fn load_cached(league: &str, max_age_mins: i64) -> Option<Self> {
-        let path = price_cache_path(league);
-        let raw = std::fs::read_to_string(path).ok()?;
-        let mut table: Self = serde_json::from_str(&raw).ok()?;
+        let mut table: Self = crate::http_util::read_cache_json_sync(&price_cache_path(league))?;
         let age = Utc::now().signed_duration_since(table.fetched_at);
         if table.schema_v < CURRENT_PRICE_CACHE_SCHEMA_V
             || table.currency_icons.is_empty()
@@ -423,10 +421,7 @@ impl PriceTable {
     }
 
     pub fn save_cache(&self) {
-        let path = price_cache_path(&self.league);
-        if let Ok(json) = serde_json::to_vec(self) {
-            let _ = crate::config::atomic_write_cache_bytes(&path, &json);
-        }
+        crate::http_util::write_cache_json_sync(&price_cache_path(&self.league), self);
     }
 
     /// Fetches `dense/overviews` and `exchange/current/overview?type=Currency` concurrently over
@@ -1342,110 +1337,11 @@ impl PriceTable {
     }
 }
 
-fn permanent_league_rank(lc: &str) -> Option<u8> {
-    match lc {
-        "standard" => Some(0),
-        "hardcore" => Some(1),
-        "solo self-found" | "ssf standard" => Some(2),
-        "hardcore ssf" | "hc ssf" | "hc ssf standard" | "hardcore solo self-found" => Some(3),
-        "ruthless" | "ruthless standard" => Some(4),
-        "hardcore ruthless" | "hc ruthless" | "hc ruthless standard" => Some(5),
-        "ssf ruthless" | "ssf r" | "ssf ruthless standard" | "ssf r standard" => Some(6),
-        "hardcore ssf ruthless" | "hc ssf ruthless" | "hc ssf r" | "hardcore ssf r" => Some(7),
-        _ => None,
-    }
-}
-
-pub use poe_core::league::is_private_league_name;
-
-pub fn is_private_league(name: &str) -> bool {
-    is_private_league_name(name)
-}
-
-fn is_hardcore_league(lc: &str) -> bool {
-    lc == "hardcore"
-        || lc.starts_with("hardcore ")
-        || lc.starts_with("hc ")
-        || lc.contains(" hardcore")
-        || lc.contains(" hc ")
-}
-
-fn is_ssf_league(lc: &str) -> bool {
-    lc == "solo self-found"
-        || lc.starts_with("ssf ")
-        || lc.contains(" ssf")
-        || lc.contains("solo self-found")
-}
-
-fn is_ruthless_league(lc: &str) -> bool {
-    lc == "ruthless"
-        || lc.starts_with("ruthless ")
-        || lc.contains(" ruthless")
-        || lc.contains(" r ")
-        || lc.starts_with("ssf r ")
-        || lc.starts_with("hc ssf r ")
-}
-
-fn is_void_league(lc: &str) -> bool {
-    lc == "void" || lc.starts_with("void ") || lc.contains("(void)")
-}
-
-fn current_variation_subrank(lc: &str, cur_lc: &str) -> Option<u8> {
-    if lc == cur_lc {
-        return Some(0);
-    }
-    let suffix = format!(" {cur_lc}");
-    let prefix = format!("{cur_lc} ");
-    if !lc.ends_with(&suffix) && !lc.starts_with(&prefix) && !lc.contains(&suffix) {
-        return None;
-    }
-    let hc = is_hardcore_league(lc);
-    let ssf = is_ssf_league(lc);
-    let ruth = is_ruthless_league(lc);
-    let rank = match (ruth, ssf, hc) {
-        (false, false, false) => 0,
-        (false, false, true) => 1,
-        (false, true, false) => 2,
-        (false, true, true) => 3,
-        (true, false, false) => 4,
-        (true, false, true) => 5,
-        (true, true, false) => 6,
-        (true, true, true) => 7,
-    };
-    Some(rank)
-}
-
-fn detect_current_challenge_name(
-    ninja_economy: &[String],
-    official_active: &[String],
-) -> Option<String> {
-    for l in ninja_economy {
-        let lc = l.trim().to_ascii_lowercase();
-        if !lc.is_empty()
-            && permanent_league_rank(&lc).is_none()
-            && !is_hardcore_league(&lc)
-            && !is_ssf_league(&lc)
-            && !is_ruthless_league(&lc)
-            && !is_private_league_name(l)
-        {
-            return Some(l.trim().to_string());
-        }
-    }
-    for l in official_active {
-        let lc = l.trim().to_ascii_lowercase();
-        if !lc.is_empty()
-            && permanent_league_rank(&lc).is_none()
-            && !is_hardcore_league(&lc)
-            && !is_ssf_league(&lc)
-            && !is_ruthless_league(&lc)
-            && !is_private_league_name(l)
-            && !is_void_league(&lc)
-        {
-            return Some(l.trim().to_string());
-        }
-    }
-    None
-}
+pub use crate::leagues::{is_private_league, is_private_league_name};
+use crate::leagues::{
+    current_variation_subrank, detect_current_challenge_name, is_hardcore_league, is_void_league,
+    permanent_league_rank,
+};
 
 /// Fetches both `poe.ninja` economy state and GGG's official active leagues list in parallel
 /// so Trade, Hardcore, SSF, Ruthless, Standard, and outdated classification are all accurate.

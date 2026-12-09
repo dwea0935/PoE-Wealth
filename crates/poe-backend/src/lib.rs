@@ -7,7 +7,11 @@ pub use poe_storage::db;
 
 pub mod client_log;
 pub mod goals;
+pub mod http_util;
+pub mod json_ext;
+pub mod leagues;
 pub mod login_window;
+pub mod notifications;
 pub mod oauth;
 pub mod poe2_api;
 pub mod poe2_pricing;

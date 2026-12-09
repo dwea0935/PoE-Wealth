@@ -104,18 +104,7 @@ pub fn build_poe2_sorted_league_list(
     out
 }
 
-pub fn is_permanent_poe2_league(league: &str) -> bool {
-    let l = league.trim().to_ascii_lowercase();
-    matches!(
-        l.as_str(),
-        "standard" | "hardcore" | "ssf standard" | "ssf hardcore" | "solo self-found" | "hardcore ssf"
-    )
-}
-
-/// Returns `true` when `league` is a player-hosted private league (e.g. `"... (PL88735)"`).
-pub fn is_private_poe2_league(league: &str) -> bool {
-    poe_core::league::is_private_league_name(league)
-}
+pub use crate::leagues::{is_permanent_poe2_league, is_private_league as is_private_poe2_league};
 
 /// Parses GGG Trade 2 `/api/trade2/data/leagues` JSON into official active PoE 2 league IDs.
 pub fn parse_trade2_leagues_json(body: &str) -> Result<Vec<String>> {
@@ -332,20 +321,13 @@ pub async fn fetch_oauth_profile(
     client: &reqwest::Client,
     access_token: &str,
 ) -> Result<GggAccountProfile> {
-    let resp = client
-        .get(format!("{GGG_OAUTH_API_BASE}/profile"))
-        .header("User-Agent", crate::app_info::GGG_USER_AGENT)
-        .timeout(std::time::Duration::from_secs(15))
-        .bearer_auth(access_token)
-        .send()
-        .await
-        .context("Failed reaching GGG OAuth /profile")?;
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        bail!("GGG OAuth /profile returned HTTP {}", status.as_u16());
-    }
-    serde_json::from_str(&text).context("Invalid JSON from GGG OAuth /profile")
+    crate::http_util::get_oauth_json(
+        client,
+        &format!("{GGG_OAUTH_API_BASE}/profile"),
+        access_token,
+        "GGG OAuth /profile",
+    )
+    .await
 }
 
 /// Fetches account-available PoE 2 leagues (`GET https://api.pathofexile.com/account/leagues/poe2`).
@@ -353,22 +335,13 @@ pub async fn fetch_oauth_poe2_account_leagues(
     client: &reqwest::Client,
     access_token: &str,
 ) -> Result<Vec<String>> {
-    let resp = client
-        .get(format!("{GGG_OAUTH_API_BASE}/account/leagues/poe2"))
-        .header("User-Agent", crate::app_info::GGG_USER_AGENT)
-        .timeout(std::time::Duration::from_secs(15))
-        .bearer_auth(access_token)
-        .send()
-        .await
-        .context("Failed reaching GGG OAuth /account/leagues/poe2")?;
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        bail!(
-            "GGG OAuth /account/leagues/poe2 returned HTTP {}",
-            status.as_u16()
-        );
-    }
+    let text = crate::http_util::get_oauth_text(
+        client,
+        &format!("{GGG_OAUTH_API_BASE}/account/leagues/poe2"),
+        access_token,
+        "GGG OAuth /account/leagues/poe2",
+    )
+    .await?;
     parse_oauth_poe2_account_leagues_json(&text)
 }
 
@@ -378,22 +351,13 @@ pub async fn fetch_oauth_poe2_characters(
     client: &reqwest::Client,
     access_token: &str,
 ) -> Result<Vec<CharacterSummary>> {
-    let resp = client
-        .get(format!("{GGG_OAUTH_API_BASE}/character/poe2"))
-        .header("User-Agent", crate::app_info::GGG_USER_AGENT)
-        .timeout(std::time::Duration::from_secs(15))
-        .bearer_auth(access_token)
-        .send()
-        .await
-        .context("Failed reaching GGG OAuth /character/poe2")?;
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        bail!(
-            "GGG OAuth /character/poe2 returned HTTP {}",
-            status.as_u16()
-        );
-    }
+    let text = crate::http_util::get_oauth_text(
+        client,
+        &format!("{GGG_OAUTH_API_BASE}/character/poe2"),
+        access_token,
+        "GGG OAuth /character/poe2",
+    )
+    .await?;
     parse_oauth_poe2_characters_json(&text)
 }
 

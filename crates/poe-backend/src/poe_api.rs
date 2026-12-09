@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+use crate::json_ext::JsonObjExt;
 use crate::rate_limit::GggRateLimiter;
 
 pub const SYNC_CANCELLED_ERR: &str = "SYNC_CANCELLED";
@@ -255,136 +256,47 @@ fn parse_tab_meta(v: &serde_json::Value, fallback_index: usize) -> Option<StashT
 
 fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
     let obj = v.as_object()?;
-    let id = obj
-        .get("id")
-        .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .to_string();
-    let name = obj
-        .get("name")
-        .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .to_string();
-    let type_line = obj
-        .get("typeLine")
-        .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .to_string();
-    let base_type = obj
-        .get("baseType")
-        .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .to_string();
-    let stack_size = obj
-        .get("stackSize")
-        .and_then(|x| x.as_u64())
-        .map(|n| n.min(u32::MAX as u64) as u32);
-    let frame_type = obj
-        .get("frameType")
-        .and_then(|x| x.as_u64())
-        .unwrap_or(0)
-        .min(255) as u8;
-    let ilvl = obj
-        .get("ilvl")
-        .and_then(|x| x.as_u64())
-        .unwrap_or(0)
-        .min(u16::MAX as u64) as u16;
-    let w = obj
-        .get("w")
-        .and_then(|x| x.as_u64())
-        .unwrap_or(1)
-        .clamp(1, 4) as u8;
-    let h = obj
-        .get("h")
-        .and_then(|x| x.as_u64())
-        .unwrap_or(1)
-        .clamp(1, 6) as u8;
-    let x = obj
-        .get("x")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0)
-        .min(u16::MAX as u64) as u16;
-    let y = obj
-        .get("y")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0)
-        .min(u16::MAX as u64) as u16;
-    let corrupted = obj
-        .get("corrupted")
-        .and_then(|x| x.as_bool())
-        .unwrap_or(false);
-    let twice_corrupted = obj
-        .get("twiceCorrupted")
-        .or_else(|| obj.get("doubleCorrupted"))
-        .and_then(|x| x.as_bool())
-        .unwrap_or(false);
-    let identified = obj
-        .get("identified")
-        .and_then(|x| x.as_bool())
-        .unwrap_or(true);
-    let mirrored = obj
-        .get("duplicated")
-        .or_else(|| obj.get("mirrored"))
-        .and_then(|x| x.as_bool())
-        .unwrap_or(false);
-    let split = obj
-        .get("split")
-        .and_then(|x| x.as_bool())
-        .unwrap_or(false);
-    let fractured = obj
-        .get("fractured")
-        .and_then(|x| x.as_bool())
-        .unwrap_or(false);
-    let synthesised = obj
-        .get("synthesised")
-        .and_then(|x| x.as_bool())
-        .unwrap_or(false);
-    let is_relic = obj
-        .get("isRelic")
-        .and_then(|x| x.as_bool())
-        .unwrap_or(false)
-        || obj.get("foilVariation").is_some_and(|v| !v.is_null());
-    let foulborn = obj
-        .get("foulborn")
-        .or_else(|| obj.get("foulbornItem"))
-        .and_then(|x| x.as_bool())
-        .unwrap_or(false)
+    let id = v.str_or("id", "").to_string();
+    let name = v.str_or("name", "").to_string();
+    let type_line = v.str_or("typeLine", "").to_string();
+    let base_type = v.str_or("baseType", "").to_string();
+    let stack_size = v.u64_field("stackSize").map(|n| n.min(u32::MAX as u64) as u32);
+    let frame_type = v.u64_field("frameType").unwrap_or(0).min(255) as u8;
+    let ilvl = v.u64_field("ilvl").unwrap_or(0).min(u16::MAX as u64) as u16;
+    let w = v.u64_field("w").unwrap_or(1).clamp(1, 4) as u8;
+    let h = v.u64_field("h").unwrap_or(1).clamp(1, 6) as u8;
+    let x = v.u64_field("x").unwrap_or(0).min(u16::MAX as u64) as u16;
+    let y = v.u64_field("y").unwrap_or(0).min(u16::MAX as u64) as u16;
+    let corrupted = v.bool_field("corrupted");
+    let twice_corrupted = v.bool_field("twiceCorrupted") || v.bool_field("doubleCorrupted");
+    let identified = obj.get("identified").and_then(|x| x.as_bool()).unwrap_or(true);
+    let mirrored = v.bool_field("duplicated") || v.bool_field("mirrored");
+    let split = v.bool_field("split");
+    let fractured = v.bool_field("fractured");
+    let synthesised = v.bool_field("synthesised");
+    let is_relic = v.bool_field("isRelic")
+        || obj.get("foilVariation").is_some_and(|val| !val.is_null());
+    let foulborn = v.bool_field("foulborn")
+        || v.bool_field("foulbornItem")
         || name.starts_with("Foulborn ")
         || type_line.starts_with("Foulborn ");
-    let searing = obj
-        .get("searing")
-        .and_then(|x| x.as_bool())
-        .unwrap_or(false);
-    let tangled = obj
-        .get("tangled")
-        .and_then(|x| x.as_bool())
-        .unwrap_or(false);
-    let inventory_id = obj
-        .get("inventoryId")
-        .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .to_string();
-    let sockets = obj
-        .get("sockets")
-        .and_then(|x| x.as_array())
+    let searing = v.bool_field("searing");
+    let tangled = v.bool_field("tangled");
+    let inventory_id = v.str_or("inventoryId", "").to_string();
+    let sockets = v
+        .arr_field("sockets")
         .map(|arr| {
             arr.iter()
                 .filter_map(|s| {
-                    let g = s.get("group").and_then(|v| v.as_u64())?;
-                    let attr = s
-                        .get("attr")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
+                    let g = s.u64_field("group")?;
+                    let attr = s.str_or("attr", "").to_string();
                     let colour = s
-                        .get("sColour")
-                        .and_then(|v| v.as_str())
+                        .str_field("sColour")
                         .map(str::to_string)
                         .unwrap_or_else(|| match attr.as_str() {
                             "S" => "R".to_string(),
                             "D" => "G".to_string(),
                             "I" => "B".to_string(),
-                            "G" => "W".to_string(),
                             "A" => "A".to_string(),
                             "DV" => "DV".to_string(),
                             _ => "W".to_string(),
@@ -398,23 +310,10 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
                 .collect()
         })
         .unwrap_or_default();
-    let socket_index = obj
-        .get("socket")
-        .and_then(|v| v.as_u64())
-        .map(|n| n.min(255) as u8);
-    let gem_colour = obj
-        .get("colour")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let is_support = obj
-        .get("support")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let is_abyss_jewel = obj
-        .get("abyssJewel")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let socket_index = v.u64_field("socket").map(|n| n.min(255) as u8);
+    let gem_colour = v.str_or("colour", "").to_string();
+    let is_support = v.bool_field("support");
+    let is_abyss_jewel = v.bool_field("abyssJewel");
     let parse_props_from =
         |map: &serde_json::Map<String, serde_json::Value>, key: &str| -> Vec<RawProperty> {
             map.get(key)
@@ -422,32 +321,12 @@ fn parse_raw_item(v: &serde_json::Value) -> Option<RawPoeItem> {
                 .map(|arr| {
                     arr.iter()
                         .filter_map(|p| {
-                            let po = p.as_object()?;
-                            let pname = po
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            let values = po
-                                .get("values")
-                                .and_then(|v| v.as_array())
-                                .cloned()
-                                .unwrap_or_default();
-                            let display_mode = po
-                                .get("displayMode")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0)
-                                .min(255) as u8;
-                            let suffix = po
-                                .get("suffix")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
+                            p.as_object()?;
                             Some(RawProperty {
-                                name: pname,
-                                values,
-                                display_mode,
-                                suffix,
+                                name: p.str_or("name", "").to_string(),
+                                values: p.arr_field("values").map(|a| a.to_vec()).unwrap_or_default(),
+                                display_mode: p.u64_field("displayMode").unwrap_or(0).min(255) as u8,
+                                suffix: p.str_or("suffix", "").to_string(),
                             })
                         })
                         .collect()

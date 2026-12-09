@@ -77,7 +77,7 @@ pub fn goal_needs_refresh(g: &TrackedGoal) -> bool {
             && g.description.is_empty())
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct GoalDetailsPayload {
     pub icon: String,
     pub base_type: String,

@@ -193,31 +193,88 @@ pub fn viscera_slot_for_name(raw_name: &str) -> Option<&'static str> {
     None
 }
 
+/// Canonical Wickerman Viscera equipment slot shared across API parsing, Trade queries, and UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VisceraSlot {
+    Head,
+    Body,
+    Arm,
+    Leg,
+}
+
+impl VisceraSlot {
+    pub fn from_slot_id(slot_id: &str) -> Option<Self> {
+        if slot_id.eq_ignore_ascii_case("VisceraHead") {
+            Some(Self::Head)
+        } else if slot_id.eq_ignore_ascii_case("VisceraBody") {
+            Some(Self::Body)
+        } else if slot_id.eq_ignore_ascii_case("VisceraArm") {
+            Some(Self::Arm)
+        } else if slot_id.eq_ignore_ascii_case("VisceraLeg") {
+            Some(Self::Leg)
+        } else {
+            None
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label.trim().to_ascii_lowercase().as_str() {
+            "head" | "viscerahead" | "wickerman head" => Some(Self::Head),
+            "torso" | "body" | "viscerabody" | "wickerman torso" => Some(Self::Body),
+            "upper limb" | "arm" | "visceraarm" | "wickerman upper limb" => Some(Self::Arm),
+            "lower limb" | "leg" | "visceraleg" | "wickerman lower limb" => Some(Self::Leg),
+            _ => None,
+        }
+    }
+
+    pub const fn slot_id(self) -> &'static str {
+        match self {
+            Self::Head => "VisceraHead",
+            Self::Body => "VisceraBody",
+            Self::Arm => "VisceraArm",
+            Self::Leg => "VisceraLeg",
+        }
+    }
+
+    pub const fn property_line(self) -> &'static str {
+        match self {
+            Self::Head => "Head",
+            Self::Body => "Torso",
+            Self::Arm => "Upper Limb",
+            Self::Leg => "Lower Limb",
+        }
+    }
+
+    pub const fn trade_category(self) -> &'static str {
+        match self {
+            Self::Head => "viscera.head",
+            Self::Body => "viscera.body",
+            Self::Arm => "viscera.arm",
+            Self::Leg => "viscera.leg",
+        }
+    }
+
+    pub const fn sort_order(self) -> u8 {
+        match self {
+            Self::Head => 0,
+            Self::Body => 1,
+            Self::Arm => 2,
+            Self::Leg => 3,
+        }
+    }
+}
+
 /// Maps a canonical Viscera slot ID to its authentic in-game tooltip property line.
 pub fn viscera_property_for_slot(slot_id: &str) -> &'static str {
-    if slot_id.eq_ignore_ascii_case("VisceraHead") {
-        "Head"
-    } else if slot_id.eq_ignore_ascii_case("VisceraBody") {
-        "Torso"
-    } else if slot_id.eq_ignore_ascii_case("VisceraArm") {
-        "Upper Limb"
-    } else if slot_id.eq_ignore_ascii_case("VisceraLeg") {
-        "Lower Limb"
-    } else {
-        "Viscera"
-    }
+    VisceraSlot::from_slot_id(slot_id)
+        .map(VisceraSlot::property_line)
+        .unwrap_or("Viscera")
 }
 
 /// Maps a slot label or PoE property line (`Head`, `Torso`, `Body`, `Upper Limb`, `Arm`,
 /// `Lower Limb`, `Leg`) to its canonical GGG slot ID (`VisceraHead`..`VisceraLeg`).
 pub fn canonical_viscera_slot(label: &str) -> Option<&'static str> {
-    match label.trim().to_ascii_lowercase().as_str() {
-        "head" | "viscerahead" | "wickerman head" => Some("VisceraHead"),
-        "torso" | "body" | "viscerabody" | "wickerman torso" => Some("VisceraBody"),
-        "upper limb" | "arm" | "visceraarm" | "wickerman upper limb" => Some("VisceraArm"),
-        "lower limb" | "leg" | "visceraleg" | "wickerman lower limb" => Some("VisceraLeg"),
-        _ => None,
-    }
+    VisceraSlot::from_label(label).map(VisceraSlot::slot_id)
 }
 
 /// Searchable dropdown entry built from live `poe.ninja` `Viscera` price rows.
