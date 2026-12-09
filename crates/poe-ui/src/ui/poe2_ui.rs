@@ -626,7 +626,7 @@ impl PoeWealthApp {
                             }
                         });
                     });
-                    ui.add_space(10.0);
+                    ui.add_space(6.0);
                     if state.poe2_net_worth_history.is_empty() {
                         ui.add_space(96.0);
                         ui.vertical_centered(|ui| {
@@ -637,16 +637,19 @@ impl PoeWealthApp {
                                 .color(TEXT_MUTED),
                             );
                         });
-                    } else if let Some(dot_idx) = render_net_worth_chart_styled(
-                        ui,
-                        &state.poe2_net_worth_history,
-                        *unit == Poe2CurrencyUnit::Divine,
-                        "ex",
-                        POE2_ACCENT,
-                        POE2_ACCENT_DIM,
-                        252.0,
-                    ) {
-                        *clicked_dot_slot = Some(dot_idx);
+                    } else {
+                        let chart_h = ui.available_height().max(160.0);
+                        if let Some(dot_idx) = render_net_worth_chart_styled(
+                            ui,
+                            &state.poe2_net_worth_history,
+                            *unit == Poe2CurrencyUnit::Divine,
+                            "ex",
+                            POE2_ACCENT,
+                            POE2_ACCENT_DIM,
+                            chart_h,
+                        ) {
+                            *clicked_dot_slot = Some(dot_idx);
+                        }
                     }
                 });
             };
@@ -732,7 +735,7 @@ impl PoeWealthApp {
                     egui::ScrollArea::vertical()
                         .id_salt("poe2_top_holdings_scroll")
                         .auto_shrink([false, false])
-                        .max_height((remaining_h - 62.0).max(96.0))
+                        .max_height(ui.available_height().max(96.0))
                         .show(ui, |ui| {
                             for (idx, row) in state.poe2_priced_items.iter().take(18).enumerate() {
                                 let row_bg = if idx % 2 == 1 {
@@ -2924,32 +2927,36 @@ impl PoeWealthApp {
                                                             ),
                                                             |ui| {
                                                                 ui.spacing_mut().item_spacing.x =
-                                                                    14.0;
-                                                                ui.label(
-                                                                    RichText::new(
-                                                                        format_signed_exalted_or_div(
-                                                                            fl.value_delta_exalted,
-                                                                            s_div,
-                                                                        ),
+                                                                    10.0;
+                                                                right_aligned_slot(ui, 72.0, 20.0, |ui| {
+                                                                    ui.label(
+                                                                        RichText::new(
+                                                                            format_signed_exalted_or_div(
+                                                                                fl.value_delta_exalted,
+                                                                                s_div,
+                                                                            ),
+                                                                        )
+                                                                        .font(Self::font_mono_bold(11.0))
+                                                                        .color(col),
+                                                                    );
+                                                                });
+                                                                right_aligned_slot(ui, 56.0, 20.0, |ui| {
+                                                                    ui.label(
+                                                                        RichText::new(format!(
+                                                                            "{q_sign}{}",
+                                                                            fl.qty_delta
+                                                                        ))
+                                                                        .font(Self::font_mono(11.0))
+                                                                        .color(col),
                                                                     )
-                                                                    .font(Self::font_mono_bold(11.0))
-                                                                    .color(col),
-                                                                );
-                                                                ui.label(
-                                                                    RichText::new(format!(
-                                                                        "{q_sign}{}",
-                                                                        fl.qty_delta
-                                                                    ))
-                                                                    .font(Self::font_mono(11.0))
-                                                                    .color(col),
-                                                                )
-                                                                .on_hover_text(format!(
-                                                                    "Unit: {}",
-                                                                    format_exalted_or_div(
-                                                                        fl.unit_exalted,
-                                                                        s_div
-                                                                    )
-                                                                ));
+                                                                    .on_hover_text(format!(
+                                                                        "Unit: {}",
+                                                                        format_exalted_or_div(
+                                                                            fl.unit_exalted,
+                                                                            s_div
+                                                                        )
+                                                                    ));
+                                                                });
                                                             },
                                                         );
                                                     });
@@ -3022,24 +3029,28 @@ impl PoeWealthApp {
                                                             ),
                                                             |ui| {
                                                                 ui.spacing_mut().item_spacing.x =
-                                                                    14.0;
-                                                                ui.label(
-                                                                    RichText::new(
-                                                                        format_exalted_or_div(
-                                                                            tot, s_div,
-                                                                        ),
-                                                                    )
-                                                                    .font(Self::font_mono_bold(11.0))
-                                                                    .color(POE2_ACCENT),
-                                                                );
-                                                                ui.label(
-                                                                    RichText::new(format!(
-                                                                        "x{}",
-                                                                        it.quantity
-                                                                    ))
-                                                                    .font(Self::font_mono(11.0))
-                                                                    .color(TEXT_SECONDARY),
-                                                                );
+                                                                    10.0;
+                                                                right_aligned_slot(ui, 72.0, 20.0, |ui| {
+                                                                    ui.label(
+                                                                        RichText::new(
+                                                                            format_exalted_or_div(
+                                                                                tot, s_div,
+                                                                            ),
+                                                                        )
+                                                                        .font(Self::font_mono_bold(11.0))
+                                                                        .color(POE2_ACCENT),
+                                                                    );
+                                                                });
+                                                                right_aligned_slot(ui, 56.0, 20.0, |ui| {
+                                                                    ui.label(
+                                                                        RichText::new(format!(
+                                                                            "x{}",
+                                                                            it.quantity
+                                                                        ))
+                                                                        .font(Self::font_mono(11.0))
+                                                                        .color(TEXT_SECONDARY),
+                                                                    );
+                                                                });
                                                             },
                                                         );
                                                     });

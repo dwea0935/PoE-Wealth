@@ -1133,20 +1133,22 @@ impl PoeWealthApp {
                                                             |ui| {
                                                                 ui.add_space(2.0);
                                                                 let is_spent = item.quantity < 0;
-                                                                ui.label(
-                                                                    RichText::new(
-                                                                        format_signed_chaos_or_div(
-                                                                            item.total_chaos,
-                                                                            snap.divine_chaos,
-                                                                        ),
-                                                                    )
-                                                                    .font(Self::font_mono_bold(12.0))
-                                                                    .color(if is_spent {
-                                                                        ACCENT_RED
-                                                                    } else {
-                                                                        ACCENT_GOLD
-                                                                    }),
-                                                                );
+                                                                right_aligned_slot(ui, 72.0, 22.0, |ui| {
+                                                                    ui.label(
+                                                                        RichText::new(
+                                                                            format_signed_chaos_or_div(
+                                                                                item.total_chaos,
+                                                                                snap.divine_chaos,
+                                                                            ),
+                                                                        )
+                                                                        .font(Self::font_mono_bold(12.0))
+                                                                        .color(if is_spent {
+                                                                            ACCENT_RED
+                                                                        } else {
+                                                                            ACCENT_GOLD
+                                                                        }),
+                                                                    );
+                                                                });
                                                                 ui.add_space(8.0);
                                                                 ui.with_layout(
                                                                     egui::Layout::left_to_right(
@@ -1156,7 +1158,6 @@ impl PoeWealthApp {
                                                                         self.icons.paint_icon(
                                                                             ui, &item.icon, 20.0,
                                                                         );
-                                                                        ui.add_space(4.0);
                                                                         let qty_txt =
                                                                             if item.quantity > 0 {
                                                                                 format!(
@@ -1169,17 +1170,17 @@ impl PoeWealthApp {
                                                                                     item.quantity
                                                                                 )
                                                                             };
-                                                                        ui.label(
-                                                                            RichText::new(qty_txt)
-                                                                                .font(Self::font_mono(
-                                                                                    11.5,
-                                                                                ))
-                                                                                .color(if is_spent {
-                                                                                    ACCENT_RED
-                                                                                } else {
-                                                                                    ACCENT_GREEN
-                                                                                }),
-                                                                        );
+                                                                        right_aligned_slot(ui, 52.0, 22.0, |ui| {
+                                                                            ui.label(
+                                                                                RichText::new(qty_txt)
+                                                                                    .font(Self::font_mono(11.5))
+                                                                                    .color(if is_spent {
+                                                                                        ACCENT_RED
+                                                                                    } else {
+                                                                                        ACCENT_GREEN
+                                                                                    }),
+                                                                            );
+                                                                        });
                                                                         ui.add(
                                                                             egui::Label::new(
                                                                                 RichText::new(
@@ -1519,15 +1520,16 @@ impl PoeWealthApp {
                                                                     self.icons.paint_icon(
                                                                         ui, &sp.icon, 20.0,
                                                                     );
-                                                                    ui.add_space(4.0);
-                                                                    ui.label(
-                                                                        RichText::new(format!(
-                                                                            "{}x",
-                                                                            sp.quantity
-                                                                        ))
-                                                                        .font(Self::font_mono(11.0))
-                                                                        .color(TEXT_MUTED),
-                                                                    );
+                                                                    right_aligned_slot(ui, 46.0, 22.0, |ui| {
+                                                                        ui.label(
+                                                                            RichText::new(format!(
+                                                                                "{}x",
+                                                                                sp.quantity
+                                                                            ))
+                                                                            .font(Self::font_mono(11.0))
+                                                                            .color(TEXT_MUTED),
+                                                                        );
+                                                                    });
                                                                     ui.add(
                                                                         egui::Label::new(
                                                                             RichText::new(&sp.name)
@@ -1694,21 +1696,22 @@ impl PoeWealthApp {
                                                                             ui.add_space(6.0);
                                                                         }
                                                                         let is_drop = item.total_chaos < 0.0;
-                                                                        ui.label(
-                                                                            RichText::new(
-                                                                                format_signed_chaos_or_div(
-                                                                                    item.total_chaos,
-                                                                                    snap.divine_chaos,
-                                                                                ),
-                                                                            )
-                                                                            .font(Self::font_mono_bold(12.0))
-                                                                            .color(if is_drop {
-                                                                                ACCENT_RED
-                                                                            } else {
-                                                                                ACCENT_GREEN
-                                                                            }),
-                                                                        );
-                                                                        ui.add_space(10.0);
+                                                                        right_aligned_slot(ui, 70.0, 22.0, |ui| {
+                                                                            ui.label(
+                                                                                RichText::new(
+                                                                                    format_signed_chaos_or_div(
+                                                                                        item.total_chaos,
+                                                                                        snap.divine_chaos,
+                                                                                    ),
+                                                                                )
+                                                                                .font(Self::font_mono_bold(12.0))
+                                                                                .color(if is_drop {
+                                                                                    ACCENT_RED
+                                                                                } else {
+                                                                                    ACCENT_GREEN
+                                                                                }),
+                                                                            );
+                                                                        });
                                                                         let range_txt =
                                                                             format_price_change_pair(
                                                                                 &item.name,
@@ -1716,13 +1719,13 @@ impl PoeWealthApp {
                                                                                 item.curr_unit_chaos,
                                                                                 snap.divine_chaos,
                                                                             );
-                                                                        ui.label(
-                                                                            RichText::new(range_txt)
-                                                                                .font(Self::font_mono(
-                                                                                    10.5,
-                                                                                ))
-                                                                                .color(TEXT_MUTED),
-                                                                        );
+                                                                        right_aligned_slot(ui, 148.0, 22.0, |ui| {
+                                                                            ui.label(
+                                                                                RichText::new(range_txt)
+                                                                                    .font(Self::font_mono(10.5))
+                                                                                    .color(TEXT_MUTED),
+                                                                            );
+                                                                        });
                                                                         ui.add_space(8.0);
                                                                         ui.with_layout(
                                                                             egui::Layout::left_to_right(
@@ -1733,21 +1736,16 @@ impl PoeWealthApp {
                                                                                     ui, &item.icon,
                                                                                     20.0,
                                                                                 );
-                                                                                ui.add_space(4.0);
-                                                                                ui.label(
-                                                                                    RichText::new(
-                                                                                        format!(
+                                                                                right_aligned_slot(ui, 46.0, 22.0, |ui| {
+                                                                                    ui.label(
+                                                                                        RichText::new(format!(
                                                                                             "{}x",
                                                                                             item.quantity
-                                                                                        ),
-                                                                                    )
-                                                                                    .font(
-                                                                                        Self::font_mono(
-                                                                                            11.0,
-                                                                                        ),
-                                                                                    )
-                                                                                    .color(TEXT_MUTED),
-                                                                                );
+                                                                                        ))
+                                                                                        .font(Self::font_mono(11.0))
+                                                                                        .color(TEXT_MUTED),
+                                                                                    );
+                                                                                });
                                                                                 ui.add(
                                                                                     egui::Label::new(
                                                                                         RichText::new(

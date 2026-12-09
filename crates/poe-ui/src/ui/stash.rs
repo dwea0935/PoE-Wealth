@@ -766,7 +766,9 @@ impl PoeWealthApp {
                             .or_default()
                             .begin(ui.ctx(), ui.layer_id());
                         let inv_row_h = 30.0;
-                        let table_h = (table_card_h - 68.0).max(160.0);
+                        let card_inner_rem =
+                            (ui.max_rect().bottom() - ui.cursor().top()).max(160.0);
+                        let table_h = (card_inner_rem - 26.0).floor().max(120.0);
 
                         let (hover_pos, is_scrolling) = ui.ctx().input(|i| {
                             (

@@ -160,7 +160,6 @@ pub(super) fn render_net_worth_chart(
 }
 
 struct TimeSeriesChartConfig<'a> {
-    left_pad: f32,
     right_pad: f32,
     top_pad: f32,
     x_inset: f32,
@@ -215,11 +214,51 @@ fn render_time_series_chart<T>(
     let (outer, resp) = ui.allocate_exact_size(Vec2::new(w, h), sense);
     let painter = ui.painter_at(outer);
 
-    let bottom_pad = 22.0;
+    let mut min_v = values.iter().copied().fold(f64::INFINITY, f64::min);
+    let mut max_v = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let span = max_v - min_v;
+    let pad = if span < 0.05 {
+        (max_v.abs() * 0.12).max(1.0)
+    } else {
+        span * 0.14
+    };
+    min_v = (min_v - pad).max(0.0);
+    max_v += pad;
+    let y_span = (max_v - min_v).max(0.1);
+
+    let ticks = 3usize;
+    let y_font = PoeWealthApp::font_mono(10.0);
+    let mut y_labels: Vec<(f32, String)> = Vec::with_capacity(ticks + 1);
+    let mut max_y_label_w = 0.0_f32;
+    for i in 0..=ticks {
+        let frac = i as f32 / ticks as f32;
+        let val = min_v + y_span * frac as f64;
+        let label = if cfg.use_div {
+            if val >= 100.0 {
+                format!("{val:.0}{}", cfg.unit_sfx)
+            } else {
+                format!("{val:.1}{}", cfg.unit_sfx)
+            }
+        } else if val >= 1000.0 {
+            format!("{:.1}k{}", val / 1000.0, cfg.unit_sfx)
+        } else {
+            format!("{val:.0}{}", cfg.unit_sfx)
+        };
+        let lw = painter
+            .layout_no_wrap(label.clone(), y_font.clone(), TEXT_MUTED)
+            .size()
+            .x
+            .ceil();
+        max_y_label_w = max_y_label_w.max(lw);
+        y_labels.push((frac, label));
+    }
+
+    let left_pad = (max_y_label_w + cfg.y_label_gap + 2.0).max(32.0);
+    let bottom_pad = 18.0;
     let plot_rect = egui::Rect::from_min_max(
-        egui::pos2(outer.min.x + cfg.left_pad, outer.min.y + cfg.top_pad),
+        egui::pos2(outer.min.x + left_pad, outer.min.y + cfg.top_pad),
         egui::pos2(
-            (outer.max.x - cfg.right_pad).max(outer.min.x + cfg.left_pad + 40.0),
+            (outer.max.x - cfg.right_pad).max(outer.min.x + left_pad + 40.0),
             (outer.max.y - bottom_pad).max(outer.min.y + cfg.top_pad + 40.0),
         ),
     );
@@ -233,22 +272,8 @@ fn render_time_series_chart<T>(
         egui::StrokeKind::Inside,
     );
 
-    let mut min_v = values.iter().copied().fold(f64::INFINITY, f64::min);
-    let mut max_v = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let span = max_v - min_v;
-    let pad = if span < 0.05 {
-        (max_v.abs() * 0.12).max(1.0)
-    } else {
-        span * 0.14
-    };
-    min_v = (min_v - pad).max(0.0);
-    max_v += pad;
-    let y_span = (max_v - min_v).max(0.1);
-
     // 4 clean horizontal gridlines + crisp right-aligned Y-axis labels
-    let ticks = 3usize;
-    for i in 0..=ticks {
-        let frac = i as f32 / ticks as f32;
+    for (i, (frac, label)) in y_labels.into_iter().enumerate() {
         let y = egui::lerp(plot_rect.bottom()..=plot_rect.top(), frac);
         if i > 0 && i < ticks {
             painter.line_segment(
@@ -259,23 +284,11 @@ fn render_time_series_chart<T>(
                 Stroke::new(1.0_f32, Color32::from_rgb(28, 33, 44)),
             );
         }
-        let val = min_v + y_span * frac as f64;
-        let label = if cfg.use_div {
-            if val >= 100.0 {
-                format!("{val:.0}{}", cfg.unit_sfx)
-            } else {
-                format!("{val:.1}{}", cfg.unit_sfx)
-            }
-        } else if val >= 1000.0 {
-            format!("{:.1}k{}", val / 1000.0, cfg.unit_sfx)
-        } else {
-            format!("{val:.0}{}", cfg.unit_sfx)
-        };
         painter.text(
             egui::pos2(plot_rect.left() - cfg.y_label_gap, y),
             egui::Align2::RIGHT_CENTER,
             label,
-            PoeWealthApp::font_mono(10.0),
+            y_font.clone(),
             TEXT_MUTED,
         );
     }
@@ -305,7 +318,7 @@ fn render_time_series_chart<T>(
         .collect();
 
     // X-axis timestamp labels (first, middle, last)
-    let axis_y = plot_rect.bottom() + 12.0;
+    let axis_y = plot_rect.bottom() + 10.0;
     if n == 1 {
         painter.text(
             egui::pos2(screen_pts[0].x, axis_y),
@@ -548,10 +561,9 @@ pub(super) fn render_net_worth_chart_styled(
             .date_naive();
 
     let cfg = TimeSeriesChartConfig {
-        left_pad: 58.0,
-        right_pad: 12.0,
-        top_pad: 12.0,
-        x_inset: 8.0,
+        right_pad: 0.0,
+        top_pad: 4.0,
+        x_inset: 4.0,
         y_label_gap: 7.0,
         mid_label_min_w: 280.0,
         min_w: 180.0,
@@ -851,9 +863,8 @@ pub(super) fn render_goal_price_chart(
         "c"
     };
     let cfg = TimeSeriesChartConfig {
-        left_pad: 54.0,
-        right_pad: 10.0,
-        top_pad: 10.0,
+        right_pad: 0.0,
+        top_pad: 4.0,
         x_inset: 7.0,
         y_label_gap: 6.0,
         mid_label_min_w: 220.0,

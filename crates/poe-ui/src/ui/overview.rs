@@ -41,12 +41,13 @@ impl PoeWealthApp {
                     let share = (*val / denom).clamp(0.0, 1.0);
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!("{:.0}%", share * 100.0))
-                                    .font(Self::font_mono(11.0))
-                                    .color(TEXT_MUTED),
-                            );
-                            ui.add_space(8.0);
+                            right_aligned_slot(ui, 30.0, 16.0, |ui| {
+                                ui.label(
+                                    RichText::new(format!("{:.0}%", share * 100.0))
+                                        .font(Self::font_mono(11.0))
+                                        .color(TEXT_MUTED),
+                                );
+                            });
                             ui.label(
                                 RichText::new(format_val(*val))
                                     .font(Self::font_mono(11.5))
@@ -855,7 +856,6 @@ impl PoeWealthApp {
                 // Middle Split: Equal 50/50 cards with identical deterministic height
                 let compact_mid = !state.pending_price_spikes.is_empty() && outer_avail_h < 760.0;
                 let mid_card_h: f32 = if compact_mid { 248.0 } else { 318.0 };
-                let chart_inner_h: f32 = (mid_card_h - 64.0).max(160.0);
                 let alloc_take: usize = if compact_mid { 5 } else { 7 };
                 let split_gap = 14.0;
                 let render_chart_card = |ui: &mut egui::Ui,
@@ -865,6 +865,7 @@ impl PoeWealthApp {
                     column_card(ui, w, mid_card_h, |ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.horizontal(|ui| {
+                            ui.set_min_height(22.0);
                             ui.label(
                                 RichText::new("NET WORTH HISTORY")
                                     .font(Self::font_semibold(10.5))
@@ -894,7 +895,7 @@ impl PoeWealthApp {
                                 },
                             );
                         });
-                        ui.add_space(10.0);
+                        ui.add_space(6.0);
 
                         if state.net_worth_history.is_empty() {
                             ui.add_space(if compact_mid { 64.0 } else { 96.0 });
@@ -906,13 +907,16 @@ impl PoeWealthApp {
                                     .color(TEXT_MUTED),
                                 );
                             });
-                        } else if let Some(dot_idx) = render_net_worth_chart(
-                            ui,
-                            &state.net_worth_history,
-                            *chart_unit == CurrencyUnit::Divine,
-                            chart_inner_h,
-                        ) {
-                            *clicked_dot_slot = Some(dot_idx);
+                        } else {
+                            let chart_h = ui.available_height().max(160.0);
+                            if let Some(dot_idx) = render_net_worth_chart(
+                                ui,
+                                &state.net_worth_history,
+                                *chart_unit == CurrencyUnit::Divine,
+                                chart_h,
+                            ) {
+                                *clicked_dot_slot = Some(dot_idx);
+                            }
                         }
                     });
                 };
@@ -994,7 +998,7 @@ impl PoeWealthApp {
                         // card past `remaining_h`.
                         let card_inner_rem =
                             (ui.max_rect().bottom() - ui.cursor().top()).max(110.0);
-                        let table_h = (card_inner_rem - 34.0).floor().max(76.0);
+                        let table_h = (card_inner_rem - 24.0).floor().max(76.0);
                         self.render_compact_top_table(ui, &stash_holdings, div_rate, table_h);
                     }
                 });

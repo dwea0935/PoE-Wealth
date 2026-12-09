@@ -67,7 +67,7 @@ impl<'a> VirtualTable<'a> {
         }
         let rem_pool = (avail_w - fixed_sum - gap_total).max(0.0);
         let rem_each = if rem_count > 0 {
-            rem_pool / rem_count as f32
+            (rem_pool / rem_count as f32).floor()
         } else {
             0.0
         };
@@ -93,35 +93,44 @@ impl<'a> VirtualTable<'a> {
         egui::scroll_area::ScrollAreaOutput<()>,
         (egui::layers::ShapeIdx, egui::layers::ShapeIdx),
     ) {
-        // Reserve vertical scrollbar gutter so cells never collide with the scrollbar track.
-        let scrollbar_gutter =
-            ui.spacing().scroll.bar_width + ui.spacing().scroll.bar_outer_margin + 6.0;
-        let avail_w = (ui.available_width() - scrollbar_gutter).max(120.0);
-        let (widths, total_w) = self.resolve_widths(avail_w);
+        // Reserve exact scrollbar channel width so header & rows align cleanly inside
+        // `ScrollArea::vertical()` without overflowing the outer horizontal ScrollArea.
+        let scrollbar_gutter = ui.spacing().scroll.allocated_width().ceil();
+        let full_w = ui.available_width().floor().max(120.0);
+        let content_w = (full_w - scrollbar_gutter).max(120.0);
+        let (widths, cols_w) = self.resolve_widths(content_w);
+        let row_w = cols_w.max(content_w);
         let spacing = self.col_spacing;
+
+        // Set vertical spacing BEFORE `show_rows` so egui computes exact `row_h` stride
+        // (zero phantom gap at the bottom of the scroll viewport).
+        let prev_spacing_y = ui.spacing().item_spacing.y;
+        ui.spacing_mut().item_spacing.y = 0.0;
 
         // 1. Fixed header strip outside the vertical ScrollArea
         let (hdr_rect, _) =
-            ui.allocate_exact_size(Vec2::new(total_w, self.header_h), Sense::hover());
+            ui.allocate_exact_size(Vec2::new(row_w, self.header_h), Sense::hover());
         let mut cx = hdr_rect.left();
         for (col_idx, &w) in widths.iter().enumerate() {
-            let cell_rect =
-                Rect::from_min_size(egui::pos2(cx, hdr_rect.top()), Vec2::new(w, self.header_h));
-            ui.scope_builder(
+            let cell_rect = Rect::from_min_size(
+                egui::pos2(cx, hdr_rect.top()),
+                Vec2::new(w, self.header_h),
+            );
+            let mut cell_ui = ui.new_child(
                 UiBuilder::new()
+                    .id_salt(("hdr_col", col_idx))
                     .max_rect(cell_rect)
                     .layout(Layout::left_to_right(egui::Align::Center)),
-                |cell_ui| {
-                    cell_ui.set_clip_rect(cell_ui.clip_rect().intersect(cell_rect));
-                    header_fn(col_idx, cell_ui);
-                },
             );
+            cell_ui.set_clip_rect(cell_ui.clip_rect().intersect(cell_rect));
+            header_fn(col_idx, &mut cell_ui);
             cx += w + spacing;
         }
 
-        // 2. Virtualized vertical ScrollArea body
+        // 2. Virtualized vertical ScrollArea body filling the full allocated height
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt(self.id_salt)
+            .min_scrolled_height(self.max_scroll_h)
             .max_height(self.max_scroll_h)
             .auto_shrink([false, false]);
         if let Some(off) = self.vertical_scroll_offset {
@@ -145,7 +154,7 @@ impl<'a> VirtualTable<'a> {
             ui.spacing_mut().item_spacing.y = 0.0;
             for row_idx in row_range {
                 let (row_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(total_w, row_h), Sense::hover());
+                    ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
                 if striped && row_idx % 2 == 0 {
                     ui.painter()
                         .rect_filled(row_rect, CornerRadius::ZERO, stripe_fill);
@@ -163,6 +172,7 @@ impl<'a> VirtualTable<'a> {
             }
         });
         let body_end = next_idx();
+        ui.spacing_mut().item_spacing.y = prev_spacing_y;
         (out, (body_start, body_end))
     }
 }
@@ -190,15 +200,14 @@ impl TableRowUi<'_, '_> {
             egui::pos2(self.cur_x, self.row_rect.top()),
             Vec2::new(w, self.row_rect.height()),
         );
-        self.ui.scope_builder(
+        let mut cell_ui = self.ui.new_child(
             UiBuilder::new()
+                .id_salt(("cell", self.row_idx, self.next_col))
                 .max_rect(cell_rect)
                 .layout(Layout::left_to_right(egui::Align::Center)),
-            |cell_ui| {
-                cell_ui.set_clip_rect(cell_ui.clip_rect().intersect(cell_rect));
-                add_contents(cell_ui);
-            },
         );
+        cell_ui.set_clip_rect(cell_ui.clip_rect().intersect(cell_rect));
+        add_contents(&mut cell_ui);
         self.cur_x += w + self.spacing;
         self.next_col += 1;
     }

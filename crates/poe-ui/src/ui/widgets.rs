@@ -228,6 +228,23 @@ pub(super) fn column_card(
     );
 }
 
+/// Fixed-width right-aligned tabular slot so adjacent columns never jitter with value width.
+pub(super) fn right_aligned_slot(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, height),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            ui.set_min_width(width);
+            add_contents(ui);
+        },
+    );
+}
+
 /// Paints the exact `local.poe.wealth.svg` app emblem (`viewBox="0 0 128 128"`) directly as
 /// anti-aliased vectors with the active game mode's accent tint.
 pub(super) fn paint_poe_wealth_logo_tinted(painter: &egui::Painter, rect: egui::Rect, accent: Color32) {
