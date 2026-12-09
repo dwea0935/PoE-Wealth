@@ -5,7 +5,7 @@ use rusqlite::{params, Connection};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::goals::{GoalDetailsPayload, GoalHistoryPoint, TrackedGoal};
+use crate::goals::{GoalDetailsPayload, TrackedGoal};
 use crate::poe_api::{
     CharacterGearSnapshot, CharacterSummary, ItemTooltipData, NormalizedItem, StashTabMeta,
     TabColour,
@@ -986,76 +986,91 @@ impl WealthDb {
         )
         .context("Failed initializing SQLite schema")?;
 
-        // Seamless schema upgrades for existing databases
-        for ddl in [
-            "ALTER TABLE run_loot ADD COLUMN icon TEXT NOT NULL DEFAULT ''",
-            "ALTER TABLE tracked_goals ADD COLUMN notify_on_reach INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE tracked_goals ADD COLUMN notified_reached INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE tracked_goals ADD COLUMN properties_json TEXT NOT NULL DEFAULT '[]'",
-            "ALTER TABLE tracked_goals ADD COLUMN enchant_mods_json TEXT NOT NULL DEFAULT '[]'",
-            "ALTER TABLE tracked_goals ADD COLUMN mutated_mods_json TEXT NOT NULL DEFAULT '[]'",
-            "ALTER TABLE tracked_goals ADD COLUMN sec_descr TEXT NOT NULL DEFAULT ''",
-            "ALTER TABLE tracked_goals ADD COLUMN corrupted INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE tracked_goals ADD COLUMN description TEXT NOT NULL DEFAULT ''",
-            "ALTER TABLE tracked_goals ADD COLUMN tooltip_rev INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE tracked_goals ADD COLUMN last_unit_chaos REAL NOT NULL DEFAULT 0.0",
-            "ALTER TABLE stash_items ADD COLUMN map_hint TEXT",
-            "ALTER TABLE stash_items ADD COLUMN tooltip_json TEXT",
-            "ALTER TABLE backpack_items ADD COLUMN map_hint TEXT",
-            "ALTER TABLE snapshot_deltas ADD COLUMN delta_kind TEXT NOT NULL DEFAULT 'flow'",
-            "ALTER TABLE snapshot_deltas ADD COLUMN prev_unit_chaos REAL NOT NULL DEFAULT 0.0",
-            "ALTER TABLE character_gear_items ADD COLUMN item_kind TEXT NOT NULL DEFAULT 'gear'",
-            "ALTER TABLE character_gear_items ADD COLUMN trade_chaos REAL",
-            "ALTER TABLE character_gear_items ADD COLUMN trade_listing_count INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE character_gear_items ADD COLUMN trade_query_url TEXT",
-            "ALTER TABLE character_gear_items ADD COLUMN trade_note TEXT",
-            "ALTER TABLE character_gear_items ADD COLUMN trade_checked_at TEXT",
-            "ALTER TABLE character_gear_items ADD COLUMN ninja_chaos REAL",
-            "ALTER TABLE character_gear_items ADD COLUMN query_prefs_json TEXT",
-            "ALTER TABLE economy_snapshots ADD COLUMN build_chaos REAL NOT NULL DEFAULT 0.0",
-            "ALTER TABLE economy_snapshots ADD COLUMN build_delta_chaos REAL NOT NULL DEFAULT 0.0",
-            "ALTER TABLE economy_snapshots ADD COLUMN gear_chaos REAL NOT NULL DEFAULT 0.0",
-            "ALTER TABLE economy_snapshots ADD COLUMN gems_chaos REAL NOT NULL DEFAULT 0.0",
-            "ALTER TABLE economy_snapshots ADD COLUMN archive_tier INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE economy_snapshots ADD COLUMN flow_count INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE economy_snapshots ADD COLUMN price_count INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE economy_snapshots ADD COLUMN build_character TEXT NOT NULL DEFAULT ''",
-        ] {
-            let _ = conn.execute(ddl, []);
-        }
-        if conn
-            .execute(
-                "ALTER TABLE character_gear_events ADD COLUMN queued INTEGER NOT NULL DEFAULT 0",
-                [],
-            )
-            .is_ok()
-        {
-            // One-time upgrade for pre-existing databases: preserve any currently queued events
-            let _ = conn.execute(
-                "UPDATE character_gear_events SET queued = 1 WHERE snapshot_id IS NULL",
-                [],
-            );
-        }
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_char_gear_events_queued
-             ON character_gear_events (league, queued) WHERE queued = 1",
-            [],
-        )
-        .context("Failed creating idx_char_gear_events_queued index")?;
+        const CURRENT_DB_SCHEMA_VERSION: i32 = 1;
+        let schema_v: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
 
-        // Purge ignored basic scrolls/scraps from cached tables and rolling baseline
-        // so they neither inflate valuation nor fabricate phantom negative snapshot diffs.
-        for cleanup_sql in [
-            "DELETE FROM stash_items
-              WHERE lower(display_name) IN ('portal scroll', 'scroll of wisdom', 'scroll fragment', 'scroll scrap')
-                 OR lower(base_type)    IN ('portal scroll', 'scroll of wisdom', 'scroll fragment', 'scroll scrap')",
-            "DELETE FROM backpack_items
-              WHERE lower(display_name) IN ('portal scroll', 'scroll of wisdom', 'scroll fragment', 'scroll scrap')
-                 OR lower(base_type)    IN ('portal scroll', 'scroll of wisdom', 'scroll fragment', 'scroll scrap')",
-            "DELETE FROM snapshot_baseline_items
-              WHERE lower(name) IN ('portal scroll', 'scroll of wisdom', 'scroll fragment', 'scroll scrap')",
-        ] {
-            let _ = conn.execute(cleanup_sql, []);
+        if schema_v < CURRENT_DB_SCHEMA_VERSION {
+            // Seamless schema upgrades for pre-existing databases (run once per DB version)
+            for ddl in [
+                "ALTER TABLE run_loot ADD COLUMN icon TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE tracked_goals ADD COLUMN notify_on_reach INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE tracked_goals ADD COLUMN notified_reached INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE tracked_goals ADD COLUMN properties_json TEXT NOT NULL DEFAULT '[]'",
+                "ALTER TABLE tracked_goals ADD COLUMN enchant_mods_json TEXT NOT NULL DEFAULT '[]'",
+                "ALTER TABLE tracked_goals ADD COLUMN mutated_mods_json TEXT NOT NULL DEFAULT '[]'",
+                "ALTER TABLE tracked_goals ADD COLUMN sec_descr TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE tracked_goals ADD COLUMN corrupted INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE tracked_goals ADD COLUMN description TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE tracked_goals ADD COLUMN tooltip_rev INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE tracked_goals ADD COLUMN last_unit_chaos REAL NOT NULL DEFAULT 0.0",
+                "ALTER TABLE stash_items ADD COLUMN map_hint TEXT",
+                "ALTER TABLE stash_items ADD COLUMN tooltip_json TEXT",
+                "ALTER TABLE backpack_items ADD COLUMN map_hint TEXT",
+                "ALTER TABLE snapshot_deltas ADD COLUMN delta_kind TEXT NOT NULL DEFAULT 'flow'",
+                "ALTER TABLE snapshot_deltas ADD COLUMN prev_unit_chaos REAL NOT NULL DEFAULT 0.0",
+                "ALTER TABLE character_gear_items ADD COLUMN item_kind TEXT NOT NULL DEFAULT 'gear'",
+                "ALTER TABLE character_gear_items ADD COLUMN trade_chaos REAL",
+                "ALTER TABLE character_gear_items ADD COLUMN trade_listing_count INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE character_gear_items ADD COLUMN trade_query_url TEXT",
+                "ALTER TABLE character_gear_items ADD COLUMN trade_note TEXT",
+                "ALTER TABLE character_gear_items ADD COLUMN trade_checked_at TEXT",
+                "ALTER TABLE character_gear_items ADD COLUMN ninja_chaos REAL",
+                "ALTER TABLE character_gear_items ADD COLUMN query_prefs_json TEXT",
+                "ALTER TABLE economy_snapshots ADD COLUMN build_chaos REAL NOT NULL DEFAULT 0.0",
+                "ALTER TABLE economy_snapshots ADD COLUMN build_delta_chaos REAL NOT NULL DEFAULT 0.0",
+                "ALTER TABLE economy_snapshots ADD COLUMN gear_chaos REAL NOT NULL DEFAULT 0.0",
+                "ALTER TABLE economy_snapshots ADD COLUMN gems_chaos REAL NOT NULL DEFAULT 0.0",
+                "ALTER TABLE economy_snapshots ADD COLUMN archive_tier INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE economy_snapshots ADD COLUMN flow_count INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE economy_snapshots ADD COLUMN price_count INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE economy_snapshots ADD COLUMN build_character TEXT NOT NULL DEFAULT ''",
+            ] {
+                let _ = conn.execute(ddl, []);
+            }
+            if conn
+                .execute(
+                    "ALTER TABLE character_gear_events ADD COLUMN queued INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .is_ok()
+            {
+                // One-time upgrade for pre-existing databases: preserve any currently queued events
+                let _ = conn.execute(
+                    "UPDATE character_gear_events SET queued = 1 WHERE snapshot_id IS NULL",
+                    [],
+                );
+            }
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_char_gear_events_queued
+                    ON character_gear_events (league, queued) WHERE queued = 1;
+                 CREATE INDEX IF NOT EXISTS idx_char_equip_cache_lc
+                    ON character_equipment_cache (lower(league), lower(character_name));
+                 CREATE INDEX IF NOT EXISTS idx_char_manual_viscera_lc
+                    ON character_manual_viscera (lower(league), lower(character_name));
+                 CREATE INDEX IF NOT EXISTS idx_poe2_items_tab_name_lc
+                    ON poe2_stash_items (tab_id, lower(name));
+                 CREATE INDEX IF NOT EXISTS idx_stash_items_league_frame
+                    ON stash_items (league, frame_type);",
+            )
+            .context("Failed creating SQLite indexes")?;
+
+            // Purge ignored basic scrolls/scraps from cached tables and rolling baseline
+            // so they neither inflate valuation nor fabricate phantom negative snapshot diffs.
+            for cleanup_sql in [
+                "DELETE FROM stash_items
+                  WHERE lower(display_name) IN ('portal scroll', 'scroll of wisdom', 'scroll fragment', 'scroll scrap')
+                     OR lower(base_type)    IN ('portal scroll', 'scroll of wisdom', 'scroll fragment', 'scroll scrap')",
+                "DELETE FROM backpack_items
+                  WHERE lower(display_name) IN ('portal scroll', 'scroll of wisdom', 'scroll fragment', 'scroll scrap')
+                     OR lower(base_type)    IN ('portal scroll', 'scroll of wisdom', 'scroll fragment', 'scroll scrap')",
+                "DELETE FROM snapshot_baseline_items
+                  WHERE lower(name) IN ('portal scroll', 'scroll of wisdom', 'scroll fragment', 'scroll scrap')",
+            ] {
+                let _ = conn.execute(cleanup_sql, []);
+            }
+            let _ = conn.execute(&format!("PRAGMA user_version = {CURRENT_DB_SCHEMA_VERSION}"), []);
         }
 
         // One-time seamless migration: seed `economy_snapshots` from legacy `net_worth_snapshots`
@@ -1390,8 +1405,9 @@ impl WealthDb {
         if clean.is_empty() || quantity == 0 {
             return Ok(());
         }
-        let conn = self.conn.lock();
-        let existing: Option<(i64, i64)> = conn
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let existing: Option<(i64, i64)> = tx
             .query_row(
                 "SELECT id, quantity FROM poe2_stash_items
                  WHERE tab_id = ?1 AND lower(name) = lower(?2) LIMIT 1",
@@ -1400,22 +1416,23 @@ impl WealthDb {
             )
             .ok();
         if let Some((eid, prev_q)) = existing {
-            conn.execute(
+            tx.execute(
                 "UPDATE poe2_stash_items SET quantity = ?1, category = ?2, icon = CASE WHEN ?3 != '' THEN ?3 ELSE icon END WHERE id = ?4",
                 params![prev_q.saturating_add(quantity as i64), category, icon, eid],
             )?;
         } else {
-            conn.execute(
+            tx.execute(
                 "INSERT INTO poe2_stash_items (tab_id, league, name, category, quantity, icon, confidence)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1.0)",
                 params![tab_id, league, clean, category, quantity as i64, icon],
             )?;
         }
         let now = Utc::now().to_rfc3339();
-        conn.execute(
+        tx.execute(
             "UPDATE poe2_stash_tabs SET last_scanned_at = ?1 WHERE id = ?2",
             params![now, tab_id],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1433,6 +1450,8 @@ impl WealthDb {
         trigger_kind: &str,
         items: &[Poe2SnapshotItemEntry],
     ) -> Result<i64> {
+        let items_json = serde_json::to_string(items).unwrap_or_else(|_| "[]".to_string());
+        let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock();
         let prev_total: Option<f64> = conn
             .query_row(
@@ -1442,8 +1461,6 @@ impl WealthDb {
             )
             .ok();
         let delta_exalted = prev_total.map(|p| total_exalted - p).unwrap_or(0.0);
-        let items_json = serde_json::to_string(items).unwrap_or_else(|_| "[]".to_string());
-        let now = Utc::now().to_rfc3339();
         conn.execute(
             "INSERT INTO poe2_snapshots
              (league, timestamp, total_exalted, divine_exalted, delta_exalted, item_count, trigger_kind, items_json)
@@ -1463,68 +1480,108 @@ impl WealthDb {
     }
 
     pub fn load_poe2_snapshots(&self, league: &str) -> Result<Vec<Poe2Snapshot>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT id, league, timestamp, total_exalted, divine_exalted, delta_exalted, item_count, trigger_kind, items_json
-             FROM poe2_snapshots
-             WHERE league = ?1
-             ORDER BY id ASC",
-        )?;
-        let mut raw: Vec<Poe2Snapshot> = stmt
-            .query_map(params![league], |r| {
-                let ts_s: String = r.get(2)?;
-                let timestamp = DateTime::parse_from_rfc3339(&ts_s)
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now());
-                let items_json: String = r.get(8)?;
-                let items: Vec<Poe2SnapshotItemEntry> =
-                    serde_json::from_str(&items_json).unwrap_or_default();
-                Ok(Poe2Snapshot {
-                    id: r.get(0)?,
-                    league: r.get(1)?,
-                    timestamp,
-                    total_exalted: r.get(3)?,
-                    divine_exalted: r.get(4)?,
-                    delta_exalted: r.get(5)?,
-                    item_count: r.get::<_, i64>(6)?.max(0) as usize,
-                    trigger_kind: r.get(7)?,
-                    items,
-                    flows: Vec::new(),
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        type RawPoe2SnapRow = (i64, String, String, f64, f64, f64, usize, String, String);
+        let raw_rows: Vec<RawPoe2SnapRow> = {
+            let conn = self.conn.lock();
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, league, timestamp, total_exalted, divine_exalted, delta_exalted, item_count, trigger_kind, items_json
+                 FROM (
+                     SELECT id, league, timestamp, total_exalted, divine_exalted, delta_exalted, item_count, trigger_kind, items_json
+                     FROM poe2_snapshots
+                     WHERE league = ?1
+                     ORDER BY id DESC
+                     LIMIT 5000
+                 )
+                 ORDER BY id ASC",
+            )?;
+            let mapped = stmt
+                .query_map(params![league], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get::<_, i64>(6)?.max(0) as usize,
+                        r.get(7)?,
+                        r.get(8)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            mapped
+        };
 
-        // Compute chronological Item Flow diffs against the immediately preceding snapshot
+        // Deserialize JSON and compute O(S * N) chronological Item Flow diffs outside the SQLite lock
+        let mut raw: Vec<Poe2Snapshot> = raw_rows
+            .into_iter()
+            .map(
+                |(
+                    id,
+                    lg,
+                    ts_s,
+                    total_exalted,
+                    divine_exalted,
+                    delta_exalted,
+                    item_count,
+                    trigger_kind,
+                    items_json,
+                )| {
+                    let timestamp = DateTime::parse_from_rfc3339(&ts_s)
+                        .map(|d| d.with_timezone(&Utc))
+                        .unwrap_or_else(|_| Utc::now());
+                    let items: Vec<Poe2SnapshotItemEntry> =
+                        serde_json::from_str(&items_json).unwrap_or_default();
+                    Poe2Snapshot {
+                        id,
+                        league: lg,
+                        timestamp,
+                        total_exalted,
+                        divine_exalted,
+                        delta_exalted,
+                        item_count,
+                        trigger_kind,
+                        items,
+                        flows: Vec::new(),
+                    }
+                },
+            )
+            .collect();
+
         for i in 0..raw.len() {
             if i == 0 {
                 raw[i].delta_exalted = 0.0;
                 continue;
             }
             raw[i].delta_exalted = raw[i].total_exalted - raw[i - 1].total_exalted;
-            let mut prev_map: std::collections::HashMap<String, (i64, f64, String, String)> =
-                std::collections::HashMap::new();
+            // Value tuple: (display_name, qty, unit_exalted, category, icon) for O(1) removed-item lookup
+            let mut prev_map: std::collections::HashMap<
+                String,
+                (&str, i64, f64, &str, &str),
+            > = std::collections::HashMap::with_capacity(raw[i - 1].items.len());
             for it in &raw[i - 1].items {
                 let key = it.name.to_ascii_lowercase();
                 let e = prev_map.entry(key).or_insert((
+                    it.name.as_str(),
                     0,
                     it.unit_exalted,
-                    it.category.clone(),
-                    it.icon.clone(),
+                    it.category.as_str(),
+                    it.icon.as_str(),
                 ));
-                e.0 += it.quantity as i64;
+                e.1 += it.quantity as i64;
             }
             let mut curr_map: std::collections::HashMap<
                 String,
-                (String, i64, f64, String, String),
-            > = std::collections::HashMap::new();
+                (&str, i64, f64, &str, &str),
+            > = std::collections::HashMap::with_capacity(raw[i].items.len());
             for it in &raw[i].items {
                 let key = it.name.to_ascii_lowercase();
                 let e = curr_map.entry(key).or_insert((
-                    it.name.clone(),
+                    it.name.as_str(),
                     0,
                     it.unit_exalted,
-                    it.category.clone(),
-                    it.icon.clone(),
+                    it.category.as_str(),
+                    it.icon.as_str(),
                 ));
                 e.1 += it.quantity as i64;
                 if it.unit_exalted > 0.0 {
@@ -1532,42 +1589,38 @@ impl WealthDb {
                 }
             }
             let mut flows = Vec::new();
-            let mut all_keys: std::collections::HashSet<String> =
-                prev_map.keys().cloned().collect();
-            all_keys.extend(curr_map.keys().cloned());
-            for key in all_keys {
-                let prev = prev_map.get(&key);
-                let curr = curr_map.get(&key);
-                let prev_q = prev.map(|p| p.0).unwrap_or(0);
-                let curr_q = curr.map(|c| c.1).unwrap_or(0);
-                let dq = curr_q - prev_q;
+            for (key, c) in &curr_map {
+                let prev_q = prev_map.get(key).map(|p| p.1).unwrap_or(0);
+                let dq = c.1 - prev_q;
                 if dq == 0 {
                     continue;
                 }
-                let unit = curr
-                    .map(|c| c.2)
-                    .filter(|&v| v > 0.0)
-                    .or_else(|| prev.map(|p| p.1))
-                    .unwrap_or(0.0);
-                let (name, cat, icon) = if let Some(c) = curr {
-                    (c.0.clone(), c.3.clone(), c.4.clone())
+                let unit = if c.2 > 0.0 {
+                    c.2
                 } else {
-                    let p = prev.unwrap();
-                    let orig_name = raw[i - 1]
-                        .items
-                        .iter()
-                        .find(|x| x.name.eq_ignore_ascii_case(&key))
-                        .map(|x| x.name.clone())
-                        .unwrap_or_else(|| key.clone());
-                    (orig_name, p.2.clone(), p.3.clone())
+                    prev_map.get(key).map(|p| p.2).unwrap_or(0.0)
                 };
                 flows.push(Poe2SnapshotItemFlow {
-                    name,
-                    category: cat,
-                    icon,
+                    name: c.0.to_string(),
+                    category: c.3.to_string(),
+                    icon: c.4.to_string(),
                     qty_delta: dq,
                     unit_exalted: unit,
                     value_delta_exalted: dq as f64 * unit,
+                });
+            }
+            for (key, p) in &prev_map {
+                if curr_map.contains_key(key) || p.1 == 0 {
+                    continue;
+                }
+                let dq = -p.1;
+                flows.push(Poe2SnapshotItemFlow {
+                    name: p.0.to_string(),
+                    category: p.3.to_string(),
+                    icon: p.4.to_string(),
+                    qty_delta: dq,
+                    unit_exalted: p.2,
+                    value_delta_exalted: dq as f64 * p.2,
                 });
             }
             flows.sort_by(|a, b| {
@@ -1766,69 +1819,147 @@ impl WealthDb {
                 return Ok(Vec::new());
             }
         }
-        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<NormalizedItem> {
-            let tab_id: String = r.get(0)?;
-            let tooltip: ItemTooltipData = r
-                .get::<_, Option<String>>(18)?
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default();
-            Ok(NormalizedItem {
-                id: r.get(1)?,
-                display_name: r.get(2)?,
-                base_type: r.get(3)?,
-                stack_size: r.get::<_, i64>(4)?.max(1) as u32,
-                frame_type: r.get::<_, i64>(5)?.clamp(0, 255) as u8,
-                ilvl: r.get::<_, i64>(6)?.clamp(0, u16::MAX as i64) as u16,
-                corrupted: r.get::<_, i64>(7)? != 0,
-                identified: r.get::<_, i64>(8)? != 0,
-                links: r.get::<_, i64>(9)?.clamp(0, 255) as u8,
-                gem_level: r.get::<_, Option<i64>>(10)?.map(|v| v.clamp(0, 255) as u8),
-                gem_quality: r.get::<_, Option<i64>>(11)?.map(|v| v.clamp(0, 255) as u8),
-                map_tier: r.get::<_, Option<i64>>(12)?.map(|v| v.clamp(0, 255) as u8),
-                map_hint: r.get::<_, Option<String>>(13)?,
-                flask_count_hint: r.get::<_, Option<i64>>(14)?.map(|v| v.clamp(0, 255) as u8),
-                inventory_id: r.get(15)?,
-                source_tab: r.get(16)?,
-                tab_id,
-                icon: r.get(17)?,
-                tooltip,
-            })
-        };
+        let map_row =
+            |r: &rusqlite::Row<'_>| -> rusqlite::Result<(NormalizedItem, Option<String>)> {
+                let tab_id: String = r.get(0)?;
+                let tooltip_raw: Option<String> = r.get(18)?;
+                Ok((
+                    NormalizedItem {
+                        id: r.get(1)?,
+                        display_name: r.get(2)?,
+                        base_type: r.get(3)?,
+                        stack_size: r.get::<_, i64>(4)?.max(1) as u32,
+                        frame_type: r.get::<_, i64>(5)?.clamp(0, 255) as u8,
+                        ilvl: r.get::<_, i64>(6)?.clamp(0, u16::MAX as i64) as u16,
+                        corrupted: r.get::<_, i64>(7)? != 0,
+                        identified: r.get::<_, i64>(8)? != 0,
+                        links: r.get::<_, i64>(9)?.clamp(0, 255) as u8,
+                        gem_level: r.get::<_, Option<i64>>(10)?.map(|v| v.clamp(0, 255) as u8),
+                        gem_quality: r.get::<_, Option<i64>>(11)?.map(|v| v.clamp(0, 255) as u8),
+                        map_tier: r.get::<_, Option<i64>>(12)?.map(|v| v.clamp(0, 255) as u8),
+                        map_hint: r.get::<_, Option<String>>(13)?,
+                        flask_count_hint: r.get::<_, Option<i64>>(14)?.map(|v| v.clamp(0, 255) as u8),
+                        inventory_id: r.get(15)?,
+                        source_tab: r.get(16)?,
+                        tab_id,
+                        icon: r.get(17)?,
+                        tooltip: ItemTooltipData::default(),
+                    },
+                    tooltip_raw,
+                ))
+            };
 
-        let conn = self.conn.lock();
-        let mut out = Vec::new();
-        if let Some(allowed) = allowed_tab_ids {
-            // Seek directly via `PRIMARY KEY (league, tab_id, slot_seq)` per checked tab so
-            // unchecked tabs (and their overflow `tooltip_json` pages) are never touched!
-            let mut sorted_tabs: Vec<&str> = allowed.iter().map(String::as_str).collect();
-            sorted_tabs.sort_unstable();
-            let mut stmt = conn.prepare_cached(
-                "SELECT tab_id, item_uid, display_name, base_type, stack_size, frame_type, ilvl,
-                        corrupted, identified, links, gem_level, gem_quality, map_tier, map_hint,
-                        flask_count_hint, inventory_id, source_tab, icon, tooltip_json
-                   FROM stash_items
-                  WHERE league = ?1 AND tab_id = ?2
-                  ORDER BY slot_seq ASC",
-            )?;
-            for tid in sorted_tabs {
-                let mut rows = stmt.query(params![league, tid])?;
+        let raw_items: Vec<(NormalizedItem, Option<String>)> = {
+            let conn = self.conn.lock();
+            let mut buf = Vec::new();
+            if let Some(allowed) = allowed_tab_ids {
+                // Seek directly via `PRIMARY KEY (league, tab_id, slot_seq)` per checked tab so
+                // unchecked tabs (and their overflow `tooltip_json` pages) are never touched!
+                let mut sorted_tabs: Vec<&str> = allowed.iter().map(String::as_str).collect();
+                sorted_tabs.sort_unstable();
+                let mut stmt = conn.prepare_cached(
+                    "SELECT tab_id, item_uid, display_name, base_type, stack_size, frame_type, ilvl,
+                            corrupted, identified, links, gem_level, gem_quality, map_tier, map_hint,
+                            flask_count_hint, inventory_id, source_tab, icon, tooltip_json
+                       FROM stash_items
+                      WHERE league = ?1 AND tab_id = ?2
+                      ORDER BY slot_seq ASC",
+                )?;
+                for tid in sorted_tabs {
+                    let mut rows = stmt.query(params![league, tid])?;
+                    while let Some(r) = rows.next()? {
+                        buf.push(map_row(r)?);
+                    }
+                }
+            } else {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT tab_id, item_uid, display_name, base_type, stack_size, frame_type, ilvl,
+                            corrupted, identified, links, gem_level, gem_quality, map_tier, map_hint,
+                            flask_count_hint, inventory_id, source_tab, icon, tooltip_json
+                       FROM stash_items
+                      WHERE league = ?1
+                      ORDER BY tab_id ASC, slot_seq ASC",
+                )?;
+                let mut rows = stmt.query(params![league])?;
                 while let Some(r) = rows.next()? {
-                    out.push(map_row(r)?);
+                    buf.push(map_row(r)?);
                 }
             }
-        } else {
+            buf
+        };
+
+        // Deserialize tooltip JSON strictly outside `self.conn.lock()`
+        let out = raw_items
+            .into_iter()
+            .map(|(mut item, tip_raw)| {
+                if let Some(s) = tip_raw {
+                    if let Ok(t) = serde_json::from_str::<ItemTooltipData>(&s) {
+                        item.tooltip = t;
+                    }
+                }
+                item
+            })
+            .collect();
+        Ok(out)
+    }
+
+    /// Loads one sample `NormalizedItem` per distinct Divination Card (`frame_type = 6`) in `league`
+    /// without touching or JSON-decoding non-card items across unchecked stash tabs.
+    pub fn load_divination_card_samples(
+        &self,
+        league: &str,
+    ) -> Result<std::collections::HashMap<String, NormalizedItem>> {
+        let raw_cards: Vec<(NormalizedItem, Option<String>)> = {
+            let conn = self.conn.lock();
             let mut stmt = conn.prepare_cached(
                 "SELECT tab_id, item_uid, display_name, base_type, stack_size, frame_type, ilvl,
                         corrupted, identified, links, gem_level, gem_quality, map_tier, map_hint,
                         flask_count_hint, inventory_id, source_tab, icon, tooltip_json
                    FROM stash_items
-                  WHERE league = ?1
-                  ORDER BY tab_id ASC, slot_seq ASC",
+                  WHERE league = ?1 AND frame_type = 6
+                  GROUP BY lower(display_name)",
             )?;
             let mut rows = stmt.query(params![league])?;
+            let mut buf = Vec::new();
             while let Some(r) = rows.next()? {
-                out.push(map_row(r)?);
+                let tab_id: String = r.get(0)?;
+                let tooltip_raw: Option<String> = r.get(18)?;
+                buf.push((
+                    NormalizedItem {
+                        id: r.get(1)?,
+                        display_name: r.get(2)?,
+                        base_type: r.get(3)?,
+                        stack_size: r.get::<_, i64>(4)?.max(1) as u32,
+                        frame_type: 6,
+                        ilvl: r.get::<_, i64>(6)?.clamp(0, u16::MAX as i64) as u16,
+                        corrupted: r.get::<_, i64>(7)? != 0,
+                        identified: r.get::<_, i64>(8)? != 0,
+                        links: r.get::<_, i64>(9)?.clamp(0, 255) as u8,
+                        gem_level: r.get::<_, Option<i64>>(10)?.map(|v| v.clamp(0, 255) as u8),
+                        gem_quality: r.get::<_, Option<i64>>(11)?.map(|v| v.clamp(0, 255) as u8),
+                        map_tier: r.get::<_, Option<i64>>(12)?.map(|v| v.clamp(0, 255) as u8),
+                        map_hint: r.get::<_, Option<String>>(13)?,
+                        flask_count_hint: r.get::<_, Option<i64>>(14)?.map(|v| v.clamp(0, 255) as u8),
+                        inventory_id: r.get(15)?,
+                        source_tab: r.get(16)?,
+                        tab_id,
+                        icon: r.get(17)?,
+                        tooltip: ItemTooltipData::default(),
+                    },
+                    tooltip_raw,
+                ));
             }
+            buf
+        };
+        let mut out = std::collections::HashMap::with_capacity(raw_cards.len());
+        for (mut item, tip_raw) in raw_cards {
+            if let Some(s) = tip_raw {
+                if let Ok(t) = serde_json::from_str::<ItemTooltipData>(&s) {
+                    item.tooltip = t;
+                }
+            }
+            out.entry(item.display_name.trim().to_ascii_lowercase())
+                .or_insert(item);
         }
         Ok(out)
     }
@@ -3188,17 +3319,29 @@ impl WealthDb {
             tx.commit()?;
         }
 
-        // 6. Persist any updated compressed archive blobs
+        // 6. Persist any updated compressed archive blobs atomically per tier
         if !archive_rewrites.is_empty() {
             let mut arch = self.archives.lock();
-            for (tier, sid, fc, pc, raw_len, blob) in archive_rewrites {
-                if let Ok(aconn) = arch.open_for_write(tier) {
-                    let _ = aconn.execute(
-                        "UPDATE archived_snapshot_payloads
-                            SET flow_count = ?2, price_count = ?3, raw_bytes = ?4, compressed_blob = ?5
-                          WHERE snapshot_id = ?1",
-                        params![sid, fc as i64, pc as i64, raw_len as i64, blob],
-                    );
+            for tier_id in 1..=3u8 {
+                let batch: Vec<_> = archive_rewrites
+                    .iter()
+                    .filter(|(t, _, _, _, _, _)| *t == tier_id)
+                    .collect();
+                if batch.is_empty() {
+                    continue;
+                }
+                if let Ok(aconn) = arch.open_for_write(tier_id) {
+                    if let Ok(tx) = aconn.transaction() {
+                        for (_, sid, fc, pc, raw_len, blob) in batch {
+                            let _ = tx.execute(
+                                "UPDATE archived_snapshot_payloads
+                                    SET flow_count = ?2, price_count = ?3, raw_bytes = ?4, compressed_blob = ?5
+                                  WHERE snapshot_id = ?1",
+                                params![*sid, *fc as i64, *pc as i64, *raw_len as i64, blob.as_slice()],
+                            );
+                        }
+                        let _ = tx.commit();
+                    }
                 }
             }
         }
@@ -3252,7 +3395,6 @@ impl WealthDb {
     }
 
     pub fn update_goal_details(&self, id: i64, payload: &GoalDetailsPayload) -> Result<()> {
-        let conn = self.conn.lock();
         let prop_json = serde_json::to_string(&payload.properties).unwrap_or_else(|_| "[]".into());
         let ench_json =
             serde_json::to_string(&payload.enchant_mods).unwrap_or_else(|_| "[]".into());
@@ -3264,6 +3406,7 @@ impl WealthDb {
             serde_json::to_string(&payload.mutated_mods).unwrap_or_else(|_| "[]".into());
         let hist_json = serde_json::to_string(&payload.history).unwrap_or_else(|_| "[]".into());
         let is_full_refresh = payload.tooltip_rev >= crate::goals::GOAL_TOOLTIP_REV;
+        let conn = self.conn.lock();
         conn.execute(
             "UPDATE tracked_goals
              SET icon = CASE WHEN ?2 <> '' THEN ?2 ELSE icon END,
@@ -3395,72 +3538,121 @@ impl WealthDb {
     }
 
     pub fn load_goals(&self, league: &str) -> Result<Vec<TrackedGoal>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT id, league, name, variant, raw_category, target_qty, is_active_goal,
-                    notify_on_reach, notified_reached, added_at, icon, base_type, level_required,
-                    item_class, properties_json, implicit_mods_json, explicit_mods_json,
-                    flavour_text, description, listing_count, last_unit_chaos, history_json,
-                    enchant_mods_json, mutated_mods_json, sec_descr, corrupted, tooltip_rev
-             FROM tracked_goals
-             WHERE league = ?1
-             ORDER BY is_active_goal DESC, id DESC",
-        )?;
-        let rows = stmt
-            .query_map(params![league], |r| {
-                let added_s: String = r.get(9)?;
-                let added_at = DateTime::parse_from_rfc3339(&added_s)
+        struct RawGoalRow {
+            id: i64,
+            league: String,
+            name: String,
+            variant: String,
+            raw_category: String,
+            target_qty: u32,
+            is_active_goal: bool,
+            notify_on_reach: bool,
+            notified_reached: bool,
+            added_s: String,
+            icon: String,
+            base_type: String,
+            level_required: Option<u32>,
+            item_class: u8,
+            prop_json: String,
+            imp_json: String,
+            exp_json: String,
+            flavour_text: String,
+            description: String,
+            listing_count: u32,
+            last_unit_chaos: f64,
+            hist_json: String,
+            ench_json: String,
+            mut_json: String,
+            sec_descr: String,
+            corrupted: bool,
+            tooltip_rev: u32,
+        }
+        let raw_rows: Vec<RawGoalRow> = {
+            let conn = self.conn.lock();
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, league, name, variant, raw_category, target_qty, is_active_goal,
+                        notify_on_reach, notified_reached, added_at, icon, base_type, level_required,
+                        item_class, properties_json, implicit_mods_json, explicit_mods_json,
+                        flavour_text, description, listing_count, last_unit_chaos, history_json,
+                        enchant_mods_json, mutated_mods_json, sec_descr, corrupted, tooltip_rev
+                 FROM tracked_goals
+                 WHERE league = ?1
+                 ORDER BY is_active_goal DESC, id DESC",
+            )?;
+            let mapped = stmt
+                .query_map(params![league], |r| {
+                    Ok(RawGoalRow {
+                        id: r.get(0)?,
+                        league: r.get(1)?,
+                        name: r.get(2)?,
+                        variant: r.get(3)?,
+                        raw_category: r.get(4)?,
+                        target_qty: r.get::<_, i64>(5)?.max(1) as u32,
+                        is_active_goal: r.get::<_, i64>(6)? != 0,
+                        notify_on_reach: r.get::<_, i64>(7)? != 0,
+                        notified_reached: r.get::<_, i64>(8)? != 0,
+                        added_s: r.get(9)?,
+                        icon: r.get(10)?,
+                        base_type: r.get(11)?,
+                        level_required: r.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u32),
+                        item_class: r.get::<_, i64>(13)?.clamp(0, 255) as u8,
+                        prop_json: r.get(14)?,
+                        imp_json: r.get(15)?,
+                        exp_json: r.get(16)?,
+                        flavour_text: r.get(17)?,
+                        description: r.get(18)?,
+                        listing_count: r.get::<_, i64>(19)?.max(0) as u32,
+                        last_unit_chaos: r.get::<_, f64>(20)?.max(0.0),
+                        hist_json: r.get(21)?,
+                        ench_json: r.get(22)?,
+                        mut_json: r.get(23)?,
+                        sec_descr: r.get(24)?,
+                        corrupted: r.get::<_, i64>(25)? != 0,
+                        tooltip_rev: r.get::<_, i64>(26)?.max(0) as u32,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            mapped
+        };
+
+        // Deserialize goal JSON payloads outside `self.conn.lock()`
+        Ok(raw_rows
+            .into_iter()
+            .map(|r| {
+                let added_at = DateTime::parse_from_rfc3339(&r.added_s)
                     .map(|dt| dt.with_timezone(&Utc))
                     .unwrap_or_else(|_| Utc::now());
-                let prop_json: String = r.get(14)?;
-                let imp_json: String = r.get(15)?;
-                let exp_json: String = r.get(16)?;
-                let hist_json: String = r.get(21)?;
-                let ench_json: String = r.get(22)?;
-                let mut_json: String = r.get(23)?;
-                let properties: Vec<String> = serde_json::from_str(&prop_json).unwrap_or_default();
-                let enchant_mods: Vec<String> =
-                    serde_json::from_str(&ench_json).unwrap_or_default();
-                let implicit_mods: Vec<String> =
-                    serde_json::from_str(&imp_json).unwrap_or_default();
-                let explicit_mods: Vec<String> =
-                    serde_json::from_str(&exp_json).unwrap_or_default();
-                let mutated_mods: Vec<String> =
-                    serde_json::from_str(&mut_json).unwrap_or_default();
-                let history: Vec<GoalHistoryPoint> =
-                    serde_json::from_str(&hist_json).unwrap_or_default();
-                Ok(TrackedGoal {
-                    id: r.get(0)?,
-                    league: r.get(1)?,
-                    name: r.get(2)?,
-                    variant: r.get(3)?,
-                    raw_category: r.get(4)?,
-                    target_qty: r.get::<_, i64>(5)?.max(1) as u32,
-                    is_active_goal: r.get::<_, i64>(6)? != 0,
-                    notify_on_reach: r.get::<_, i64>(7)? != 0,
-                    notified_reached: r.get::<_, i64>(8)? != 0,
+                TrackedGoal {
+                    id: r.id,
+                    league: r.league,
+                    name: r.name,
+                    variant: r.variant,
+                    raw_category: r.raw_category,
+                    target_qty: r.target_qty,
+                    is_active_goal: r.is_active_goal,
+                    notify_on_reach: r.notify_on_reach,
+                    notified_reached: r.notified_reached,
                     added_at,
-                    icon: r.get(10)?,
-                    base_type: r.get(11)?,
-                    level_required: r.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u32),
-                    item_class: r.get::<_, i64>(13)?.clamp(0, 255) as u8,
-                    properties,
-                    enchant_mods,
-                    implicit_mods,
-                    explicit_mods,
-                    mutated_mods,
-                    sec_descr: r.get(24)?,
-                    corrupted: r.get::<_, i64>(25)? != 0,
-                    flavour_text: r.get(17)?,
-                    description: r.get(18)?,
-                    tooltip_rev: r.get::<_, i64>(26)?.max(0) as u32,
-                    listing_count: r.get::<_, i64>(19)?.max(0) as u32,
-                    last_unit_chaos: r.get::<_, f64>(20)?.max(0.0),
-                    history,
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows)
+                    icon: r.icon,
+                    base_type: r.base_type,
+                    level_required: r.level_required,
+                    item_class: r.item_class,
+                    properties: serde_json::from_str(&r.prop_json).unwrap_or_default(),
+                    enchant_mods: serde_json::from_str(&r.ench_json).unwrap_or_default(),
+                    implicit_mods: serde_json::from_str(&r.imp_json).unwrap_or_default(),
+                    explicit_mods: serde_json::from_str(&r.exp_json).unwrap_or_default(),
+                    mutated_mods: serde_json::from_str(&r.mut_json).unwrap_or_default(),
+                    sec_descr: r.sec_descr,
+                    corrupted: r.corrupted,
+                    flavour_text: r.flavour_text,
+                    description: r.description,
+                    tooltip_rev: r.tooltip_rev,
+                    listing_count: r.listing_count,
+                    last_unit_chaos: r.last_unit_chaos,
+                    history: serde_json::from_str(&r.hist_json).unwrap_or_default(),
+                }
+            })
+            .collect())
     }
 
     /// Syncs a character's equipped gear + socketed skill gems against persistent SQLite
@@ -4657,6 +4849,7 @@ fn row_to_gear_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<CharacterGearEve
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::goals::GoalHistoryPoint;
 
     #[test]
     fn persists_tabs_items_snapshots_and_runs_atomically() {

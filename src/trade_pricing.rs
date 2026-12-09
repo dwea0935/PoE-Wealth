@@ -602,25 +602,28 @@ struct ResolvedTradeStatId {
 }
 
 /// Fast in-memory lookup index built from GGG's `/api/trade/data/stats` table.
-/// Indexes both exact literal text (Forbidden Flame/Flesh, Cluster Jewel enchants & notables,
-/// Impossible Escape, Megalomaniac) and `#`-normalized templates across all stat groups.
+/// Stores each `IndexedStat` (including option lists) exactly once in `stats` and maps all 4
+/// lookup tables (`by_exact`, `by_template`, `by_exact_first`, `by_template_first`) to compact
+/// `u32` handles, eliminating 2-4x RAM duplication (~40-80 MB saved).
 #[derive(Debug, Clone, Default)]
 pub struct TradeStatsIndex {
-    by_exact: HashMap<String, Vec<IndexedStat>>,
-    by_template: HashMap<String, Vec<IndexedStat>>,
+    stats: Vec<IndexedStat>,
+    by_exact: HashMap<String, Vec<u32>>,
+    by_template: HashMap<String, Vec<u32>>,
     /// First-line fallbacks for multi-line GGG Trade stats (e.g. `Impossible Escape`,
     /// `Bound By Destiny`, `The Dark Monarch`, multi-line Flask immunity lines) when item
     /// tooltip lines were split on `\n`.
-    by_exact_first: HashMap<String, Vec<IndexedStat>>,
-    by_template_first: HashMap<String, Vec<IndexedStat>>,
+    by_exact_first: HashMap<String, Vec<u32>>,
+    by_template_first: HashMap<String, Vec<u32>>,
 }
 
 impl TradeStatsIndex {
     fn from_groups(groups: Vec<TradeStatGroup>) -> Self {
-        let mut by_exact: HashMap<String, Vec<IndexedStat>> = HashMap::new();
-        let mut by_template: HashMap<String, Vec<IndexedStat>> = HashMap::new();
-        let mut by_exact_first: HashMap<String, Vec<IndexedStat>> = HashMap::new();
-        let mut by_template_first: HashMap<String, Vec<IndexedStat>> = HashMap::new();
+        let mut stats: Vec<IndexedStat> = Vec::new();
+        let mut by_exact: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut by_template: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut by_exact_first: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut by_template_first: HashMap<String, Vec<u32>> = HashMap::new();
         for group in groups {
             if !matches!(
                 group.id.as_str(),
@@ -653,12 +656,13 @@ impl TradeStatsIndex {
                             .collect()
                     })
                     .unwrap_or_default();
-                let item = IndexedStat {
+                let idx = stats.len() as u32;
+                stats.push(IndexedStat {
                     id: entry.id,
                     group: group.id.clone(),
                     is_local,
                     options,
-                };
+                });
                 if let Some(first_raw) = clean_t.split('\n').next() {
                     if clean_t.contains('\n') {
                         let first_exact = first_raw
@@ -668,24 +672,19 @@ impl TradeStatsIndex {
                             .to_ascii_lowercase();
                         let first_norm = normalize_trade_template(first_raw);
                         if !first_exact.is_empty() {
-                            by_exact_first
-                                .entry(first_exact)
-                                .or_default()
-                                .push(item.clone());
+                            by_exact_first.entry(first_exact).or_default().push(idx);
                         }
                         if !first_norm.is_empty() {
-                            by_template_first
-                                .entry(first_norm)
-                                .or_default()
-                                .push(item.clone());
+                            by_template_first.entry(first_norm).or_default().push(idx);
                         }
                     }
                 }
-                by_exact.entry(exact_l).or_default().push(item.clone());
-                by_template.entry(norm).or_default().push(item);
+                by_exact.entry(exact_l).or_default().push(idx);
+                by_template.entry(norm).or_default().push(idx);
             }
         }
         Self {
+            stats,
             by_exact,
             by_template,
             by_exact_first,
@@ -694,20 +693,11 @@ impl TradeStatsIndex {
     }
 
     /// Resolves a checkable mod into `(stat_id, optional option_id, negated)`.
-    /// Priority order:
-    /// 0. Direct GGG 3.29 `trade_hash` (zero ambiguity — handles Forbidden Flame/Flesh, Flasks, etc.).
-    /// 1. Exact literal match in `by_exact` WITHOUT requiring `stat.options` (handles pipe-expanded IDs
-    ///    like `explicit.stat_1190333629|57197` and `enchant.stat_3948993189|49`).
-    /// 2. `#`-normalized template lookup with group & local/global preference.
-    /// 3. Awakened-style negated template fallback (`reduced <-> increased`, `less <-> more`).
     fn resolve(&self, m: &CheckableQueryMod, prefer_local: bool) -> Option<ResolvedTradeStatId> {
         let want_group = m.kind.domain_str()?;
 
         if let Some(ref direct_hash) = m.trade_hash {
             if !direct_hash.is_empty() {
-                // GGG 3.29 hash matches Trade API ID directly (e.g. `explicit.stat_1190333629|57197`
-                // or `explicit.stat_1256719186` for `#% reduced Duration`). Detect negation if the
-                // mod line says `reduced`/`less` while the referenced stat is `increased`/`more`.
                 let negated = self.is_direct_hash_negated(direct_hash, &m.raw_text);
                 return Some(ResolvedTradeStatId {
                     stat_id: direct_hash.clone(),
@@ -717,14 +707,14 @@ impl TradeStatsIndex {
             }
         }
 
-        fn pick_best<'a>(
-            candidates: &'a [IndexedStat],
-            want_group: &str,
-            prefer_local: bool,
-        ) -> Option<&'a IndexedStat> {
-            let pick = |prefer_group: &str| -> Option<&'a IndexedStat> {
+        let pick_best = |candidates: &[u32],
+                         want_group: &str,
+                         prefer_local: bool|
+         -> Option<&IndexedStat> {
+            let pick = |prefer_group: &str| -> Option<&IndexedStat> {
                 candidates
                     .iter()
+                    .filter_map(|&idx| self.stats.get(idx as usize))
                     .filter(|c| c.group == prefer_group)
                     .min_by_key(|c| usize::from(c.is_local != prefer_local))
             };
@@ -739,14 +729,15 @@ impl TradeStatsIndex {
                 .or_else(|| pick("explicit"))
                 .or_else(|| pick("implicit"))
                 .or_else(|| pick("enchant"))
-                .or_else(|| candidates.first())
-        }
+                .or_else(|| candidates.first().and_then(|&idx| self.stats.get(idx as usize)))
+        };
 
         // 1. Exact literal match first (NEVER require `stat.options` for exact literal entries!)
-        let lookup_exact = |key: &str| -> Option<&Vec<IndexedStat>> {
+        let lookup_exact = |key: &str| -> Option<&[u32]> {
             self.by_exact
                 .get(key)
                 .or_else(|| self.by_exact_first.get(key))
+                .map(Vec::as_slice)
         };
         if let Some(cands) = lookup_exact(&m.exact_lower).or_else(|| {
             m.exact_lower
@@ -763,18 +754,20 @@ impl TradeStatsIndex {
         }
 
         fn lookup_template_in<'a>(
-            map: &'a HashMap<String, Vec<IndexedStat>>,
+            map: &'a HashMap<String, Vec<u32>>,
             tmpl: &str,
-        ) -> Option<&'a Vec<IndexedStat>> {
-            map.get(tmpl).or_else(|| {
-                if let Some(stripped) = tmpl.strip_prefix('+') {
-                    map.get(stripped)
-                } else {
-                    map.get(&format!("+{tmpl}"))
-                }
-            })
+        ) -> Option<&'a [u32]> {
+            map.get(tmpl)
+                .or_else(|| {
+                    if let Some(stripped) = tmpl.strip_prefix('+') {
+                        map.get(stripped)
+                    } else {
+                        map.get(&format!("+{tmpl}"))
+                    }
+                })
+                .map(Vec::as_slice)
         }
-        let lookup_template = |tmpl: &str| -> Option<&Vec<IndexedStat>> {
+        let lookup_template = |tmpl: &str| -> Option<&[u32]> {
             lookup_template_in(&self.by_template, tmpl)
                 .or_else(|| lookup_template_in(&self.by_template_first, tmpl))
                 .or_else(|| {
@@ -809,7 +802,6 @@ impl TradeStatsIndex {
         }
 
         // 3. Awakened-style negated template fallback (`reduced <-> increased`, `less <-> more`)
-        //    e.g. Flask `33% reduced Duration` -> `explicit.stat_1256719186` (`#% increased Duration`)
         if m.option_text.is_none() {
             for flipped in flip_polarity_templates(&m.template) {
                 if let Some(cands) = lookup_template(&flipped) {
@@ -832,21 +824,19 @@ impl TradeStatsIndex {
         if !(raw_l.contains(" reduced ") || raw_l.contains(" less ")) {
             return false;
         }
-        // Check if the stat text for `hash` uses `increased` / `more` instead of `reduced` / `less`
         let tmpl = normalize_trade_template(raw_text);
-        if self
-            .by_template
-            .get(&tmpl)
-            .is_some_and(|v| v.iter().any(|s| s.id == hash))
-        {
+        let has_hash = |key: &str| {
+            self.by_template.get(key).is_some_and(|v| {
+                v.iter()
+                    .filter_map(|&idx| self.stats.get(idx as usize))
+                    .any(|s| s.id == hash)
+            })
+        };
+        if has_hash(&tmpl) {
             return false;
         }
         for flipped in flip_polarity_templates(&tmpl) {
-            if self
-                .by_template
-                .get(&flipped)
-                .is_some_and(|v| v.iter().any(|s| s.id == hash))
-            {
+            if has_hash(&flipped) {
                 return true;
             }
         }
@@ -4538,8 +4528,11 @@ pub struct TradePriceClient {
     search_limiter: GggRateLimiter,
     fetch_limiter: GggRateLimiter,
     stats_index: Arc<RwLock<Option<Arc<TradeStatsIndex>>>>,
+    stats_fetch_lock: Arc<tokio::sync::Mutex<()>>,
     gem_items_index: Arc<RwLock<Option<Arc<GemItemsLookupMap>>>>,
+    gem_fetch_lock: Arc<tokio::sync::Mutex<()>>,
     unique_rolls: Arc<RwLock<Option<Arc<UniqueRollIndex>>>>,
+    rolls_fetch_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl TradePriceClient {
@@ -4563,19 +4556,26 @@ impl TradePriceClient {
             search_limiter,
             fetch_limiter,
             stats_index: Arc::new(RwLock::new(None)),
+            stats_fetch_lock: Arc::new(tokio::sync::Mutex::new(())),
             gem_items_index: Arc::new(RwLock::new(None)),
+            gem_fetch_lock: Arc::new(tokio::sync::Mutex::new(())),
             unique_rolls: Arc::new(RwLock::new(None)),
+            rolls_fetch_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
-    /// Loads (or fetches once per 24h from `/api/trade/data/items` — 1 unauthenticated call)
+    /// Loads (or fetches once per 24h from `/api/trade/data/items` - 1 unauthenticated call)
     /// the exact `(option, discriminator)` map for all Skill Gems including Transfigured Gems.
     async fn load_or_fetch_gem_items(&self) -> Arc<GemItemsLookupMap> {
         if let Some(m) = self.gem_items_index.read().await.as_ref() {
             return Arc::clone(m);
         }
+        let _single = self.gem_fetch_lock.lock().await;
+        if let Some(m) = self.gem_items_index.read().await.as_ref() {
+            return Arc::clone(m);
+        }
         let cache_p = trade_items_cache_path();
-        if let Ok(raw) = std::fs::read_to_string(&cache_p) {
+        if let Ok(raw) = tokio::fs::read_to_string(&cache_p).await {
             if let Ok(cached) = serde_json::from_str::<TradeGemItemsCache>(&raw) {
                 if cached.gems.len() >= 100
                     && (Utc::now() - cached.fetched_at).num_hours() < STATS_CACHE_TTL_HOURS
@@ -4603,29 +4603,39 @@ impl TradePriceClient {
         }
         let arc_map = Arc::new(map);
         if !arc_map.is_empty() {
-            if let Some(parent) = cache_p.parent() {
-                let _ = std::fs::create_dir_all(parent);
+            #[derive(Serialize)]
+            struct TradeGemItemsCacheRef<'a> {
+                fetched_at: DateTime<Utc>,
+                gems: &'a GemItemsLookupMap,
             }
-            let payload = TradeGemItemsCache {
+            let payload = TradeGemItemsCacheRef {
                 fetched_at: Utc::now(),
-                gems: (*arc_map).clone(),
+                gems: arc_map.as_ref(),
             };
             if let Ok(bytes) = serde_json::to_vec(&payload) {
-                let _ = std::fs::write(&cache_p, bytes);
+                let p = cache_p.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = crate::config::atomic_write_cache_bytes(&p, &bytes);
+                })
+                .await;
             }
             *self.gem_items_index.write().await = Some(Arc::clone(&arc_map));
         }
         arc_map
     }
 
-    /// Loads (or fetches once per 24h from `poe.ninja`'s 5 Unique overviews — zero GGG quota)
+    /// Loads (or fetches once per 24h from `poe.ninja`'s 5 Unique overviews - zero GGG quota)
     /// the official `(min, max)` modifier roll ranges for every Unique item in Path of Exile.
     pub async fn load_or_fetch_unique_rolls(&self, trade_league: &str) -> Arc<UniqueRollIndex> {
         if let Some(idx) = self.unique_rolls.read().await.as_ref() {
             return Arc::clone(idx);
         }
+        let _single = self.rolls_fetch_lock.lock().await;
+        if let Some(idx) = self.unique_rolls.read().await.as_ref() {
+            return Arc::clone(idx);
+        }
         let cache_path = unique_rolls_cache_path();
-        if let Ok(raw) = std::fs::read_to_string(&cache_path) {
+        if let Ok(raw) = tokio::fs::read_to_string(&cache_path).await {
             if let Ok(cached) = serde_json::from_str::<CachedUniqueRollsFile>(&raw) {
                 let age_h = Utc::now()
                     .signed_duration_since(cached.fetched_at)
@@ -4711,15 +4721,21 @@ impl TradePriceClient {
         }
 
         if !by_name.is_empty() {
-            let cached = CachedUniqueRollsFile {
+            #[derive(Serialize)]
+            struct CachedUniqueRollsRef<'a> {
+                fetched_at: DateTime<Utc>,
+                by_name: &'a HashMap<String, Vec<UniqueModRange>>,
+            }
+            let cached = CachedUniqueRollsRef {
                 fetched_at: Utc::now(),
-                by_name: by_name.clone(),
+                by_name: &by_name,
             };
-            if let Ok(text) = serde_json::to_string(&cached) {
-                if let Some(parent) = cache_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let _ = std::fs::write(&cache_path, text);
+            if let Ok(bytes) = serde_json::to_vec(&cached) {
+                let p = cache_path.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = crate::config::atomic_write_cache_bytes(&p, &bytes);
+                })
+                .await;
             }
         }
 
@@ -4732,9 +4748,13 @@ impl TradePriceClient {
         if let Some(idx) = self.stats_index.read().await.as_ref() {
             return Ok(Arc::clone(idx));
         }
+        let _single = self.stats_fetch_lock.lock().await;
+        if let Some(idx) = self.stats_index.read().await.as_ref() {
+            return Ok(Arc::clone(idx));
+        }
 
         let cache_path = trade_stats_cache_path();
-        if let Ok(raw) = std::fs::read_to_string(&cache_path) {
+        if let Ok(raw) = tokio::fs::read_to_string(&cache_path).await {
             if let Ok(cached) = serde_json::from_str::<CachedStatsFile>(&raw) {
                 let age_h = Utc::now().signed_duration_since(cached.fetched_at).num_hours();
                 if age_h <= STATS_CACHE_TTL_HOURS && !cached.groups.is_empty() {
@@ -4764,15 +4784,21 @@ impl TradePriceClient {
         let parsed: StatsRoot =
             serde_json::from_str(&body).context("Failed parsing GGG trade stats JSON")?;
 
-        let cached = CachedStatsFile {
+        #[derive(Serialize)]
+        struct CachedStatsRef<'a> {
+            fetched_at: DateTime<Utc>,
+            groups: &'a [TradeStatGroup],
+        }
+        let cached = CachedStatsRef {
             fetched_at: Utc::now(),
-            groups: parsed.result.clone(),
+            groups: &parsed.result,
         };
-        if let Ok(text) = serde_json::to_string(&cached) {
-            if let Some(parent) = cache_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::write(&cache_path, text);
+        if let Ok(bytes) = serde_json::to_vec(&cached) {
+            let p = cache_path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::config::atomic_write_cache_bytes(&p, &bytes);
+            })
+            .await;
         }
 
         let idx = Arc::new(TradeStatsIndex::from_groups(parsed.result));

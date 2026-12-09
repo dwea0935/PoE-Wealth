@@ -933,11 +933,8 @@ impl Poe2PriceTable {
 
     pub fn save_cache(&self) {
         let path = poe2_price_cache_path(&self.league);
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string(self) {
-            let _ = std::fs::write(path, json);
+        if let Ok(json) = serde_json::to_vec(self) {
+            let _ = crate::config::atomic_write_cache_bytes(&path, &json);
         }
     }
 

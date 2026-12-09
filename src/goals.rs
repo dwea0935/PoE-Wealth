@@ -1377,7 +1377,7 @@ fn extract_poedb_foulborn_mutations(html: &str, variant: &str) -> (Vec<String>, 
         }
         let replaced = extract_div_blocks(tr, "class=\"explicitMod\">")
             .into_iter()
-            .flat_map(|b| split_html_lines(&b))
+            .flat_map(split_html_lines)
             .next()
             .unwrap_or_default();
         let mutated = if let Some(m_idx) = tr.find("class=\"mutatedMod\"") {
@@ -1504,7 +1504,7 @@ fn parse_poedb_popup_html_for_category(
 
     // Properties (skip synthetic PoEDB Quality preview and internal `id:` rows)
     for raw in extract_div_blocks(popup, "class=\"property\">") {
-        let txt = clean_html_text(&raw);
+        let txt = clean_html_text(raw);
         let low = txt.to_ascii_lowercase();
         if !txt.is_empty()
             && !txt.starts_with("Quality:")
@@ -1518,7 +1518,7 @@ fn parse_poedb_popup_html_for_category(
     // Level requirement (supports PoE 1 `Requires Level 44`, `Requires Level (12-70)`,
     // and PoE 2 `Requires: Level 50`)
     for raw in extract_div_blocks(popup, "class=\"requirements\">") {
-        let txt = clean_html_text(&raw);
+        let txt = clean_html_text(raw);
         let rest_opt = txt
             .split("Requires Level")
             .nth(1)
@@ -1545,7 +1545,7 @@ fn parse_poedb_popup_html_for_category(
 
     // Secondary description (Skill Gem / Support Gem / Tincture innate description)
     for raw in extract_div_blocks(popup, "class=\"secDescrText\">") {
-        let lines = split_html_lines(&raw);
+        let lines = split_html_lines(raw);
         let joined = lines.join("\n");
         if !joined.is_empty() {
             data.sec_descr = joined;
@@ -1562,8 +1562,8 @@ fn parse_poedb_popup_html_for_category(
         "class='utilityMod'>",
     ] {
         for raw in extract_div_blocks(popup, marker) {
-            for line in split_html_mod_lines(&raw) {
-                if !line.is_empty() && !is_poedb_internal_stat(&raw, &line) {
+            for line in split_html_mod_lines(raw) {
+                if !line.is_empty() && !is_poedb_internal_stat(raw, &line) {
                     data.implicit_mods.push(clean_mod_line(&line));
                 }
             }
@@ -1572,8 +1572,8 @@ fn parse_poedb_popup_html_for_category(
 
     // Explicit modifiers (skipping PoEDB internal datamined stats)
     for raw in extract_div_blocks(popup, "class=\"explicitMod\">") {
-        for line in split_html_mod_lines(&raw) {
-            if !line.is_empty() && !is_poedb_internal_stat(&raw, &line) {
+        for line in split_html_mod_lines(raw) {
+            if !line.is_empty() && !is_poedb_internal_stat(raw, &line) {
                 data.explicit_mods.push(clean_mod_line(&line));
             }
         }
@@ -1586,7 +1586,7 @@ fn parse_poedb_popup_html_for_category(
 
     // Flavour text
     for raw in extract_div_blocks(popup, "class=\"FlavourText\">") {
-        let lines = split_html_lines(&raw);
+        let lines = split_html_lines(raw);
         let joined = lines.join("\n");
         if !joined.is_empty() {
             data.flavour_text = joined;
@@ -1596,7 +1596,7 @@ fn parse_poedb_popup_html_for_category(
 
     // Usage / helper description (e.g. Right click this item...)
     for raw in extract_div_blocks(popup, "class=\"default fst-italic\">") {
-        let lines: Vec<String> = split_html_lines(&raw)
+        let lines: Vec<String> = split_html_lines(raw)
             .into_iter()
             .filter(|l| !l.eq_ignore_ascii_case("Shift click to unstack."))
             .collect();
@@ -1871,13 +1871,13 @@ fn dedup_preserve_order(items: &mut Vec<String>) {
     });
 }
 
-fn extract_div_blocks(html: &str, open_marker: &str) -> Vec<String> {
+fn extract_div_blocks<'a>(html: &'a str, open_marker: &str) -> Vec<&'a str> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while let Some(rel) = html[pos..].find(open_marker) {
         let content_start = pos + rel + open_marker.len();
         if let Some(close_rel) = html[content_start..].find("</div>") {
-            out.push(html[content_start..content_start + close_rel].to_string());
+            out.push(&html[content_start..content_start + close_rel]);
             pos = content_start + close_rel + "</div>".len();
         } else {
             break;
@@ -1887,19 +1887,50 @@ fn extract_div_blocks(html: &str, open_marker: &str) -> Vec<String> {
 }
 
 fn split_html_lines(raw: &str) -> Vec<String> {
-    let normalized = raw
-        .replace("<br />", "\n")
-        .replace("<br/>", "\n")
-        .replace("<br>", "\n")
-        .replace("<span class=\"ndash\">\u{2014}</span>", "-")
-        .replace("<span class='ndash'>\u{2014}</span>", "-")
-        .replace("<span class=\"ndash\">\u{2013}</span>", "-")
-        .replace("<span class='ndash'>\u{2013}</span>", "-");
-    normalized
-        .lines()
-        .map(clean_html_text)
-        .filter(|l| !l.is_empty())
-        .collect()
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut out = Vec::new();
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b'\n' {
+            let line = clean_html_text(&raw[seg_start..i]);
+            if !line.is_empty() {
+                out.push(line);
+            }
+            i += 1;
+            seg_start = i;
+            continue;
+        }
+        if b == b'<' && i + 4 <= len {
+            let rem = &bytes[i..];
+            let br_len = if rem.starts_with(b"<br>") {
+                Some(4)
+            } else if rem.starts_with(b"<br/>") {
+                Some(5)
+            } else if rem.starts_with(b"<br />") {
+                Some(6)
+            } else {
+                None
+            };
+            if let Some(bl) = br_len {
+                let line = clean_html_text(&raw[seg_start..i]);
+                if !line.is_empty() {
+                    out.push(line);
+                }
+                i += bl;
+                seg_start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let line = clean_html_text(&raw[seg_start..len]);
+    if !line.is_empty() {
+        out.push(line);
+    }
+    out
 }
 
 /// Splits an HTML mod block on `<br/>`, joining mid-sentence continuation lines that begin with
@@ -1925,28 +1956,72 @@ fn split_html_mod_lines(raw: &str) -> Vec<String> {
 }
 
 fn clean_html_text(raw: &str) -> String {
-    let mut stripped = String::with_capacity(raw.len());
+    let mut out = String::with_capacity(raw.len());
     let mut in_tag = false;
-    for ch in raw.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => stripped.push(ch),
-            _ => {}
+    let mut pending_space = false;
+    let mut i = 0usize;
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+
+    while i < len {
+        let b = bytes[i];
+        if in_tag {
+            if b == b'>' {
+                in_tag = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'<' {
+            in_tag = true;
+            i += 1;
+            continue;
+        }
+        let (ch, next_i) = if b == b'&' {
+            let rest = &raw[i..];
+            if rest.starts_with("&amp;") {
+                ('&', i + 5)
+            } else if rest.starts_with("&quot;") {
+                ('"', i + 6)
+            } else if rest.starts_with("&apos;") {
+                ('\'', i + 6)
+            } else if rest.starts_with("&#39;") {
+                ('\'', i + 5)
+            } else if rest.starts_with("&#x27;") {
+                ('\'', i + 6)
+            } else if rest.starts_with("&lt;") {
+                ('<', i + 4)
+            } else if rest.starts_with("&gt;") {
+                ('>', i + 4)
+            } else if rest.starts_with("&nbsp;") {
+                (' ', i + 6)
+            } else {
+                ('&', i + 1)
+            }
+        } else {
+            let c = raw[i..].chars().next().unwrap();
+            (c, i + c.len_utf8())
+        };
+        i = next_i;
+
+        let mapped = match ch {
+            '\u{2014}' | '\u{2013}' => '-',
+            '\r' => continue,
+            c => c,
+        };
+        if mapped.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(mapped);
         }
     }
-    let decoded = stripped
-        .replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&nbsp;", " ")
-        .replace(['\u{2014}', '\u{2013}'], "-")
-        .replace('\r', "");
-    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+    out
 }
 
 fn extract_mod_texts(val: Option<&serde_json::Value>) -> Vec<String> {
@@ -2522,9 +2597,13 @@ pub fn parse_poe2_trade2_fetch_exalted(
 }
 
 /// Queries GGG's public Trade 2 search & fetch API for live PoE 2 `Mageblood` listings matching
-/// `slots` in `trade_league`. Returns `(estimated_exalted_price, total_live_listings)`.
+/// `slots` in `trade_league`, paced through the shared GGG Trade Search & Fetch rate limiters.
+/// Returns `(estimated_exalted_price, total_live_listings)`.
+#[allow(clippy::too_many_arguments)]
 pub async fn fetch_poe2_trade2_mageblood_price(
     client: &reqwest::Client,
+    trade_search_limiter: &crate::rate_limit::GggRateLimiter,
+    trade_fetch_limiter: &crate::rate_limit::GggRateLimiter,
     trade_league: &str,
     slots: &[Option<&str>; 4],
     divine_exalted: f64,
@@ -2535,6 +2614,9 @@ pub async fn fetch_poe2_trade2_mageblood_price(
     let enc_lg = urlencoding::encode(if lg.is_empty() { "Standard" } else { lg });
     let search_url = format!("https://www.pathofexile.com/api/trade2/search/poe2/{enc_lg}");
     let body = build_poe2_mageblood_trade_query(slots);
+    if !trade_search_limiter.acquire_cancellable(None).await {
+        anyhow::bail!("Trade 2 search cancelled");
+    }
     let resp = client
         .post(&search_url)
         .header("User-Agent", crate::app_info::GGG_USER_AGENT)
@@ -2543,6 +2625,7 @@ pub async fn fetch_poe2_trade2_mageblood_price(
         .timeout(Duration::from_secs(12))
         .send()
         .await?;
+    trade_search_limiter.record_response_headers(resp.headers(), resp.status().as_u16());
     if !resp.status().is_success() {
         anyhow::bail!("Trade 2 search returned HTTP {}", resp.status());
     }
@@ -2569,6 +2652,9 @@ pub async fn fetch_poe2_trade2_mageblood_price(
     if total == 0 || ids.is_empty() || qid.is_empty() {
         return Ok((0.0, total));
     }
+    if !trade_fetch_limiter.acquire_cancellable(None).await {
+        anyhow::bail!("Trade 2 fetch cancelled");
+    }
     let fetch_url = format!(
         "https://www.pathofexile.com/api/trade2/fetch/{}?query={}&realm=poe2",
         ids.join(","),
@@ -2581,6 +2667,7 @@ pub async fn fetch_poe2_trade2_mageblood_price(
         .timeout(Duration::from_secs(12))
         .send()
         .await?;
+    trade_fetch_limiter.record_response_headers(fresp.headers(), fresp.status().as_u16());
     if !fresp.status().is_success() {
         anyhow::bail!("Trade 2 fetch returned HTTP {}", fresp.status());
     }
@@ -2706,6 +2793,8 @@ async fn fetch_poe2db_tooltip_by_slug(
 #[allow(clippy::too_many_arguments)]
 pub async fn fetch_poe2_goal_item_details_with_client(
     client: &reqwest::Client,
+    trade_search_limiter: &crate::rate_limit::GggRateLimiter,
+    trade_fetch_limiter: &crate::rate_limit::GggRateLimiter,
     league: &str,
     name: &str,
     variant: &str,
@@ -2833,6 +2922,8 @@ pub async fn fetch_poe2_goal_item_details_with_client(
         if let Some(slots) = mb_slots.filter(|s| s.iter().any(|x| x.is_some())) {
             fetch_poe2_trade2_mageblood_price(
                 client,
+                trade_search_limiter,
+                trade_fetch_limiter,
                 league,
                 &slots,
                 divine_exalted,

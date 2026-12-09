@@ -94,6 +94,13 @@ pub(super) struct CharacterTabUiState {
     pub viscera_dropdown_open: bool,
     /// Immediate local validation notice inside the `Viscera` sub-tab (`(message, is_error)`).
     pub viscera_local_notice: Option<(String, bool)>,
+    /// Cached socketed gem bonus breakdown keyed by `(snap_ptr, equipped_len, host_id, gem_id, weapon_set_two)`
+    /// so hovering a socketed gem doesn't re-scan the entire character at 144 FPS.
+    gem_bonus_cache_key: Option<(usize, usize, String, String, bool)>,
+    gem_bonus_cache_val: Option<crate::poe_api::GemBonusBreakdown>,
+    /// Cached Viscera search dropdown results keyed by `(prices_gen, trimmed_query)`.
+    viscera_search_stamp: Option<(u64, String)>,
+    viscera_search_cache: Vec<crate::viscera::VisceraCatalogMatch>,
     /// Optional forced preview item used by headless UI tests.
     #[cfg(test)]
     pub test_hover_override: Option<(CharItemRef, egui::Rect)>,
@@ -1234,12 +1241,34 @@ impl PoeWealthApp {
             if let Some((item, _slot_lbl)) = resolve_char_item(snap, &item_ref) {
                 let gem_bonuses = match &item_ref {
                     CharItemRef::Socketed { slot, .. } => snap.item_in_slot(slot).map(|host| {
-                        crate::poe_api::compute_socketed_gem_bonuses(
-                            snap,
-                            host,
-                            item,
-                            self.char_ui.weapon_set_two,
-                        )
+                        let snap_ptr = snap as *const CharacterGearSnapshot as usize;
+                        let snap_len = snap.equipped.len();
+                        let hit = self.char_ui.gem_bonus_cache_key.as_ref().is_some_and(
+                            |(p, l, hid, gid, ws2)| {
+                                *p == snap_ptr
+                                    && *l == snap_len
+                                    && *ws2 == self.char_ui.weapon_set_two
+                                    && hid == &host.id
+                                    && gid == &item.id
+                            },
+                        );
+                        if !hit {
+                            let computed = crate::poe_api::compute_socketed_gem_bonuses(
+                                snap,
+                                host,
+                                item,
+                                self.char_ui.weapon_set_two,
+                            );
+                            self.char_ui.gem_bonus_cache_key = Some((
+                                snap_ptr,
+                                snap_len,
+                                host.id.clone(),
+                                item.id.clone(),
+                                self.char_ui.weapon_set_two,
+                            ));
+                            self.char_ui.gem_bonus_cache_val = Some(computed);
+                        }
+                        self.char_ui.gem_bonus_cache_val.clone().unwrap()
                     }),
                     _ => None,
                 };
@@ -1861,11 +1890,27 @@ impl PoeWealthApp {
                     let enter_pressed =
                         te_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
-                    let catalog_matches = if self.char_ui.viscera_dropdown_open && !is_pob_in && !is_clip_in {
-                        crate::viscera::search_viscera_catalog(&state.prices, &trimmed_in, 12)
-                    } else {
-                        Vec::new()
-                    };
+                    let catalog_matches: &[crate::viscera::VisceraCatalogMatch] =
+                        if self.char_ui.viscera_dropdown_open && !is_pob_in && !is_clip_in {
+                            let hit = self
+                                .char_ui
+                                .viscera_search_stamp
+                                .as_ref()
+                                .is_some_and(|(gen, q)| *gen == state.prices_gen && q == &trimmed_in);
+                            if !hit {
+                                self.char_ui.viscera_search_cache =
+                                    crate::viscera::search_viscera_catalog(
+                                        &state.prices,
+                                        &trimmed_in,
+                                        12,
+                                    );
+                                self.char_ui.viscera_search_stamp =
+                                    Some((state.prices_gen, trimmed_in.clone()));
+                            }
+                            &self.char_ui.viscera_search_cache
+                        } else {
+                            &[]
+                        };
 
                     if (imp_resp.clicked() || enter_pressed) && can_import {
                         if is_clip_in {

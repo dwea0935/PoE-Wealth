@@ -696,6 +696,14 @@ pub struct TrackerState {
     pub poe2_parse_seq: u64,
     /// Latest inline screenshot import error message.
     pub poe2_parse_error: Option<String>,
+    /// Precomputed item counts per PoE 2 virtual `tab_id` (avoids per-frame `O(tabs * items)` scans).
+    pub poe2_tab_item_counts: Arc<HashMap<String, usize>>,
+    /// Monotonic generation counters replacing raw `Arc::as_ptr` cache keys (eliminates ABA hazards).
+    pub items_gen: u64,
+    pub prices_gen: u64,
+    pub poe2_prices_gen: u64,
+    pub poe2_items_gen: u64,
+    pub snapshots_gen: u64,
 }
 
 impl TrackerState {
@@ -846,6 +854,19 @@ impl TrackerState {
         let mut cat_totals: Vec<(String, f64)> = by_cat.into_iter().collect();
         cat_totals.sort_by(|a, b| b.1.total_cmp(&a.1));
 
+        let mut tab_counts: HashMap<String, usize> = HashMap::with_capacity(self.poe2_tabs.len());
+        for it in self.poe2_raw_items.iter() {
+            *tab_counts.entry(it.tab_id.clone()).or_insert(0) += 1;
+        }
+        self.poe2_tab_item_counts = Arc::new(tab_counts);
+        self.poe2_priced_items = Arc::new(rows);
+        self.poe2_items_gen = self.poe2_items_gen.wrapping_add(1);
+        self.poe2_total_exalted = total_ex;
+        self.poe2_category_totals = Arc::new(cat_totals);
+        self.rebuild_poe2_net_worth_history();
+    }
+
+    pub fn rebuild_poe2_net_worth_history(&mut self) {
         let history: Vec<NetWorthPoint> = self
             .poe2_snapshots
             .iter()
@@ -859,10 +880,6 @@ impl TrackerState {
                 item_count: s.item_count,
             })
             .collect();
-
-        self.poe2_priced_items = Arc::new(rows);
-        self.poe2_total_exalted = total_ex;
-        self.poe2_category_totals = Arc::new(cat_totals);
         self.poe2_net_worth_history = Arc::new(history);
     }
 
@@ -1943,6 +1960,12 @@ impl TrackerHandle {
             poe2_pending_parse: None,
             poe2_parse_seq: 0,
             poe2_parse_error: None,
+            poe2_tab_item_counts: Arc::new(HashMap::new()),
+            items_gen: 1,
+            prices_gen: 1,
+            poe2_prices_gen: 1,
+            poe2_items_gen: 1,
+            snapshots_gen: 1,
         };
         Self {
             state: Arc::new(Mutex::new(state)),
@@ -2637,7 +2660,7 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
     let init_filtered_spikes = db
         .load_filtered_spikes_for_league(&config.league)
         .unwrap_or_default();
-    let init_rolls = UniqueRollIndex::load_cached_sync();
+    let init_rolls = Arc::new(UniqueRollIndex::load_cached_sync());
     let mut init_state = TrackerState {
         poesessid_configured: !sess.is_empty(),
         league_catalog: init_catalog,
@@ -2744,6 +2767,12 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         poe2_pending_parse: None,
         poe2_parse_seq: 0,
         poe2_parse_error: None,
+        poe2_tab_item_counts: Arc::new(HashMap::new()),
+        items_gen: 1,
+        prices_gen: 1,
+        poe2_prices_gen: 1,
+        poe2_items_gen: 1,
+        snapshots_gen: 1,
         config,
     };
     init_state.recompute_poe2_valuation();
@@ -2809,7 +2838,16 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
 
     let worker_handle = handle.clone();
     tokio::spawn(async move {
-        run_tracker_loop(worker_handle, api, db, cmd_rx, sess, oauth_tokens).await;
+        run_tracker_loop(
+            worker_handle,
+            api,
+            db,
+            cmd_rx,
+            sess,
+            oauth_tokens,
+            init_rolls,
+        )
+        .await;
     });
 
     // Startup bootstrap: fetch active leagues & poe.ninja prices (1 lightweight request each),
@@ -2858,6 +2896,21 @@ fn reload_poe2_stash_from_db(g: &mut TrackerState, db: &WealthDb) {
     g.poe2_raw_items = Arc::new(db.load_poe2_items(&lg).unwrap_or_default());
     g.poe2_snapshots = Arc::new(db.load_poe2_snapshots(&lg).unwrap_or_default());
     g.recompute_poe2_valuation();
+    check_and_fire_poe2_goal_notifications(g, db);
+}
+
+fn reload_poe2_items_only_from_db(g: &mut TrackerState, db: &WealthDb) {
+    let lg = g.config.poe2_league.clone();
+    g.poe2_tabs = Arc::new(db.load_poe2_tabs(&lg).unwrap_or_default());
+    g.poe2_raw_items = Arc::new(db.load_poe2_items(&lg).unwrap_or_default());
+    g.recompute_poe2_valuation();
+    check_and_fire_poe2_goal_notifications(g, db);
+}
+
+fn reload_poe2_snapshots_only_from_db(g: &mut TrackerState, db: &WealthDb) {
+    let lg = g.config.poe2_league.clone();
+    g.poe2_snapshots = Arc::new(db.load_poe2_snapshots(&lg).unwrap_or_default());
+    g.rebuild_poe2_net_worth_history();
 }
 
 fn build_poe2_snapshot_entries(g: &TrackerState) -> Vec<Poe2SnapshotItemEntry> {
@@ -3310,6 +3363,7 @@ fn refresh_snapshots_state_from_db(g: &mut TrackerState, db: &WealthDb) {
         .map(EconomySnapshot::to_net_worth_point)
         .collect();
     g.snapshots = Arc::new(snaps);
+    g.snapshots_gen = g.snapshots_gen.wrapping_add(1);
     g.net_worth_history = Arc::new(nw);
     g.archived_detail_cache = Arc::new(SnapshotArchiveLru::default());
     g.filtered_spikes_by_snapshot = Arc::new(
@@ -3341,6 +3395,13 @@ pub(crate) fn auto_repair_historical_ceiling_spikes(
     let league = g.config.league.clone();
     let min_jump = g.divine_chaos().max(20.0) * SPIKE_MIN_STACK_DIVINES;
 
+    let confirmed_names: HashSet<String> = g
+        .price_spike_guards
+        .values()
+        .filter(|gr| gr.decision == "confirmed")
+        .map(|gr| gr.item_name.trim().to_ascii_lowercase())
+        .collect();
+
     let mut cards_by_name: HashMap<String, NormalizedItem> = HashMap::new();
     for it in stash_items {
         if it.frame_type == 6 {
@@ -3350,36 +3411,34 @@ pub(crate) fn auto_repair_historical_ceiling_spikes(
         }
     }
     let mut loaded_all_cards = false;
-    let ensure_card_lookup =
-        |name_lc: &str, cards: &mut HashMap<String, NormalizedItem>, loaded_all: &mut bool| {
-            if !cards.contains_key(name_lc) && !*loaded_all {
-                *loaded_all = true;
-                if let Ok(all_items) = db.load_stash_items_for_tabs(&league, None) {
-                    for it in all_items {
-                        if it.frame_type == 6 {
-                            cards
-                                .entry(it.display_name.trim().to_ascii_lowercase())
-                                .or_insert(it);
-                        }
-                    }
+    let is_div_card_in_prices = |name_lc: &str, prices: &PriceTable| -> bool {
+        prices.by_name.get(name_lc).is_some_and(|rows| {
+            rows.iter()
+                .any(|e| e.category.eq_ignore_ascii_case("DivinationCard"))
+        })
+    };
+    let ensure_card_lookup = |name_lc: &str,
+                              prices: &PriceTable,
+                              cards: &mut HashMap<String, NormalizedItem>,
+                              loaded_all: &mut bool| {
+        if !cards.contains_key(name_lc) && !*loaded_all && is_div_card_in_prices(name_lc, prices) {
+            *loaded_all = true;
+            if let Ok(db_cards) = db.load_divination_card_samples(&league) {
+                for (k, it) in db_cards {
+                    cards.entry(k).or_insert(it);
                 }
             }
-        };
-
-    let is_user_confirmed = |name_lc: &str, guards: &HashMap<String, PriceSpikeGuardRow>| -> bool {
-        guards.values().any(|gr| {
-            gr.decision == "confirmed" && gr.item_name.trim().eq_ignore_ascii_case(name_lc)
-        })
+        }
     };
 
     let mut repaired = 0usize;
     if let Ok(candidates) = db.find_historical_price_spike_candidates(&league, min_jump) {
         for (snap_id, name, _prev_u, curr_u) in candidates {
             let name_lc = name.trim().to_ascii_lowercase();
-            if is_user_confirmed(&name_lc, &g.price_spike_guards) {
+            if confirmed_names.contains(&name_lc) {
                 continue;
             }
-            ensure_card_lookup(&name_lc, &mut cards_by_name, &mut loaded_all_cards);
+            ensure_card_lookup(&name_lc, &g.prices, &mut cards_by_name, &mut loaded_all_cards);
             let sample_card = cards_by_name.get(&name_lc);
             if let Some((max_sane, act_kind, act_reason)) = g
                 .prices
@@ -3407,10 +3466,10 @@ pub(crate) fn auto_repair_historical_ceiling_spikes(
                 continue;
             }
             let name_lc = bs.name.trim().to_ascii_lowercase();
-            if is_user_confirmed(&name_lc, &g.price_spike_guards) {
+            if confirmed_names.contains(&name_lc) {
                 continue;
             }
-            ensure_card_lookup(&name_lc, &mut cards_by_name, &mut loaded_all_cards);
+            ensure_card_lookup(&name_lc, &g.prices, &mut cards_by_name, &mut loaded_all_cards);
             let sample_card = cards_by_name.get(&name_lc);
             if let Some(max_sane) = g
                 .prices
@@ -3438,7 +3497,7 @@ pub(crate) fn auto_repair_historical_ceiling_spikes(
     repaired
 }
 
-fn reload_valuation_from_db(g: &mut TrackerState, db: &WealthDb) {
+fn reload_valuation_from_db(g: &mut TrackerState, db: &WealthDb) -> Vec<NormalizedItem> {
     // Valuate strictly the user-selected (checked) stash tabs so Overview, Stash,
     // and Snapshots all reflect the exact queried stash set (zero character inventory calls).
     g.tab_item_counts = Arc::new(
@@ -3466,6 +3525,7 @@ fn reload_valuation_from_db(g: &mut TrackerState, db: &WealthDb) {
         );
     }
     check_and_fire_goal_notifications(g, db);
+    stash
 }
 
 fn check_and_fire_goal_notifications(g: &mut TrackerState, db: &WealthDb) {
@@ -3524,6 +3584,70 @@ fn check_and_fire_goal_notifications(g: &mut TrackerState, db: &WealthDb) {
     }
 }
 
+fn check_and_fire_poe2_goal_notifications(g: &mut TrackerState, db: &WealthDb) {
+    let div_ex = g.poe2_divine_exalted();
+    let total_ex = g.poe2_total_exalted;
+    let mut fired: Vec<(i64, String, u32, f64)> = Vec::new();
+    let mut reset_ids: Vec<i64> = Vec::new();
+
+    for goal in g.poe2_goals.iter() {
+        if !goal.notify_on_reach {
+            continue;
+        }
+        let unit_ex = g.poe2_goal_unit_exalted(goal);
+        let target_ex = unit_ex * goal.target_qty.max(1) as f64;
+        if target_ex <= 1.0 {
+            continue;
+        }
+        if total_ex >= target_ex && !goal.notified_reached {
+            fired.push((goal.id, goal.name.clone(), goal.target_qty, target_ex));
+        } else if total_ex < target_ex * 0.95 && goal.notified_reached {
+            reset_ids.push(goal.id);
+        }
+    }
+
+    for id in reset_ids {
+        let _ = db.set_goal_notified_reached(id, false);
+        if let Some(goal) = Arc::make_mut(&mut g.poe2_goals)
+            .iter_mut()
+            .find(|x| x.id == id)
+        {
+            goal.notified_reached = false;
+        }
+    }
+
+    let fmt_ex_or_div = |ex: f64| -> String {
+        if div_ex > 0.0 && ex >= div_ex {
+            format!("{:.2} div", ex / div_ex)
+        } else {
+            format!("{ex:.0} ex")
+        }
+    };
+
+    for (id, name, qty, target_ex) in fired {
+        let _ = db.set_goal_notified_reached(id, true);
+        if let Some(goal) = Arc::make_mut(&mut g.poe2_goals)
+            .iter_mut()
+            .find(|x| x.id == id)
+        {
+            goal.notified_reached = true;
+        }
+        let qty_pfx = if qty > 1 {
+            format!("{qty}x ")
+        } else {
+            String::new()
+        };
+        let title = format!("PoE 2 Goal Reached: {qty_pfx}{name}");
+        let body = format!(
+            "Budget {} covers target price {} (PoE 2 Stash).",
+            fmt_ex_or_div(total_ex),
+            fmt_ex_or_div(target_ex)
+        );
+        send_goal_reached_notification(&title, &body);
+        g.poe2_status_banner = format!("PoE 2 goal reached: {qty_pfx}{name}. Desktop alert sent.");
+    }
+}
+
 async fn run_tracker_loop(
     handle: TrackerHandle,
     api: PoeApiClient,
@@ -3531,6 +3655,7 @@ async fn run_tracker_loop(
     mut cmd_rx: mpsc::UnboundedReceiver<TrackerCommand>,
     mut poesessid: String,
     mut oauth_tokens: Option<OAuthTokenBundle>,
+    mut unique_rolls: Arc<UniqueRollIndex>,
 ) {
     let (zone_tx, mut zone_rx) = mpsc::unbounded_channel::<ZoneEvent>();
     let mut watcher_stop: Option<oneshot::Sender<()>> = None;
@@ -3566,6 +3691,7 @@ async fn run_tracker_loop(
     let mut mins_since_price_refresh: u32 = 0;
     let mut login_in_flight = false;
     let mut oauth_in_flight = false;
+    let compact_running = Arc::new(AtomicBool::new(false));
     let http_pool = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .pool_idle_timeout(Duration::from_secs(90))
@@ -3577,9 +3703,10 @@ async fn run_tracker_loop(
         handle.trade_fetch_limiter.clone(),
     )
     .ok();
-    let mut unique_rolls = Arc::new(UniqueRollIndex::load_cached_sync());
+    let mut unique_rolls_fetching = false;
     if let Some(ref tc) = trade_client {
         if !UniqueRollIndex::is_cache_fresh() {
+            unique_rolls_fetching = true;
             let tc_c = tc.clone();
             let tx_c = handle.cmd_tx.clone();
             let lg = {
@@ -3622,8 +3749,12 @@ async fn run_tracker_loop(
                                     .cmd_tx
                                     .send(TrackerCommand::RefreshPrices { force: false });
                             }
-                            if unique_rolls.by_name.is_empty() && !UniqueRollIndex::is_cache_fresh() {
+                            if !unique_rolls_fetching
+                                && unique_rolls.by_name.is_empty()
+                                && !UniqueRollIndex::is_cache_fresh()
+                            {
                                 if let Some(ref tc) = trade_client {
+                                    unique_rolls_fetching = true;
                                     let tc_c = tc.clone();
                                     let tx_c = handle.cmd_tx.clone();
                                     tokio::spawn(async move {
@@ -3680,6 +3811,7 @@ async fn run_tracker_loop(
                                     )
                                 };
                                 g.prices = Arc::new(cached);
+                                g.prices_gen = g.prices_gen.wrapping_add(1);
                                 g.next_price_refresh_at = (price_mins > 0).then(|| {
                                     Utc::now() + chrono::Duration::minutes(price_mins as i64)
                                 });
@@ -3744,6 +3876,7 @@ async fn run_tracker_loop(
                                 };
                                 g.last_error = None;
                                 g.prices = Arc::new(table);
+                                g.prices_gen = g.prices_gen.wrapping_add(1);
                                 g.next_price_refresh_at = (price_mins > 0).then(|| {
                                     Utc::now() + chrono::Duration::minutes(price_mins as i64)
                                 });
@@ -3941,34 +4074,64 @@ async fn run_tracker_loop(
                         handle.request_repaint();
                     }
                     TrackerCommand::CompactDatabase => {
+                        if compact_running
+                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_err()
+                        {
+                            continue;
+                        }
                         let (league, db_p) = {
-                            let g = handle.state.lock();
+                            let mut g = handle.state.lock();
+                            g.status_banner = "Compacting SQLite database...".to_string();
                             (g.config.league.clone(), PathBuf::from(&g.db_path))
                         };
-                        match db.maintain_snapshots(&league, Utc::now(), Some(&db_p), true) {
-                            Ok(stats) => {
-                                let mut g = handle.state.lock();
-                                g.snapshots = Arc::new(
-                                    db.load_economy_snapshots(&league, MAX_LOADED_SNAPSHOT_HEADERS)
-                                        .unwrap_or_default(),
-                                );
-                                recompute_session_from_snapshots(&mut g);
-                                let hot_mb = stats.hot_size_bytes as f64 / (1024.0 * 1024.0);
-                                let arch_mb = stats.archive_size_bytes as f64 / (1024.0 * 1024.0);
-                                g.status_banner = format!(
-                                    "Compacted SQLite DB (Hot: {hot_mb:.2} MB, Archives: {arch_mb:.2} MB | {} total / {} archived snapshots; promoted {}).",
-                                    stats.total_snapshots,
-                                    stats.archived_snapshots,
-                                    stats.promoted_snapshots,
-                                );
-                                g.db_stats = stats;
-                            }
-                            Err(err) => {
-                                handle.state.lock().last_error =
-                                    Some(format!("DB compaction error: {err}"));
-                            }
-                        }
                         handle.request_repaint();
+                        let db_c = db.clone();
+                        let h_c = handle.clone();
+                        let flag = Arc::clone(&compact_running);
+                        tokio::spawn(async move {
+                            let lg_bg = league.clone();
+                            let db_bg = db_c.clone();
+                            let res = tokio::task::spawn_blocking(move || {
+                                let stats =
+                                    db_bg.maintain_snapshots(&lg_bg, Utc::now(), Some(&db_p), true)?;
+                                let snaps = db_bg
+                                    .load_economy_snapshots(&lg_bg, MAX_LOADED_SNAPSHOT_HEADERS)
+                                    .unwrap_or_default();
+                                Ok::<_, anyhow::Error>((stats, snaps))
+                            })
+                            .await;
+                            match res {
+                                Ok(Ok((stats, snaps))) => {
+                                    let mut g = h_c.state.lock();
+                                    if g.config.league == league {
+                                        g.snapshots = Arc::new(snaps);
+                                        g.snapshots_gen = g.snapshots_gen.wrapping_add(1);
+                                        recompute_session_from_snapshots(&mut g);
+                                    }
+                                    let hot_mb = stats.hot_size_bytes as f64 / (1024.0 * 1024.0);
+                                    let arch_mb =
+                                        stats.archive_size_bytes as f64 / (1024.0 * 1024.0);
+                                    g.status_banner = format!(
+                                        "Compacted SQLite DB (Hot: {hot_mb:.2} MB, Archives: {arch_mb:.2} MB | {} total / {} archived snapshots; promoted {}).",
+                                        stats.total_snapshots,
+                                        stats.archived_snapshots,
+                                        stats.promoted_snapshots,
+                                    );
+                                    g.db_stats = stats;
+                                }
+                                Ok(Err(err)) => {
+                                    h_c.state.lock().last_error =
+                                        Some(format!("DB compaction error: {err}"));
+                                }
+                                Err(err) => {
+                                    h_c.state.lock().last_error =
+                                        Some(format!("DB compaction worker error: {err}"));
+                                }
+                            }
+                            flag.store(false, Ordering::SeqCst);
+                            h_c.request_repaint();
+                        });
                     }
                     TrackerCommand::RequestArchivedSnapshotDetails { req_seq, requests } => {
                         // Drop immediately if a newer click/scroll request already superseded this one
@@ -4434,6 +4597,7 @@ async fn run_tracker_loop(
                         handle.request_repaint();
                     }
                     TrackerCommand::UniqueRollsLoaded(idx) => {
+                        unique_rolls_fetching = false;
                         unique_rolls = idx;
                         {
                             let mut g = handle.state.lock();
@@ -5093,18 +5257,19 @@ async fn run_tracker_loop(
                         handle.request_repaint();
 
                         let tx = handle.cmd_tx.clone();
+                        let http_c = http_pool.clone();
                         tokio::spawn(async move {
                             let res = async move {
                                 let code = if let Some(raw_url) =
                                     crate::viscera::extract_pobb_in_raw_url(&trimmed)
                                 {
-                                    let client = reqwest::Client::builder()
-                                        .user_agent(crate::app_info::GGG_USER_AGENT)
-                                        .timeout(std::time::Duration::from_secs(15))
-                                        .build()
-                                        .map_err(|e| format!("HTTP client error: {e}"))?;
-                                    let resp = client
+                                    let resp = http_c
                                         .get(&raw_url)
+                                        .header(
+                                            reqwest::header::USER_AGENT,
+                                            crate::app_info::GGG_USER_AGENT,
+                                        )
+                                        .timeout(std::time::Duration::from_secs(15))
                                         .send()
                                         .await
                                         .map_err(|e| format!("Failed fetching pobb.in: {e}"))?;
@@ -5355,7 +5520,7 @@ async fn run_tracker_loop(
                         if trimmed.is_empty() {
                             continue;
                         }
-                        {
+                        let cfg_to_save = {
                             let mut g = handle.state.lock();
                             let changed = !g.config.character_name.eq_ignore_ascii_case(&trimmed);
                             g.config.character_name = trimmed.clone();
@@ -5365,7 +5530,6 @@ async fn run_tracker_loop(
                                 restored_from_cache =
                                     restore_cached_character_view(&mut g, &db, &unique_rolls);
                             }
-                            let _ = save_config(&g.config);
                             g.status_banner = if restored_from_cache {
                                 format!(
                                     "Switched active character to {trimmed} (loaded saved equipment & price estimates)."
@@ -5373,41 +5537,40 @@ async fn run_tracker_loop(
                             } else {
                                 format!("Switched active character to {trimmed}.")
                             };
-                        }
+                            g.config.clone()
+                        };
+                        let _ = save_config(&cfg_to_save);
                         handle.request_repaint();
                     }
                     TrackerCommand::UpdateTrackedTabs(tab_ids) => {
-                        let mut g = handle.state.lock();
-                        g.config.tracked_tab_ids = tab_ids;
-                        g.config.sync_all_tabs = false;
-                        let _ = save_config(&g.config);
-                        reload_valuation_from_db(&mut g, &db);
-                        // Re-align the rolling economy baseline strictly to the newly checked tabs
-                        // so unchecking/rechecking tabs never creates fake item losses or gains!
-                        let allowed: HashSet<String> =
-                            g.config.tracked_tab_ids.iter().cloned().collect();
-                        let raw_stash = db
-                            .load_stash_items_for_tabs(&g.config.league, Some(&allowed))
-                            .unwrap_or_default();
-                        let _ = db.replace_snapshot_baseline(
-                            &g.config.league,
-                            &build_raw_economy_baseline_guarded(
-                                &raw_stash,
-                                &g.prices,
-                                &g.price_spike_guards,
-                            ),
-                        );
-                        let playable_cnt = g
-                            .stash_tabs
-                            .iter()
-                            .filter(|t| !t.hidden && !t.tab_type.eq_ignore_ascii_case("Folder"))
-                            .count();
-                        g.status_banner = format!(
-                            "Selected {}/{} stash tabs to query & value.",
-                            g.config.tracked_tab_ids.len(),
-                            playable_cnt
-                        );
-                        drop(g);
+                        let cfg_to_save = {
+                            let mut g = handle.state.lock();
+                            g.config.tracked_tab_ids = tab_ids;
+                            g.config.sync_all_tabs = false;
+                            let raw_stash = reload_valuation_from_db(&mut g, &db);
+                            // Re-align the rolling economy baseline strictly to the newly checked tabs
+                            // so unchecking/rechecking tabs never creates fake item losses or gains!
+                            let _ = db.replace_snapshot_baseline(
+                                &g.config.league,
+                                &build_raw_economy_baseline_guarded(
+                                    &raw_stash,
+                                    &g.prices,
+                                    &g.price_spike_guards,
+                                ),
+                            );
+                            let playable_cnt = g
+                                .stash_tabs
+                                .iter()
+                                .filter(|t| !t.hidden && !t.tab_type.eq_ignore_ascii_case("Folder"))
+                                .count();
+                            g.status_banner = format!(
+                                "Selected {}/{} stash tabs to query & value.",
+                                g.config.tracked_tab_ids.len(),
+                                playable_cnt
+                            );
+                            g.config.clone()
+                        };
+                        let _ = save_config(&cfg_to_save);
                         handle.request_repaint();
                     }
                     TrackerCommand::UpdateCurrencyRatePairs(mut pairs) => {
@@ -5415,10 +5578,12 @@ async fn run_tracker_loop(
                         if pairs.is_empty() {
                             pairs = crate::config::default_currency_rate_pairs();
                         }
-                        let mut g = handle.state.lock();
-                        g.config.currency_rate_pairs = pairs;
-                        let _ = save_config(&g.config);
-                        drop(g);
+                        let cfg_to_save = {
+                            let mut g = handle.state.lock();
+                            g.config.currency_rate_pairs = pairs;
+                            g.config.clone()
+                        };
+                        let _ = save_config(&cfg_to_save);
                         handle.request_repaint();
                     }
                     TrackerCommand::AddTrackedGoal {
@@ -5785,15 +5950,13 @@ async fn run_tracker_loop(
                                 it.frame_type == 6
                                     && it.display_name.trim().eq_ignore_ascii_case(&item_name)
                             });
-                            let all_stash_fallback;
+                            let all_cards_fallback;
                             if sample_card.is_none() {
-                                all_stash_fallback = db
-                                    .load_stash_items_for_tabs(&league, None)
+                                all_cards_fallback = db
+                                    .load_divination_card_samples(&league)
                                     .unwrap_or_default();
-                                sample_card = all_stash_fallback.iter().find(|it| {
-                                    it.frame_type == 6
-                                        && it.display_name.trim().eq_ignore_ascii_case(&item_name)
-                                });
+                                sample_card =
+                                    all_cards_fallback.get(&item_name.trim().to_ascii_lowercase());
                             }
                             let ceiling_details = g
                                 .prices
@@ -5874,7 +6037,6 @@ async fn run_tracker_loop(
                             if let Some(cur2) = g.poe2_league_catalog.current_challenge.clone() {
                                 fresh_cfg.poe2_league = cur2;
                             }
-                            let _ = save_config(&fresh_cfg);
                             let db_p = PathBuf::from(&g.db_path);
                             g.config = fresh_cfg.clone();
                             g.poesessid_configured = false;
@@ -5930,6 +6092,7 @@ async fn run_tracker_loop(
                             g.pending_price_spikes = Arc::new(Vec::new());
                             g.active_spike_badges = Arc::new(HashMap::new());
                             g.items = Arc::new(Vec::new());
+                            g.items_gen = g.items_gen.wrapping_add(1);
                             g.category_totals = Arc::new(Vec::new());
                             g.stash_chaos = 0.0;
                             g.backpack_chaos = 0.0;
@@ -5937,6 +6100,7 @@ async fn run_tracker_loop(
                             g.character_item_count = 0;
                             g.net_worth_history = Arc::new(Vec::new());
                             g.snapshots = Arc::new(Vec::new());
+                            g.snapshots_gen = g.snapshots_gen.wrapping_add(1);
                             g.archived_detail_cache = Arc::new(SnapshotArchiveLru::default());
                             g.filtered_spikes_by_snapshot = Arc::new(HashMap::new());
                             g.goals = Arc::new(Vec::new());
@@ -5960,6 +6124,7 @@ async fn run_tracker_loop(
                                 "Account disconnected. Sign in with Path of Exile to begin."
                                     .to_string();
                         }
+                        let _ = save_config(&fresh_cfg);
                         let _ = handle
                             .cmd_tx
                             .send(TrackerCommand::RefreshPrices { force: false });
@@ -5993,11 +6158,13 @@ async fn run_tracker_loop(
                         handle.request_repaint();
                         let cancel = Arc::clone(&handle.oauth_cancel);
                         let tx = handle.cmd_tx.clone();
+                        let http_c = http_pool.clone();
                         tokio::spawn(async move {
-                            let res = crate::oauth::run_ggg_oauth_pkce_flow(&cid, cancel)
-                                .await
-                                .map(Box::new)
-                                .map_err(|e| format!("{e:#}"));
+                            let res =
+                                crate::oauth::run_ggg_oauth_pkce_flow(&http_c, &cid, cancel)
+                                    .await
+                                    .map(Box::new)
+                                    .map_err(|e| format!("{e:#}"));
                             let _ = tx.send(TrackerCommand::OAuthLoginCompleted(res));
                         });
                     }
@@ -6052,8 +6219,9 @@ async fn run_tracker_loop(
                     }
                     TrackerCommand::FetchPoe2Leagues => {
                         let tx = handle.cmd_tx.clone();
+                        let http_c = http_pool.clone();
                         tokio::spawn(async move {
-                            let res = fetch_poe2_public_leagues()
+                            let res = fetch_poe2_public_leagues(&http_c)
                                 .await
                                 .map_err(|e| format!("{e:#}"));
                             let _ = tx.send(TrackerCommand::Poe2PublicLeaguesLoaded(res));
@@ -6137,7 +6305,7 @@ async fn run_tracker_loop(
                             }
                             Some(bundle) if bundle.is_access_valid() => bundle.access_token,
                             Some(bundle) if bundle.can_refresh() => {
-                                match crate::oauth::refresh_oauth_token(&bundle).await {
+                                match crate::oauth::refresh_oauth_token(&http_pool, &bundle).await {
                                     Ok(refreshed) => {
                                         let tok = refreshed.access_token.clone();
                                         let _ = save_oauth_tokens(Some(&refreshed));
@@ -6181,11 +6349,12 @@ async fn run_tracker_loop(
                         }
                         handle.request_repaint();
                         let tx = handle.cmd_tx.clone();
+                        let http_c = http_pool.clone();
                         tokio::spawn(async move {
                             let (prof_res, leagues_res, chars_res) = tokio::join!(
-                                fetch_oauth_profile(&active_token),
-                                fetch_oauth_poe2_account_leagues(&active_token),
-                                fetch_oauth_poe2_characters(&active_token),
+                                fetch_oauth_profile(&http_c, &active_token),
+                                fetch_oauth_poe2_account_leagues(&http_c, &active_token),
+                                fetch_oauth_poe2_characters(&http_c, &active_token),
                             );
                             let _ = tx.send(TrackerCommand::Poe2AccountDataLoaded {
                                 profile: prof_res.map_err(|e| format!("{e:#}")),
@@ -6292,29 +6461,31 @@ async fn run_tracker_loop(
                     TrackerCommand::SelectPoe2League(league) => {
                         let lg = league.trim().to_string();
                         if !lg.is_empty() {
-                            let mut g = handle.state.lock();
-                            g.config.poe2_league = lg.clone();
-                            g.config.poe2_character_name = pick_default_poe2_character(
-                                &g.poe2_characters,
-                                &lg,
-                                &g.config.poe2_character_name,
-                            );
-                            g.poe2_goals = Arc::new(
-                                db.load_goals(&poe2_goal_db_league_key(&lg))
-                                    .unwrap_or_default(),
-                            );
-                            reload_poe2_stash_from_db(&mut g, &db);
-                            rebuild_poe2_available_leagues(&mut g);
-                            let _ = save_config(&g.config);
-                            g.poe2_status_banner = if g.config.poe2_character_name.is_empty() {
-                                format!("Active PoE 2 league: {lg}.")
-                            } else {
-                                format!(
-                                    "Active PoE 2 league: {lg} ({}).",
-                                    g.config.poe2_character_name
-                                )
+                            let cfg_to_save = {
+                                let mut g = handle.state.lock();
+                                g.config.poe2_league = lg.clone();
+                                g.config.poe2_character_name = pick_default_poe2_character(
+                                    &g.poe2_characters,
+                                    &lg,
+                                    &g.config.poe2_character_name,
+                                );
+                                g.poe2_goals = Arc::new(
+                                    db.load_goals(&poe2_goal_db_league_key(&lg))
+                                        .unwrap_or_default(),
+                                );
+                                reload_poe2_stash_from_db(&mut g, &db);
+                                rebuild_poe2_available_leagues(&mut g);
+                                g.poe2_status_banner = if g.config.poe2_character_name.is_empty() {
+                                    format!("Active PoE 2 league: {lg}.")
+                                } else {
+                                    format!(
+                                        "Active PoE 2 league: {lg} ({}).",
+                                        g.config.poe2_character_name
+                                    )
+                                };
+                                g.config.clone()
                             };
-                            drop(g);
+                            let _ = save_config(&cfg_to_save);
                             let _ = handle
                                 .cmd_tx
                                 .send(TrackerCommand::RefreshPoe2Prices { force: false });
@@ -6325,36 +6496,39 @@ async fn run_tracker_loop(
                         let ch = name.trim().to_string();
                         let mut switched_league = false;
                         if !ch.is_empty() {
-                            let mut g = handle.state.lock();
-                            if let Some(found) = g
-                                .poe2_characters
-                                .iter()
-                                .find(|c| c.name.eq_ignore_ascii_case(&ch))
-                                .cloned()
-                            {
-                                g.config.poe2_character_name = found.name.clone();
-                                if !found.league.trim().is_empty()
-                                    && !found.league.eq_ignore_ascii_case(&g.config.poe2_league)
+                            let cfg_to_save = {
+                                let mut g = handle.state.lock();
+                                if let Some(found) = g
+                                    .poe2_characters
+                                    .iter()
+                                    .find(|c| c.name.eq_ignore_ascii_case(&ch))
+                                    .cloned()
                                 {
-                                    g.config.poe2_league = found.league.clone();
-                                    g.poe2_goals = Arc::new(
-                                        db.load_goals(&poe2_goal_db_league_key(&found.league))
-                                            .unwrap_or_default(),
+                                    g.config.poe2_character_name = found.name.clone();
+                                    if !found.league.trim().is_empty()
+                                        && !found.league.eq_ignore_ascii_case(&g.config.poe2_league)
+                                    {
+                                        g.config.poe2_league = found.league.clone();
+                                        g.poe2_goals = Arc::new(
+                                            db.load_goals(&poe2_goal_db_league_key(&found.league))
+                                                .unwrap_or_default(),
+                                        );
+                                        reload_poe2_stash_from_db(&mut g, &db);
+                                        switched_league = true;
+                                    }
+                                    rebuild_poe2_available_leagues(&mut g);
+                                    g.poe2_status_banner = format!(
+                                        "Active PoE 2 character: {} (Lv. {} {}, {}).",
+                                        found.name, found.level, found.class, found.league
                                     );
-                                    reload_poe2_stash_from_db(&mut g, &db);
-                                    switched_league = true;
+                                } else {
+                                    g.config.poe2_character_name = ch.clone();
+                                    g.poe2_status_banner =
+                                        format!("Active PoE 2 character: {ch}.");
                                 }
-                                rebuild_poe2_available_leagues(&mut g);
-                                let _ = save_config(&g.config);
-                                g.poe2_status_banner = format!(
-                                    "Active PoE 2 character: {} (Lv. {} {}, {}).",
-                                    found.name, found.level, found.class, found.league
-                                );
-                            } else {
-                                g.config.poe2_character_name = ch.clone();
-                                let _ = save_config(&g.config);
-                                g.poe2_status_banner = format!("Active PoE 2 character: {ch}.");
-                            }
+                                g.config.clone()
+                            };
+                            let _ = save_config(&cfg_to_save);
                         }
                         if switched_league {
                             let _ = handle
@@ -6369,7 +6543,7 @@ async fn run_tracker_loop(
                         poe2_character_name,
                         poe2_client_log_path,
                     } => {
-                        {
+                        let cfg_to_save = {
                             let mut g = handle.state.lock();
                             let acct = account_name.trim().to_string();
                             if !acct.is_empty() {
@@ -6408,13 +6582,14 @@ async fn run_tracker_loop(
                                 }
                             }
                             rebuild_poe2_available_leagues(&mut g);
-                            let _ = save_config(&g.config);
                             g.oauth_error = None;
                             g.poe2_status_banner = format!(
                                 "Saved PoE 2 settings (League: {}).",
                                 g.config.poe2_league
                             );
-                        }
+                            g.config.clone()
+                        };
+                        let _ = save_config(&cfg_to_save);
                         let _ = handle
                             .cmd_tx
                             .send(TrackerCommand::RefreshPoe2Prices { force: false });
@@ -6449,7 +6624,9 @@ async fn run_tracker_loop(
                                         cached.icons_by_name.len()
                                     );
                                     g.poe2_prices = Arc::new(cached);
+                                    g.poe2_prices_gen = g.poe2_prices_gen.wrapping_add(1);
                                     g.recompute_poe2_valuation();
+                                    check_and_fire_poe2_goal_notifications(&mut g, &db);
                                     stale_poe2_goal_ids_for_prices(&g.poe2_goals, &g.poe2_prices)
                                 };
                                 for gid in stale_ids {
@@ -6535,7 +6712,9 @@ async fn run_tracker_loop(
                                                 )
                                             };
                                             g.poe2_prices = Arc::new(table);
+                                            g.poe2_prices_gen = g.poe2_prices_gen.wrapping_add(1);
                                             g.recompute_poe2_valuation();
+                                            check_and_fire_poe2_goal_notifications(&mut g, &db);
                                             stale_poe2_goal_ids_for_prices(
                                                 &g.poe2_goals,
                                                 &g.poe2_prices,
@@ -6664,10 +6843,9 @@ async fn run_tracker_loop(
                         }
                     }
                     TrackerCommand::RemovePoe2TrackedGoal(id) => {
-                        let db_key = poe2_goal_db_league_key(&handle.state.lock().config.poe2_league);
                         let _ = db.delete_goal(id);
                         let mut g = handle.state.lock();
-                        g.poe2_goals = Arc::new(db.load_goals(&db_key).unwrap_or_default());
+                        Arc::make_mut(&mut g.poe2_goals).retain(|x| x.id != id);
                         drop(g);
                         handle.request_repaint();
                     }
@@ -6675,15 +6853,23 @@ async fn run_tracker_loop(
                         let db_key = poe2_goal_db_league_key(&handle.state.lock().config.poe2_league);
                         let _ = db.set_active_goal(&db_key, id);
                         let mut g = handle.state.lock();
-                        g.poe2_goals = Arc::new(db.load_goals(&db_key).unwrap_or_default());
+                        let list = Arc::make_mut(&mut g.poe2_goals);
+                        for x in list.iter_mut() {
+                            x.is_active_goal = x.id == id;
+                        }
+                        list.sort_by(|a, b| b.is_active_goal.cmp(&a.is_active_goal).then_with(|| b.id.cmp(&a.id)));
                         drop(g);
                         handle.request_repaint();
                     }
                     TrackerCommand::SetPoe2GoalQuantity { id, qty } => {
-                        let db_key = poe2_goal_db_league_key(&handle.state.lock().config.poe2_league);
-                        let _ = db.set_goal_qty(id, qty);
+                        let clamped = qty.clamp(1, 9999);
+                        let _ = db.set_goal_qty(id, clamped);
                         let mut g = handle.state.lock();
-                        g.poe2_goals = Arc::new(db.load_goals(&db_key).unwrap_or_default());
+                        if let Some(goal) = Arc::make_mut(&mut g.poe2_goals).iter_mut().find(|x| x.id == id) {
+                            goal.target_qty = clamped;
+                            goal.notified_reached = false;
+                        }
+                        check_and_fire_poe2_goal_notifications(&mut g, &db);
                         drop(g);
                         handle.request_repaint();
                     }
@@ -6720,7 +6906,7 @@ async fn run_tracker_loop(
                         spawn_poe2_goal_details_fetch(&handle, target_id, &http_pool);
                     }
                     TrackerCommand::TogglePoe2GoalNotify(id) => {
-                        let (db_key, next_enabled) = {
+                        let next_enabled = {
                             let g = handle.state.lock();
                             let cur = g
                                 .poe2_goals
@@ -6728,21 +6914,26 @@ async fn run_tracker_loop(
                                 .find(|x| x.id == id)
                                 .map(|x| x.notify_on_reach)
                                 .unwrap_or(false);
-                            (poe2_goal_db_league_key(&g.config.poe2_league), !cur)
+                            !cur
                         };
                         let _ = db.set_goal_notify(id, next_enabled);
                         let mut g = handle.state.lock();
-                        g.poe2_goals = Arc::new(db.load_goals(&db_key).unwrap_or_default());
-                        if let Some(goal) = g.poe2_goals.iter().find(|x| x.id == id) {
+                        let mut goal_name = String::new();
+                        if let Some(goal) = Arc::make_mut(&mut g.poe2_goals).iter_mut().find(|x| x.id == id) {
+                            goal.notify_on_reach = next_enabled;
+                            goal.notified_reached = false;
+                            goal_name = goal.name.clone();
+                        }
+                        if !goal_name.is_empty() {
                             g.poe2_status_banner = if next_enabled {
                                 format!(
-                                    "PoE 2 goal alert armed for {} (right-click bell to test).",
-                                    goal.name
+                                    "PoE 2 goal alert armed for {goal_name} (right-click bell to test)."
                                 )
                             } else {
-                                format!("PoE 2 goal alert muted for {}.", goal.name)
+                                format!("PoE 2 goal alert muted for {goal_name}.")
                             };
                         }
+                        check_and_fire_poe2_goal_notifications(&mut g, &db);
                         drop(g);
                         handle.request_repaint();
                     }
@@ -6806,6 +6997,7 @@ async fn run_tracker_loop(
                                     )
                                 };
                             }
+                            check_and_fire_poe2_goal_notifications(&mut g, &db);
                         }
                         drop(g);
                         handle.request_repaint();
@@ -6852,7 +7044,7 @@ async fn run_tracker_loop(
                         let lg = g.config.poe2_league.clone();
                         match db.create_poe2_tab(&lg, &name, &tab_kind) {
                             Ok(tab) => {
-                                reload_poe2_stash_from_db(&mut g, &db);
+                                reload_poe2_items_only_from_db(&mut g, &db);
                                 g.poe2_status_banner = format!(
                                     "Created PoE 2 virtual tab \"{}\" ({}).",
                                     tab.name, tab.tab_kind
@@ -6872,7 +7064,7 @@ async fn run_tracker_loop(
                     } => {
                         let mut g = handle.state.lock();
                         if db.update_poe2_tab_meta(&tab_id, &name, &tab_kind).is_ok() {
-                            reload_poe2_stash_from_db(&mut g, &db);
+                            reload_poe2_items_only_from_db(&mut g, &db);
                             g.poe2_status_banner =
                                 format!("Updated tab \"{}\" ({}).", name.trim(), tab_kind.trim());
                         }
@@ -6882,7 +7074,7 @@ async fn run_tracker_loop(
                     TrackerCommand::TogglePoe2TabIncluded { tab_id, included } => {
                         let mut g = handle.state.lock();
                         if db.set_poe2_tab_included(&tab_id, included).is_ok() {
-                            reload_poe2_stash_from_db(&mut g, &db);
+                            reload_poe2_items_only_from_db(&mut g, &db);
                         }
                         drop(g);
                         handle.request_repaint();
@@ -6896,7 +7088,7 @@ async fn run_tracker_loop(
                             {
                                 g.poe2_pending_parse = None;
                             }
-                            reload_poe2_stash_from_db(&mut g, &db);
+                            reload_poe2_items_only_from_db(&mut g, &db);
                             g.poe2_status_banner = "Deleted PoE 2 virtual tab.".to_string();
                         }
                         drop(g);
@@ -6993,7 +7185,7 @@ async fn run_tracker_loop(
                             Ok(()) => {
                                 g.poe2_pending_parse = None;
                                 g.poe2_parse_error = None;
-                                reload_poe2_stash_from_db(&mut g, &db);
+                                reload_poe2_items_only_from_db(&mut g, &db);
                                 if take_snapshot {
                                     let snap_items = build_poe2_snapshot_entries(&g);
                                     let _ = db.insert_poe2_snapshot(
@@ -7003,7 +7195,7 @@ async fn run_tracker_loop(
                                         "screenshot",
                                         &snap_items,
                                     );
-                                    reload_poe2_stash_from_db(&mut g, &db);
+                                    reload_poe2_snapshots_only_from_db(&mut g, &db);
                                 }
                                 let tab_name = g
                                     .poe2_tabs
@@ -7070,7 +7262,7 @@ async fn run_tracker_loop(
                             ) {
                                 g.poe2_parse_error = Some(format!("Failed adding item: {err:#}"));
                             } else {
-                                reload_poe2_stash_from_db(&mut g, &db);
+                                reload_poe2_items_only_from_db(&mut g, &db);
                                 g.poe2_status_banner =
                                     format!("Added {quantity}x {canon_name} to PoE 2 stash.");
                             }
@@ -7081,7 +7273,7 @@ async fn run_tracker_loop(
                     TrackerCommand::DeletePoe2Item(item_id) => {
                         let mut g = handle.state.lock();
                         if db.delete_poe2_item(item_id).is_ok() {
-                            reload_poe2_stash_from_db(&mut g, &db);
+                            reload_poe2_items_only_from_db(&mut g, &db);
                         }
                         drop(g);
                         handle.request_repaint();
@@ -7098,7 +7290,7 @@ async fn run_tracker_loop(
                             &snap_items,
                         ) {
                             Ok(_) => {
-                                reload_poe2_stash_from_db(&mut g, &db);
+                                reload_poe2_snapshots_only_from_db(&mut g, &db);
                                 let div_ex = g.poe2_divine_exalted();
                                 g.poe2_status_banner = format!(
                                     "Recorded PoE 2 snapshot ({:.2} div / {} ex).",
@@ -7117,7 +7309,7 @@ async fn run_tracker_loop(
                     TrackerCommand::DeletePoe2Snapshot(snapshot_id) => {
                         let mut g = handle.state.lock();
                         if db.delete_poe2_snapshot(snapshot_id).is_ok() {
-                            reload_poe2_stash_from_db(&mut g, &db);
+                            reload_poe2_snapshots_only_from_db(&mut g, &db);
                             g.poe2_status_banner = "Deleted PoE 2 snapshot.".to_string();
                         }
                         drop(g);
@@ -7332,17 +7524,22 @@ async fn refresh_tracked_stash_flow(
     {
         tabs_cache.entry(it.tab_id.clone()).or_default().push(it);
     }
-    let flatten_cached_tabs =
-        |cache: &HashMap<String, Vec<NormalizedItem>>| -> Vec<NormalizedItem> {
-            let total_len: usize = cache.values().map(Vec::len).sum();
-            let mut flat = Vec::with_capacity(total_len);
-            for t in &targets {
-                if let Some(v) = cache.get(&t.id) {
-                    flat.extend(v.iter().cloned());
-                }
+    fn flatten_cached_tabs<'a>(
+        targets: &[StashTabMeta],
+        cache: &'a HashMap<String, Vec<NormalizedItem>>,
+    ) -> Vec<&'a NormalizedItem> {
+        let total_len: usize = cache.values().map(Vec::len).sum();
+        let mut flat = Vec::with_capacity(total_len);
+        for t in targets {
+            if let Some(v) = cache.get(&t.id) {
+                flat.extend(v.iter());
             }
-            flat
-        };
+        }
+        flat
+    }
+    let mut last_intermediate_eval = std::time::Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(std::time::Instant::now);
 
     for (idx, tab) in targets.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -7354,17 +7551,22 @@ async fn refresh_tracked_stash_flow(
             let _ = db.upsert_tab_items(&cfg.league, &tab.id, &probe_items);
             live_counts.insert(tab.id.clone(), probe_items.len());
             tabs_cache.insert(tab.id.clone(), probe_items.clone());
-            let flat = flatten_cached_tabs(&tabs_cache);
             synced_tabs += 1;
+            let should_eval = synced_tabs == 1
+                || last_intermediate_eval.elapsed() >= Duration::from_millis(350);
             {
                 let mut g = handle.state.lock();
                 g.quota = api.limiter().snapshot();
                 g.tab_item_counts = Arc::new(live_counts.clone());
-                let dirty_guards =
-                    sync_price_spike_guards_for_stash(&mut g, &flat, Some(&pre_sync_baseline));
-                let _ = db.upsert_price_spike_guards(&cfg.league, &dirty_guards);
-                recompute_valuation(&mut g, &flat);
-                check_and_fire_goal_notifications(&mut g, db);
+                if should_eval {
+                    let flat = flatten_cached_tabs(&targets, &tabs_cache);
+                    let dirty_guards =
+                        sync_price_spike_guards_for_stash(&mut g, &flat, Some(&pre_sync_baseline));
+                    let _ = db.upsert_price_spike_guards(&cfg.league, &dirty_guards);
+                    recompute_valuation(&mut g, &flat);
+                    check_and_fire_goal_notifications(&mut g, db);
+                    last_intermediate_eval = std::time::Instant::now();
+                }
                 g.sync_progress = Some(SyncProgress {
                     completed: synced_tabs,
                     total: total_targets,
@@ -7410,22 +7612,30 @@ async fn refresh_tracked_stash_flow(
                     set_sync_status(handle, None, None);
                     return;
                 }
-                // Commit each tab immediately to SQLite and update in-memory valuation in O(N) (zero re-reads)!
+                // Commit each tab immediately to SQLite and update in-memory valuation with zero deep clones!
                 let _ = db.upsert_tab_items(&cfg.league, &tab.id, &items);
                 live_counts.insert(tab.id.clone(), items.len());
                 tabs_cache.insert(tab.id.clone(), items);
-                let flat = flatten_cached_tabs(&tabs_cache);
                 synced_tabs += 1;
+                let should_eval = synced_tabs == 1
+                    || last_intermediate_eval.elapsed() >= Duration::from_millis(350);
                 {
                     let mut g = handle.state.lock();
                     g.quota = api.limiter().snapshot();
                     g.last_error = None;
                     g.tab_item_counts = Arc::new(live_counts.clone());
-                    let dirty_guards =
-                        sync_price_spike_guards_for_stash(&mut g, &flat, Some(&pre_sync_baseline));
-                    let _ = db.upsert_price_spike_guards(&cfg.league, &dirty_guards);
-                    recompute_valuation(&mut g, &flat);
-                    check_and_fire_goal_notifications(&mut g, db);
+                    if should_eval {
+                        let flat = flatten_cached_tabs(&targets, &tabs_cache);
+                        let dirty_guards = sync_price_spike_guards_for_stash(
+                            &mut g,
+                            &flat,
+                            Some(&pre_sync_baseline),
+                        );
+                        let _ = db.upsert_price_spike_guards(&cfg.league, &dirty_guards);
+                        recompute_valuation(&mut g, &flat);
+                        check_and_fire_goal_notifications(&mut g, db);
+                        last_intermediate_eval = std::time::Instant::now();
+                    }
                     g.sync_progress = Some(SyncProgress {
                         completed: synced_tabs,
                         total: total_targets,
@@ -7461,7 +7671,7 @@ async fn refresh_tracked_stash_flow(
     if synced_tabs > 0 && cancelled {
         // Partial cancelled sync: keep the tabs already persisted to `stash_items` and live UI,
         // without recording a half-synced snapshot or mutating `snapshot_baseline_items` / queued gear!
-        let flat = flatten_cached_tabs(&tabs_cache);
+        let flat = flatten_cached_tabs(&targets, &tabs_cache);
         let mut g = handle.state.lock();
         g.quota = api.limiter().snapshot();
         g.last_stash_sync = Some(Utc::now());
@@ -7478,7 +7688,7 @@ async fn refresh_tracked_stash_flow(
     } else if synced_tabs > 0 {
         let now = Utc::now();
         let prev_baseline = pre_sync_baseline;
-        let curr_raw_stash = flatten_cached_tabs(&tabs_cache);
+        let curr_raw_stash = flatten_cached_tabs(&targets, &tabs_cache);
 
         let (
             curr_baseline,
@@ -7821,8 +8031,8 @@ fn fallback_raw_category(item: &NormalizedItem) -> &'static str {
 /// Collects all active filtered / clamped / quarantined API price anomalies on currently held
 /// stash items (`>= 1 Divine` total avoided inflation) so the saved snapshot preserves a transparent
 /// audit trail under `Snapshots -> Price Changes -> Filtered Spikes`.
-pub(crate) fn collect_snapshot_filtered_spikes(
-    raw_stash_items: &[NormalizedItem],
+pub(crate) fn collect_snapshot_filtered_spikes<T: std::borrow::Borrow<NormalizedItem>>(
+    raw_stash_items: &[T],
     prices: &PriceTable,
     guards: &HashMap<String, PriceSpikeGuardRow>,
     divine_chaos: f64,
@@ -7841,7 +8051,8 @@ pub(crate) fn collect_snapshot_filtered_spikes(
     let min_avoided = divine_chaos.max(20.0);
     let mut map: HashMap<String, AggRow> = HashMap::new();
 
-    for item in raw_stash_items {
+    for raw_item in raw_stash_items {
+        let item = raw_item.borrow();
         if item.source_tab == "Backpack"
             || item.stack_size == 0
             || crate::poe_api::is_ignored_scroll_item(item)
@@ -8127,13 +8338,14 @@ pub fn build_raw_economy_baseline(
 /// Guard-aware economy baseline builder: substitutes `guard.safe_unit_chaos` whenever an item
 /// is quarantined (`pending`) or user-clamped (`rejected`), ensuring neither `Item Flow` (`Divine/hr`)
 /// nor `Price Changes` nor `snapshot_baseline_items` ever records an unconfirmed spike.
-pub fn build_raw_economy_baseline_guarded(
-    raw_stash_items: &[NormalizedItem],
+pub fn build_raw_economy_baseline_guarded<T: std::borrow::Borrow<NormalizedItem>>(
+    raw_stash_items: &[T],
     prices: &PriceTable,
     guards: &HashMap<String, PriceSpikeGuardRow>,
 ) -> HashMap<String, BaselineStack> {
     let mut map: HashMap<String, BaselineStack> = HashMap::new();
-    for item in raw_stash_items {
+    for raw_item in raw_stash_items {
+        let item = raw_item.borrow();
         if item.source_tab == "Backpack"
             || item.stack_size == 0
             || crate::poe_api::is_ignored_scroll_item(item)
@@ -8382,9 +8594,9 @@ const SPIKE_MATURE_LEAGUE_MIN_DAYS: usize = 4;
 /// Evaluates all currently held stash items against historic safe unit baselines and 7-day
 /// `poe.ninja` graph liquidity, quarantining sudden spikes (`>= 2 Divines` stack jump AND
 /// (`>= 8x` historic unit price OR `<= 2` active 7d graph days in a mature league)) until confirmed.
-fn sync_price_spike_guards_for_stash(
+fn sync_price_spike_guards_for_stash<T: std::borrow::Borrow<NormalizedItem>>(
     g: &mut TrackerState,
-    stash_items: &[NormalizedItem],
+    stash_items: &[T],
     prev_baseline: Option<&HashMap<String, BaselineStack>>,
 ) -> Vec<PriceSpikeGuardRow> {
     if g.prices.total_entries == 0 {
@@ -8404,7 +8616,8 @@ fn sync_price_spike_guards_for_stash(
     }
 
     let mut by_key: HashMap<String, StashAgg> = HashMap::new();
-    for item in stash_items {
+    for raw_item in stash_items {
+        let item = raw_item.borrow();
         if item.source_tab == "Backpack"
             || item.stack_size == 0
             || crate::poe_api::is_ignored_scroll_item(item)
@@ -8447,10 +8660,9 @@ fn sync_price_spike_guards_for_stash(
     }
 
     let now = Utc::now();
-    let mut guards_map = (*g.price_spike_guards).clone();
     let mut dirty_rows: Vec<PriceSpikeGuardRow> = Vec::new();
     let mut pending_list: Vec<PendingPriceSpike> = Vec::new();
-    let mut badge_map: HashMap<String, ItemSpikeBadge> = Vec::new().into_iter().collect();
+    let mut badge_map: HashMap<String, ItemSpikeBadge> = HashMap::new();
 
     for (item_key, agg) in by_key {
         let clamped_spike = agg.clamp_hit.as_ref().and_then(|(raw_c, _kind, note)| {
@@ -8473,10 +8685,10 @@ fn sync_price_spike_guards_for_stash(
         let is_sparse_graph = league_horizon >= SPIKE_MATURE_LEAGUE_MIN_DAYS
             && active_days <= SPIKE_SPARSE_GRAPH_MAX_DAYS;
 
-        let existing = guards_map.get(&item_key).cloned();
+        let existing = g.price_spike_guards.get(&item_key);
         let historic_safe_c = if let Some((_, safe_cap_c, _)) = clamped_spike {
             safe_cap_c.max(0.0)
-        } else if let Some(ref gr) = existing {
+        } else if let Some(gr) = existing {
             gr.safe_unit_chaos.max(0.0)
         } else if let Some(pb) = prev_baseline.and_then(|b| b.get(&item_key)) {
             if is_sparse_graph && pb.unit_chaos * (agg.qty as f64) >= min_jump_chaos {
@@ -8505,11 +8717,8 @@ fn sync_price_spike_guards_for_stash(
         let triggers_spike = clamped_spike.is_some()
             || (stack_jump >= min_jump_chaos && (is_8x_jump || is_sparse_graph));
 
-        let prev_decision = existing
-            .as_ref()
-            .map(|r| r.decision.as_str())
-            .unwrap_or("none");
-        let prev_decided_c = existing.as_ref().map(|r| r.decided_chaos).unwrap_or(0.0);
+        let prev_decision = existing.map(|r| r.decision.as_str()).unwrap_or("none");
+        let prev_decided_c = existing.map(|r| r.decided_chaos).unwrap_or(0.0);
 
         let (new_safe_c, new_decision, new_decided_c) = if !triggers_spike {
             (live_c, "none", 0.0)
@@ -8590,7 +8799,7 @@ fn sync_price_spike_guards_for_stash(
         };
 
         let changed = match existing {
-            Some(ref gr) => {
+            Some(gr) => {
                 (gr.safe_unit_chaos - new_safe_c).abs() > 1e-4
                     || gr.decision != new_decision
                     || (gr.decided_chaos - new_decided_c).abs() > 1e-4
@@ -8598,17 +8807,22 @@ fn sync_price_spike_guards_for_stash(
             None => true,
         };
         if changed {
-            let row = PriceSpikeGuardRow {
-                item_key: item_key.clone(),
+            dirty_rows.push(PriceSpikeGuardRow {
+                item_key,
                 item_name: agg.display_name,
                 category: agg.matched.category,
                 safe_unit_chaos: new_safe_c,
                 decision: new_decision.to_string(),
                 decided_chaos: new_decided_c,
                 updated_at: now,
-            };
-            guards_map.insert(item_key, row.clone());
-            dirty_rows.push(row);
+            });
+        }
+    }
+
+    if !dirty_rows.is_empty() {
+        let guards_map = Arc::make_mut(&mut g.price_spike_guards);
+        for row in &dirty_rows {
+            guards_map.insert(row.item_key.clone(), row.clone());
         }
     }
 
@@ -8617,13 +8831,15 @@ fn sync_price_spike_guards_for_stash(
             .total_cmp(&a.stack_jump_chaos)
             .then_with(|| a.name.cmp(&b.name))
     });
-    g.price_spike_guards = Arc::new(guards_map);
     g.pending_price_spikes = Arc::new(pending_list);
     g.active_spike_badges = Arc::new(badge_map);
     dirty_rows
 }
 
-fn recompute_valuation(g: &mut TrackerState, stash_items: &[NormalizedItem]) {
+fn recompute_valuation<T: std::borrow::Borrow<NormalizedItem>>(
+    g: &mut TrackerState,
+    stash_items: &[T],
+) {
     let min_c = g.config.min_item_chaos.max(0.0);
 
     let mut grouped: HashMap<(String, String, String, String, String), PricedItemRow> =
@@ -8631,7 +8847,8 @@ fn recompute_valuation(g: &mut TrackerState, stash_items: &[NormalizedItem]) {
     let mut stash_chaos = 0.0f64;
     let mut cat_totals: HashMap<String, f64> = HashMap::new();
 
-    for item in stash_items {
+    for raw_item in stash_items {
+        let item = raw_item.borrow();
         if crate::poe_api::is_ignored_scroll_item(item) {
             continue;
         }
@@ -8716,6 +8933,7 @@ fn recompute_valuation(g: &mut TrackerState, stash_items: &[NormalizedItem]) {
     g.total_chaos = stash_chaos;
     g.character_item_count = 0;
     g.items = Arc::new(rows);
+    g.items_gen = g.items_gen.wrapping_add(1);
     g.category_totals = Arc::new(cats);
 }
 
@@ -8930,9 +9148,13 @@ fn spawn_poe2_goal_details_fetch(
 
     let tx = handle.cmd_tx.clone();
     let client = http_pool.clone();
+    let trade_search_limiter = handle.trade_search_limiter.clone();
+    let trade_fetch_limiter = handle.trade_fetch_limiter.clone();
     tokio::spawn(async move {
         let payload = crate::goals::fetch_poe2_goal_item_details_with_client(
             &client,
+            &trade_search_limiter,
+            &trade_fetch_limiter,
             &price_league,
             &name,
             &variant,

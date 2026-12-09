@@ -402,16 +402,21 @@ mod win_cdp {
             stream.write_all(req.as_bytes())?;
             stream.flush()?;
 
-            // Read HTTP 101 handshake headers byte-by-byte so we never over-read frame bytes
+            // Read HTTP 101 handshake headers via buffered reader so we do not issue ~200 1-byte syscalls
+            let mut reader = std::io::BufReader::new(stream);
             let mut hdr_buf = Vec::with_capacity(256);
-            let mut b = [0u8; 1];
             loop {
-                stream.read_exact(&mut b)?;
-                hdr_buf.push(b[0]);
+                let mut line = Vec::new();
+                let n = std::io::BufRead::read_until(&mut reader, b'\n', &mut line)?;
+                if n == 0 {
+                    break;
+                }
+                hdr_buf.extend_from_slice(&line);
                 if hdr_buf.ends_with(b"\r\n\r\n") || hdr_buf.len() > 8192 {
                     break;
                 }
             }
+            let stream = reader.into_inner();
             let hdr_str = String::from_utf8_lossy(&hdr_buf);
             if !hdr_str.contains("101") {
                 anyhow::bail!("CDP WebSocket upgrade failed: {hdr_str}");
@@ -655,17 +660,37 @@ pub fn run_login_window() -> anyhow::Result<()> {
         .stderr(std::process::Stdio::null());
     #[cfg(target_os = "windows")]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    let mut child = cmd.spawn()?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // Ensure the isolated Chromium grandchild dies automatically if the helper is killed.
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                Ok(())
+            });
+        }
+    }
+    struct ChildKillGuard(std::process::Child);
+    impl Drop for ChildKillGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    // Declared AFTER `_profile_guard` so the browser exits and releases file locks before temp profile cleanup.
+    let mut child_guard = ChildKillGuard(cmd.spawn()?);
 
     let mut ever_connected = false;
     let mut disconnected_ticks = 0u32;
     let mut navigated_to_account = false;
+    let mut cached_ws: Option<(String, win_cdp::LoopbackWs)> = None;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
 
     while std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(500));
 
-        if let Ok(Some(_)) = child.try_wait() {
+        if let Ok(Some(_)) = child_guard.0.try_wait() {
             break;
         }
 
@@ -676,6 +701,7 @@ pub fn run_login_window() -> anyhow::Result<()> {
                 val
             }
             Err(_) => {
+                cached_ws = None;
                 if ever_connected {
                     disconnected_ticks += 1;
                     if disconnected_ticks >= 3 {
@@ -696,6 +722,7 @@ pub fn run_login_window() -> anyhow::Result<()> {
             kind == "page" && is_poe_host(url) && !is_login_or_auth_path(url)
         });
         let Some(target) = page_target else {
+            cached_ws = None;
             continue;
         };
         let Some(ws_url) = target.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) else {
@@ -705,7 +732,20 @@ pub fn run_login_window() -> anyhow::Result<()> {
             continue;
         };
 
-        let Ok(mut ws) = win_cdp::LoopbackWs::connect(port, ws_path) else {
+        // Reuse the open loopback WebSocket across ticks while the target path stays unchanged.
+        if cached_ws
+            .as_ref()
+            .is_none_or(|(p, _)| p.as_str() != ws_path)
+        {
+            match win_cdp::LoopbackWs::connect(port, ws_path) {
+                Ok(ws) => cached_ws = Some((ws_path.to_string(), ws)),
+                Err(_) => {
+                    cached_ws = None;
+                    continue;
+                }
+            }
+        }
+        let Some((_, ws)) = cached_ws.as_mut() else {
             continue;
         };
         let eval_res = ws.call(
@@ -716,6 +756,7 @@ pub fn run_login_window() -> anyhow::Result<()> {
             }),
         );
         let Ok(eval_json) = eval_res else {
+            cached_ws = None;
             continue;
         };
         let Some(probe) = win_cdp::extract_dom_probe_from_cdp(&eval_json) else {
@@ -767,8 +808,8 @@ pub fn run_login_window() -> anyhow::Result<()> {
         // Gracefully close the isolated browser window before emitting auth result
         let _ = ws.call("Browser.close", serde_json::json!({}));
         std::thread::sleep(std::time::Duration::from_millis(180));
-        let _ = child.kill();
-        let _ = child.wait();
+        drop(cached_ws);
+        drop(child_guard);
 
         emit_login_result(&WebLoginResult {
             poesessid,
@@ -777,8 +818,6 @@ pub fn run_login_window() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let _ = child.kill();
-    let _ = child.wait();
     Ok(())
 }
 

@@ -114,7 +114,7 @@ pub fn is_permanent_poe2_league(league: &str) -> bool {
 
 /// Returns `true` when `league` is a player-hosted private league (e.g. `"... (PL88735)"`).
 pub fn is_private_poe2_league(league: &str) -> bool {
-    league.trim().to_ascii_lowercase().contains("(pl")
+    crate::pricing::is_private_league_name(league)
 }
 
 /// Parses GGG Trade 2 `/api/trade2/data/leagues` JSON into official active PoE 2 league IDs.
@@ -169,15 +169,16 @@ pub fn parse_poe2_ninja_index_leagues(body: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// Fetches public live PoE 2 leagues from GGG Trade 2 and `poe.ninja/poe2` (works without OAuth).
-pub async fn fetch_poe2_public_leagues() -> Result<Poe2LeagueCatalog> {
-    let client = reqwest::Client::builder()
-        .user_agent(crate::app_info::GGG_USER_AGENT)
-        .timeout(std::time::Duration::from_secs(15))
-        .build()?;
-
+/// Fetches public live PoE 2 leagues from GGG Trade 2 and `poe.ninja/poe2` over the shared HTTP pool.
+pub async fn fetch_poe2_public_leagues(client: &reqwest::Client) -> Result<Poe2LeagueCatalog> {
     let trade_fut = async {
-        let resp = client.get(GGG_TRADE2_LEAGUES_URL).send().await.ok()?;
+        let resp = client
+            .get(GGG_TRADE2_LEAGUES_URL)
+            .header("User-Agent", crate::app_info::GGG_USER_AGENT)
+            .timeout(std::time::Duration::from_secs(15))
+            .send()
+            .await
+            .ok()?;
         if !resp.status().is_success() {
             return None;
         }
@@ -185,7 +186,13 @@ pub async fn fetch_poe2_public_leagues() -> Result<Poe2LeagueCatalog> {
         parse_trade2_leagues_json(&text).ok()
     };
     let ninja_fut = async {
-        let resp = client.get(POE2_NINJA_INDEX_URL).send().await.ok()?;
+        let resp = client
+            .get(POE2_NINJA_INDEX_URL)
+            .header("User-Agent", crate::app_info::USER_AGENT)
+            .timeout(std::time::Duration::from_secs(15))
+            .send()
+            .await
+            .ok()?;
         if !resp.status().is_success() {
             return None;
         }
@@ -321,13 +328,14 @@ pub fn parse_oauth_poe2_account_leagues_json(body: &str) -> Result<Vec<String>> 
 }
 
 /// Fetches the authenticated GGG account profile (`GET https://api.pathofexile.com/profile`).
-pub async fn fetch_oauth_profile(access_token: &str) -> Result<GggAccountProfile> {
-    let client = reqwest::Client::builder()
-        .user_agent(crate::app_info::GGG_USER_AGENT)
-        .timeout(std::time::Duration::from_secs(15))
-        .build()?;
+pub async fn fetch_oauth_profile(
+    client: &reqwest::Client,
+    access_token: &str,
+) -> Result<GggAccountProfile> {
     let resp = client
         .get(format!("{GGG_OAUTH_API_BASE}/profile"))
+        .header("User-Agent", crate::app_info::GGG_USER_AGENT)
+        .timeout(std::time::Duration::from_secs(15))
         .bearer_auth(access_token)
         .send()
         .await
@@ -341,13 +349,14 @@ pub async fn fetch_oauth_profile(access_token: &str) -> Result<GggAccountProfile
 }
 
 /// Fetches account-available PoE 2 leagues (`GET https://api.pathofexile.com/account/leagues/poe2`).
-pub async fn fetch_oauth_poe2_account_leagues(access_token: &str) -> Result<Vec<String>> {
-    let client = reqwest::Client::builder()
-        .user_agent(crate::app_info::GGG_USER_AGENT)
-        .timeout(std::time::Duration::from_secs(15))
-        .build()?;
+pub async fn fetch_oauth_poe2_account_leagues(
+    client: &reqwest::Client,
+    access_token: &str,
+) -> Result<Vec<String>> {
     let resp = client
         .get(format!("{GGG_OAUTH_API_BASE}/account/leagues/poe2"))
+        .header("User-Agent", crate::app_info::GGG_USER_AGENT)
+        .timeout(std::time::Duration::from_secs(15))
         .bearer_auth(access_token)
         .send()
         .await
@@ -365,13 +374,14 @@ pub async fn fetch_oauth_poe2_account_leagues(access_token: &str) -> Result<Vec<
 
 /// Fetches all Path of Exile 2 characters on the authenticated account
 /// (`GET https://api.pathofexile.com/character/poe2`).
-pub async fn fetch_oauth_poe2_characters(access_token: &str) -> Result<Vec<CharacterSummary>> {
-    let client = reqwest::Client::builder()
-        .user_agent(crate::app_info::GGG_USER_AGENT)
-        .timeout(std::time::Duration::from_secs(15))
-        .build()?;
+pub async fn fetch_oauth_poe2_characters(
+    client: &reqwest::Client,
+    access_token: &str,
+) -> Result<Vec<CharacterSummary>> {
     let resp = client
         .get(format!("{GGG_OAUTH_API_BASE}/character/poe2"))
+        .header("User-Agent", crate::app_info::GGG_USER_AGENT)
+        .timeout(std::time::Duration::from_secs(15))
         .bearer_auth(access_token)
         .send()
         .await

@@ -1,11 +1,15 @@
 use eframe::egui::{self, Color32, ColorImage, CornerRadius, Rect, TextureHandle, TextureOptions, Vec2};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Semaphore};
 
-use crate::config::icons_cache_dir;
+use crate::config::{atomic_write_cache_bytes, icons_cache_dir};
+
+const MAX_UPLOADS_PER_FRAME: usize = 8;
+const MAX_CACHED_TEXTURES: usize = 768;
+const EVICT_TARGET_TEXTURES: usize = 640;
 
 struct DecodedIconImages {
     full: ColorImage,
@@ -24,6 +28,47 @@ struct CachedIconTextures {
     mip56: Option<TextureHandle>,
     mip34: Option<TextureHandle>,
     mip22: Option<TextureHandle>,
+    last_used_frame: u64,
+}
+
+static SRGB_TO_LINEAR_LUT: LazyLock<[f32; 256]> = LazyLock::new(|| {
+    let mut lut = [0.0_f32; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        let s = i as f32 / 255.0;
+        *slot = if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        };
+    }
+    lut
+});
+
+const LINEAR_LUT_LEN: usize = 8192;
+static LINEAR_TO_SRGB_LUT: LazyLock<[u8; LINEAR_LUT_LEN]> = LazyLock::new(|| {
+    let mut lut = [0u8; LINEAR_LUT_LEN];
+    let inv = 1.0 / (LINEAR_LUT_LEN - 1) as f32;
+    for (i, slot) in lut.iter_mut().enumerate() {
+        let c = (i as f32 * inv).clamp(0.0, 1.0);
+        let s = if c <= 0.0031308 {
+            c * 12.92
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        };
+        *slot = (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+    }
+    lut
+});
+
+static HD_UPGRADE_ATTEMPTED: LazyLock<parking_lot::Mutex<HashSet<String>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(HashSet::new()));
+
+#[inline]
+fn is_pinned_chrome_url(url: &str) -> bool {
+    url == POE_SOCKET_SPRITE_URL
+        || url == POE_DIV_CARD_FRAME_URL
+        || url == POE_DIV_CARD_SEP_URL
+        || url.contains("/UIImages/InGame/")
 }
 
 /// Non-blocking, disk-cached Path of Exile item/currency/UI icon loader.
@@ -44,6 +89,7 @@ pub struct IconCache {
     req_tx: mpsc::UnboundedSender<String>,
     res_rx: mpsc::UnboundedReceiver<DecodedIcon>,
     repaint_ctx: Arc<parking_lot::Mutex<Option<egui::Context>>>,
+    frame_counter: u64,
 }
 
 impl IconCache {
@@ -95,6 +141,7 @@ impl IconCache {
             req_tx,
             res_rx,
             repaint_ctx,
+            frame_counter: 1,
         }
     }
 
@@ -102,12 +149,18 @@ impl IconCache {
         *self.repaint_ctx.lock() = Some(ctx);
     }
 
-    /// Drains freshly decoded icons from background workers into GPU textures.
+    /// Drains freshly decoded icons from background workers into GPU textures with a bounded
+    /// per-frame upload budget so tab switches never stall a frame, and enforces an LRU cap.
     /// Uploads with `TextureOptions::LINEAR` (`mipmap_mode: None`) so OpenGL never double-blurs
     /// native HD art or pre-filtered Lanczos3 mip tiers with a GPU 2x2 box mipmap.
     pub fn poll(&mut self, ctx: &egui::Context) {
+        self.frame_counter = self.frame_counter.wrapping_add(1);
         let now = Instant::now();
-        while let Ok(decoded) = self.res_rx.try_recv() {
+        let mut uploaded = 0usize;
+        while uploaded < MAX_UPLOADS_PER_FRAME {
+            let Ok(decoded) = self.res_rx.try_recv() else {
+                break;
+            };
             self.in_flight.remove(&decoded.url);
             if let Some(imgs) = decoded.images {
                 self.failed_until.remove(&decoded.url);
@@ -130,12 +183,41 @@ impl IconCache {
                         mip56,
                         mip34,
                         mip22,
+                        last_used_frame: self.frame_counter,
                     },
                 );
+                uploaded += 1;
             } else {
                 self.failed_until
                     .insert(decoded.url, now + Duration::from_secs(15));
             }
+        }
+        if uploaded >= MAX_UPLOADS_PER_FRAME {
+            ctx.request_repaint();
+        }
+        if self.failed_until.len() > 64 {
+            self.failed_until.retain(|_, until| *until > now);
+        }
+        if self.textures.len() > MAX_CACHED_TEXTURES {
+            self.evict_lru_textures();
+        }
+    }
+
+    fn evict_lru_textures(&mut self) {
+        let mut evictable: Vec<(u64, String)> = self
+            .textures
+            .iter()
+            .filter(|(url, _)| !is_pinned_chrome_url(url))
+            .map(|(url, entry)| (entry.last_used_frame, url.clone()))
+            .collect();
+        if evictable.len() <= EVICT_TARGET_TEXTURES {
+            return;
+        }
+        let drop_count = self.textures.len().saturating_sub(EVICT_TARGET_TEXTURES);
+        let to_evict = drop_count.min(evictable.len());
+        evictable.select_nth_unstable_by_key(to_evict.saturating_sub(1), |e| e.0);
+        for (_, url) in evictable.into_iter().take(to_evict) {
+            self.textures.remove(&url);
         }
     }
 
@@ -145,8 +227,9 @@ impl IconCache {
         {
             return None;
         }
-        if self.textures.contains_key(trimmed) {
-            return self.textures.get(trimmed);
+        if let Some(entry) = self.textures.get_mut(trimmed) {
+            entry.last_used_frame = self.frame_counter;
+            return Some(entry);
         }
         if let Some(&retry_at) = self.failed_until.get(trimmed) {
             if Instant::now() < retry_at {
@@ -176,6 +259,7 @@ impl IconCache {
                 mip56: None,
                 mip34: None,
                 mip22: None,
+                last_used_frame: self.frame_counter,
             },
         );
     }
@@ -586,6 +670,45 @@ fn hd_aspect_matches_grid(img_w: usize, img_h: usize, expected_grid: Option<(u32
     rel <= 1.38
 }
 
+async fn write_icon_cache_atomic(path: PathBuf, bytes: Vec<u8>) {
+    let _ = tokio::task::spawn_blocking(move || atomic_write_cache_bytes(&path, &bytes)).await;
+}
+
+async fn try_fetch_and_cache_hd(
+    http: &reqwest::Client,
+    hd_path: &Path,
+    nohd_path: &Path,
+    hd_url: &str,
+    expected_grid: Option<(u32, u32)>,
+) -> Option<DecodedIconImages> {
+    let resp = http
+        .get(hd_url)
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+        .ok()?;
+    let status = resp.status();
+    if status.is_success() {
+        let bytes = resp.bytes().await.ok()?;
+        let raw_vec = bytes.to_vec();
+        let decode_vec = raw_vec.clone();
+        if let Ok(Some(imgs)) =
+            tokio::task::spawn_blocking(move || decode_icon_with_mips(&decode_vec, true)).await
+        {
+            let [fw, fh] = imgs.full.size;
+            if hd_aspect_matches_grid(fw, fh, expected_grid) {
+                write_icon_cache_atomic(hd_path.to_path_buf(), raw_vec).await;
+                return Some(imgs);
+            } else {
+                let _ = tokio::fs::write(nohd_path, b"").await;
+            }
+        }
+    } else if matches!(status.as_u16(), 403 | 404 | 410) {
+        let _ = tokio::fs::write(nohd_path, b"").await;
+    }
+    None
+}
+
 async fn load_or_fetch_icon(
     http: &reqwest::Client,
     dir: &Path,
@@ -594,6 +717,7 @@ async fn load_or_fetch_icon(
     let is_atlas = url == POE_SOCKET_SPRITE_URL;
     let hd_path = cache_hd_file_path(dir, url);
     let nohd_path = cache_nohd_marker_path(dir, url);
+    let path = cache_file_path(dir, url);
 
     // 1. Instant local disk load of cached native game-client HD art (`<key>_hd.img`)
     if let Ok(bytes) = tokio::fs::read(&hd_path).await {
@@ -604,89 +728,65 @@ async fn load_or_fetch_icon(
         }
     }
 
-    // 2. Try upgrading plain GGG `/gen/image/` thumbnails to native HD (`poedb.tw` / `poe2db.tw`)
-    if !is_atlas && !nohd_path.exists() {
-        if let Some((hd_url, expected_grid)) = derive_native_hd_icon_url(url) {
-            if let Ok(resp) = http
-                .get(&hd_url)
-                .timeout(Duration::from_secs(6))
-                .send()
-                .await
-            {
-                let status = resp.status();
-                if status.is_success() {
-                    if let Ok(bytes) = resp.bytes().await {
-                        let decode_bytes = bytes.clone();
-                        if let Ok(Some(imgs)) = tokio::task::spawn_blocking(move || {
-                            decode_icon_with_mips(&decode_bytes, true)
-                        })
-                        .await
-                        {
-                            let [fw, fh] = imgs.full.size;
-                            if hd_aspect_matches_grid(fw, fh, expected_grid) {
-                                let tmp = hd_path.with_extension("tmp");
-                                if tokio::fs::write(&tmp, &bytes).await.is_ok() {
-                                    let _ = tokio::fs::rename(&tmp, &hd_path).await;
-                                }
-                                return Some(imgs);
-                            } else {
-                                let _ = tokio::fs::write(&nohd_path, b"").await;
-                            }
-                        }
-                    }
-                } else if matches!(status.as_u16(), 403 | 404 | 410) {
-                    let _ = tokio::fs::write(&nohd_path, b"").await;
-                }
-            }
-        }
-    }
-
-    // 3. Standard disk cache & direct CDN fallback (`web.poecdn.com` or direct URL)
-    let path = cache_file_path(dir, url);
+    // 2. If standard `<key>.img` is already warm on disk, return it immediately without stalling
+    //    on a slow/offline remote HD CDN, and opportunistically upgrade `<key>_hd.img` in background.
     if let Ok(bytes) = tokio::fs::read(&path).await {
         if let Ok(Some(imgs)) =
             tokio::task::spawn_blocking(move || decode_icon_with_mips(&bytes, !is_atlas)).await
         {
+            if !is_atlas && !tokio::fs::try_exists(&nohd_path).await.unwrap_or(false) {
+                if let Some((hd_url, expected_grid)) = derive_native_hd_icon_url(url) {
+                    if HD_UPGRADE_ATTEMPTED.lock().insert(hd_url.clone()) {
+                        let http_bg = http.clone();
+                        tokio::spawn(async move {
+                            let _ = try_fetch_and_cache_hd(
+                                &http_bg,
+                                &hd_path,
+                                &nohd_path,
+                                &hd_url,
+                                expected_grid,
+                            )
+                            .await;
+                        });
+                    }
+                }
+            }
             return Some(imgs);
         }
     }
 
+    // 3. Fresh uncached icon: prefer native HD (`poedb.tw` / `poe2db.tw`) before GGG thumbnail
+    if !is_atlas && !tokio::fs::try_exists(&nohd_path).await.unwrap_or(false) {
+        if let Some((hd_url, expected_grid)) = derive_native_hd_icon_url(url) {
+            if let Some(imgs) =
+                try_fetch_and_cache_hd(http, &hd_path, &nohd_path, &hd_url, expected_grid).await
+            {
+                return Some(imgs);
+            }
+        }
+    }
+
+    // 4. Direct CDN fallback (`web.poecdn.com` or direct URL)
     let resp = http.get(url).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
     let bytes = resp.bytes().await.ok()?;
-    let decode_bytes = bytes.clone();
-    let imgs = tokio::task::spawn_blocking(move || decode_icon_with_mips(&decode_bytes, !is_atlas))
+    let raw_vec = bytes.to_vec();
+    let decode_vec = raw_vec.clone();
+    let imgs = tokio::task::spawn_blocking(move || decode_icon_with_mips(&decode_vec, !is_atlas))
         .await
         .ok()??;
 
-    let tmp = path.with_extension("tmp");
-    if tokio::fs::write(&tmp, &bytes).await.is_ok() {
-        let _ = tokio::fs::rename(&tmp, &path).await;
-    }
+    write_icon_cache_atomic(path, raw_vec).await;
     Some(imgs)
 }
 
 #[inline]
-fn srgb_u8_to_linear(v: u8) -> f32 {
-    let s = v as f32 / 255.0;
-    if s <= 0.04045 {
-        s / 12.92
-    } else {
-        ((s + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-#[inline]
 fn linear_to_srgb_u8(v: f32) -> u8 {
-    let c = v.clamp(0.0, 1.0);
-    let s = if c <= 0.0031308 {
-        c * 12.92
-    } else {
-        1.055 * c.powf(1.0 / 2.4) - 0.055
-    };
-    (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+    let lut = &*LINEAR_TO_SRGB_LUT;
+    let idx = (v.clamp(0.0, 1.0) * (LINEAR_LUT_LEN - 1) as f32 + 0.5) as usize;
+    lut[idx.min(LINEAR_LUT_LEN - 1)]
 }
 
 /// Lanczos3 (`a = 3`) windowed-sinc reconstruction kernel: eliminates high-frequency aliasing
@@ -706,110 +806,128 @@ fn lanczos3_weight(x: f32) -> f32 {
     }
 }
 
-/// Separable 2-pass linear-light premultiplied-alpha Lanczos3 downsampler.
+/// Pre-decodes sRGB RGBA8 bytes once into premultiplied linear-light `[f32; 4]` so all Lanczos3
+/// mip tiers share a single linear conversion pass.
+fn decode_rgba_to_premul_linear(src_rgba: &[u8], pixel_count: usize) -> Vec<[f32; 4]> {
+    let srgb_lut = &*SRGB_TO_LINEAR_LUT;
+    let mut src_lin = Vec::with_capacity(pixel_count);
+    for px in src_rgba.as_chunks::<4>().0.iter().take(pixel_count) {
+        let a = px[3] as f32 * (1.0 / 255.0);
+        src_lin.push([
+            srgb_lut[px[0] as usize] * a,
+            srgb_lut[px[1] as usize] * a,
+            srgb_lut[px[2] as usize] * a,
+            a,
+        ]);
+    }
+    src_lin
+}
+
+/// Separable 2-pass cache-friendly linear-light premultiplied-alpha Lanczos3 downsampler.
 /// Filtering in premultiplied linear light prevents dark fringes on transparent orb borders
 /// while delivering sharp, crisp downscales for Path of Exile HUD icons.
-fn downsample_rgba_lanczos3_linear(
-    src_rgba: &[u8],
+fn downsample_linear_lanczos3(
+    src_lin: &[[f32; 4]],
     src_w: usize,
     src_h: usize,
     dst_w: usize,
     dst_h: usize,
 ) -> ColorImage {
-    let mut srgb_lut = [0.0_f32; 256];
-    for (i, slot) in srgb_lut.iter_mut().enumerate() {
-        *slot = srgb_u8_to_linear(i as u8);
-    }
-
-    // Pass 0: decode sRGB u8 -> linear premultiplied RGBA f32
-    let mut src_lin = vec![[0.0_f32; 4]; src_w * src_h];
-    for (px, dst) in src_rgba.as_chunks::<4>().0.iter().zip(src_lin.iter_mut()) {
-        let a = px[3] as f32 / 255.0;
-        *dst = [
-            srgb_lut[px[0] as usize] * a,
-            srgb_lut[px[1] as usize] * a,
-            srgb_lut[px[2] as usize] * a,
-            a,
-        ];
-    }
-
-    // Pass 1: horizontal Lanczos3 filter (`src_w x src_h` -> `dst_w x src_h`)
+    // Precompute normalized horizontal taps
     let scale_x = (src_w as f32 / dst_w as f32).max(1.0);
     let support_x = 3.0 * scale_x;
-    let mut tmp = vec![[0.0_f32; 4]; dst_w * src_h];
+    let mut h_taps: Vec<(usize, usize, usize)> = Vec::with_capacity(dst_w);
+    let mut h_weights: Vec<f32> = Vec::with_capacity(dst_w * 8);
     for dx in 0..dst_w {
         let center = (dx as f32 + 0.5) * scale_x - 0.5;
         let left = (center - support_x).floor().max(0.0) as usize;
         let right = (center + support_x).ceil().min((src_w - 1) as f32) as usize;
-        let mut weights = Vec::with_capacity(right - left + 1);
+        let w_start = h_weights.len();
         let mut w_sum = 0.0_f32;
         for sx in left..=right {
             let w = lanczos3_weight((sx as f32 - center) / scale_x);
-            weights.push(w);
+            h_weights.push(w);
             w_sum += w;
         }
         let inv_w = if w_sum.abs() > 1e-6 { 1.0 / w_sum } else { 1.0 };
-        for sy in 0..src_h {
-            let row_off = sy * src_w;
+        for w in &mut h_weights[w_start..] {
+            *w *= inv_w;
+        }
+        h_taps.push((left, w_start, right - left + 1));
+    }
+
+    // Pass 1 (row-major): horizontal Lanczos3 filter (`src_w x src_h` -> `dst_w x src_h`)
+    let mut tmp = vec![[0.0_f32; 4]; dst_w * src_h];
+    for sy in 0..src_h {
+        let src_row = &src_lin[sy * src_w..(sy + 1) * src_w];
+        let dst_row = &mut tmp[sy * dst_w..(sy + 1) * dst_w];
+        for (dx, &(left, w_start, w_len)) in h_taps.iter().enumerate() {
+            let ws = &h_weights[w_start..w_start + w_len];
+            let slice = &src_row[left..left + w_len];
             let mut acc = [0.0_f32; 4];
-            for (i, &w) in weights.iter().enumerate() {
-                let p = src_lin[row_off + left + i];
+            for (p, &w) in slice.iter().zip(ws.iter()) {
                 acc[0] += p[0] * w;
                 acc[1] += p[1] * w;
                 acc[2] += p[2] * w;
                 acc[3] += p[3] * w;
             }
-            tmp[sy * dst_w + dx] = [
-                acc[0] * inv_w,
-                acc[1] * inv_w,
-                acc[2] * inv_w,
-                acc[3] * inv_w,
-            ];
+            dst_row[dx] = acc;
         }
     }
 
-    // Pass 2: vertical Lanczos3 filter (`dst_w x src_h` -> `dst_w x dst_h`) + unpremultiply -> sRGB
+    // Pass 2 (row-major): vertical Lanczos3 filter (`dst_w x src_h` -> `dst_w x dst_h`) + unpremultiply -> sRGB
     let scale_y = (src_h as f32 / dst_h as f32).max(1.0);
     let support_y = 3.0 * scale_y;
-    let mut out_bytes = vec![0u8; dst_w * dst_h * 4];
+    let mut pixels = Vec::with_capacity(dst_w * dst_h);
+    let mut row_acc = vec![[0.0_f32; 4]; dst_w];
+    let mut v_weights = Vec::with_capacity(16);
+
     for dy in 0..dst_h {
         let center = (dy as f32 + 0.5) * scale_y - 0.5;
         let top = (center - support_y).floor().max(0.0) as usize;
         let bottom = (center + support_y).ceil().min((src_h - 1) as f32) as usize;
-        let mut weights = Vec::with_capacity(bottom - top + 1);
+        v_weights.clear();
         let mut w_sum = 0.0_f32;
         for sy in top..=bottom {
             let w = lanczos3_weight((sy as f32 - center) / scale_y);
-            weights.push(w);
+            v_weights.push(w);
             w_sum += w;
         }
         let inv_w = if w_sum.abs() > 1e-6 { 1.0 / w_sum } else { 1.0 };
-        for dx in 0..dst_w {
-            let mut acc = [0.0_f32; 4];
-            for (i, &w) in weights.iter().enumerate() {
-                let p = tmp[(top + i) * dst_w + dx];
+        row_acc.fill([0.0_f32; 4]);
+        for (i, &raw_w) in v_weights.iter().enumerate() {
+            let w = raw_w * inv_w;
+            let src_row = &tmp[(top + i) * dst_w..(top + i + 1) * dst_w];
+            for (acc, p) in row_acc.iter_mut().zip(src_row.iter()) {
                 acc[0] += p[0] * w;
                 acc[1] += p[1] * w;
                 acc[2] += p[2] * w;
                 acc[3] += p[3] * w;
             }
-            let a = (acc[3] * inv_w).clamp(0.0, 1.0);
-            let out_idx = (dy * dst_w + dx) * 4;
+        }
+        for acc in &row_acc {
+            let a = acc[3].clamp(0.0, 1.0);
             if a <= 1e-4 {
-                out_bytes[out_idx..out_idx + 4].copy_from_slice(&[0, 0, 0, 0]);
+                pixels.push(Color32::TRANSPARENT);
             } else {
-                let r = (acc[0] * inv_w).clamp(0.0, a) / a;
-                let g = (acc[1] * inv_w).clamp(0.0, a) / a;
-                let b = (acc[2] * inv_w).clamp(0.0, a) / a;
-                out_bytes[out_idx] = linear_to_srgb_u8(r);
-                out_bytes[out_idx + 1] = linear_to_srgb_u8(g);
-                out_bytes[out_idx + 2] = linear_to_srgb_u8(b);
-                out_bytes[out_idx + 3] = (a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                let inv_a = 1.0 / a;
+                let r = acc[0].clamp(0.0, a) * inv_a;
+                let g = acc[1].clamp(0.0, a) * inv_a;
+                let b = acc[2].clamp(0.0, a) * inv_a;
+                pixels.push(Color32::from_rgba_unmultiplied(
+                    linear_to_srgb_u8(r),
+                    linear_to_srgb_u8(g),
+                    linear_to_srgb_u8(b),
+                    (a * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                ));
             }
         }
     }
 
-    ColorImage::from_rgba_unmultiplied([dst_w, dst_h], &out_bytes)
+    ColorImage {
+        size: [dst_w, dst_h],
+        pixels,
+    }
 }
 
 fn mip_dimensions_for_max_edge(w: usize, h: usize, max_edge: usize) -> (usize, usize) {
@@ -830,7 +948,7 @@ fn mip_dimensions_for_max_edge(w: usize, h: usize, max_edge: usize) -> (usize, u
 
 fn decode_icon_with_mips(bytes: &[u8], generate_mips: bool) -> Option<DecodedIconImages> {
     let dyn_img = image::load_from_memory(bytes).ok()?;
-    let rgba = dyn_img.to_rgba8();
+    let rgba = dyn_img.into_rgba8();
     let w = rgba.width() as usize;
     let h = rgba.height() as usize;
     if w == 0 || h == 0 {
@@ -844,23 +962,27 @@ fn decode_icon_with_mips(bytes: &[u8], generate_mips: bool) -> Option<DecodedIco
     let aspect = max_dim as f32 / min_dim as f32;
     let allow_mips = generate_mips && aspect <= 4.0 && max_dim <= 420;
 
-    let mip56 = if allow_mips && max_dim > 84 {
-        let (dw, dh) = mip_dimensions_for_max_edge(w, h, 56);
-        Some(downsample_rgba_lanczos3_linear(raw, w, h, dw, dh))
+    let (mip56, mip34, mip22) = if allow_mips && max_dim > 34 {
+        let src_lin = decode_rgba_to_premul_linear(raw, w * h);
+        let m56 = if max_dim > 84 {
+            let (dw, dh) = mip_dimensions_for_max_edge(w, h, 56);
+            Some(downsample_linear_lanczos3(&src_lin, w, h, dw, dh))
+        } else {
+            None
+        };
+        let m34 = if max_dim > 46 {
+            let (dw, dh) = mip_dimensions_for_max_edge(w, h, 34);
+            Some(downsample_linear_lanczos3(&src_lin, w, h, dw, dh))
+        } else {
+            None
+        };
+        let m22 = {
+            let (dw, dh) = mip_dimensions_for_max_edge(w, h, 22);
+            Some(downsample_linear_lanczos3(&src_lin, w, h, dw, dh))
+        };
+        (m56, m34, m22)
     } else {
-        None
-    };
-    let mip34 = if allow_mips && max_dim > 46 {
-        let (dw, dh) = mip_dimensions_for_max_edge(w, h, 34);
-        Some(downsample_rgba_lanczos3_linear(raw, w, h, dw, dh))
-    } else {
-        None
-    };
-    let mip22 = if allow_mips && max_dim > 34 {
-        let (dw, dh) = mip_dimensions_for_max_edge(w, h, 22);
-        Some(downsample_rgba_lanczos3_linear(raw, w, h, dw, dh))
-    } else {
-        None
+        (None, None, None)
     };
 
     Some(DecodedIconImages {

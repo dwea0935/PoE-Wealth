@@ -110,7 +110,7 @@ pub fn spawn_client_log_watcher(
             }
         }
 
-        let (notify_tx, mut notify_rx) = mpsc::unbounded_channel::<()>();
+        let (notify_tx, notify_rx) = mpsc::unbounded_channel::<()>();
         let mut watcher: Option<RecommendedWatcher> =
             notify::recommended_watcher(move |res: notify::Result<Event>| {
                 if res.is_ok() {
@@ -132,6 +132,9 @@ pub fn spawn_client_log_watcher(
         let mut fallback_tick = tokio::time::interval(Duration::from_millis(fallback_ms));
         fallback_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let _keep_watcher_alive = watcher;
+        // If OS watcher setup failed, `notify_tx` was dropped; gating `notify_rx` prevents
+        // `recv()` from immediately resolving to `None` in a tight 100% CPU busy-spin.
+        let mut notify_rx = watched_ok.then_some(notify_rx);
 
         let mut buf = vec![0u8; 32 * 1024];
         let mut partial: Vec<u8> = Vec::new();
@@ -139,11 +142,22 @@ pub fn spawn_client_log_watcher(
         loop {
             tokio::select! {
                 _ = &mut stop_rx => break,
-                _ = notify_rx.recv() => {},
+                msg = async {
+                    match notify_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                }, if notify_rx.is_some() => {
+                    if msg.is_none() {
+                        notify_rx = None;
+                    }
+                }
                 _ = fallback_tick.tick() => {},
             }
 
-            while notify_rx.try_recv().is_ok() {}
+            if let Some(rx) = notify_rx.as_mut() {
+                while rx.try_recv().is_ok() {}
+            }
 
             let Ok(path_meta) = tokio::fs::metadata(&path).await else {
                 continue;

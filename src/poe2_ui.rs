@@ -102,6 +102,16 @@ pub(super) struct Poe2ReviewRow {
     pub norm_rect: [f32; 4],
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct Poe2StashFilterStamp {
+    items_gen: u64,
+    items_len: usize,
+    filter_selected: bool,
+    selected_tab_id: Option<String>,
+    category: String,
+    query: String,
+}
+
 #[derive(Clone)]
 pub(super) struct Poe2UiState {
     pub chart_unit: Poe2CurrencyUnit,
@@ -138,6 +148,11 @@ pub(super) struct Poe2UiState {
     pub review_add_query: String,
     pub review_add_qty: u32,
     pub selected_snapshot_id: Option<i64>,
+    stash_filter_stamp: Option<Poe2StashFilterStamp>,
+    stash_filtered_indices: Vec<usize>,
+    stash_filtered_total_ex: f64,
+    manual_sugg_stamp: Option<(u64, String)>,
+    manual_sugg_cache: Vec<(String, f64)>,
 }
 
 impl Default for Poe2UiState {
@@ -177,6 +192,11 @@ impl Default for Poe2UiState {
             review_add_query: String::new(),
             review_add_qty: 1,
             selected_snapshot_id: None,
+            stash_filter_stamp: None,
+            stash_filtered_indices: Vec::new(),
+            stash_filtered_total_ex: 0.0,
+            manual_sugg_stamp: None,
+            manual_sugg_cache: Vec::new(),
         }
     }
 }
@@ -829,76 +849,16 @@ impl PoeWealthApp {
         let active_goal_info: Option<ActiveGoalCardInfo> = active_goal.map(|goal| {
             let price_entry = state.lookup_poe2_goal_price(goal);
             let unit_ex = state.poe2_goal_unit_exalted(goal);
-            let target_ex = unit_ex * goal.target_qty.max(1) as f64;
-            let cur_ex = state.poe2_total_exalted;
-            let eta = estimate_goal_eta(
-                target_ex,
-                cur_ex,
+            build_active_goal_card_info(
+                goal,
+                unit_ex,
+                state.poe2_total_exalted,
+                div_rate,
+                "ex",
                 &state.poe2_net_worth_history,
                 state.poe2_session_exalted_per_hour(),
-            );
-            let progress = if target_ex > 0.0 {
-                (cur_ex / target_ex).clamp(0.0, 1.0) as f32
-            } else {
-                0.0
-            };
-            let affordable = target_ex > 0.0 && cur_ex >= target_ex;
-            let header_right = if affordable {
-                "AFFORDABLE".to_string()
-            } else if let Some(h) = eta.eta_hours {
-                format!("ETA {}", format_eta_hours(h))
-            } else {
-                price_entry
-                    .and_then(|e| e.change_7d_pct)
-                    .filter(|p| p.abs() >= 0.5)
-                    .map(|p| {
-                        let sign = if p > 0.0 { "+" } else { "" };
-                        format!("7D {sign}{p:.0}%")
-                    })
-                    .unwrap_or_default()
-            };
-            let pct_label = if affordable {
-                "100% done".to_string()
-            } else {
-                format!("{:.0}% done", (progress * 100.0).min(99.0))
-            };
-            let ratio_label = if target_ex <= 0.0 {
-                "--".to_string()
-            } else if target_ex >= div_rate * 0.95 {
-                let cur_d = cur_ex / div_rate;
-                let tgt_d = target_ex / div_rate;
-                if tgt_d >= 100.0 {
-                    format!(
-                        "{} / {} div",
-                        crate::tracker::format_grouped_int(cur_d),
-                        crate::tracker::format_grouped_int(tgt_d)
-                    )
-                } else {
-                    format!("{cur_d:.1} / {tgt_d:.1} div")
-                }
-            } else {
-                format!(
-                    "{} / {} ex",
-                    crate::tracker::format_grouped_int(cur_ex),
-                    crate::tracker::format_grouped_int(target_ex)
-                )
-            };
-            let (rarity_col, _, _) = poe_rarity_palette(goal.effective_item_class());
-            let name_display = if goal.target_qty > 1 {
-                format!("{}x {}", goal.target_qty, goal.name)
-            } else {
-                goal.name.clone()
-            };
-            ActiveGoalCardInfo {
-                name: name_display,
-                icon: goal.icon.clone(),
-                name_color: rarity_col,
-                header_right,
-                pct_label,
-                ratio_label,
-                progress,
-                affordable,
-            }
+                price_entry.and_then(|e| e.change_7d_pct),
+            )
         });
 
         ui.vertical(|ui| {
@@ -1783,10 +1743,10 @@ impl PoeWealthApp {
                                 .as_deref()
                                 == Some(tab.id.as_str());
                             let item_cnt = state
-                                .poe2_raw_items
-                                .iter()
-                                .filter(|i| i.tab_id == tab.id)
-                                .count();
+                                .poe2_tab_item_counts
+                                .get(&tab.id)
+                                .copied()
+                                .unwrap_or(0);
                             let card_bg = if is_sel {
                                 Color32::from_rgb(31, 24, 21)
                             } else {
@@ -2067,33 +2027,50 @@ impl PoeWealthApp {
                                         self.poe2_ui.manual_item_qty = 1;
                                     }
                                 });
-                                let q_low = self.poe2_ui.manual_item_query.trim().to_ascii_lowercase();
-                                if q_low.len() >= 2 {
-                                    let mut suggestions: Vec<(&str, f64)> = state
-                                        .poe2_prices
-                                        .by_name
-                                        .values()
-                                        .filter(|e| e.name.to_ascii_lowercase().contains(&q_low))
-                                        .map(|e| (e.name.as_str(), e.exalted_value))
-                                        .collect();
-                                    suggestions.sort_by(|a, b| b.1.total_cmp(&a.1));
-                                    suggestions.truncate(6);
-                                    if !suggestions.is_empty() {
+                                let q_trim = self.poe2_ui.manual_item_query.trim();
+                                if q_trim.len() >= 2 {
+                                    let sugg_hit = self
+                                        .poe2_ui
+                                        .manual_sugg_stamp
+                                        .as_ref()
+                                        .is_some_and(|(gen, q)| {
+                                            *gen == state.poe2_prices_gen && q == q_trim
+                                        });
+                                    if !sugg_hit {
+                                        let q_low = q_trim.to_ascii_lowercase();
+                                        let mut suggestions: Vec<(String, f64)> = state
+                                            .poe2_prices
+                                            .by_name
+                                            .values()
+                                            .filter(|e| contains_case_insensitive(&e.name, &q_low))
+                                            .map(|e| (e.name.clone(), e.exalted_value))
+                                            .collect();
+                                        suggestions.sort_by(|a, b| b.1.total_cmp(&a.1));
+                                        suggestions.truncate(6);
+                                        self.poe2_ui.manual_sugg_cache = suggestions;
+                                        self.poe2_ui.manual_sugg_stamp =
+                                            Some((state.poe2_prices_gen, q_trim.to_string()));
+                                    }
+                                    if !self.poe2_ui.manual_sugg_cache.is_empty() {
                                         ui.add_space(4.0);
+                                        let mut picked_sugg: Option<String> = None;
                                         ui.horizontal_wrapped(|ui| {
                                             ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                                            for (nm, ex) in suggestions {
+                                            for (nm, ex) in &self.poe2_ui.manual_sugg_cache {
                                                 if ui
                                                     .small_button(format!(
                                                         "{nm} ({})",
-                                                        format_exalted_or_div(ex, div_rate)
+                                                        format_exalted_or_div(*ex, div_rate)
                                                     ))
                                                     .clicked()
                                                 {
-                                                    self.poe2_ui.manual_item_query = nm.to_string();
+                                                    picked_sugg = Some(nm.clone());
                                                 }
                                             }
                                         });
+                                        if let Some(nm) = picked_sugg {
+                                            self.poe2_ui.manual_item_query = nm;
+                                        }
                                     }
                                 }
                             }
@@ -2635,16 +2612,24 @@ impl PoeWealthApp {
                             });
                         });
                     } else {
-                        // Live PoE 2 Stash Valuation Table
-                        let q_low = self.poe2_ui.stash_search.trim().to_ascii_lowercase();
-                        let filtered_rows: Vec<&crate::tracker::Poe2PricedRow> = state
-                            .poe2_priced_items
-                            .iter()
-                            .filter(|r| {
+                        // Live PoE 2 Stash Valuation Table (cached filtered index list; zero per-frame lowercasing)
+                        let filter_hit = self.poe2_ui.stash_filter_stamp.as_ref().is_some_and(|st| {
+                            st.items_gen == state.poe2_items_gen
+                                && st.items_len == state.poe2_priced_items.len()
+                                && st.filter_selected == self.poe2_ui.filter_to_selected_tab
+                                && st.selected_tab_id == self.poe2_ui.selected_tab_id
+                                && st.category == self.poe2_ui.stash_category
+                                && st.query == self.poe2_ui.stash_search
+                        });
+                        if !filter_hit {
+                            let q_low = self.poe2_ui.stash_search.trim().to_ascii_lowercase();
+                            let mut indices = Vec::with_capacity(state.poe2_priced_items.len());
+                            let mut tot_ex = 0.0_f64;
+                            for (i, r) in state.poe2_priced_items.iter().enumerate() {
                                 if self.poe2_ui.filter_to_selected_tab {
                                     if let Some(ref sid) = self.poe2_ui.selected_tab_id {
                                         if &r.tab_id != sid {
-                                            return false;
+                                            continue;
                                         }
                                     }
                                 }
@@ -2652,30 +2637,38 @@ impl PoeWealthApp {
                                     &r.category,
                                     &self.poe2_ui.stash_category,
                                 ) {
-                                    return false;
+                                    continue;
                                 }
                                 if !q_low.is_empty()
-                                    && !r.name.to_ascii_lowercase().contains(&q_low)
-                                    && !r.category.to_ascii_lowercase().contains(&q_low)
-                                    && !r.tab_name.to_ascii_lowercase().contains(&q_low)
+                                    && !contains_case_insensitive(&r.name, &q_low)
+                                    && !contains_case_insensitive(&r.category, &q_low)
+                                    && !contains_case_insensitive(&r.tab_name, &q_low)
                                 {
-                                    return false;
+                                    continue;
                                 }
-                                true
-                            })
-                            .collect();
-                        let filtered_total_ex: f64 =
-                            filtered_rows.iter().map(|r| r.total_exalted).sum();
+                                tot_ex += r.total_exalted;
+                                indices.push(i);
+                            }
+                            self.poe2_ui.stash_filtered_indices = indices;
+                            self.poe2_ui.stash_filtered_total_ex = tot_ex;
+                            self.poe2_ui.stash_filter_stamp = Some(Poe2StashFilterStamp {
+                                items_gen: state.poe2_items_gen,
+                                items_len: state.poe2_priced_items.len(),
+                                filter_selected: self.poe2_ui.filter_to_selected_tab,
+                                selected_tab_id: self.poe2_ui.selected_tab_id.clone(),
+                                category: self.poe2_ui.stash_category.clone(),
+                                query: self.poe2_ui.stash_search.clone(),
+                            });
+                        }
+                        let filtered_count = self.poe2_ui.stash_filtered_indices.len();
+                        let filtered_total_ex = self.poe2_ui.stash_filtered_total_ex;
 
                         column_card(ui, right_w, main_card_h, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new(format!(
-                                        "STASH ITEMS ({})",
-                                        filtered_rows.len()
-                                    ))
-                                    .font(Self::font_semibold(10.5))
-                                    .color(TEXT_MUTED),
+                                    RichText::new(format!("STASH ITEMS ({filtered_count})"))
+                                        .font(Self::font_semibold(10.5))
+                                        .color(TEXT_MUTED),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -2728,7 +2721,7 @@ impl PoeWealthApp {
                                     });
                                 });
 
-                            if filtered_rows.is_empty() {
+                            if filtered_count == 0 {
                                 ui.add_space(40.0);
                                 ui.vertical_centered(|ui| {
                                     let hint = if let Some(ref tgt) = active_target {
@@ -2770,89 +2763,107 @@ impl PoeWealthApp {
                             } else {
                                 ui.add_space(4.0);
                                 let scroll_h = ui.available_height().max(120.0);
-                                egui::ScrollArea::vertical()
-                                    .id_salt("poe2_stash_table_scroll")
-                                    .auto_shrink([false, false])
-                                    .max_height(scroll_h)
-                                    .show(ui, |ui| {
-                                        for (idx, row) in filtered_rows.iter().enumerate() {
-                                            let bg = if idx % 2 == 1 {
-                                                Color32::from_rgba_unmultiplied(255, 255, 255, 4)
-                                            } else {
-                                                Color32::TRANSPARENT
-                                            };
-                                            let unit_str = match self.poe2_ui.table_unit {
-                                                Poe2CurrencyUnit::Divine => {
-                                                    format_exalted_or_div(row.unit_exalted, div_rate)
-                                                }
-                                                Poe2CurrencyUnit::Exalted => {
-                                                    format!("{:.1} ex", row.unit_exalted)
-                                                }
-                                            };
-                                            let tot_str = match self.poe2_ui.table_unit {
-                                                Poe2CurrencyUnit::Divine => {
-                                                    format_exalted_or_div(row.total_exalted, div_rate)
-                                                }
-                                                Poe2CurrencyUnit::Exalted => format!(
-                                                    "{} ex",
-                                                    crate::tracker::format_grouped_int(
-                                                        row.total_exalted
+                                ui.scope(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("poe2_stash_table_scroll")
+                                        .auto_shrink([false, false])
+                                        .max_height(scroll_h)
+                                        .show_rows(ui, 30.0, filtered_count, |ui, row_range| {
+                                            for idx in row_range {
+                                                let Some(row) = state.poe2_priced_items.get(
+                                                    self.poe2_ui.stash_filtered_indices[idx],
+                                                ) else {
+                                                    continue;
+                                                };
+                                                let bg = if idx % 2 == 1 {
+                                                    Color32::from_rgba_unmultiplied(
+                                                        255, 255, 255, 4,
                                                     )
-                                                ),
-                                            };
-                                            egui::Frame::new()
-                                                .fill(bg)
-                                                .corner_radius(CornerRadius::same(2))
-                                                .inner_margin(Margin::symmetric(8, 4))
-                                                .show(ui, |ui| {
-                                                    ui.set_min_width(ui.available_width());
-                                                    ui.horizontal(|ui| {
-                                                        let (ir, _) = ui.allocate_exact_size(
-                                                            Vec2::splat(22.0),
-                                                            egui::Sense::hover(),
-                                                        );
-                                                        if !row.icon.is_empty() {
-                                                            let _ =
-                                                                self.icons.get_or_request(&row.icon);
-                                                            self.icons.paint_icon_in_rect(
-                                                                ui.painter(),
-                                                                ir,
-                                                                &row.icon,
+                                                } else {
+                                                    Color32::TRANSPARENT
+                                                };
+                                                let unit_str = match self.poe2_ui.table_unit {
+                                                    Poe2CurrencyUnit::Divine => {
+                                                        format_exalted_or_div(
+                                                            row.unit_exalted,
+                                                            div_rate,
+                                                        )
+                                                    }
+                                                    Poe2CurrencyUnit::Exalted => {
+                                                        format!("{:.1} ex", row.unit_exalted)
+                                                    }
+                                                };
+                                                let tot_str = match self.poe2_ui.table_unit {
+                                                    Poe2CurrencyUnit::Divine => {
+                                                        format_exalted_or_div(
+                                                            row.total_exalted,
+                                                            div_rate,
+                                                        )
+                                                    }
+                                                    Poe2CurrencyUnit::Exalted => format!(
+                                                        "{} ex",
+                                                        crate::tracker::format_grouped_int(
+                                                            row.total_exalted
+                                                        )
+                                                    ),
+                                                };
+                                                egui::Frame::new()
+                                                    .fill(bg)
+                                                    .corner_radius(CornerRadius::same(2))
+                                                    .inner_margin(Margin::symmetric(8, 4))
+                                                    .show(ui, |ui| {
+                                                        ui.set_min_width(ui.available_width());
+                                                        ui.set_min_height(22.0);
+                                                        ui.set_max_height(22.0);
+                                                        ui.horizontal(|ui| {
+                                                            let (ir, _) = ui.allocate_exact_size(
+                                                                Vec2::splat(22.0),
+                                                                egui::Sense::hover(),
                                                             );
-                                                        }
-                                                        ui.label(
-                                                            RichText::new(&row.name)
-                                                                .font(Self::font_semibold(12.0))
-                                                                .color(TEXT_PRIMARY),
-                                                        );
-                                                        ui.with_layout(
-                                                            egui::Layout::right_to_left(
-                                                                egui::Align::Center,
-                                                            ),
-                                                            |ui| {
-                                                                ui.spacing_mut().item_spacing.x =
-                                                                    18.0;
-                                                                if ui
-                                                                    .small_button(
-                                                                        RichText::new("x")
-                                                                            .font(Self::font_mono(
-                                                                                10.0,
-                                                                            ))
-                                                                            .color(TEXT_MUTED),
-                                                                    )
-                                                                    .on_hover_text(
-                                                                        "Remove item from tab",
-                                                                    )
-                                                                    .clicked()
-                                                                {
-                                                                    self.handle.send(
-                                                                        TrackerCommand::DeletePoe2Item(
-                                                                            row.id,
-                                                                        ),
-                                                                    );
-                                                                }
-                                                                ui.label(
-                                                                    RichText::new(tot_str)
+                                                            if !row.icon.is_empty() {
+                                                                self.icons.paint_icon_in_rect(
+                                                                    ui.painter(),
+                                                                    ir,
+                                                                    &row.icon,
+                                                                );
+                                                            }
+                                                            ui.label(
+                                                                RichText::new(&row.name)
+                                                                    .font(Self::font_semibold(12.0))
+                                                                    .color(TEXT_PRIMARY),
+                                                            );
+                                                            ui.with_layout(
+                                                                egui::Layout::right_to_left(
+                                                                    egui::Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    ui.spacing_mut()
+                                                                        .item_spacing
+                                                                        .x = 18.0;
+                                                                    if ui
+                                                                        .small_button(
+                                                                            RichText::new("x")
+                                                                                .font(
+                                                                                    Self::font_mono(
+                                                                                        10.0,
+                                                                                    ),
+                                                                                )
+                                                                                .color(TEXT_MUTED),
+                                                                        )
+                                                                        .on_hover_text(
+                                                                            "Remove item from tab",
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        self.handle.send(
+                                                                            TrackerCommand::DeletePoe2Item(
+                                                                                row.id,
+                                                                            ),
+                                                                        );
+                                                                    }
+                                                                    ui.label(
+                                                                        RichText::new(tot_str)
                                                                         .font(Self::font_mono_bold(
                                                                             11.5,
                                                                         ))
@@ -2891,6 +2902,7 @@ impl PoeWealthApp {
                                                 });
                                         }
                                     });
+                                });
                             }
                         });
                     }
@@ -3025,102 +3037,125 @@ impl PoeWealthApp {
                     });
                 } else {
                     let sh = ui.available_height().max(140.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("poe2_snapshots_list_scroll")
-                        .auto_shrink([false, false])
-                        .max_height(sh)
-                        .show(ui, |ui| {
-                            for snap in state.poe2_snapshots.iter() {
-                                let is_sel = self.poe2_ui.selected_snapshot_id == Some(snap.id);
-                                let d_div = snap.delta_exalted / snap.divine_exalted.max(1.0);
-                                let d_col = if snap.delta_exalted > 0.5 {
-                                    ACCENT_GREEN
-                                } else if snap.delta_exalted < -0.5 {
-                                    ACCENT_RED
-                                } else {
-                                    TEXT_MUTED
-                                };
-                                let sign = if d_div >= 0.0 { "+" } else { "" };
-                                let tot_div = snap.total_exalted / snap.divine_exalted.max(1.0);
-                                let ts_str = snap
-                                    .timestamp
-                                    .with_timezone(&Local)
-                                    .format("%b %d  %H:%M")
-                                    .to_string();
+                    ui.scope(|ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        egui::ScrollArea::vertical()
+                            .id_salt("poe2_snapshots_list_scroll")
+                            .auto_shrink([false, false])
+                            .max_height(sh)
+                            .show_rows(
+                                ui,
+                                50.0,
+                                state.poe2_snapshots.len(),
+                                |ui, row_range| {
+                                    for snap in &state.poe2_snapshots[row_range] {
+                                        let is_sel =
+                                            self.poe2_ui.selected_snapshot_id == Some(snap.id);
+                                        let d_div =
+                                            snap.delta_exalted / snap.divine_exalted.max(1.0);
+                                        let d_col = if snap.delta_exalted > 0.5 {
+                                            ACCENT_GREEN
+                                        } else if snap.delta_exalted < -0.5 {
+                                            ACCENT_RED
+                                        } else {
+                                            TEXT_MUTED
+                                        };
+                                        let sign = if d_div >= 0.0 { "+" } else { "" };
+                                        let tot_div =
+                                            snap.total_exalted / snap.divine_exalted.max(1.0);
+                                        let ts_str = snap
+                                            .timestamp
+                                            .with_timezone(&Local)
+                                            .format("%b %d  %H:%M")
+                                            .to_string();
 
-                                let card_resp = egui::Frame::new()
-                                    .fill(if is_sel {
-                                        Color32::from_rgb(31, 24, 21)
-                                    } else {
-                                        BG_CARD_ALT
-                                    })
-                                    .stroke(Stroke::new(
-                                        1.0_f32,
-                                        if is_sel { POE2_ACCENT_DIM } else { BORDER_SUBTLE },
-                                    ))
-                                    .corner_radius(CornerRadius::same(4))
-                                    .inner_margin(Margin::symmetric(10, 7))
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(ui.available_width());
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(ts_str)
-                                                    .font(Self::font_mono_bold(11.0))
-                                                    .color(TEXT_PRIMARY),
-                                            );
-                                            ui.label(
-                                                RichText::new(format!("[{}]", snap.trigger_kind))
-                                                    .font(Self::font_mono(10.0))
-                                                    .color(TEXT_MUTED),
-                                            );
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if ui
-                                                        .small_button(
-                                                            RichText::new("x")
-                                                                .font(Self::font_mono(10.0))
-                                                                .color(TEXT_MUTED),
-                                                        )
-                                                        .on_hover_text("Delete snapshot")
-                                                        .clicked()
-                                                    {
-                                                        self.handle.send(
-                                                            TrackerCommand::DeletePoe2Snapshot(
-                                                                snap.id,
-                                                            ),
-                                                        );
-                                                    }
-                                                    ui.label(
-                                                        RichText::new(format!("{sign}{d_div:.2} div"))
-                                                            .font(Self::font_mono_bold(11.5))
-                                                            .color(d_col),
-                                                    );
+                                        let card_resp = egui::Frame::new()
+                                            .fill(if is_sel {
+                                                Color32::from_rgb(31, 24, 21)
+                                            } else {
+                                                BG_CARD_ALT
+                                            })
+                                            .stroke(Stroke::new(
+                                                1.0_f32,
+                                                if is_sel {
+                                                    POE2_ACCENT_DIM
+                                                } else {
+                                                    BORDER_SUBTLE
                                                 },
-                                            );
-                                        });
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{tot_div:.2} div ({} ex)  ·  {} stacks  ·  {} changes",
-                                                    crate::tracker::format_grouped_int(
-                                                        snap.total_exalted
-                                                    ),
-                                                    snap.item_count,
-                                                    snap.flows.len()
-                                                ))
-                                                .font(Self::font_mono(10.5))
-                                                .color(TEXT_SECONDARY),
-                                            );
-                                        });
-                                    })
-                                    .response;
-                                if card_resp.interact(egui::Sense::click()).clicked() {
-                                    self.poe2_ui.selected_snapshot_id = Some(snap.id);
-                                }
-                                ui.add_space(6.0);
-                            }
-                        });
+                                            ))
+                                            .corner_radius(CornerRadius::same(4))
+                                            .inner_margin(Margin::symmetric(10, 7))
+                                            .show(ui, |ui| {
+                                                ui.set_min_width(ui.available_width());
+                                                ui.set_min_height(36.0);
+                                                ui.set_max_height(36.0);
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new(ts_str)
+                                                            .font(Self::font_mono_bold(11.0))
+                                                            .color(TEXT_PRIMARY),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "[{}]",
+                                                            snap.trigger_kind
+                                                        ))
+                                                        .font(Self::font_mono(10.0))
+                                                        .color(TEXT_MUTED),
+                                                    );
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            if ui
+                                                                .small_button(
+                                                                    RichText::new("x")
+                                                                        .font(Self::font_mono(10.0))
+                                                                        .color(TEXT_MUTED),
+                                                                )
+                                                                .on_hover_text("Delete snapshot")
+                                                                .clicked()
+                                                            {
+                                                                self.handle.send(
+                                                                    TrackerCommand::DeletePoe2Snapshot(
+                                                                        snap.id,
+                                                                    ),
+                                                                );
+                                                            }
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "{sign}{d_div:.2} div"
+                                                                ))
+                                                                .font(Self::font_mono_bold(11.5))
+                                                                .color(d_col),
+                                                            );
+                                                        },
+                                                    );
+                                                });
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{tot_div:.2} div ({} ex)  ·  {} stacks  ·  {} changes",
+                                                            crate::tracker::format_grouped_int(
+                                                                snap.total_exalted
+                                                            ),
+                                                            snap.item_count,
+                                                            snap.flows.len()
+                                                        ))
+                                                        .font(Self::font_mono(10.5))
+                                                        .color(TEXT_SECONDARY),
+                                                    );
+                                                });
+                                            })
+                                            .response;
+                                        if card_resp.interact(egui::Sense::click()).clicked() {
+                                            self.poe2_ui.selected_snapshot_id = Some(snap.id);
+                                        }
+                                    }
+                                },
+                            );
+                    });
                 }
             });
 
@@ -3213,92 +3248,98 @@ impl PoeWealthApp {
                     SnapshotDiffTab::ItemFlow => {
                         if let Some(snap) = selected_snap.filter(|s| !s.flows.is_empty()) {
                             let s_div = snap.divine_exalted.max(1.0);
-                            egui::ScrollArea::vertical()
-                                .id_salt("poe2_snap_flows_scroll")
-                                .auto_shrink([false, false])
-                                .max_height(detail_h)
-                                .show(ui, |ui| {
-                                    for (idx, fl) in snap.flows.iter().enumerate() {
-                                        let bg = if idx % 2 == 1 {
-                                            Color32::from_rgba_unmultiplied(255, 255, 255, 4)
-                                        } else {
-                                            Color32::TRANSPARENT
-                                        };
-                                        let col = if fl.qty_delta > 0 {
-                                            ACCENT_GREEN
-                                        } else {
-                                            ACCENT_RED
-                                        };
-                                        let q_sign = if fl.qty_delta > 0 { "+" } else { "" };
-                                        egui::Frame::new()
-                                            .fill(bg)
-                                            .inner_margin(Margin::symmetric(6, 4))
-                                            .show(ui, |ui| {
-                                                ui.set_min_width(ui.available_width());
-                                                ui.horizontal(|ui| {
-                                                    let (ir, _) = ui.allocate_exact_size(
-                                                        Vec2::splat(20.0),
-                                                        egui::Sense::hover(),
-                                                    );
-                                                    let ic_url = state
-                                                        .poe2_prices
-                                                        .icon_for(&fl.name)
-                                                        .unwrap_or(&fl.icon);
-                                                    if !ic_url.is_empty() {
-                                                        let _ = self.icons.get_or_request(ic_url);
-                                                        self.icons.paint_icon_in_rect(
-                                                            ui.painter(),
-                                                            ir,
-                                                            ic_url,
+                            ui.scope(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                egui::ScrollArea::vertical()
+                                    .id_salt("poe2_snap_flows_scroll")
+                                    .auto_shrink([false, false])
+                                    .max_height(detail_h)
+                                    .show_rows(ui, 28.0, snap.flows.len(), |ui, row_range| {
+                                        for idx in row_range {
+                                            let fl = &snap.flows[idx];
+                                            let bg = if idx % 2 == 1 {
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 4)
+                                            } else {
+                                                Color32::TRANSPARENT
+                                            };
+                                            let col = if fl.qty_delta > 0 {
+                                                ACCENT_GREEN
+                                            } else {
+                                                ACCENT_RED
+                                            };
+                                            let q_sign = if fl.qty_delta > 0 { "+" } else { "" };
+                                            egui::Frame::new()
+                                                .fill(bg)
+                                                .inner_margin(Margin::symmetric(6, 4))
+                                                .show(ui, |ui| {
+                                                    ui.set_min_width(ui.available_width());
+                                                    ui.set_min_height(20.0);
+                                                    ui.set_max_height(20.0);
+                                                    ui.horizontal(|ui| {
+                                                        let (ir, _) = ui.allocate_exact_size(
+                                                            Vec2::splat(20.0),
+                                                            egui::Sense::hover(),
                                                         );
-                                                    }
-                                                    ui.label(
-                                                        RichText::new(&fl.name)
-                                                            .font(Self::font_semibold(11.5))
-                                                            .color(TEXT_PRIMARY),
-                                                    );
-                                                    ui.label(
-                                                        RichText::new(&fl.category)
-                                                            .font(FontId::proportional(10.0))
-                                                            .color(TEXT_MUTED),
-                                                    );
-                                                    ui.with_layout(
-                                                        egui::Layout::right_to_left(
-                                                            egui::Align::Center,
-                                                        ),
-                                                        |ui| {
-                                                            ui.spacing_mut().item_spacing.x = 14.0;
-                                                            ui.label(
-                                                                RichText::new(
-                                                                    format_signed_exalted_or_div(
-                                                                        fl.value_delta_exalted,
-                                                                        s_div,
-                                                                    ),
-                                                                )
-                                                                .font(Self::font_mono_bold(11.0))
-                                                                .color(col),
+                                                        let ic_url = state
+                                                            .poe2_prices
+                                                            .icon_for(&fl.name)
+                                                            .unwrap_or(&fl.icon);
+                                                        if !ic_url.is_empty() {
+                                                            self.icons.paint_icon_in_rect(
+                                                                ui.painter(),
+                                                                ir,
+                                                                ic_url,
                                                             );
-                                                            ui.label(
-                                                                RichText::new(format!(
-                                                                    "{q_sign}{}",
-                                                                    fl.qty_delta
-                                                                ))
-                                                                .font(Self::font_mono(11.0))
-                                                                .color(col),
-                                                            )
-                                                            .on_hover_text(format!(
-                                                                "Unit: {}",
-                                                                format_exalted_or_div(
-                                                                    fl.unit_exalted,
-                                                                    s_div
+                                                        }
+                                                        ui.label(
+                                                            RichText::new(&fl.name)
+                                                                .font(Self::font_semibold(11.5))
+                                                                .color(TEXT_PRIMARY),
+                                                        );
+                                                        ui.label(
+                                                            RichText::new(&fl.category)
+                                                                .font(FontId::proportional(10.0))
+                                                                .color(TEXT_MUTED),
+                                                        );
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                ui.spacing_mut().item_spacing.x =
+                                                                    14.0;
+                                                                ui.label(
+                                                                    RichText::new(
+                                                                        format_signed_exalted_or_div(
+                                                                            fl.value_delta_exalted,
+                                                                            s_div,
+                                                                        ),
+                                                                    )
+                                                                    .font(Self::font_mono_bold(11.0))
+                                                                    .color(col),
+                                                                );
+                                                                ui.label(
+                                                                    RichText::new(format!(
+                                                                        "{q_sign}{}",
+                                                                        fl.qty_delta
+                                                                    ))
+                                                                    .font(Self::font_mono(11.0))
+                                                                    .color(col),
                                                                 )
-                                                            ));
-                                                        },
-                                                    );
+                                                                .on_hover_text(format!(
+                                                                    "Unit: {}",
+                                                                    format_exalted_or_div(
+                                                                        fl.unit_exalted,
+                                                                        s_div
+                                                                    )
+                                                                ));
+                                                            },
+                                                        );
+                                                    });
                                                 });
-                                            });
-                                    }
-                                });
+                                        }
+                                    });
+                            });
                         } else {
                             ui.add(
                                 egui::Label::new(
@@ -3315,74 +3356,80 @@ impl PoeWealthApp {
                     SnapshotDiffTab::PriceChanges | SnapshotDiffTab::GearUpgrades => {
                         if let Some(snap) = selected_snap.filter(|s| !s.items.is_empty()) {
                             let s_div = snap.divine_exalted.max(1.0);
-                            egui::ScrollArea::vertical()
-                                .id_salt("poe2_snap_items_scroll")
-                                .auto_shrink([false, false])
-                                .max_height(detail_h)
-                                .show(ui, |ui| {
-                                    for (idx, it) in snap.items.iter().enumerate() {
-                                        let bg = if idx % 2 == 1 {
-                                            Color32::from_rgba_unmultiplied(255, 255, 255, 4)
-                                        } else {
-                                            Color32::TRANSPARENT
-                                        };
-                                        let tot = it.unit_exalted * it.quantity as f64;
-                                        egui::Frame::new()
-                                            .fill(bg)
-                                            .inner_margin(Margin::symmetric(6, 4))
-                                            .show(ui, |ui| {
-                                                ui.set_min_width(ui.available_width());
-                                                ui.horizontal(|ui| {
-                                                    let (ir, _) = ui.allocate_exact_size(
-                                                        Vec2::splat(20.0),
-                                                        egui::Sense::hover(),
-                                                    );
-                                                    let ic_url = state
-                                                        .poe2_prices
-                                                        .icon_for(&it.name)
-                                                        .unwrap_or(&it.icon);
-                                                    if !ic_url.is_empty() {
-                                                        let _ = self.icons.get_or_request(ic_url);
-                                                        self.icons.paint_icon_in_rect(
-                                                            ui.painter(),
-                                                            ir,
-                                                            ic_url,
+                            ui.scope(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                egui::ScrollArea::vertical()
+                                    .id_salt("poe2_snap_items_scroll")
+                                    .auto_shrink([false, false])
+                                    .max_height(detail_h)
+                                    .show_rows(ui, 28.0, snap.items.len(), |ui, row_range| {
+                                        for idx in row_range {
+                                            let it = &snap.items[idx];
+                                            let bg = if idx % 2 == 1 {
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 4)
+                                            } else {
+                                                Color32::TRANSPARENT
+                                            };
+                                            let tot = it.unit_exalted * it.quantity as f64;
+                                            egui::Frame::new()
+                                                .fill(bg)
+                                                .inner_margin(Margin::symmetric(6, 4))
+                                                .show(ui, |ui| {
+                                                    ui.set_min_width(ui.available_width());
+                                                    ui.set_min_height(20.0);
+                                                    ui.set_max_height(20.0);
+                                                    ui.horizontal(|ui| {
+                                                        let (ir, _) = ui.allocate_exact_size(
+                                                            Vec2::splat(20.0),
+                                                            egui::Sense::hover(),
                                                         );
-                                                    }
-                                                    ui.label(
-                                                        RichText::new(&it.name)
-                                                            .font(Self::font_semibold(11.5))
-                                                            .color(TEXT_PRIMARY),
-                                                    );
-                                                    ui.with_layout(
-                                                        egui::Layout::right_to_left(
-                                                            egui::Align::Center,
-                                                        ),
-                                                        |ui| {
-                                                            ui.spacing_mut().item_spacing.x = 14.0;
-                                                            ui.label(
-                                                                RichText::new(
-                                                                    format_exalted_or_div(
-                                                                        tot, s_div,
-                                                                    ),
-                                                                )
-                                                                .font(Self::font_mono_bold(11.0))
-                                                                .color(POE2_ACCENT),
+                                                        let ic_url = state
+                                                            .poe2_prices
+                                                            .icon_for(&it.name)
+                                                            .unwrap_or(&it.icon);
+                                                        if !ic_url.is_empty() {
+                                                            self.icons.paint_icon_in_rect(
+                                                                ui.painter(),
+                                                                ir,
+                                                                ic_url,
                                                             );
-                                                            ui.label(
-                                                                RichText::new(format!(
-                                                                    "x{}",
-                                                                    it.quantity
-                                                                ))
-                                                                .font(Self::font_mono(11.0))
-                                                                .color(TEXT_SECONDARY),
-                                                            );
-                                                        },
-                                                    );
+                                                        }
+                                                        ui.label(
+                                                            RichText::new(&it.name)
+                                                                .font(Self::font_semibold(11.5))
+                                                                .color(TEXT_PRIMARY),
+                                                        );
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                ui.spacing_mut().item_spacing.x =
+                                                                    14.0;
+                                                                ui.label(
+                                                                    RichText::new(
+                                                                        format_exalted_or_div(
+                                                                            tot, s_div,
+                                                                        ),
+                                                                    )
+                                                                    .font(Self::font_mono_bold(11.0))
+                                                                    .color(POE2_ACCENT),
+                                                                );
+                                                                ui.label(
+                                                                    RichText::new(format!(
+                                                                        "x{}",
+                                                                        it.quantity
+                                                                    ))
+                                                                    .font(Self::font_mono(11.0))
+                                                                    .color(TEXT_SECONDARY),
+                                                                );
+                                                            },
+                                                        );
+                                                    });
                                                 });
-                                            });
-                                    }
-                                });
+                                        }
+                                    });
+                            });
                         } else {
                             ui.add(
                                 egui::Label::new(

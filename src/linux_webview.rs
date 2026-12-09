@@ -177,6 +177,7 @@ struct DynWebKitApi {
     g_free: unsafe extern "C" fn(*mut c_void),
     g_error_free: Option<unsafe extern "C" fn(*mut c_void)>,
     g_timeout_add: unsafe extern "C" fn(c_uint, GSourceFunc, *mut c_void) -> c_uint,
+    g_source_remove: Option<unsafe extern "C" fn(c_uint) -> c_int>,
     g_list_free_full: unsafe extern "C" fn(*mut GList, GDestroyNotify),
     g_object_unref: unsafe extern "C" fn(*mut c_void),
     g_object_new_with_properties: unsafe extern "C" fn(
@@ -351,6 +352,7 @@ unsafe fn load_candidate_api(cand: &WebKitCandidate, global: bool) -> Option<Dyn
         g_free: load_sym(&hs, "g_free")?,
         g_error_free: load_sym(&hs, "g_error_free"),
         g_timeout_add: load_sym(&hs, "g_timeout_add")?,
+        g_source_remove: load_sym(&hs, "g_source_remove"),
         g_list_free_full: load_sym(&hs, "g_list_free_full")?,
         g_object_unref: load_sym(&hs, "g_object_unref")?,
         g_object_new_with_properties: load_sym(&hs, "g_object_new_with_properties")?,
@@ -425,6 +427,8 @@ struct LoginState {
     ephemeral_owner: Cell<*mut c_void>,
     emitted: Cell<bool>,
     navigated_to_account: Cell<bool>,
+    probe_in_flight: Cell<bool>,
+    timeout_id: Cell<c_uint>,
 }
 
 struct EvalCbData {
@@ -650,6 +654,7 @@ unsafe extern "C" fn on_js_evaluated(
 ) {
     let cb = Box::from_raw(user_data as *mut EvalCbData);
     let st = &*cb.st;
+    st.probe_in_flight.set(false);
     if st.emitted.get() {
         return;
     }
@@ -734,7 +739,7 @@ unsafe extern "C" fn on_js_evaluated(
 
 unsafe fn run_auth_probe(st_ptr: *const LoginState, manual: bool) {
     let st = &*st_ptr;
-    if st.emitted.get() {
+    if st.emitted.get() || (!manual && st.probe_in_flight.get()) {
         return;
     }
     let uri = current_uri(st);
@@ -757,6 +762,7 @@ unsafe fn run_auth_probe(st_ptr: *const LoginState, manual: bool) {
     let Ok(script_c) = CString::new(AUTH_PROBE_JS) else {
         return;
     };
+    st.probe_in_flight.set(true);
     let cb = Box::into_raw(Box::new(EvalCbData { st: st_ptr, manual }));
     match st.api.js_eval {
         JsEvalApi::Modern { evaluate, .. } => {
@@ -837,12 +843,20 @@ unsafe extern "C" fn on_popup_ready_to_show(_wv: *mut c_void, user_data: *mut c_
 }
 
 unsafe extern "C" fn on_popup_close(_wv: *mut c_void, user_data: *mut c_void) {
-    let ctx = Box::from_raw(user_data as *mut PopupWinCtx);
+    let ctx = &*(user_data as *const PopupWinCtx);
     let st = &*ctx.st;
     if !ctx.popup_win.is_null() {
         (st.api.gtk_window_close)(ctx.popup_win);
     }
 }
+
+unsafe extern "C" fn free_popup_ctx(data: *mut c_void, _closure: *mut c_void) {
+    if !data.is_null() {
+        let _ = Box::from_raw(data as *mut PopupWinCtx);
+    }
+}
+
+unsafe extern "C" fn on_popup_destroy(_win: *mut c_void, _user_data: *mut c_void) {}
 
 unsafe extern "C" fn on_create_popup(
     parent_view: *mut c_void,
@@ -886,6 +900,19 @@ unsafe extern "C" fn on_create_popup(
         st: st_ptr,
         popup_win,
     }));
+    // Free `PopupWinCtx` strictly via `GClosureNotify` when `popup_win` is destroyed so neither
+    // WM-close nor JS `window.close()` can leak or double-free it.
+    (st.api.g_signal_connect_data)(
+        popup_win,
+        c"destroy".as_ptr(),
+        std::mem::transmute::<
+            unsafe extern "C" fn(*mut c_void, *mut c_void),
+            GCallback,
+        >(on_popup_destroy),
+        pctx as *mut c_void,
+        Some(free_popup_ctx),
+        0,
+    );
     connect_signal(
         &st.api,
         popup_view,
@@ -1115,7 +1142,8 @@ unsafe extern "C" fn on_app_activate(app: *mut c_void, user_data: *mut c_void) {
         user_data,
     );
 
-    (st.api.g_timeout_add)(1200, on_periodic_tick, user_data);
+    let tid = (st.api.g_timeout_add)(1200, on_periodic_tick, user_data);
+    st.timeout_id.set(tid);
 
     if let Ok(login_u) = CString::new(POE_LOGIN_URL) {
         (st.api.webkit_web_view_load_uri)(webview, login_u.as_ptr());
@@ -1133,10 +1161,22 @@ unsafe extern "C" fn on_app_activate(app: *mut c_void, user_data: *mut c_void) {
 /// `dlopen` and opens the isolated native sign-in window if any generation + display is available.
 /// Returns `Ok(true)` if a native WebKitGTK window ran, or `Ok(false)` to fall back to browser CDP.
 pub fn try_run_webkit_login() -> anyhow::Result<bool> {
+    let mut loaded_gtk4 = false;
     for cand in CANDIDATES {
+        // Never attempt to load GTK3 into a process that already loaded GTK4 symbols (avoids GLib GType SIGABRT).
+        if loaded_gtk4 && cand.gtk_gen != GtkGen::Gtk4 {
+            break;
+        }
+        // Probe with RTLD_LOCAL first so missing libraries or symbol mismatches do not pollute global scope.
+        if unsafe { load_candidate_api(cand, false) }.is_none() {
+            continue;
+        }
         let Some(api) = (unsafe { load_candidate_api(cand, true) }) else {
             continue;
         };
+        if cand.gtk_gen == GtkGen::Gtk4 {
+            loaded_gtk4 = true;
+        }
 
         let display_ok = unsafe {
             match api.gtk_spec {
@@ -1164,6 +1204,8 @@ pub fn try_run_webkit_login() -> anyhow::Result<bool> {
             ephemeral_owner: Cell::new(null_mut()),
             emitted: Cell::new(false),
             navigated_to_account: Cell::new(false),
+            probe_in_flight: Cell::new(false),
+            timeout_id: Cell::new(0),
         });
 
         unsafe {
@@ -1186,6 +1228,12 @@ pub fn try_run_webkit_login() -> anyhow::Result<bool> {
                 st_ptr,
             );
             (state.api.g_application_run)(app, 0, null_mut());
+            let tid = state.timeout_id.get();
+            if tid != 0 {
+                if let Some(remove_src) = state.api.g_source_remove {
+                    remove_src(tid);
+                }
+            }
             let eph = state.ephemeral_owner.get();
             if !eph.is_null() {
                 (state.api.g_object_unref)(eph);

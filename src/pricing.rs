@@ -43,6 +43,10 @@ pub struct PriceTable {
     /// Precomputed sorted currency names so UI dropdowns never re-scan 60k entries per frame.
     #[serde(skip)]
     pub cached_currency_names: Vec<String>,
+    /// Precomputed `league_graph_horizon()` (`Some(h)` once finalized/loaded) so ceiling & pricing
+    /// checks run in O(1) instead of rescanning ~60k rows per item.
+    #[serde(skip)]
+    pub cached_graph_horizon: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -359,6 +363,7 @@ impl Default for PriceTable {
             vendor_clamps: HashMap::new(),
             total_entries: 0,
             cached_currency_names: Vec::new(),
+            cached_graph_horizon: None,
         }
     }
 }
@@ -400,30 +405,27 @@ impl PriceTable {
         let path = price_cache_path(league);
         let raw = std::fs::read_to_string(path).ok()?;
         let mut table: Self = serde_json::from_str(&raw).ok()?;
+        let age = Utc::now().signed_duration_since(table.fetched_at);
+        if table.schema_v < CURRENT_PRICE_CACHE_SCHEMA_V
+            || table.currency_icons.is_empty()
+            || age.num_minutes() > max_age_mins
+            || table.total_entries == 0
+        {
+            return None;
+        }
         table
             .by_name
             .retain(|k, _| !crate::poe_api::is_ignored_scroll_name(k));
         table.cached_currency_names =
             Self::compute_currency_names(&table.by_name, table.divine_chaos);
-        let age = Utc::now().signed_duration_since(table.fetched_at);
-        if table.schema_v >= CURRENT_PRICE_CACHE_SCHEMA_V
-            && !table.currency_icons.is_empty()
-            && age.num_minutes() <= max_age_mins
-            && table.total_entries > 0
-        {
-            Some(table)
-        } else {
-            None
-        }
+        table.cached_graph_horizon = Some(Self::compute_graph_horizon(&table.by_name));
+        Some(table)
     }
 
     pub fn save_cache(&self) {
         let path = price_cache_path(&self.league);
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string(self) {
-            let _ = std::fs::write(path, json);
+        if let Ok(json) = serde_json::to_vec(self) {
+            let _ = crate::config::atomic_write_cache_bytes(&path, &json);
         }
     }
 
@@ -628,6 +630,7 @@ impl PriceTable {
         );
 
         let cached_currency_names = Self::compute_currency_names(&by_name, divine_chaos);
+        let cached_graph_horizon = Some(Self::compute_graph_horizon(&by_name));
         Self {
             schema_v: CURRENT_PRICE_CACHE_SCHEMA_V,
             league: league.to_string(),
@@ -639,14 +642,12 @@ impl PriceTable {
             vendor_clamps,
             total_entries,
             cached_currency_names,
+            cached_graph_horizon,
         }
     }
 
-    /// Maximum active 7-day graph history length among core non-Chaos currencies.
-    /// Returns `4..=7` in a mature league (>= 4 days old) and `0..=3` on Day 1–3 of a new league launch
-    /// (or in synthetic unit tests without 7d currency graphs) so sparse-graph triggers never misfire at launch.
-    pub fn league_graph_horizon(&self) -> usize {
-        self.by_name
+    fn compute_graph_horizon(by_name: &HashMap<String, Vec<PriceEntry>>) -> usize {
+        by_name
             .iter()
             .filter(|(k, _)| k.as_str() != "chaos orb")
             .flat_map(|(_, rows)| rows.iter())
@@ -654,6 +655,14 @@ impl PriceTable {
             .map(|e| e.sparkline.len())
             .max()
             .unwrap_or(0)
+    }
+
+    /// Maximum active 7-day graph history length among core non-Chaos currencies.
+    /// Returns `4..=7` in a mature league (>= 4 days old) and `0..=3` on Day 1-3 of a new league launch
+    /// (or in synthetic unit tests without 7d currency graphs) so sparse-graph triggers never misfire at launch.
+    pub fn league_graph_horizon(&self) -> usize {
+        self.cached_graph_horizon
+            .unwrap_or_else(|| Self::compute_graph_horizon(&self.by_name))
     }
 
     pub fn graph_slots_for_entry(&self, entry: &PriceEntry) -> Vec<Option<f32>> {
@@ -729,16 +738,25 @@ impl PriceTable {
             .map(|e| e.chaos)
     }
 
+    fn divination_card_currency_ceiling_from_parts(
+        &self,
+        set_size: u32,
+        reward_qty: u32,
+        reward_name: &str,
+    ) -> Option<(f64, f64)> {
+        let reward_unit = self.deterministic_stackable_reward_chaos(reward_name)?;
+        let intrinsic = ((reward_qty as f64) * reward_unit / (set_size as f64)).max(0.01);
+        let max_sane = (intrinsic * 3.0).max(intrinsic + 15.0);
+        Some((intrinsic, max_sane))
+    }
+
     /// For Divination Cards (`frame_type == 6`) whose single turn-in reward is a concrete
-    /// `<currencyitem>{K× CurrencyName}` across a set of `N` cards (`Stack Size: cur/N`),
+    /// `<currencyitem>{K x CurrencyName}` across a set of `N` cards (`Stack Size: cur/N`),
     /// returns `(intrinsic_card_chaos, max_sane_card_chaos)` so RMT wash-trades on cheap
     /// currency cards (like `Lucky Connections`: `20x Orb of Fusing / 7`) are clamped silently.
     pub fn divination_card_currency_ceiling(&self, item: &NormalizedItem) -> Option<(f64, f64)> {
         let (set_size, reward_qty, reward_name) = parse_divination_card_currency_turn_in(item)?;
-        let reward_unit = self.deterministic_stackable_reward_chaos(&reward_name)?;
-        let intrinsic = ((reward_qty as f64) * reward_unit / (set_size as f64)).max(0.01);
-        let max_sane = (intrinsic * 3.0).max(intrinsic + 15.0);
-        Some((intrinsic, max_sane))
+        self.divination_card_currency_ceiling_from_parts(set_size, reward_qty, &reward_name)
     }
 
     /// Inspects whether `item` had an anomalous upstream `poe.ninja` price clamped by either
@@ -754,7 +772,9 @@ impl PriceTable {
             if let Some((set_size, reward_qty, reward_name)) =
                 parse_divination_card_currency_turn_in(item)
             {
-                if let Some((_intrinsic, max_sane)) = self.divination_card_currency_ceiling(item) {
+                if let Some((_intrinsic, max_sane)) = self
+                    .divination_card_currency_ceiling_from_parts(set_size, reward_qty, &reward_name)
+                {
                     if let Some(best) = self
                         .by_name
                         .get(&name_key)
@@ -792,7 +812,9 @@ impl PriceTable {
             if let Some((set_size, reward_qty, reward_name)) =
                 parse_divination_card_currency_turn_in(card)
             {
-                if let Some((_intrinsic, max_sane)) = self.divination_card_currency_ceiling(card) {
+                if let Some((_intrinsic, max_sane)) = self
+                    .divination_card_currency_ceiling_from_parts(set_size, reward_qty, &reward_name)
+                {
                     return Some((
                         max_sane,
                         "card_cap",
@@ -879,60 +901,8 @@ impl PriceTable {
         name: &str,
         sample_card: Option<&NormalizedItem>,
     ) -> Option<f64> {
-        if let Some(card) = sample_card {
-            if let Some((_intrinsic, max_sane)) = self.divination_card_currency_ceiling(card) {
-                return Some(max_sane);
-            }
-        }
-        let lower = name.trim().to_ascii_lowercase();
-        let horizon = self.league_graph_horizon();
-        let div = self.divine_chaos.max(20.0);
-
-        if let Some((prefix, kind_raw)) = lower.split_once(" essence of ") {
-            let kind = kind_raw.trim();
-            if let Some(ti) = ESSENCE_VENDOR_TIERS[..6]
-                .iter()
-                .position(|&p| p == prefix.trim())
-            {
-                for (hi, upper_prefix) in ESSENCE_VENDOR_TIERS.iter().enumerate().skip(ti + 1) {
-                    let upper_key = format!("{upper_prefix} essence of {kind}");
-                    if let Some(rows) = self.by_name.get(&upper_key) {
-                        if let Some(e) = rows.iter().find(|r| {
-                            r.category == "Essence"
-                                && r.chaos.is_finite()
-                                && r.chaos > 0.0
-                                && !(horizon >= 4 && r.sparkline.len() <= 2 && r.chaos >= div * 2.0)
-                        }) {
-                            let steps = (hi - ti) as i32;
-                            let equiv = (e.chaos / 3.0_f64.powi(steps)).max(0.01);
-                            return Some((equiv * 9.0).max(e.chaos * 3.0).max(15.0));
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Some(ti) = OIL_VENDOR_TIERS[..12]
-            .iter()
-            .position(|&o| o == lower.as_str())
-        {
-            for (hi, upper_oil) in OIL_VENDOR_TIERS.iter().enumerate().skip(ti + 1) {
-                if let Some(rows) = self.by_name.get(*upper_oil) {
-                    if let Some(e) = rows.iter().find(|r| {
-                        r.category == "Oil"
-                            && r.chaos.is_finite()
-                            && r.chaos > 0.0
-                            && !(horizon >= 4 && r.sparkline.len() <= 2 && r.chaos >= div * 2.0)
-                    }) {
-                        let steps = (hi - ti) as i32;
-                        let equiv = (e.chaos / 3.0_f64.powi(steps)).max(0.01);
-                        return Some((equiv * 9.0).max(e.chaos * 3.0).max(15.0));
-                    }
-                }
-            }
-        }
-
-        None
+        self.deterministic_item_ceiling_details(name, sample_card)
+            .map(|(ceil, _, _)| ceil)
     }
 
     /// Resolves the official `web.poecdn.com` icon URL for any currency, with built-in fallbacks
@@ -1390,7 +1360,7 @@ pub fn is_private_league(name: &str) -> bool {
     is_private_league_name(name)
 }
 
-fn is_private_league_name(name: &str) -> bool {
+pub(crate) fn is_private_league_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     for i in 0..bytes.len().saturating_sub(4) {
         if bytes[i] == b'('

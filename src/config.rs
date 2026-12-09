@@ -482,10 +482,27 @@ pub fn load_window_ini() -> WindowGeometry {
 }
 
 /// Writes `bytes` to a sibling temp file (created with `0o600` mode from birth on Unix when
-/// `owner_only_0600` is true) and atomically renames it into place so crashes/power-loss never
-/// leave truncated `config.json` / `config.ini` or world-readable `session.key` files.
-fn atomic_write_bytes(path: &Path, bytes: &[u8], owner_only_0600: bool) -> Result<()> {
+/// Atomically writes `bytes` to `path` via a unique sibling `.tmp` file + `rename` so crashes
+/// or concurrent writes never leave truncated or corrupted files.
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8], owner_only_0600: bool) -> Result<()> {
+    atomic_write_impl(path, bytes, owner_only_0600, true)
+}
+
+/// Atomically writes disposable cache bytes (`prices_*.json`, `trade_*.json`, icon blobs) via a
+/// unique sibling `.tmp` file + `rename` without forcing an extra synchronous `fsync` barrier.
+pub fn atomic_write_cache_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    atomic_write_impl(path, bytes, false, false)
+}
+
+fn atomic_write_impl(
+    path: &Path,
+    bytes: &[u8],
+    owner_only_0600: bool,
+    sync_disk: bool,
+) -> Result<()> {
     use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
     #[cfg(not(unix))]
     let _ = owner_only_0600;
 
@@ -497,7 +514,8 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8], owner_only_0600: bool) -> Resul
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("poe-wealth.cfg");
-    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
 
     let write_res = (|| -> Result<()> {
         let mut opts = std::fs::OpenOptions::new();
@@ -515,7 +533,9 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8], owner_only_0600: bool) -> Resul
         }
         f.write_all(bytes)?;
         f.flush()?;
-        let _ = f.sync_data();
+        if sync_disk {
+            let _ = f.sync_data();
+        }
         Ok(())
     })();
 

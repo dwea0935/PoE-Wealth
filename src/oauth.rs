@@ -281,6 +281,7 @@ fn open_system_browser(url: &str) -> Result<()> {
 /// 3. Opens the official `pathofexile.com/oauth/authorize` page in the user's browser.
 /// 4. Validates `state` on callback and exchanges `code` at `pathofexile.com/oauth/token`.
 pub async fn run_ggg_oauth_pkce_flow(
+    client: &reqwest::Client,
     client_id: &str,
     cancel: Arc<AtomicBool>,
 ) -> Result<OAuthTokenBundle> {
@@ -376,21 +377,20 @@ pub async fn run_ggg_oauth_pkce_flow(
         }
     };
 
-    exchange_oauth_code(cid, &auth_code, &redirect_uri, &code_verifier).await
+    exchange_oauth_code(client, cid, &auth_code, &redirect_uri, &code_verifier).await
 }
 
 async fn exchange_oauth_code(
+    client: &reqwest::Client,
     client_id: &str,
     code: &str,
     redirect_uri: &str,
     code_verifier: &str,
 ) -> Result<OAuthTokenBundle> {
-    let client = reqwest::Client::builder()
-        .user_agent(crate::app_info::GGG_USER_AGENT)
-        .timeout(std::time::Duration::from_secs(20))
-        .build()?;
     let resp = client
         .post(GGG_OAUTH_TOKEN_URL)
+        .header("User-Agent", crate::app_info::GGG_USER_AGENT)
+        .timeout(std::time::Duration::from_secs(20))
         .form(&[
             ("client_id", client_id),
             ("grant_type", "authorization_code"),
@@ -426,16 +426,17 @@ async fn exchange_oauth_code(
 }
 
 /// Refreshes an expired GGG OAuth 2.1 access token using the stored `refresh_token`.
-pub async fn refresh_oauth_token(bundle: &OAuthTokenBundle) -> Result<OAuthTokenBundle> {
+pub async fn refresh_oauth_token(
+    client: &reqwest::Client,
+    bundle: &OAuthTokenBundle,
+) -> Result<OAuthTokenBundle> {
     if !bundle.can_refresh() {
         bail!("OAuth refresh token unavailable; sign in again.");
     }
-    let client = reqwest::Client::builder()
-        .user_agent(crate::app_info::GGG_USER_AGENT)
-        .timeout(std::time::Duration::from_secs(20))
-        .build()?;
     let resp = client
         .post(GGG_OAUTH_TOKEN_URL)
+        .header("User-Agent", crate::app_info::GGG_USER_AGENT)
+        .timeout(std::time::Duration::from_secs(20))
         .form(&[
             ("client_id", bundle.client_id.as_str()),
             ("grant_type", "refresh_token"),

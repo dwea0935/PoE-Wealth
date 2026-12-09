@@ -1,12 +1,13 @@
 use anyhow::{Context, Result};
 use eframe::egui::ColorImage;
 use image::RgbaImage;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::Semaphore;
 
-use crate::config::icons_cache_dir;
+use crate::config::{atomic_write_cache_bytes, icons_cache_dir};
 use crate::icons::{derive_native_hd_icon_url, icon_cache_key};
 use crate::poe2_pricing::Poe2PriceTable;
 
@@ -53,6 +54,22 @@ pub struct ScreenshotParseResult {
 
 const TMPL_SZ: usize = 28;
 const TMPL_LEN: usize = TMPL_SZ * TMPL_SZ;
+/// Number of pixels outside the top-left 14x9 stack-count digit mask (`28*28 - 14*9 = 658`).
+const VALID_PIXELS: usize = TMPL_LEN - 14 * 9;
+const SHIFT_OFFSETS: [(i32, i32); 5] = [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)];
+
+/// Packed contiguous SoA icon descriptor with foreground weights pre-multiplied so template
+/// scoring runs as a branchless, SIMD-friendly 658-element dot product.
+struct CachedIconDesc {
+    w_opp_0: [f32; VALID_PIXELS],
+    w_opp_1: [f32; VALID_PIXELS],
+    w_opp_2: [f32; VALID_PIXELS],
+    w_gx: [f32; VALID_PIXELS],
+    w_gy: [f32; VALID_PIXELS],
+    weight: [f32; VALID_PIXELS],
+    inv_opp_norm: f32,
+    inv_grad_norm: f32,
+}
 
 struct IconTemplate {
     name: String,
@@ -60,14 +77,28 @@ struct IconTemplate {
     icon: String,
     unit_exalted: f64,
     is_primary_cat: bool,
-    /// Opponent-color `(lum, rg, yb)` feature vector per pixel (preserves both silhouette and exact hue).
-    opp: [[f32; 3]; TMPL_LEN],
-    /// Signed oriented Sobel-like gradient `(gx, gy)` per pixel (preserves stroke angles for Runes/Omens/Bones).
-    grad_xy: [[f32; 2]; TMPL_LEN],
-    /// Foreground alpha weight (`0.22..=1.0`) so item pixels outweigh transparent slot margins.
-    weight: [f32; TMPL_LEN],
-    opp_norm: f32,
-    grad_norm: f32,
+    desc: Arc<CachedIconDesc>,
+}
+
+struct ShiftedPatchPlane {
+    opp_0: [f32; VALID_PIXELS],
+    opp_1: [f32; VALID_PIXELS],
+    opp_2: [f32; VALID_PIXELS],
+    opp_sq: [f32; VALID_PIXELS],
+    gx: [f32; VALID_PIXELS],
+    gy: [f32; VALID_PIXELS],
+    grad_sq: [f32; VALID_PIXELS],
+}
+
+struct PreparedPatch {
+    shifts: [ShiftedPatchPlane; 5],
+}
+
+type DescriptorCacheMap = HashMap<String, (u64, bool, Arc<CachedIconDesc>)>;
+
+fn descriptor_cache() -> &'static parking_lot::Mutex<DescriptorCacheMap> {
+    static CACHE: OnceLock<parking_lot::Mutex<DescriptorCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
 }
 
 fn primary_categories_for_tab_kind(tab_kind: &str) -> &'static [&'static str] {
@@ -330,8 +361,16 @@ pub async fn warm_poe2_icons_for_tab_kind(
     let dir = icons_cache_dir();
     let _ = tokio::fs::create_dir_all(&dir).await;
 
+    // Single async directory snapshot replaces hundreds of synchronous `Path::exists()` syscalls.
+    let mut existing_files: HashSet<OsString> = HashSet::new();
+    if let Ok(mut rd) = tokio::fs::read_dir(&dir).await {
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            existing_files.insert(entry.file_name());
+        }
+    }
+
     let candidates = collect_candidate_catalog_items(prices, tab_kind);
-    let mut urls: Vec<String> = Vec::new();
+    let mut jobs: Vec<(String, String, bool, bool)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
     for item in candidates {
@@ -340,27 +379,27 @@ pub async fn warm_poe2_icons_for_tab_kind(
             continue;
         }
         let key = icon_cache_key(url);
-        let hd_path = dir.join(format!("{key}_hd.img"));
-        let std_path = dir.join(format!("{key}.img"));
-        let nohd_path = dir.join(format!("{key}.nohd"));
-        if hd_path.exists() || (std_path.exists() && nohd_path.exists()) {
+        let has_hd = existing_files.contains(std::ffi::OsStr::new(&format!("{key}_hd.img")));
+        let has_std = existing_files.contains(std::ffi::OsStr::new(&format!("{key}.img")));
+        let has_nohd = existing_files.contains(std::ffi::OsStr::new(&format!("{key}.nohd")));
+        if has_hd || (has_std && has_nohd) {
             continue;
         }
         if seen.insert(url.to_string()) {
-            urls.push(url.to_string());
+            jobs.push((url.to_string(), key, has_std, has_nohd));
         }
-        if urls.len() >= 260 {
+        if jobs.len() >= 260 {
             break;
         }
     }
 
-    if urls.is_empty() {
+    if jobs.is_empty() {
         return;
     }
 
     let sem = Arc::new(Semaphore::new(14));
-    let mut handles = Vec::with_capacity(urls.len());
-    for url in urls {
+    let mut handles = Vec::with_capacity(jobs.len());
+    for (url, key, has_std, has_nohd) in jobs {
         let permit = match sem.clone().acquire_owned().await {
             Ok(p) => p,
             Err(_) => break,
@@ -369,12 +408,11 @@ pub async fn warm_poe2_icons_for_tab_kind(
         let d = dir.clone();
         handles.push(tokio::spawn(async move {
             let _permit = permit;
-            let key = icon_cache_key(&url);
             let hd_path = d.join(format!("{key}_hd.img"));
             let std_path = d.join(format!("{key}.img"));
             let nohd_path = d.join(format!("{key}.nohd"));
 
-            if !nohd_path.exists() {
+            if !has_nohd {
                 if let Some((hd_url, _)) = derive_native_hd_icon_url(&url) {
                     if let Ok(resp) = c
                         .get(&hd_url)
@@ -384,9 +422,18 @@ pub async fn warm_poe2_icons_for_tab_kind(
                     {
                         if resp.status().is_success() {
                             if let Ok(bytes) = resp.bytes().await {
-                                let tmp = hd_path.with_extension("tmp");
-                                if tokio::fs::write(&tmp, &bytes).await.is_ok() {
-                                    let _ = tokio::fs::rename(&tmp, &hd_path).await;
+                                let raw = bytes.to_vec();
+                                let hd_out = hd_path.clone();
+                                let saved = tokio::task::spawn_blocking(move || {
+                                    if image::load_from_memory(&raw).is_ok() {
+                                        atomic_write_cache_bytes(&hd_out, &raw).is_ok()
+                                    } else {
+                                        false
+                                    }
+                                })
+                                .await
+                                .unwrap_or(false);
+                                if saved {
                                     return;
                                 }
                             }
@@ -399,7 +446,7 @@ pub async fn warm_poe2_icons_for_tab_kind(
                 }
             }
 
-            if std_path.exists() {
+            if has_std {
                 return;
             }
 
@@ -411,10 +458,14 @@ pub async fn warm_poe2_icons_for_tab_kind(
             {
                 if resp.status().is_success() {
                     if let Ok(bytes) = resp.bytes().await {
-                        let tmp = std_path.with_extension("tmp");
-                        if tokio::fs::write(&tmp, &bytes).await.is_ok() {
-                            let _ = tokio::fs::rename(&tmp, &std_path).await;
-                        }
+                        let raw = bytes.to_vec();
+                        let std_out = std_path.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if image::load_from_memory(&raw).is_ok() {
+                                let _ = atomic_write_cache_bytes(&std_out, &raw);
+                            }
+                        })
+                        .await;
                     }
                 }
             }
@@ -425,13 +476,13 @@ pub async fn warm_poe2_icons_for_tab_kind(
     }
 }
 
-/// Crops the square PoE 2 stash canvas out of full-screen / ultrawide captures OR Stash-window
-/// cutouts (including the top "STASH" banner and right tab list), while preserving tight inner-grid crops.
-pub fn crop_poe2_stash_canvas(img: &RgbaImage) -> RgbaImage {
+/// Computes the inner stash crop box `(x0, y0, side, side)` when the image needs cropping,
+/// returning `None` when the image is already a tight square stash canvas.
+fn detect_poe2_stash_crop_rect(img: &RgbaImage) -> Option<(u32, u32, u32, u32)> {
     let w = img.width();
     let h = img.height();
     if w == 0 || h == 0 {
-        return img.clone();
+        return None;
     }
     let aspect = w as f32 / h as f32;
     if aspect >= 1.35 {
@@ -443,7 +494,7 @@ pub fn crop_poe2_stash_canvas(img: &RgbaImage) -> RgbaImage {
             .min(w.saturating_sub(x0))
             .min(h.saturating_sub(y0))
             .max(1);
-        return image::imageops::crop_imm(img, x0, y0, side, side).to_image();
+        return Some((x0, y0, side, side));
     }
 
     // Detect crisp silver-gray inner stash frame borders inside Stash-window cutouts
@@ -451,31 +502,30 @@ pub fn crop_poe2_stash_canvas(img: &RgbaImage) -> RgbaImage {
     if w >= 240 && h >= 240 {
         let wu = w as usize;
         let hu = h as usize;
-        let mut lum = vec![0.0_f32; wu * hu];
-        for y in 0..hu {
-            let row = y * wu;
-            for x in 0..wu {
-                let p = img.get_pixel(x as u32, y as u32);
-                lum[row + x] = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
-            }
+        let raw = img.as_raw();
+        let mut lum = Vec::with_capacity(wu * hu);
+        for px in raw.as_chunks::<4>().0 {
+            lum.push(0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32);
         }
 
         let ya = ((hu as f32 * 0.22).round() as usize).min(hu.saturating_sub(2));
         let yb = ((hu as f32 * 0.96).round() as usize).clamp(ya + 1, hu);
         let y_span = (yb - ya) as f32;
 
-        let mut v_scores = vec![0.0_f32; wu];
-        for x in 2..wu.saturating_sub(2) {
-            let mut hits = 0u32;
-            for y in ya..yb {
-                let row = y * wu;
-                let adj_min = lum[row + x - 2].min(lum[row + x + 2]);
-                if adj_min < 42.0 && (lum[row + x] - adj_min) > 22.0 {
-                    hits += 1;
+        // Row-major vertical edge accumulation (cache-friendly across wide cutouts)
+        let mut v_hits = vec![0u32; wu];
+        let x_end = wu.saturating_sub(2);
+        for y in ya..yb {
+            let row = &lum[y * wu..(y + 1) * wu];
+            for x in 2..x_end {
+                let adj_min = row[x - 2].min(row[x + 2]);
+                if adj_min < 42.0 && (row[x] - adj_min) > 22.0 {
+                    v_hits[x] += 1;
                 }
             }
-            v_scores[x] = hits as f32 / y_span;
         }
+        let inv_y_span = 1.0 / y_span;
+        let v_scores: Vec<f32> = v_hits.iter().map(|&c| c as f32 * inv_y_span).collect();
 
         let lx_hi = ((wu as f32 * 0.15).round() as usize).clamp(4, wu.saturating_sub(2));
         let (mut left_x, mut left_s) = (2usize, -1.0_f32);
@@ -510,10 +560,13 @@ pub fn crop_poe2_stash_canvas(img: &RgbaImage) -> RgbaImage {
                 let x_span = (xb - xa) as f32;
                 let (mut best_y, mut best_ys) = (est_y0, -1.0_f32);
                 for y in y_lo..=y_hi {
+                    let row_m2 = &lum[(y - 2) * wu..(y - 1) * wu];
+                    let row_0 = &lum[y * wu..(y + 1) * wu];
+                    let row_p2 = &lum[(y + 2) * wu..(y + 3) * wu];
                     let mut hits = 0u32;
                     for x in xa..xb {
-                        let adj_min = lum[(y - 2) * wu + x].min(lum[(y + 2) * wu + x]);
-                        if (lum[y * wu + x] - adj_min) > 22.0 {
+                        let adj_min = row_m2[x].min(row_p2[x]);
+                        if (row_0[x] - adj_min) > 22.0 {
                             hits += 1;
                         }
                     }
@@ -528,20 +581,32 @@ pub fn crop_poe2_stash_canvas(img: &RgbaImage) -> RgbaImage {
                         .min(w.saturating_sub(left_x as u32))
                         .min(h.saturating_sub(best_y as u32))
                         .max(1);
-                    return image::imageops::crop_imm(
-                        img,
-                        left_x as u32,
-                        best_y as u32,
-                        side_u32,
-                        side_u32,
-                    )
-                    .to_image();
+                    return Some((left_x as u32, best_y as u32, side_u32, side_u32));
                 }
             }
         }
     }
 
-    img.clone()
+    None
+}
+
+/// Crops the square PoE 2 stash canvas out of full-screen / ultrawide captures OR Stash-window
+/// cutouts (including the top "STASH" banner and right tab list), while preserving tight inner-grid crops.
+#[cfg(test)]
+pub fn crop_poe2_stash_canvas(img: &RgbaImage) -> RgbaImage {
+    if let Some((x0, y0, cw, ch)) = detect_poe2_stash_crop_rect(img) {
+        image::imageops::crop_imm(img, x0, y0, cw, ch).to_image()
+    } else {
+        img.clone()
+    }
+}
+
+fn crop_poe2_stash_canvas_owned(img: RgbaImage) -> RgbaImage {
+    if let Some((x0, y0, cw, ch)) = detect_poe2_stash_crop_rect(&img) {
+        image::imageops::crop_imm(&img, x0, y0, cw, ch).to_image()
+    } else {
+        img
+    }
 }
 
 #[inline]
@@ -558,20 +623,14 @@ fn rgb_to_opponent(r: f32, g: f32, b: f32) -> [f32; 3] {
     [lum, rg, yb]
 }
 
-fn build_template_from_rgba(
-    rgba: &RgbaImage,
-    name: String,
-    category: String,
-    icon: String,
-    unit_exalted: f64,
-    is_primary_cat: bool,
-) -> Option<IconTemplate> {
+fn build_icon_descriptor_from_rgba(rgba: &RgbaImage) -> Option<CachedIconDesc> {
     let resized = image::imageops::resize(
         rgba,
         TMPL_SZ as u32,
         TMPL_SZ as u32,
         image::imageops::FilterType::CatmullRom,
     );
+    let raw = resized.as_raw();
     let mut opp = [[0.0_f32; 3]; TMPL_LEN];
     let mut lum = [0.0_f32; TMPL_LEN];
     let mut weight = [0.0_f32; TMPL_LEN];
@@ -579,14 +638,17 @@ fn build_template_from_rgba(
     let mut opaque_count = 0usize;
 
     for y in 0..TMPL_SZ {
+        let row = y * TMPL_SZ;
         for x in 0..TMPL_SZ {
-            let p = resized.get_pixel(x as u32, y as u32);
-            let idx = y * TMPL_SZ + x;
-            let a = p[3] as f32 / 255.0;
+            let idx = row + x;
+            let o = idx * 4;
+            let p = [raw[o], raw[o + 1], raw[o + 2], raw[o + 3]];
+            let a = p[3] as f32 * (1.0 / 255.0);
             // Composite onto authentic PoE 2 occupied-slot navy `(12, 20, 44)` so transparent margins align
-            let r = (p[0] as f32 * a + 12.0 * (1.0 - a)) / 255.0;
-            let g = (p[1] as f32 * a + 20.0 * (1.0 - a)) / 255.0;
-            let b = (p[2] as f32 * a + 44.0 * (1.0 - a)) / 255.0;
+            let inv_a = 1.0 - a;
+            let r = (p[0] as f32 * a + 12.0 * inv_a) * (1.0 / 255.0);
+            let g = (p[1] as f32 * a + 20.0 * inv_a) * (1.0 / 255.0);
+            let b = (p[2] as f32 * a + 44.0 * inv_a) * (1.0 / 255.0);
             opp[idx] = rgb_to_opponent(r, g, b);
             lum[idx] = 0.299 * r + 0.587 * g + 0.114 * b;
             weight[idx] = 0.22 + 0.78 * a;
@@ -604,8 +666,9 @@ fn build_template_from_rgba(
 
     let mut grad_xy = [[0.0_f32; 2]; TMPL_LEN];
     for y in 1..(TMPL_SZ - 1) {
+        let row = y * TMPL_SZ;
         for x in 1..(TMPL_SZ - 1) {
-            let idx = y * TMPL_SZ + x;
+            let idx = row + x;
             let gx = (lum[idx + 1] - lum[idx - 1])
                 + 0.5 * (lum[idx - TMPL_SZ + 1] - lum[idx - TMPL_SZ - 1])
                 + 0.5 * (lum[idx + TMPL_SZ + 1] - lum[idx + TMPL_SZ - 1]);
@@ -616,31 +679,67 @@ fn build_template_from_rgba(
         }
     }
 
+    let mut w_opp_0 = [0.0_f32; VALID_PIXELS];
+    let mut w_opp_1 = [0.0_f32; VALID_PIXELS];
+    let mut w_opp_2 = [0.0_f32; VALID_PIXELS];
+    let mut w_gx = [0.0_f32; VALID_PIXELS];
+    let mut w_gy = [0.0_f32; VALID_PIXELS];
+    let mut packed_w = [0.0_f32; VALID_PIXELS];
     let mut opp_sq = 0.0_f32;
     let mut grad_sq = 0.0_f32;
+    let mut k = 0usize;
+
     for y in 0..TMPL_SZ {
+        let row = y * TMPL_SZ;
         for x in 0..TMPL_SZ {
             if is_in_digit_mask(x, y) {
                 continue;
             }
-            let i = y * TMPL_SZ + x;
+            let i = row + x;
             let w = weight[i];
-            opp_sq += w * (opp[i][0] * opp[i][0] + opp[i][1] * opp[i][1] + opp[i][2] * opp[i][2]);
-            grad_sq += w * (grad_xy[i][0] * grad_xy[i][0] + grad_xy[i][1] * grad_xy[i][1]);
+            let o = opp[i];
+            let g = grad_xy[i];
+            w_opp_0[k] = w * o[0];
+            w_opp_1[k] = w * o[1];
+            w_opp_2[k] = w * o[2];
+            w_gx[k] = w * g[0];
+            w_gy[k] = w * g[1];
+            packed_w[k] = w;
+            opp_sq += w * (o[0] * o[0] + o[1] * o[1] + o[2] * o[2]);
+            grad_sq += w * (g[0] * g[0] + g[1] * g[1]);
+            k += 1;
         }
     }
 
+    Some(CachedIconDesc {
+        w_opp_0,
+        w_opp_1,
+        w_opp_2,
+        w_gx,
+        w_gy,
+        weight: packed_w,
+        inv_opp_norm: 1.0 / opp_sq.sqrt().max(1e-5),
+        inv_grad_norm: 1.0 / grad_sq.sqrt().max(1e-5),
+    })
+}
+
+#[cfg(test)]
+fn build_template_from_rgba(
+    rgba: &RgbaImage,
+    name: String,
+    category: String,
+    icon: String,
+    unit_exalted: f64,
+    is_primary_cat: bool,
+) -> Option<IconTemplate> {
+    let desc = Arc::new(build_icon_descriptor_from_rgba(rgba)?);
     Some(IconTemplate {
         name,
         category,
         icon,
         unit_exalted,
         is_primary_cat,
-        opp,
-        grad_xy,
-        weight,
-        opp_norm: opp_sq.sqrt().max(1e-5),
-        grad_norm: grad_sq.sqrt().max(1e-5),
+        desc,
     })
 }
 
@@ -656,54 +755,80 @@ fn load_template_bank(
         let key = icon_cache_key(&item.icon);
         let hd_path = cache_dir.join(format!("{key}_hd.img"));
         let std_path = cache_dir.join(format!("{key}.img"));
-        let bytes = std::fs::read(&hd_path)
-            .or_else(|_| std::fs::read(&std_path))
-            .ok();
-        let Some(raw) = bytes else {
+        let chosen = if let Ok(meta) = std::fs::metadata(&hd_path) {
+            Some((hd_path, meta.len(), true))
+        } else if let Ok(meta) = std::fs::metadata(&std_path) {
+            Some((std_path, meta.len(), false))
+        } else {
+            None
+        };
+        let Some((path, file_len, is_hd)) = chosen else {
             continue;
         };
-        let Ok(dyn_img) = image::load_from_memory(&raw) else {
-            continue;
+
+        let cached = {
+            let guard = descriptor_cache().lock();
+            guard.get(&key).and_then(|(len, hd, desc)| {
+                (*len == file_len && *hd == is_hd).then(|| Arc::clone(desc))
+            })
         };
-        let rgba = dyn_img.to_rgba8();
-        if let Some(t) = build_template_from_rgba(
-            &rgba,
-            item.name,
-            item.category,
-            item.icon,
-            item.unit_exalted,
-            item.is_primary,
-        ) {
-            bank.push(t);
-        }
+
+        let desc = if let Some(hit) = cached {
+            hit
+        } else {
+            let Ok(raw) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(dyn_img) = image::load_from_memory(&raw) else {
+                continue;
+            };
+            let rgba = dyn_img.into_rgba8();
+            let Some(built) = build_icon_descriptor_from_rgba(&rgba) else {
+                continue;
+            };
+            let arc = Arc::new(built);
+            let mut guard = descriptor_cache().lock();
+            if guard.len() >= 2048 {
+                guard.clear();
+            }
+            guard.insert(key, (file_len, is_hd, Arc::clone(&arc)));
+            arc
+        };
+
+        bank.push(IconTemplate {
+            name: item.name,
+            category: item.category,
+            icon: item.icon,
+            unit_exalted: item.unit_exalted,
+            is_primary_cat: item.is_primary,
+            desc,
+        });
     }
     bank
 }
 
-fn patch_opp_and_grad(patch: &RgbaImage) -> ([[f32; 3]; TMPL_LEN], [[f32; 2]; TMPL_LEN]) {
+fn prepare_slot_patch(patch: &RgbaImage) -> PreparedPatch {
     let resized = image::imageops::resize(
         patch,
         TMPL_SZ as u32,
         TMPL_SZ as u32,
         image::imageops::FilterType::CatmullRom,
     );
+    let raw = resized.as_raw();
     let mut opp = [[0.0_f32; 3]; TMPL_LEN];
     let mut lum = [0.0_f32; TMPL_LEN];
-    for y in 0..TMPL_SZ {
-        for x in 0..TMPL_SZ {
-            let p = resized.get_pixel(x as u32, y as u32);
-            let idx = y * TMPL_SZ + x;
-            let r = p[0] as f32 / 255.0;
-            let g = p[1] as f32 / 255.0;
-            let b = p[2] as f32 / 255.0;
-            opp[idx] = rgb_to_opponent(r, g, b);
-            lum[idx] = 0.299 * r + 0.587 * g + 0.114 * b;
-        }
+    for (idx, px) in raw.as_chunks::<4>().0.iter().take(TMPL_LEN).enumerate() {
+        let r = px[0] as f32 * (1.0 / 255.0);
+        let g = px[1] as f32 * (1.0 / 255.0);
+        let b = px[2] as f32 * (1.0 / 255.0);
+        opp[idx] = rgb_to_opponent(r, g, b);
+        lum[idx] = 0.299 * r + 0.587 * g + 0.114 * b;
     }
     let mut grad_xy = [[0.0_f32; 2]; TMPL_LEN];
     for y in 1..(TMPL_SZ - 1) {
+        let row = y * TMPL_SZ;
         for x in 1..(TMPL_SZ - 1) {
-            let idx = y * TMPL_SZ + x;
+            let idx = row + x;
             let gx = (lum[idx + 1] - lum[idx - 1])
                 + 0.5 * (lum[idx - TMPL_SZ + 1] - lum[idx - TMPL_SZ - 1])
                 + 0.5 * (lum[idx + TMPL_SZ + 1] - lum[idx + TMPL_SZ - 1]);
@@ -713,56 +838,140 @@ fn patch_opp_and_grad(patch: &RgbaImage) -> ([[f32; 3]; TMPL_LEN], [[f32; 2]; TM
             grad_xy[idx] = [gx, gy];
         }
     }
-    (opp, grad_xy)
-}
 
-fn score_template_against_patch(
-    tmpl: &IconTemplate,
-    patch_opp: &[[f32; 3]; TMPL_LEN],
-    patch_grad_xy: &[[f32; 2]; TMPL_LEN],
-) -> f32 {
-    let mut best = -1.0_f32;
-    const OFFSETS: [(i32, i32); 5] = [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)];
-
-    // 5-point alignment cross (+-1px at 28x28) absorbs slight specialty-slot centering variance
-    for (dx, dy) in OFFSETS {
-        let mut opp_dot = 0.0_f32;
-        let mut p_opp_sq = 0.0_f32;
-        let mut g_dot = 0.0_f32;
-        let mut pg_sq = 0.0_f32;
+    let build_plane = |(dx, dy): (i32, i32)| -> ShiftedPatchPlane {
+        let mut opp_0 = [0.0_f32; VALID_PIXELS];
+        let mut opp_1 = [0.0_f32; VALID_PIXELS];
+        let mut opp_2 = [0.0_f32; VALID_PIXELS];
+        let mut opp_sq = [0.0_f32; VALID_PIXELS];
+        let mut gx = [0.0_f32; VALID_PIXELS];
+        let mut gy = [0.0_f32; VALID_PIXELS];
+        let mut grad_sq = [0.0_f32; VALID_PIXELS];
+        let mut k = 0usize;
         for y in 0..TMPL_SZ {
             let sy = (y as i32 + dy).clamp(0, (TMPL_SZ - 1) as i32) as usize;
-            let t_row = y * TMPL_SZ;
             let s_row = sy * TMPL_SZ;
             for x in 0..TMPL_SZ {
                 if is_in_digit_mask(x, y) {
                     continue;
                 }
-                let ti = t_row + x;
                 let sx = (x as i32 + dx).clamp(0, (TMPL_SZ - 1) as i32) as usize;
                 let si = s_row + sx;
-                let w = tmpl.weight[ti];
-                let to = tmpl.opp[ti];
-                let po = patch_opp[si];
-                opp_dot += w * (to[0] * po[0] + to[1] * po[1] + to[2] * po[2]);
-                p_opp_sq += w * (po[0] * po[0] + po[1] * po[1] + po[2] * po[2]);
-                let tg = tmpl.grad_xy[ti];
-                let pg = patch_grad_xy[si];
-                g_dot += w * (tg[0] * pg[0] + tg[1] * pg[1]);
-                pg_sq += w * (pg[0] * pg[0] + pg[1] * pg[1]);
+                let po = opp[si];
+                let pg = grad_xy[si];
+                opp_0[k] = po[0];
+                opp_1[k] = po[1];
+                opp_2[k] = po[2];
+                opp_sq[k] = po[0] * po[0] + po[1] * po[1] + po[2] * po[2];
+                gx[k] = pg[0];
+                gy[k] = pg[1];
+                grad_sq[k] = pg[0] * pg[0] + pg[1] * pg[1];
+                k += 1;
             }
         }
-        let opp_cos = opp_dot / (tmpl.opp_norm * p_opp_sq.sqrt().max(1e-5));
-        let grad_cos = g_dot / (tmpl.grad_norm * pg_sq.sqrt().max(1e-5));
-        let combined = 0.62 * opp_cos + 0.38 * grad_cos;
-        if combined > best {
-            best = combined;
+        ShiftedPatchPlane {
+            opp_0,
+            opp_1,
+            opp_2,
+            opp_sq,
+            gx,
+            gy,
+            grad_sq,
+        }
+    };
+
+    PreparedPatch {
+        shifts: [
+            build_plane(SHIFT_OFFSETS[0]),
+            build_plane(SHIFT_OFFSETS[1]),
+            build_plane(SHIFT_OFFSETS[2]),
+            build_plane(SHIFT_OFFSETS[3]),
+            build_plane(SHIFT_OFFSETS[4]),
+        ],
+    }
+}
+
+#[inline]
+fn score_template_shift(d: &CachedIconDesc, p: &ShiftedPatchPlane) -> f32 {
+    let mut opp_dot = 0.0_f32;
+    let mut p_opp_sq = 0.0_f32;
+    let mut g_dot = 0.0_f32;
+    let mut pg_sq = 0.0_f32;
+    for k in 0..VALID_PIXELS {
+        opp_dot +=
+            d.w_opp_0[k] * p.opp_0[k] + d.w_opp_1[k] * p.opp_1[k] + d.w_opp_2[k] * p.opp_2[k];
+        p_opp_sq += d.weight[k] * p.opp_sq[k];
+        g_dot += d.w_gx[k] * p.gx[k] + d.w_gy[k] * p.gy[k];
+        pg_sq += d.weight[k] * p.grad_sq[k];
+    }
+    let opp_cos = opp_dot * d.inv_opp_norm / p_opp_sq.sqrt().max(1e-5);
+    let grad_cos = g_dot * d.inv_grad_norm / pg_sq.sqrt().max(1e-5);
+    0.62 * opp_cos + 0.38 * grad_cos
+}
+
+#[cfg(test)]
+fn score_template_against_prepared(tmpl: &IconTemplate, prepared: &PreparedPatch) -> f32 {
+    let mut best = -1.0_f32;
+    for plane in &prepared.shifts {
+        let sc = score_template_shift(&tmpl.desc, plane);
+        if sc > best {
+            best = sc;
         }
     }
     best
 }
 
-/// Detects occupied 1x1 PoE 2 specialty stash slots using a 2D integral image over deep-navy
+/// Two-stage coarse-to-fine template matcher: evaluates `(0, 0)` alignment across the full bank
+/// first, then runs the `+-1px` 4-neighbor refinement strictly on the top 24 candidates.
+fn match_best_template<'a>(
+    templates: &'a [IconTemplate],
+    prepared: &PreparedPatch,
+    primary_bonus: f32,
+) -> Option<(&'a IconTemplate, f32)> {
+    if templates.is_empty() {
+        return None;
+    }
+    let center = &prepared.shifts[0];
+    let mut coarse: Vec<(f32, usize)> = Vec::with_capacity(templates.len());
+    for (idx, tmpl) in templates.iter().enumerate() {
+        let bonus = if tmpl.is_primary_cat {
+            primary_bonus
+        } else {
+            0.0
+        };
+        let sc0 = score_template_shift(&tmpl.desc, center) + bonus;
+        coarse.push((sc0, idx));
+    }
+
+    const REFINE_TOP_K: usize = 24;
+    let top_n = coarse.len().min(REFINE_TOP_K);
+    if coarse.len() > REFINE_TOP_K {
+        coarse.select_nth_unstable_by(REFINE_TOP_K - 1, |a, b| b.0.total_cmp(&a.0));
+    }
+
+    let mut best: Option<(&'a IconTemplate, f32)> = None;
+    for &(sc0, idx) in coarse.iter().take(top_n) {
+        let tmpl = &templates[idx];
+        let bonus = if tmpl.is_primary_cat {
+            primary_bonus
+        } else {
+            0.0
+        };
+        let mut best_sc = sc0;
+        for plane in &prepared.shifts[1..] {
+            let sc = score_template_shift(&tmpl.desc, plane) + bonus;
+            if sc > best_sc {
+                best_sc = sc;
+            }
+        }
+        if best.is_none_or(|(_, bsc)| best_sc > bsc) {
+            best = Some((tmpl, best_sc));
+        }
+    }
+    best
+}
+
+/// Detects occupied 1x1 PoE 2 specialty stash slots using integer 2D integral images over deep-navy
 /// occupied-slot interiors (`r < 36, g < 44, b in 24..=96, b - r >= 12, b - g >= 8`),
 /// top-left white Fontin stack ink, and dark/bronze border ring suppression + NMS.
 /// Avoids merging adjacent touching slots (e.g. 3-column Runes grids) and returns 0 boxes on empty tabs.
@@ -775,18 +984,19 @@ fn detect_specialty_navy_slots(canvas: &RgbaImage, tab_kind: &str) -> Vec<(u32, 
     }
 
     let stride = w + 1;
-    let mut ii_navy = vec![0.0_f32; (h + 1) * stride];
-    let mut ii_white = vec![0.0_f32; (h + 1) * stride];
-    let mut ii_bright = vec![0.0_f32; (h + 1) * stride];
+    let mut ii_navy = vec![0u32; (h + 1) * stride];
+    let mut ii_white = vec![0u32; (h + 1) * stride];
+    let mut ii_bright = vec![0u32; (h + 1) * stride];
+    let raw = canvas.as_raw();
 
     for y in 0..h {
-        let mut r_navy = 0.0_f32;
-        let mut r_white = 0.0_f32;
-        let mut r_bright = 0.0_f32;
+        let mut r_navy = 0u32;
+        let mut r_white = 0u32;
+        let mut r_bright = 0u32;
         let prev_row = y * stride;
         let cur_row = (y + 1) * stride;
-        for x in 0..w {
-            let p = canvas.get_pixel(x as u32, y as u32);
+        let px_row = &raw[y * w * 4..(y + 1) * w * 4];
+        for (x, p) in px_row.as_chunks::<4>().0.iter().enumerate() {
             let r = p[0];
             let g = p[1];
             let b = p[2];
@@ -798,13 +1008,13 @@ fn detect_specialty_navy_slots(canvas: &RgbaImage, tab_kind: &str) -> Vec<(u32, 
                 && (b as i32 - r as i32) >= 12
                 && (b as i32 - g as i32) >= 8
             {
-                r_navy += 1.0;
+                r_navy += 1;
             }
-            if vmax >= 175 && (vmax - vmin) as f32 / vmax as f32 <= 0.34 {
-                r_white += 1.0;
+            if vmax >= 175 && u32::from(vmax - vmin) * 100 <= u32::from(vmax) * 34 {
+                r_white += 1;
             }
             if vmax > 110 {
-                r_bright += 1.0;
+                r_bright += 1;
             }
             ii_navy[cur_row + x + 1] = ii_navy[prev_row + x + 1] + r_navy;
             ii_white[cur_row + x + 1] = ii_white[prev_row + x + 1] + r_white;
@@ -812,7 +1022,7 @@ fn detect_specialty_navy_slots(canvas: &RgbaImage, tab_kind: &str) -> Vec<(u32, 
         }
     }
 
-    let box_sum = |ii: &[f32], x0: usize, y0: usize, x1: usize, y1: usize| -> f32 {
+    let box_sum = |ii: &[u32], x0: usize, y0: usize, x1: usize, y1: usize| -> f32 {
         let xa = x0.min(w);
         let xb = x1.min(w);
         let ya = y0.min(h);
@@ -820,7 +1030,9 @@ fn detect_specialty_navy_slots(canvas: &RgbaImage, tab_kind: &str) -> Vec<(u32, 
         if xb <= xa || yb <= ya {
             return 0.0;
         }
-        ii[yb * stride + xb] - ii[ya * stride + xb] - ii[yb * stride + xa] + ii[ya * stride + xa]
+        (ii[yb * stride + xb] + ii[ya * stride + xa]
+            - ii[ya * stride + xb]
+            - ii[yb * stride + xa]) as f32
     };
 
     let pad = ((s as f32 * 0.06).round() as usize).max(2);
@@ -838,6 +1050,7 @@ fn detect_specialty_navy_slots(canvas: &RgbaImage, tab_kind: &str) -> Vec<(u32, 
     let area = ((s - 2) * (s - 2)) as f32;
     let tl_h = ((s as f32 * 0.38).round() as usize).max(6);
     let tl_w = ((s as f32 * 0.68).round() as usize).max(8);
+    let step = (s / 24).max(2);
 
     let mut cands: Vec<(f32, usize, usize)> = Vec::new();
     let mut y = top_cut;
@@ -865,14 +1078,15 @@ fn detect_specialty_navy_slots(canvas: &RgbaImage, tab_kind: &str) -> Vec<(u32, 
                     }
                 }
             }
-            x += 2;
+            x += step;
         }
-        y += 2;
+        y += step;
     }
 
     cands.sort_by(|a, b| b.0.total_cmp(&a.0));
 
     let min_dist = (s as f32 * 0.85).round() as isize;
+    let refine_rad = step as isize;
     let mut picked: Vec<(u32, u32, u32, u32)> = Vec::new();
     for (sc, cx, cy) in cands {
         if picked.iter().any(|&(px, py, _, _)| {
@@ -882,17 +1096,17 @@ fn detect_specialty_navy_slots(canvas: &RgbaImage, tab_kind: &str) -> Vec<(u32, 
             continue;
         }
 
-        // Local 1px refinement around the stride-2 NMS peak
+        // Local 1px refinement around the coarse NMS peak
         let mut best_sc = sc;
         let mut bx = cx;
         let mut by = cy;
-        for dy in -2isize..=2 {
+        for dy in -refine_rad..=refine_rad {
             let ny = cy as isize + dy;
             if ny < top_cut as isize || ny as usize + s + 2 >= h {
                 continue;
             }
             let ny = ny as usize;
-            for dx in -2isize..=2 {
+            for dx in -refine_rad..=refine_rad {
                 let nx = cx as isize + dx;
                 if nx < 2 || nx as usize + s + 2 >= w {
                     continue;
@@ -907,7 +1121,7 @@ fn detect_specialty_navy_slots(canvas: &RgbaImage, tab_kind: &str) -> Vec<(u32, 
                     (ny + s + pad).min(h),
                 );
                 let rng = (out - box_sum(&ii_navy, nx, ny, nx + s, ny + s)).max(0.0);
-                let tlw = box_sum(&ii_white, nx + 1, ny + 1, nx + tl_w, ny + tl_h);
+                let tlw = box_sum(&ii_white, nx + 1, ny + 1, nx + tl_w, y_tl_end(ny, tl_h));
                 let s2 = inn - 3.2 * rng + tlw.min(25.0) * 8.0;
                 if s2 > best_sc {
                     best_sc = s2;
@@ -947,6 +1161,11 @@ fn detect_specialty_navy_slots(canvas: &RgbaImage, tab_kind: &str) -> Vec<(u32, 
         ra.cmp(&rb).then_with(|| a.0.cmp(&b.0))
     });
     picked
+}
+
+#[inline]
+fn y_tl_end(y: usize, tl_h: usize) -> usize {
+    y + tl_h
 }
 
 /// Detects occupied item bounding boxes `(x0, y0, x1, y1)` inside the cropped stash canvas.
@@ -1390,6 +1609,33 @@ const FONTIN_8X12_TEMPLATES: [(f32, [u8; 96]); 10] = [
     (0.624_f32, [0, 0, 4, 76, 73, 0, 0, 0, 0, 187, 165, 150, 192, 195, 91, 0, 139, 187, 76, 23, 81, 180, 192, 0, 232, 153, 42, 0, 12, 99, 223, 85, 255, 161, 44, 0, 0, 80, 236, 154, 255, 208, 62, 0, 0, 80, 250, 228, 143, 222, 169, 103, 84, 143, 242, 187, 35, 82, 127, 102, 57, 108, 231, 125, 6, 26, 50, 42, 43, 122, 216, 47, 0, 0, 15, 14, 78, 187, 192, 17, 125, 101, 80, 116, 178, 177, 79, 0, 29, 58, 92, 99, 99, 89, 44, 0]),
 ];
 
+fn normalized_fontin_templates() -> &'static [(f32, [f32; 96]); 10] {
+    static NORM: OnceLock<[(f32, [f32; 96]); 10]> = OnceLock::new();
+    NORM.get_or_init(|| {
+        let mut out = [(0.0_f32, [0.0_f32; 96]); 10];
+        for (idx, &(t_asp, ref tmpl)) in FONTIN_8X12_TEMPLATES.iter().enumerate() {
+            let mut t_sum = 0.0_f32;
+            for &b in tmpl {
+                t_sum += b as f32 * (1.0 / 255.0);
+            }
+            let t_mean = t_sum * (1.0 / 96.0);
+            let mut unit = [0.0_f32; 96];
+            let mut t_sq = 0.0_f32;
+            for i in 0..96 {
+                let tv = tmpl[i] as f32 * (1.0 / 255.0) - t_mean;
+                unit[i] = tv;
+                t_sq += tv * tv;
+            }
+            let inv_t_norm = 1.0 / t_sq.sqrt().max(1e-5);
+            for v in &mut unit {
+                *v *= inv_t_norm;
+            }
+            out[idx] = (t_asp, unit);
+        }
+        out
+    })
+}
+
 fn match_fontin_glyph_crop(
     band: &[f32],
     bw: usize,
@@ -1445,6 +1691,7 @@ fn match_fontin_glyph_crop(
         }
     }
 
+    let templates = normalized_fontin_templates();
     let score_grid = |grid: &[f32; 96]| -> (u32, f32) {
         let mut best_sc = f32::NEG_INFINITY;
         let mut best_d = 0u32;
@@ -1454,37 +1701,34 @@ fn match_fontin_glyph_crop(
             for ty in 0..12usize {
                 let sy = ty as i32 - dy;
                 if (0..12).contains(&sy) {
+                    let src_off = sy as usize * 8;
+                    let dst_off = ty * 8;
                     for tx in 0..8usize {
-                        let v = grid[sy as usize * 8 + tx];
-                        gs[ty * 8 + tx] = v;
+                        let v = grid[src_off + tx];
+                        gs[dst_off + tx] = v;
                         g_sum += v;
                     }
                 }
             }
-            let g_mean = g_sum / 96.0;
+            let g_mean = g_sum * (1.0 / 96.0);
             let mut g_sq = 0.0_f32;
-            for v in &gs {
+            for v in &mut gs {
                 let d = *v - g_mean;
+                *v = d;
                 g_sq += d * d;
             }
-            let g_norm = g_sq.sqrt().max(1e-5);
+            let inv_g_norm = 1.0 / g_sq.sqrt().max(1e-5);
+            for v in &mut gs {
+                *v *= inv_g_norm;
+            }
+            let dy_pen = dy.unsigned_abs() as f32 * 0.02;
 
-            for (digit_idx, &(t_asp, ref tmpl)) in FONTIN_8X12_TEMPLATES.iter().enumerate() {
-                let mut t_sum = 0.0_f32;
-                for &b in tmpl {
-                    t_sum += b as f32 / 255.0;
-                }
-                let t_mean = t_sum / 96.0;
-                let mut dot = 0.0_f32;
-                let mut t_sq = 0.0_f32;
+            for (digit_idx, &(t_asp, ref t_unit)) in templates.iter().enumerate() {
+                let mut ncc = 0.0_f32;
                 for i in 0..96 {
-                    let tv = tmpl[i] as f32 / 255.0 - t_mean;
-                    let gv = gs[i] - g_mean;
-                    dot += gv * tv;
-                    t_sq += tv * tv;
+                    ncc += gs[i] * t_unit[i];
                 }
-                let ncc = dot / (g_norm * t_sq.sqrt().max(1e-5));
-                let sc = ncc - (asp - t_asp).abs() * 0.25 - dy.unsigned_abs() as f32 * 0.02;
+                let sc = ncc - (asp - t_asp).abs() * 0.25 - dy_pen;
                 if sc > best_sc {
                     best_sc = sc;
                     best_d = digit_idx as u32;
@@ -1628,15 +1872,15 @@ pub fn read_slot_stack_count(slot_patch: &RgbaImage) -> (u32, bool) {
         return (1, false);
     }
 
-    let mut band = vec![0.0_f32; bw * bh];
-    let mut core_b = vec![false; bw * bh];
+    // Slice `ink` and `core` directly without copying band buffers
+    let band = &ink[ty0 * rw..(ty1 + 1) * rw];
+    let core_b = &core[ty0 * rw..(ty1 + 1) * rw];
     let mut col_sum = vec![0.0_f32; bw];
     let mut col_max = vec![0.0_f32; bw];
     for y in 0..bh {
+        let row = &band[y * bw..(y + 1) * bw];
         for x in 0..bw {
-            let v = ink[(ty0 + y) * rw + x];
-            band[y * bw + x] = v;
-            core_b[y * bw + x] = core[(ty0 + y) * rw + x];
+            let v = row[x];
             col_sum[x] += v;
             if v > col_max[x] {
                 col_max[x] = v;
@@ -1726,7 +1970,7 @@ pub fn read_slot_stack_count(slot_patch: &RgbaImage) -> (u32, bool) {
                 }
                 continue;
             }
-            if let Some((d, sc)) = match_fontin_glyph_crop(&band, bw, bh, a, b) {
+            if let Some((d, sc)) = match_fontin_glyph_crop(band, bw, bh, a, b) {
                 let thr = if digits.is_empty() { 0.30 } else { 0.50 };
                 if sc >= thr {
                     digits.push(d);
@@ -1752,7 +1996,7 @@ pub fn read_slot_stack_count(slot_patch: &RgbaImage) -> (u32, bool) {
                     if count_core(cur, b) < min_core {
                         break;
                     }
-                    if let Some((d, sc)) = match_fontin_glyph_crop(&band, bw, bh, cur, b) {
+                    if let Some((d, sc)) = match_fontin_glyph_crop(band, bw, bh, cur, b) {
                         let thr = if digits.is_empty() { 0.30 } else { 0.50 };
                         if sc >= thr {
                             digits.push(d);
@@ -1778,7 +2022,7 @@ pub fn read_slot_stack_count(slot_patch: &RgbaImage) -> (u32, bool) {
                         if count_core(sx, ex) < min_core {
                             continue;
                         }
-                        if let Some((d, sc)) = match_fontin_glyph_crop(&band, bw, bh, sx, ex) {
+                        if let Some((d, sc)) = match_fontin_glyph_crop(band, bw, bh, sx, ex) {
                             let valley = if ex < b {
                                 0.08 * (1.0 - (col_sum[ex] / (bh as f32 * 0.45).max(1.0)).min(1.0))
                             } else {
@@ -1833,13 +2077,13 @@ pub fn parse_poe2_stash_screenshot_bytes(
     let t0 = std::time::Instant::now();
     let dyn_img = image::load_from_memory(image_bytes)
         .context("Could not decode screenshot (expected PNG, JPG, or WebP)")?;
-    let full_rgba = dyn_img.to_rgba8();
-    let canvas = crop_poe2_stash_canvas(&full_rgba);
+    let full_rgba = dyn_img.into_rgba8();
+    let canvas = crop_poe2_stash_canvas_owned(full_rgba);
     let cw = canvas.width().max(1);
     let ch = canvas.height().max(1);
 
     let cache_dir = icons_cache_dir();
-    let templates = load_template_bank(prices, tab_kind, &cache_dir);
+    let mut templates_opt: Option<Vec<IconTemplate>> = None;
 
     let mut slots: Vec<ParsedScreenshotSlot> = Vec::new();
     let detected_slot_count: usize;
@@ -1902,7 +2146,7 @@ pub fn parse_poe2_stash_screenshot_bytes(
             });
         }
 
-        // Bottom 14 generic 2x7 slots: icon-template match each occupied slot
+        // Bottom 14 generic 2x7 slots: lazily load template bank ONLY if at least one generic slot is occupied
         for &(sx, sy) in POE2_CURRENCY_GENERIC_SLOTS {
             let x0 = ((sx + dx) * cw as f32).round().max(0.0) as u32;
             let y0 = ((sy + dy) * ch as f32).round().max(0.0) as u32;
@@ -1921,15 +2165,10 @@ pub fn parse_poe2_stash_screenshot_bytes(
             }
             occupied_count += 1;
             let (qty, qty_uncertain) = read_slot_stack_count(&patch);
-            let (p_opp, p_grad) = patch_opp_and_grad(&patch);
-            let mut best_match: Option<(&IconTemplate, f32)> = None;
-            for tmpl in &templates {
-                let sc = score_template_against_patch(tmpl, &p_opp, &p_grad);
-                if best_match.is_none_or(|(_, bsc)| sc > bsc) {
-                    best_match = Some((tmpl, sc));
-                }
-            }
-            if let Some((tmpl, raw_score)) = best_match {
+            let templates =
+                templates_opt.get_or_insert_with(|| load_template_bank(prices, tab_kind, &cache_dir));
+            let prepared = prepare_slot_patch(&patch);
+            if let Some((tmpl, raw_score)) = match_best_template(templates, &prepared, 0.0) {
                 let conf = raw_score.clamp(0.0, 1.0);
                 if conf >= 0.34 {
                     slots.push(ParsedScreenshotSlot {
@@ -1954,51 +2193,48 @@ pub fn parse_poe2_stash_screenshot_bytes(
     } else {
         let boxes = detect_occupied_slot_boxes(&canvas, tab_kind);
         detected_slot_count = boxes.len();
-        for &(x0, y0, x1, y1) in &boxes {
-            let bw = x1.saturating_sub(x0).max(1);
-            let bh = y1.saturating_sub(y0).max(1);
-            let slot_patch = image::imageops::crop_imm(&canvas, x0, y0, bw, bh).to_image();
+        if !boxes.is_empty() {
+            let templates =
+                templates_opt.get_or_insert_with(|| load_template_bank(prices, tab_kind, &cache_dir));
+            for &(x0, y0, x1, y1) in &boxes {
+                let bw = x1.saturating_sub(x0).max(1);
+                let bh = y1.saturating_sub(y0).max(1);
+                let slot_patch = image::imageops::crop_imm(&canvas, x0, y0, bw, bh).to_image();
 
-            // Read top-left stack count
-            let (qty, qty_uncertain) = read_slot_stack_count(&slot_patch);
+                // Read top-left stack count
+                let (qty, qty_uncertain) = read_slot_stack_count(&slot_patch);
 
-            // Match inner artwork against cached PoE 2 icon templates
-            let (p_opp, p_grad) = patch_opp_and_grad(&slot_patch);
-            let mut best_match: Option<(&IconTemplate, f32)> = None;
-            for tmpl in &templates {
-                let mut sc = score_template_against_patch(tmpl, &p_opp, &p_grad);
-                if tmpl.is_primary_cat {
-                    sc += 0.06;
-                }
-                if best_match.is_none_or(|(_, bsc)| sc > bsc) {
-                    best_match = Some((tmpl, sc));
-                }
-            }
+                // Match inner artwork against cached PoE 2 icon templates
+                let prepared = prepare_slot_patch(&slot_patch);
+                let best_match = match_best_template(templates, &prepared, 0.06);
 
-            let norm_rect = [
-                x0 as f32 / cw as f32,
-                y0 as f32 / ch as f32,
-                x1 as f32 / cw as f32,
-                y1 as f32 / ch as f32,
-            ];
+                let norm_rect = [
+                    x0 as f32 / cw as f32,
+                    y0 as f32 / ch as f32,
+                    x1 as f32 / cw as f32,
+                    y1 as f32 / ch as f32,
+                ];
 
-            if let Some((tmpl, raw_score)) = best_match {
-                let conf = raw_score.clamp(0.0, 1.0);
-                if conf >= 0.34 {
-                    slots.push(ParsedScreenshotSlot {
-                        name: tmpl.name.clone(),
-                        category: tmpl.category.clone(),
-                        icon: tmpl.icon.clone(),
-                        quantity: qty.max(1),
-                        unit_exalted: tmpl.unit_exalted,
-                        match_confidence: conf,
-                        qty_uncertain,
-                        norm_rect,
-                    });
+                if let Some((tmpl, raw_score)) = best_match {
+                    let conf = raw_score.clamp(0.0, 1.0);
+                    if conf >= 0.34 {
+                        slots.push(ParsedScreenshotSlot {
+                            name: tmpl.name.clone(),
+                            category: tmpl.category.clone(),
+                            icon: tmpl.icon.clone(),
+                            quantity: qty.max(1),
+                            unit_exalted: tmpl.unit_exalted,
+                            match_confidence: conf,
+                            qty_uncertain,
+                            norm_rect,
+                        });
+                    }
                 }
             }
         }
     }
+
+    let template_count = templates_opt.as_ref().map_or(0, Vec::len);
 
     // Build crisp 320px preview thumbnail of the cropped stash canvas for interactive review
     let prev_side = cw.max(ch).min(320);
@@ -2026,7 +2262,7 @@ pub fn parse_poe2_stash_screenshot_bytes(
         preview_image,
         slots,
         detected_slot_count,
-        template_count: templates.len(),
+        template_count,
         elapsed_ms: t0.elapsed().as_millis() as u64,
     })
 }
@@ -2035,7 +2271,7 @@ pub fn parse_poe2_stash_screenshot_bytes(
 pub fn pick_screenshot_file_dialog() -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     {
-        if let Ok(out) = std::process::Command::new("zenity")
+        match std::process::Command::new("zenity")
             .args([
                 "--file-selection",
                 "--title=Select PoE 2 Stash Screenshot",
@@ -2043,12 +2279,18 @@ pub fn pick_screenshot_file_dialog() -> Option<PathBuf> {
             ])
             .output()
         {
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !s.is_empty() {
-                    return Some(PathBuf::from(s));
+            Ok(out) => {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !s.is_empty() {
+                        return Some(PathBuf::from(s));
+                    }
                 }
+                // User dismissed `zenity` (exit code 1): do not open a second `kdialog` picker.
+                return None;
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
         }
         if let Ok(out) = std::process::Command::new("kdialog")
             .args([
@@ -2119,11 +2361,21 @@ pub fn read_clipboard_image_bytes() -> Result<Vec<u8>> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        static CLIP_SEQ: AtomicU64 = AtomicU64::new(1);
+        struct TempFileGuard(PathBuf);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
         let tmp = std::env::temp_dir().join(format!(
-            "poe-wealth-clip-{}.png",
-            std::process::id()
+            "poe-wealth-clip-{}-{}.png",
+            std::process::id(),
+            CLIP_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
+        let _guard = TempFileGuard(tmp.clone());
         let tmp_str = tmp.to_string_lossy().replace('\'', "''");
         let ps = format!(
             "Add-Type -AssemblyName System.Windows.Forms; $img = [System.Windows.Forms.Clipboard]::GetImage(); if ($img -ne $null) {{ $img.Save('{tmp_str}', [System.Drawing.Imaging.ImageFormat]::Png); Write-Output 'OK' }}"
@@ -2134,9 +2386,7 @@ pub fn read_clipboard_image_bytes() -> Result<Vec<u8>> {
             .output()
             .context("Failed reading Windows clipboard")?;
         if out.status.success() && tmp.exists() {
-            let bytes = std::fs::read(&tmp);
-            let _ = std::fs::remove_file(&tmp);
-            if let Ok(b) = bytes {
+            if let Ok(b) = std::fs::read(&tmp) {
                 if b.len() > 64 {
                     return Ok(b);
                 }
@@ -2300,9 +2550,9 @@ mod tests {
         let (qty, _) = read_slot_stack_count(&patch);
         assert_eq!(qty, 15);
 
-        let (p_opp, p_grad) = patch_opp_and_grad(&patch);
-        let s_gold = score_template_against_patch(&t_gold, &p_opp, &p_grad);
-        let s_cyan = score_template_against_patch(&t_cyan, &p_opp, &p_grad);
+        let prepared = prepare_slot_patch(&patch);
+        let s_gold = score_template_against_prepared(&t_gold, &prepared);
+        let s_cyan = score_template_against_prepared(&t_cyan, &prepared);
         assert!(
             s_gold > 0.70 && s_gold > s_cyan + 0.25,
             "Expected golden orb to clearly outscore cyan gem: gold={s_gold:.3}, cyan={s_cyan:.3}"
