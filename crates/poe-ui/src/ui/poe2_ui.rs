@@ -1320,6 +1320,7 @@ impl PoeWealthApp {
                     );
                     if has_tabs {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
                             let new_btn = egui::Button::new(
                                 RichText::new(if self.poe2_ui.new_tab_open {
                                     "Close"
@@ -1334,6 +1335,45 @@ impl PoeWealthApp {
                             .min_size(Vec2::new(54.0, 24.0));
                             if ui.add(new_btn).clicked() {
                                 self.poe2_ui.new_tab_open = !self.poe2_ui.new_tab_open;
+                            }
+
+                            let all_active = !self.poe2_ui.filter_to_selected_tab
+                                && included_cnt == total_tabs;
+                            let all_btn = egui::Button::new(
+                                RichText::new("All")
+                                    .font(Self::font_semibold(10.5))
+                                    .color(if all_active {
+                                        TEXT_PRIMARY
+                                    } else {
+                                        TEXT_SECONDARY
+                                    }),
+                            )
+                            .fill(if all_active {
+                                ModeTheme::poe2().selection_bg
+                            } else {
+                                BG_CARD_ALT
+                            })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if all_active {
+                                    POE2_ACCENT
+                                } else {
+                                    BORDER_SUBTLE
+                                },
+                            ))
+                            .min_size(Vec2::new(34.0, 24.0));
+                            if ui
+                                .add(all_btn)
+                                .on_hover_text("Select and display all virtual tabs at once")
+                                .clicked()
+                            {
+                                for t in state.poe2_tabs.iter().filter(|t| !t.included) {
+                                    self.handle.send(TrackerCommand::TogglePoe2TabIncluded {
+                                        tab_id: t.id.clone(),
+                                        included: true,
+                                    });
+                                }
+                                self.poe2_ui.filter_to_selected_tab = false;
                             }
                         });
                     }
@@ -6118,9 +6158,33 @@ mod tests {
             "Clicking Socketables card must show only Socketables items; saw: {t2:?}"
         );
 
-        // 3. Clicking "All Tabs" shows items across both tabs
-        let all_pos = find_text_center(&f2.shapes, "All Tabs").expect("All Tabs toggle must render");
-        let f3 = click_at(&mut app, &state, all_pos);
+        // 3. Clicking the virtual tabs rail "All" button (next to "+ New") checks any unchecked
+        // tabs and displays all tabs together, aligned on the exact same row as "+ New"
+        state.poe2_tabs = std::sync::Arc::new({
+            let mut tabs = (*state.poe2_tabs).clone();
+            tabs[2].included = false;
+            tabs
+        });
+        let f2b = run_frame(&mut app, &state, Vec::new());
+        let all_rail_pos =
+            find_text_center(&f2b.shapes, "All").expect("Virtual tabs All button must render");
+        let new_rail_pos =
+            find_text_center(&f2b.shapes, "+ New").expect("+ New button must render");
+        assert!(
+            (all_rail_pos.y - new_rail_pos.y).abs() <= 1.5 && all_rail_pos.x < new_rail_pos.x,
+            "All button must sit immediately left of + New on the same centerline: all={all_rail_pos:?}, new={new_rail_pos:?}"
+        );
+        let f3 = click_at(&mut app, &state, all_rail_pos);
+        match cmd_rx
+            .try_recv()
+            .expect("All button must dispatch TogglePoe2TabIncluded for unchecked tab")
+        {
+            TrackerCommand::TogglePoe2TabIncluded { tab_id, included } => {
+                assert_eq!(tab_id, "p2_deli");
+                assert!(included);
+            }
+            other => panic!("Unexpected command: {other:?}"),
+        }
         let t3 = collect_texts(&f3.shapes);
         assert!(t3.iter().any(|s| s == "Divine Orb") && t3.iter().any(|s| s == "Greater Body Rune"));
 
