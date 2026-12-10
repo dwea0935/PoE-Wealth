@@ -6360,3 +6360,226 @@ fn poe2_virtual_tabs_header_never_overlaps_in_en_uk_ru() {
         );
     }
 }
+
+#[test]
+fn poe1_stash_clear_button_english_categories_status_banner_and_zero_gain_eta_work() {
+    use std::sync::Arc;
+
+    let ctx = egui::Context::default();
+    install_crisp_fonts(&ctx);
+    apply_obsidian_theme(&ctx);
+    let mut app = make_test_app();
+    app.game_mode = GameMode::Poe1;
+    app.active_tab = NavTab::Inventory;
+
+    {
+        let mut st = app.handle.state.lock();
+        st.config.tracked_tab_ids = vec!["tab1".to_string()];
+        st.busy_message = None;
+        st.sync_progress = None;
+        st.last_error = None;
+        st.status_banner =
+            "Synced 46436 Covens prices from poe.ninja (1 div = 245.2c)".to_string();
+        st.stash_tabs = Arc::new(vec![crate::poe_api::StashTabMeta {
+            id: "tab1".to_string(),
+            name: "Currency".to_string(),
+            index: 0,
+            tab_type: "CurrencyStash".to_string(),
+            colour: Some(crate::poe_api::TabColour {
+                r: 200,
+                g: 160,
+                b: 80,
+            }),
+            hidden: false,
+        }]);
+        st.tab_item_counts = Arc::new(HashMap::from([("tab1".to_string(), 12usize)]));
+        let mk_item = |name: &str, category: &str, total_chaos: f64| crate::tracker::PricedItemRow {
+            name: name.to_string(),
+            base_type: name.to_string(),
+            category: category.to_string(),
+            source_tab: "Currency".to_string(),
+            tab_id: "tab1".to_string(),
+            quantity: 1,
+            unit_chaos: total_chaos,
+            total_chaos,
+            change_7d_pct: None,
+            sparkline: Vec::new(),
+            frame_type: 5,
+            links: 0,
+            ilvl: 0,
+            corrupted: false,
+            identified: true,
+            gem_level: None,
+            gem_quality: None,
+            map_tier: None,
+            map_hint: None,
+            variant_label: String::new(),
+            icon: String::new(),
+            tooltip: crate::poe_api::ItemTooltipData::default(),
+        };
+        st.items = Arc::new(vec![
+            mk_item("Divine Orb", "Currency", 245.0),
+            mk_item("Coven Heart", "Viscera", 500.0),
+        ]);
+        let now = Utc::now();
+        st.net_worth_history = Arc::new(vec![
+            crate::tracker::NetWorthPoint {
+                timestamp: now - chrono::Duration::minutes(40),
+                total_chaos: 10_000.0,
+                divine_chaos: 245.0,
+                stash_chaos: 10_000.0,
+                backpack_chaos: 0.0,
+                item_count: 10,
+            },
+            crate::tracker::NetWorthPoint {
+                timestamp: now,
+                total_chaos: 10_000.0,
+                divine_chaos: 245.0,
+                stash_chaos: 10_000.0,
+                backpack_chaos: 0.0,
+                item_count: 10,
+            },
+        ]);
+        st.total_chaos = 10_000.0;
+        st.hourly_rate_chaos = 0.0;
+        st.goals = Arc::new(vec![TrackedGoal {
+            id: 1,
+            league: "Covens".to_string(),
+            name: "Original Sin".to_string(),
+            variant: String::new(),
+            raw_category: "UniqueAccessory".to_string(),
+            target_qty: 1,
+            is_active_goal: true,
+            notify_on_reach: false,
+            notified_reached: false,
+            added_at: now,
+            icon: String::new(),
+            base_type: "Amethyst Ring".to_string(),
+            level_required: Some(52),
+            item_class: 3,
+            properties: Vec::new(),
+            enchant_mods: Vec::new(),
+            implicit_mods: Vec::new(),
+            explicit_mods: Vec::new(),
+            mutated_mods: Vec::new(),
+            sec_descr: String::new(),
+            corrupted: false,
+            flavour_text: String::new(),
+            description: String::new(),
+            tooltip_rev: crate::goals::GOAL_TOOLTIP_REV,
+            listing_count: 12,
+            last_unit_chaos: 450_000.0,
+            history: Vec::new(),
+        }]);
+    }
+
+    fn walk_texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::Shape::Text(t) => {
+                out.push((t.galley.text().trim().to_string(), shape.visual_bounding_rect()));
+            }
+            egui::Shape::Vec(v) => {
+                for ch in v {
+                    walk_texts(ch, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let min_sz = Vec2::new(1024.0, 680.0);
+    for (idx, &lang) in AppLanguage::ALL.iter().enumerate() {
+        app.handle.state.lock().config.language = lang;
+        app.draft_cfg.language = lang;
+        let state = app.handle.state.lock().clone();
+
+        // 1. Stash tab: 3 rail buttons fit inside left rail without clipping/overlap, categories stay English, header status is localized
+        let out = ctx.run(
+            egui::RawInput {
+                time: Some(3.0 + idx as f64 * 0.2),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, min_sz)),
+                ..Default::default()
+            },
+            |ctx| {
+                app.render_top_panels(ctx, &state);
+                egui::CentralPanel::default().show(ctx, |ui| app.render_inventory(ui, &state));
+            },
+        );
+        let mut texts = Vec::new();
+        for cs in &out.shapes {
+            walk_texts(&cs.shape, &mut texts);
+        }
+        let all_lbl = t(lang, "common.all");
+        let ne_lbl = t(lang, "stash.non_empty");
+        let clr_lbl = t(lang, "stash.clear_all");
+        let all_r = texts
+            .iter()
+            .find(|(s, r)| s == all_lbl && r.left() < 260.0)
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| panic!("Missing All button {all_lbl:?} in {lang:?}"));
+        let ne_r = texts
+            .iter()
+            .find(|(s, r)| s == ne_lbl && r.left() < 260.0)
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| panic!("Missing Non-empty button {ne_lbl:?} in {lang:?}"));
+        let clr_r = texts
+            .iter()
+            .find(|(s, r)| s == clr_lbl && r.left() < 260.0)
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| panic!("Missing Clear button {clr_lbl:?} in {lang:?}"));
+        assert!(
+            all_r.right() < ne_r.left() && ne_r.right() < clr_r.left(),
+            "Stash rail buttons must not overlap in {lang:?}: all={all_r:?} ne={ne_r:?} clr={clr_r:?}"
+        );
+        assert!(
+            clr_r.right() <= 258.0,
+            "Stash Clear button {clr_r:?} must fit inside the left rail in {lang:?}"
+        );
+        assert!(
+            texts.iter().any(|(s, _)| s == "Viscera"),
+            "PoE item category 'Viscera' must stay in English in {lang:?}"
+        );
+        let expected_banner = crate::i18n::localize_status_banner(lang, &state.status_banner);
+        let banner_prefix: String = expected_banner.chars().take(20).collect();
+        assert!(
+            texts.iter().any(|(s, _)| s.starts_with(&banner_prefix)),
+            "Top-right status banner must be localized in {lang:?}; expected prefix {banner_prefix:?}"
+        );
+
+        // 2. Goals tab: 2+ flat snapshots show localized NoRecentGain instead of English basis text
+        app.selected_goal_id = Some(1);
+        let gout = ctx.run(
+            egui::RawInput {
+                time: Some(3.1 + idx as f64 * 0.2),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, min_sz)),
+                ..Default::default()
+            },
+            |ctx| {
+                app.render_top_panels(ctx, &state);
+                egui::CentralPanel::default().show(ctx, |ui| app.render_goals(ui, &state));
+            },
+        );
+        let mut gtexts = Vec::new();
+        for cs in &gout.shapes {
+            walk_texts(&cs.shape, &mut gtexts);
+        }
+        assert!(
+            gtexts.iter().any(|(s, _)| s == t(lang, "goals.eta_no_gain")),
+            "Goals card must show localized NoRecentGain in {lang:?}"
+        );
+        assert!(
+            gtexts
+                .iter()
+                .any(|(s, _)| s == t(lang, "goals.basis_no_recent_gain")),
+            "Goals basis label must be localized in {lang:?}"
+        );
+        if lang != AppLanguage::English {
+            assert!(
+                !gtexts
+                    .iter()
+                    .any(|(s, _)| s.contains("Need 2+ positive snapshots")),
+                "Must never leak untranslated English ETA basis string in {lang:?}"
+            );
+        }
+    }
+}

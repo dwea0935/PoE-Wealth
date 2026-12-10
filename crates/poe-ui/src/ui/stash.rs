@@ -70,6 +70,7 @@ impl PoeWealthApp {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.spacing_mut().button_padding.x = 5.0;
                     if ui
                         .small_button(t(lang, "common.all"))
                         .on_hover_text(t(lang, "stash.tip_check_all"))
@@ -100,7 +101,7 @@ impl PoeWealthApp {
                         self.filter_tab_id = None;
                     }
                     if ui
-                        .small_button(t(lang, "common.none"))
+                        .small_button(t(lang, "stash.clear_all"))
                         .on_hover_text(t(lang, "stash.tip_uncheck_all"))
                         .clicked()
                     {

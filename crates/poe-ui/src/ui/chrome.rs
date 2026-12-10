@@ -1913,12 +1913,12 @@ impl PoeWealthApp {
                                 );
                                 let show_oauth_badge = !vis.header_oauth_badge.is_hidden;
                                 let (tag_str, tag_col) = if show_oauth_badge && state.oauth_connected {
-                                    ("[OAuth 2.1]", ACCENT_GREEN)
+                                    ("[OAuth 2.1]".to_string(), ACCENT_GREEN)
                                 } else {
-                                    ("[PoE 2 Ready]", POE2_ACCENT)
+                                    (t(lang, "header.poe2_ready_tag").to_string(), POE2_ACCENT)
                                 };
                                 let tag_galley = ui.painter().layout_no_wrap(
-                                    tag_str.to_string(),
+                                    tag_str,
                                     mono_status_font.clone(),
                                     tag_col,
                                 );
@@ -1955,7 +1955,10 @@ impl PoeWealthApp {
                                         TEXT_SECONDARY,
                                     )
                                 } else {
-                                    (state.poe2_status_banner.clone(), TEXT_SECONDARY)
+                                    (
+                                        localize_status_banner(lang, &state.poe2_status_banner),
+                                        TEXT_SECONDARY,
+                                    )
                                 };
                                 let msg_max_w = (tag_x - BTN_GAP - status_row_rect.left()).max(40.0);
                                 let mut msg_job = egui::text::LayoutJob::single_section(
@@ -1991,43 +1994,66 @@ impl PoeWealthApp {
                                 || trade_pacing;
 
                             let (msg, col) = if let Some(busy_s) = &state.busy_message {
+                                let busy_loc = localize_status_banner(lang, busy_s);
                                 if stash_pacing {
                                     let reason = state
                                         .quota
                                         .pacing_reason
                                         .as_deref()
-                                        .unwrap_or("GGG rate window");
+                                        .map(|r| localize_status_banner(lang, r))
+                                        .unwrap_or_else(|| {
+                                            t(lang, "header.ggg_rate_window").to_string()
+                                        });
+                                    let secs = format!("{:.0}", state.quota.waiting_secs.ceil());
                                     (
-                                        format!(
-                                            "{busy_s}  |  waiting {:.0}s for {reason}",
-                                            state.quota.waiting_secs.ceil()
+                                        tf(
+                                            lang,
+                                            "header.waiting_for_window",
+                                            &[
+                                                ("prefix", &busy_loc),
+                                                ("secs", &secs),
+                                                ("reason", &reason),
+                                            ],
                                         ),
                                         ACCENT_AMBER,
                                     )
                                 } else {
-                                    (busy_s.clone(), ACCENT_GOLD)
+                                    (busy_loc, ACCENT_GOLD)
                                 }
                             } else if trade_pacing {
                                 let reason = state
                                     .trade_quota
                                     .pacing_reason
                                     .as_deref()
-                                    .unwrap_or("GGG Trade rate window");
+                                    .map(|r| localize_status_banner(lang, r))
+                                    .unwrap_or_else(|| {
+                                        t(lang, "header.ggg_trade_window").to_string()
+                                    });
                                 let prefix = state
                                     .trade_busy_message
                                     .as_deref()
-                                    .unwrap_or("GGG Trade API throttled");
+                                    .map(|p| localize_status_banner(lang, p))
+                                    .unwrap_or_else(|| {
+                                        t(lang, "header.ggg_trade_throttled").to_string()
+                                    });
+                                let secs = format!("{:.0}", state.trade_quota.waiting_secs.ceil());
                                 (
-                                    format!(
-                                        "{prefix}  |  waiting {:.0}s for {reason}",
-                                        state.trade_quota.waiting_secs.ceil()
+                                    tf(
+                                        lang,
+                                        "header.waiting_for_window",
+                                        &[
+                                            ("prefix", &prefix),
+                                            ("secs", &secs),
+                                            ("reason", &reason),
+                                        ],
                                     ),
                                     ACCENT_AMBER,
                                 )
                             } else if trade_active {
                                 let label = state
                                     .trade_busy_message
-                                    .clone()
+                                    .as_deref()
+                                    .map(|p| localize_status_banner(lang, p))
                                     .unwrap_or_else(|| t(lang, "header.querying_trade").to_string());
                                 (label, ACCENT_GOLD)
                             } else if state.character_gear_loading {
@@ -2040,9 +2066,9 @@ impl PoeWealthApp {
                                     ACCENT_GOLD,
                                 )
                             } else if let Some(err_s) = &state.last_error {
-                                (err_s.clone(), ACCENT_RED)
+                                (localize_status_banner(lang, err_s), ACCENT_RED)
                             } else {
-                                (state.status_banner.clone(), TEXT_SECONDARY)
+                                (localize_status_banner(lang, &state.status_banner), TEXT_SECONDARY)
                             };
 
                             let show_trade_quota = trade_pacing

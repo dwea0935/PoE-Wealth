@@ -55,6 +55,34 @@ fn estimates_farming_eta_from_recent_db_snapshots() {
     let short_est = estimate_goal_eta(12_090.0, 10_190.0, &short_snaps, 0.0);
     assert!((short_est.chaos_per_hour.unwrap() - 190.0).abs() < 0.1);
     assert!((short_est.eta_hours.unwrap() - 10.0).abs() < 0.05);
+    assert_eq!(short_est.basis, EtaBasis::SnapshotRate { count: 2 });
+
+    // Flat/negative last-hour snapshots with 2+ intervals report NoRecentGain (not NeedSnapshots)
+    let flat_snaps = vec![
+        NetWorthPoint {
+            timestamp: now - ChronoDuration::minutes(40),
+            total_chaos: 10_000.0,
+            divine_chaos: 190.0,
+            stash_chaos: 10_000.0,
+            backpack_chaos: 0.0,
+            item_count: 10,
+        },
+        NetWorthPoint {
+            timestamp: now,
+            total_chaos: 9_980.0,
+            divine_chaos: 190.0,
+            stash_chaos: 9_980.0,
+            backpack_chaos: 0.0,
+            item_count: 10,
+        },
+    ];
+    let flat_est = estimate_goal_eta(20_000.0, 9_980.0, &flat_snaps, 0.0);
+    assert!(flat_est.eta_hours.is_none());
+    assert_eq!(flat_est.basis, EtaBasis::NoRecentGain);
+
+    let single_est = estimate_goal_eta(20_000.0, 9_980.0, &flat_snaps[..1], 0.0);
+    assert!(single_est.eta_hours.is_none());
+    assert_eq!(single_est.basis, EtaBasis::NeedSnapshots);
 }
 
 #[test]

@@ -31,8 +31,8 @@ use crate::config::{
     default_currency_rate_pairs, guess_client_log_path, save_window_ini, AppConfig,
     CurrencyRatePair, GameMode, WindowGeometry,
 };
-use crate::goals::{estimate_goal_eta, format_eta_hours, GoalHistoryPoint, TrackedGoal};
-use crate::i18n::{t, t_category, tf, AppLanguage};
+use crate::goals::{estimate_goal_eta, EtaBasis, GoalHistoryPoint, TrackedGoal};
+use crate::i18n::{localize_status_banner, t, t_category, tf, AppLanguage};
 use crate::icons::{
     official_stash_tab_icon_url, IconCache, POE_DIV_CARD_FRAME_URL, POE_DIV_CARD_SEP_URL,
 };

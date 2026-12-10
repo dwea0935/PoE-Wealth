@@ -25,11 +25,21 @@ pub use poe2_goals::{
     POE2_MAGES_LEGACIES,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EtaBasis {
+    Affordable,
+    SessionRate,
+    SnapshotRate { count: usize },
+    NoRecentGain,
+    NeedSnapshots,
+}
+
 pub struct GoalEtaEstimate {
     pub remaining_chaos: f64,
     pub progress_frac: f32,
     pub chaos_per_hour: Option<f64>,
     pub eta_hours: Option<f64>,
+    pub basis: EtaBasis,
     pub basis_label: String,
 }
 
@@ -53,6 +63,7 @@ pub fn estimate_goal_eta(
             progress_frac: 1.0,
             chaos_per_hour: None,
             eta_hours: Some(0.0),
+            basis: EtaBasis::Affordable,
             basis_label: "Budget covers target price".to_string(),
         };
     }
@@ -64,6 +75,7 @@ pub fn estimate_goal_eta(
             progress_frac,
             chaos_per_hour: Some(session_chaos_per_hour),
             eta_hours: Some(eta_h),
+            basis: EtaBasis::SessionRate,
             basis_label: "Based on normalized 1h farming rate".to_string(),
         };
     }
@@ -112,16 +124,29 @@ pub fn estimate_goal_eta(
             progress_frac,
             chaos_per_hour: Some(c_hr),
             eta_hours: Some(eta_h),
+            basis: EtaBasis::SnapshotRate { count: pts },
             basis_label: format!("Based on normalized 1h ({pts} DB snapshots)"),
         };
     }
 
-    GoalEtaEstimate {
-        remaining_chaos: remaining,
-        progress_frac,
-        chaos_per_hour: None,
-        eta_hours: None,
-        basis_label: "Need 2+ positive snapshots in the last hour".to_string(),
+    if snapshots.len() >= 2 {
+        GoalEtaEstimate {
+            remaining_chaos: remaining,
+            progress_frac,
+            chaos_per_hour: None,
+            eta_hours: None,
+            basis: EtaBasis::NoRecentGain,
+            basis_label: "No positive currency gain in the last hour".to_string(),
+        }
+    } else {
+        GoalEtaEstimate {
+            remaining_chaos: remaining,
+            progress_frac,
+            chaos_per_hour: None,
+            eta_hours: None,
+            basis: EtaBasis::NeedSnapshots,
+            basis_label: "Need 2+ positive snapshots in the last hour".to_string(),
+        }
     }
 }
 

@@ -1475,7 +1475,8 @@ impl PoeWealthApp {
                                                     ACCENT_GREEN,
                                                 ),
                                                 Some(h) => {
-                                                    let eta_s = format_eta_hours(h);
+                                                    let eta_s =
+                                                        format_eta_hours_localized(lang, h);
                                                     (
                                                         tf(
                                                             lang,
@@ -1485,6 +1486,10 @@ impl PoeWealthApp {
                                                         accent,
                                                     )
                                                 }
+                                                None if eta.basis == EtaBasis::NoRecentGain => (
+                                                    t(lang, "goals.eta_no_gain").to_string(),
+                                                    TEXT_MUTED,
+                                                ),
                                                 None => (
                                                     t(lang, "goals.eta_pending").to_string(),
                                                     TEXT_MUTED,
@@ -1510,6 +1515,8 @@ impl PoeWealthApp {
                                                 t(lang, "goals.ready_to_trade").to_string()
                                             } else if let Some(c_hr) = eta.chaos_per_hour {
                                                 format!("{:.1} div/hr", c_hr / div_rate)
+                                            } else if eta.basis == EtaBasis::NoRecentGain {
+                                                t(lang, "goals.no_recent_gain_short").to_string()
                                             } else if is_poe2 {
                                                 t(lang, "goals.stash_sync_pending").to_string()
                                             } else {
@@ -1718,10 +1725,13 @@ impl PoeWealthApp {
                             // Stack 3: Progress Bar with Percentage
                             ui.horizontal(|ui| {
                                 ui.set_min_height(15.0);
-                                let basis_txt = if is_poe2 && eta.chaos_per_hour.is_none() {
-                                    t(lang, "goals.live_poe2_target")
+                                let basis_txt = if is_poe2
+                                    && eta.chaos_per_hour.is_none()
+                                    && eta.basis == EtaBasis::NeedSnapshots
+                                {
+                                    t(lang, "goals.live_poe2_target").to_string()
                                 } else {
-                                    eta.basis_label.as_str()
+                                    format_eta_basis_localized(lang, eta.basis)
                                 };
                                 ui.add(
                                     egui::Label::new(
@@ -2386,5 +2396,43 @@ impl PoeWealthApp {
             .collect();
         parts.join(", ")
     }
+}
 
+fn format_eta_hours_localized(lang: AppLanguage, hours: f64) -> String {
+    if hours <= 0.01 {
+        return t(lang, "goals.can_buy_now").to_string();
+    }
+    let total_mins = (hours * 60.0).round() as u64;
+    if total_mins < 60 {
+        let m = total_mins.max(1).to_string();
+        return tf(lang, "goals.eta_m", &[("m", &m)]);
+    }
+    let h = total_mins / 60;
+    let m = total_mins % 60;
+    if h < 48 {
+        let hs = h.to_string();
+        if m == 0 {
+            tf(lang, "goals.eta_h", &[("h", &hs)])
+        } else {
+            let ms = m.to_string();
+            tf(lang, "goals.eta_hm", &[("h", &hs), ("m", &ms)])
+        }
+    } else {
+        let ds = (h / 24).to_string();
+        let hs = (h % 24).to_string();
+        tf(lang, "goals.eta_dh", &[("d", &ds), ("h", &hs)])
+    }
+}
+
+fn format_eta_basis_localized(lang: AppLanguage, basis: EtaBasis) -> String {
+    match basis {
+        EtaBasis::Affordable => t(lang, "goals.basis_affordable").to_string(),
+        EtaBasis::SessionRate => t(lang, "goals.basis_session").to_string(),
+        EtaBasis::SnapshotRate { count } => {
+            let cnt = count.to_string();
+            tf(lang, "goals.basis_snapshots", &[("count", &cnt)])
+        }
+        EtaBasis::NoRecentGain => t(lang, "goals.basis_no_recent_gain").to_string(),
+        EtaBasis::NeedSnapshots => t(lang, "goals.basis_need_snapshots").to_string(),
+    }
 }
