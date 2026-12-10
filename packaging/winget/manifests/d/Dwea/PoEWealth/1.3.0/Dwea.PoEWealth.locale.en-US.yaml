@@ -1,0 +1,30 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+
+PackageIdentifier: Dwea.PoEWealth
+PackageVersion: 1.3.0
+PackageLocale: en-US
+Publisher: Dwea
+PublisherUrl: https://poewealth.cc
+PublisherSupportUrl: https://github.com/dwea0935/PoE-Wealth/issues
+PrivacyUrl: https://poewealth.cc/privacy
+Author: Dwea
+PackageName: PoE Wealth
+PackageUrl: https://poewealth.cc
+License: MIT
+LicenseUrl: https://github.com/dwea0935/PoE-Wealth/blob/main/LICENSE
+ShortDescription: Native Rust net-worth, stash valuation, economy snapshot, and chase-item goal tracker for Path of Exile 1 & 2.
+Description: |-
+  PoE Wealth is a standalone, local-first desktop wealth and economy tracker for Path of Exile 1 and Path of Exile 2 built in Rust.
+  Track stash valuation, Item Flow vs. Price Changes snapshots, character gear estimates, chase-item goals, and opt-in offline PoE 2 screenshot stash scanning with zero telemetry.
+Moniker: poe-wealth
+Tags:
+- path-of-exile
+- path-of-exile-2
+- poe
+- poe2
+- economy
+- tracker
+- rust
+ReleaseNotesUrl: https://github.com/dwea0935/PoE-Wealth/releases/tag/v1.3.0
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

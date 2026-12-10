@@ -316,7 +316,7 @@ impl PoeWealthApp {
     }
 
 
-    pub(super) fn render_folder_tabs(&mut self, ui: &mut egui::Ui, _state: &TrackerState) {
+    pub(super) fn render_folder_tabs(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
         let full_rect = ui.max_rect();
         let shelf_y = full_rect.bottom();
 
@@ -588,6 +588,7 @@ impl PoeWealthApp {
         }
 
         // 4. Right-aligned 1-click `[ PoE 1 | PoE 2 ]` game mode segmented toggle on the folder-tab strip
+        //    plus optional update status pill (`Update vX.Y.Z` / `Restart vX.Y.Z`) immediately to its left.
         let switch_w = 122.0_f32;
         let switch_h = 24.0_f32;
         if full_rect.right() - strip_right >= switch_w + 16.0 {
@@ -596,6 +597,99 @@ impl PoeWealthApp {
                 egui::pos2((full_rect.right() - switch_w).round(), switch_y),
                 Vec2::new(switch_w, switch_h),
             );
+
+            // Optional sleek update notification pill to the left of the PoE 1 / PoE 2 switcher
+            let pill_spec: Option<(String, Color32, Color32, Color32, &'static str)> =
+                match &state.update_status {
+                    crate::updater::UpdateInstallStatus::Available(info) => Some((
+                        format!("Update v{}", info.version),
+                        mode_accent,
+                        Color32::from_rgba_unmultiplied(
+                            mode_accent.r(),
+                            mode_accent.g(),
+                            mode_accent.b(),
+                            26,
+                        ),
+                        mode_accent,
+                        "A newer PoE Wealth release is available. Click to view release notes and update options.",
+                    )),
+                    crate::updater::UpdateInstallStatus::Installing { version, .. } => Some((
+                        format!("Updating v{version}..."),
+                        mode_accent,
+                        Color32::from_rgba_unmultiplied(
+                            mode_accent.r(),
+                            mode_accent.g(),
+                            mode_accent.b(),
+                            22,
+                        ),
+                        BORDER_STRONG,
+                        "Downloading and verifying release checksums...",
+                    )),
+                    crate::updater::UpdateInstallStatus::ReadyToRestart { version, .. } => Some((
+                        format!("Restart v{version}"),
+                        ACCENT_GREEN,
+                        Color32::from_rgba_unmultiplied(
+                            ACCENT_GREEN.r(),
+                            ACCENT_GREEN.g(),
+                            ACCENT_GREEN.b(),
+                            28,
+                        ),
+                        ACCENT_GREEN,
+                        "Update installed atomically. Click to restart PoE Wealth into the new version.",
+                    )),
+                    _ => None,
+                };
+            if let Some((pill_txt, fg_col, bg_col, stroke_col, tip)) = pill_spec {
+                let pill_font = Self::font_semibold(10.5);
+                let pill_galley = ui
+                    .painter()
+                    .layout_no_wrap(pill_txt, pill_font, fg_col);
+                let pill_w = (pill_galley.size().x + 18.0).ceil();
+                let avail_gap = switch_rect.left() - 8.0 - strip_right;
+                if avail_gap >= pill_w + 8.0 {
+                    let pill_rect = egui::Rect::from_min_size(
+                        egui::pos2((switch_rect.left() - 8.0 - pill_w).round(), switch_y),
+                        Vec2::new(pill_w, switch_h),
+                    );
+                    let resp = ui.interact(
+                        pill_rect,
+                        egui::Id::new("header_update_status_pill"),
+                        egui::Sense::click(),
+                    );
+                    let fill = if resp.hovered() {
+                        Color32::from_rgba_unmultiplied(
+                            fg_col.r(),
+                            fg_col.g(),
+                            fg_col.b(),
+                            42,
+                        )
+                    } else {
+                        bg_col
+                    };
+                    ui.painter().rect(
+                        pill_rect,
+                        CornerRadius::same(4),
+                        fill,
+                        Stroke::new(1.0_f32, stroke_col),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().galley(
+                        egui::pos2(
+                            (pill_rect.center().x - pill_galley.size().x * 0.5).round(),
+                            (pill_rect.center().y - pill_galley.size().y * 0.5).round(),
+                        ),
+                        pill_galley,
+                        fg_col,
+                    );
+                    if resp.on_hover_text(tip).clicked() {
+                        self.update_modal_open = true;
+                        self.update_action_notice = None;
+                        self.changelog_open = false;
+                        self.credits_open = false;
+                        self.privacy_open = false;
+                    }
+                }
+            }
             let inner_pad = 2.0_f32;
             let seg_w = (switch_rect.width() - inner_pad * 2.0) * 0.5;
             let seg_h = switch_rect.height() - inner_pad * 2.0;
@@ -2336,8 +2430,9 @@ impl PoeWealthApp {
         )
     }
 
-    pub(super) fn render_about_footer_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
+    pub(super) fn render_about_footer_bar(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
+        let mode_accent = self.active_mode_accent();
+        ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
             ui.label(
                 RichText::new(crate::app_info::APP_NAME)
@@ -2350,6 +2445,7 @@ impl PoeWealthApp {
                 self.changelog_open = true;
                 self.credits_open = false;
                 self.privacy_open = false;
+                self.update_modal_open = false;
             }
 
             ui.label(
@@ -2366,6 +2462,7 @@ impl PoeWealthApp {
                 self.credits_open = true;
                 self.changelog_open = false;
                 self.privacy_open = false;
+                self.update_modal_open = false;
             }
 
             ui.label(
@@ -2377,7 +2474,7 @@ impl PoeWealthApp {
             if Self::render_hyperlink_text(
                 ui,
                 "Privacy Policy",
-                "View local-only privacy policy and SignPath code signing policy",
+                "View local-only privacy policy and release verification policy",
             ) {
                 self.privacy_open = true;
                 self.policy_tab = PolicyTab::Privacy;
@@ -2385,6 +2482,7 @@ impl PoeWealthApp {
                 self.policy_tab_last_bounds = None;
                 self.changelog_open = false;
                 self.credits_open = false;
+                self.update_modal_open = false;
             }
 
             ui.label(
@@ -2412,6 +2510,97 @@ impl PoeWealthApp {
                 .font(Self::font_mono(10.5))
                 .color(TEXT_MUTED),
             );
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                let (upd_label, upd_col, upd_tip, trigger_check) = match &state.update_status {
+                    crate::updater::UpdateInstallStatus::Idle => (
+                        "Check for Updates".to_string(),
+                        Color32::from_rgb(196, 206, 222),
+                        "Check poewealth.cc/api/latest.json for a newer release",
+                        true,
+                    ),
+                    crate::updater::UpdateInstallStatus::Checking => (
+                        "Checking updates...".to_string(),
+                        TEXT_MUTED,
+                        "Checking poewealth.cc/api/latest.json...",
+                        false,
+                    ),
+                    crate::updater::UpdateInstallStatus::UpToDate { checked_at } => (
+                        format!("Up to date ({checked_at})"),
+                        ACCENT_GREEN,
+                        "Running the latest published release. Click to check again.",
+                        true,
+                    ),
+                    crate::updater::UpdateInstallStatus::Available(info) => (
+                        format!("Update v{}", info.version),
+                        mode_accent,
+                        "A newer release is available. Click to open update options.",
+                        false,
+                    ),
+                    crate::updater::UpdateInstallStatus::Installing { version, .. } => (
+                        format!("Updating v{version}..."),
+                        mode_accent,
+                        "Downloading and verifying SHA-256 checksums...",
+                        false,
+                    ),
+                    crate::updater::UpdateInstallStatus::ReadyToRestart { version, .. } => (
+                        format!("Restart to v{version}"),
+                        ACCENT_GREEN,
+                        "Update installed atomically. Click to restart.",
+                        false,
+                    ),
+                    crate::updater::UpdateInstallStatus::Error(_) => (
+                        "Update Check Failed".to_string(),
+                        ACCENT_RED,
+                        "Click to inspect error details or retry",
+                        false,
+                    ),
+                };
+
+                if Self::render_styled_hyperlink(
+                    ui,
+                    &upd_label,
+                    Self::font_mono(10.5),
+                    upd_col,
+                    mode_accent,
+                    upd_tip,
+                ) {
+                    self.update_modal_open = true;
+                    self.update_action_notice = None;
+                    self.changelog_open = false;
+                    self.credits_open = false;
+                    self.privacy_open = false;
+                    if trigger_check {
+                        self.handle.send(TrackerCommand::CheckForUpdates);
+                    }
+                }
+
+                ui.label(
+                    RichText::new("·")
+                        .font(Self::font_mono(10.5))
+                        .color(TEXT_MUTED),
+                );
+
+                let auto_on = state.config.auto_check_updates;
+                let auto_label = if auto_on {
+                    "Auto-check: On"
+                } else {
+                    "Auto-check: Off"
+                };
+                if Self::render_styled_hyperlink(
+                    ui,
+                    auto_label,
+                    Self::font_mono(10.5),
+                    if auto_on { mode_accent } else { TEXT_MUTED },
+                    mode_accent,
+                    "Opt-in startup check against poewealth.cc/api/latest.json (off by default)",
+                ) {
+                    let next = !auto_on;
+                    self.draft_cfg.auto_check_updates = next;
+                    self.handle.send(TrackerCommand::SetAutoCheckUpdates(next));
+                }
+            });
         });
     }
 
@@ -3172,8 +3361,8 @@ impl PoeWealthApp {
                                 ),
                                 PolicyTab::CodeSigning => (
                                     "code_signing_modal_scroll",
-                                    "SIGNPATH FOUNDATION CODE SIGNING",
-                                    "Windows Releases".to_string(),
+                                    "RELEASE VERIFICATION & CODE SIGNING",
+                                    "Unsigned · SHA-256 Verified".to_string(),
                                     crate::app_info::CODE_SIGNING_SUMMARY,
                                     crate::app_info::CODE_SIGNING_SECTIONS,
                                 ),
@@ -3243,6 +3432,639 @@ impl PoeWealthApp {
             },
         );
         self.privacy_open = open;
+    }
+
+    pub(super) fn render_update_modal(&mut self, ctx: &egui::Context, state: &TrackerState) {
+        let screen = ctx.screen_rect();
+        let modal_w = (screen.width() - 80.0).clamp(480.0, 620.0);
+        let modal_max_h = (screen.height() - 100.0).clamp(320.0, 560.0);
+        let accent = self.active_mode_accent();
+        let mut open = self.update_modal_open;
+
+        Self::render_modal_shell(
+            ctx,
+            "app_update_modal",
+            modal_w,
+            Some(modal_max_h),
+            Margin::same(18),
+            &mut open,
+            |ui, close_clicked| {
+                let body_w = modal_w - 36.0;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("APP UPDATES")
+                            .font(Self::font_semibold(12.0))
+                            .color(accent),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!("Installed v{}", crate::app_info::APP_VERSION))
+                            .font(Self::font_mono(10.5))
+                            .color(TEXT_MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if Self::render_modal_close_button(ui) {
+                            *close_clicked = true;
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+
+                let copied_recent = self
+                    .update_copied_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+                if copied_recent {
+                    ctx.request_repaint_after(Duration::from_millis(250));
+                }
+
+                let inner_card_w = (body_w - 26.0).max(240.0);
+                let mut send_cmd: Option<TrackerCommand> = None;
+                let mut copied_now = false;
+                let mut next_notice: Option<Option<(String, bool)>> = None;
+                let existing_notice = self.update_action_notice.clone();
+
+                self.render_modal_scroll_area(ui, "app_update_modal_scroll", modal_max_h - 110.0, |ui| {
+                    match &state.update_status {
+                        crate::updater::UpdateInstallStatus::Idle => {
+                            egui::Frame::new()
+                                .fill(BG_CARD)
+                                .corner_radius(CornerRadius::same(4))
+                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .inner_margin(Margin::same(12))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(inner_card_w);
+                                    ui.set_max_width(inner_card_w);
+                                    ui.label(
+                                        RichText::new("Check poewealth.cc/api/latest.json (with GitHub Releases fallback) for newer versions.")
+                                            .font(FontId::proportional(11.5))
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                    ui.add_space(10.0);
+                                    let btn = egui::Button::new(
+                                        RichText::new("Check for Updates")
+                                            .font(Self::font_semibold(11.5))
+                                            .color(accent),
+                                    )
+                                    .fill(BG_CARD_ALT)
+                                    .stroke(Stroke::new(1.0_f32, accent))
+                                    .min_size(Vec2::new(136.0, 28.0));
+                                    if ui.add(btn).clicked() {
+                                        send_cmd = Some(TrackerCommand::CheckForUpdates);
+                                    }
+                                });
+                        }
+                        crate::updater::UpdateInstallStatus::Checking => {
+                            egui::Frame::new()
+                                .fill(BG_CARD)
+                                .corner_radius(CornerRadius::same(4))
+                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .inner_margin(Margin::same(12))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(inner_card_w);
+                                    ui.set_max_width(inner_card_w);
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new("Checking poewealth.cc/api/latest.json...")
+                                                .font(FontId::proportional(11.5))
+                                                .color(TEXT_SECONDARY),
+                                        );
+                                    });
+                                });
+                        }
+                        crate::updater::UpdateInstallStatus::UpToDate { checked_at } => {
+                            egui::Frame::new()
+                                .fill(BG_CARD)
+                                .corner_radius(CornerRadius::same(4))
+                                .stroke(Stroke::new(1.0_f32, ACCENT_GREEN))
+                                .inner_margin(Margin::same(12))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(inner_card_w);
+                                    ui.set_max_width(inner_card_w);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "PoE Wealth v{} is up to date (checked at {checked_at}).",
+                                            crate::app_info::APP_VERSION
+                                        ))
+                                        .font(Self::font_semibold(11.5))
+                                        .color(ACCENT_GREEN),
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new("Check Again")
+                                                    .min_size(Vec2::new(98.0, 26.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            send_cmd = Some(TrackerCommand::CheckForUpdates);
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::Button::new("Open Releases Page")
+                                                    .min_size(Vec2::new(128.0, 26.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            ctx.open_url(egui::OpenUrl::new_tab(
+                                                crate::updater::GITHUB_RELEASES_PAGE_URL,
+                                            ));
+                                        }
+                                    });
+                                });
+                        }
+                        crate::updater::UpdateInstallStatus::Available(info) => {
+                            egui::Frame::new()
+                                .fill(BG_CARD)
+                                .corner_radius(CornerRadius::same(4))
+                                .stroke(Stroke::new(1.0_f32, accent))
+                                .inner_margin(Margin::same(12))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(inner_card_w);
+                                    ui.set_max_width(inner_card_w);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "UPDATE AVAILABLE · v{}",
+                                                info.version
+                                            ))
+                                            .font(Self::font_semibold(12.0))
+                                            .color(accent),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let pub_date = info
+                                                    .published_at
+                                                    .get(..10)
+                                                    .unwrap_or(&info.published_at);
+                                                if !pub_date.is_empty() {
+                                                    ui.label(
+                                                        RichText::new(pub_date)
+                                                            .font(Self::font_mono(10.5))
+                                                            .color(TEXT_MUTED),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    });
+                                    if !info.title.is_empty() {
+                                        ui.add_space(3.0);
+                                        ui.label(
+                                            RichText::new(&info.title)
+                                                .font(FontId::proportional(11.5))
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                    }
+
+                                    if !info.highlights.is_empty() {
+                                        ui.add_space(8.0);
+                                        let refs: Vec<&str> =
+                                            info.highlights.iter().map(String::as_str).collect();
+                                        Self::render_gold_bullet_list(ui, &refs, 2.0);
+                                    }
+
+                                    if let Some(sha) = info.platform_archive_sha256() {
+                                        ui.add_space(10.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("ARCHIVE SHA-256")
+                                                    .font(Self::font_semibold(9.5))
+                                                    .color(TEXT_MUTED),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if Self::render_hyperlink_text(
+                                                        ui,
+                                                        if copied_recent {
+                                                            "Copied!"
+                                                        } else {
+                                                            "Copy SHA-256"
+                                                        },
+                                                        "Copy official release archive SHA-256 checksum",
+                                                    ) {
+                                                        ctx.copy_text(sha.to_string());
+                                                        copied_now = true;
+                                                    }
+                                                    if !info.checksums_url.is_empty() {
+                                                        ui.label(
+                                                            RichText::new("·")
+                                                                .font(Self::font_mono(10.5))
+                                                                .color(TEXT_MUTED),
+                                                        );
+                                                        if Self::render_hyperlink_text(
+                                                            ui,
+                                                            "SHA256SUMS.txt",
+                                                            "Open published checksums file",
+                                                        ) {
+                                                            ctx.open_url(egui::OpenUrl::new_tab(
+                                                                &info.checksums_url,
+                                                            ));
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(2.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(sha)
+                                                    .font(Self::font_mono(10.0))
+                                                    .color(TEXT_SECONDARY),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+
+                                    ui.add_space(10.0);
+                                    ui.separator();
+                                    ui.add_space(8.0);
+
+                                    #[cfg(target_os = "linux")]
+                                    {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new("Linux atomic update downloads the official archive over HTTPS, verifies both archive and extracted ELF binary SHA-256 checksums, and atomically replaces the executable.")
+                                                    .font(FontId::proportional(11.0))
+                                                    .color(TEXT_MUTED),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.add_space(8.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                                            let can_atomic = info.linux_sha256.is_some()
+                                                && !info.linux_url.is_empty();
+                                            let install_btn = egui::Button::new(
+                                                RichText::new("Install Update (Atomic)")
+                                                    .font(Self::font_semibold(11.5))
+                                                    .color(if can_atomic {
+                                                        Color32::from_rgb(16, 18, 24)
+                                                    } else {
+                                                        TEXT_MUTED
+                                                    }),
+                                            )
+                                            .fill(if can_atomic { accent } else { BG_CARD_ALT })
+                                            .stroke(Stroke::new(1.0_f32, accent))
+                                            .min_size(Vec2::new(158.0, 28.0));
+                                            if ui.add_enabled(can_atomic, install_btn).clicked() {
+                                                next_notice = Some(None);
+                                                send_cmd = Some(
+                                                    TrackerCommand::InstallLinuxUpdate(
+                                                        info.clone(),
+                                                    ),
+                                                );
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new("Download in Browser")
+                                                        .min_size(Vec2::new(134.0, 28.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                ctx.open_url(egui::OpenUrl::new_tab(
+                                                    info.platform_download_url(),
+                                                ));
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new("Open App Folder")
+                                                        .min_size(Vec2::new(114.0, 28.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                match crate::updater::open_app_install_folder() {
+                                                    Ok(()) => {
+                                                        next_notice = Some(Some((
+                                                            "Opened install folder.".to_string(),
+                                                            false,
+                                                        )));
+                                                    }
+                                                    Err(err) => {
+                                                        next_notice =
+                                                            Some(Some((format!("{err:#}"), true)));
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    }
+
+                                    #[cfg(not(target_os = "linux"))]
+                                    {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new("To keep this unsigned portable executable free of antivirus dropper alerts, PoE Wealth never downloads or overwrites executables in-process. Update cleanly via WinGet or download the ZIP in your browser.")
+                                                    .font(FontId::proportional(11.0))
+                                                    .color(TEXT_MUTED),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.add_space(8.0);
+                                        egui::Frame::new()
+                                            .fill(BG_INPUT)
+                                            .corner_radius(CornerRadius::same(3))
+                                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                            .inner_margin(Margin::symmetric(8, 6))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new(
+                                                            crate::updater::WINGET_UPGRADE_CMD,
+                                                        )
+                                                        .font(Self::font_mono(11.0))
+                                                        .color(TEXT_PRIMARY),
+                                                    );
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            if ui
+                                                                .small_button(if copied_recent {
+                                                                    "Copied!"
+                                                                } else {
+                                                                    "Copy Command"
+                                                                })
+                                                                .clicked()
+                                                            {
+                                                                ctx.copy_text(
+                                                                    crate::updater::WINGET_UPGRADE_CMD
+                                                                        .to_string(),
+                                                                );
+                                                                copied_now = true;
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                            });
+                                        ui.add_space(8.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                                            let dl_btn = egui::Button::new(
+                                                RichText::new(format!(
+                                                    "Download v{} (Browser)",
+                                                    info.version
+                                                ))
+                                                .font(Self::font_semibold(11.5))
+                                                .color(Color32::from_rgb(16, 18, 24)),
+                                            )
+                                            .fill(accent)
+                                            .stroke(Stroke::new(1.0_f32, accent))
+                                            .min_size(Vec2::new(158.0, 28.0));
+                                            if ui.add(dl_btn).clicked() {
+                                                ctx.open_url(egui::OpenUrl::new_tab(
+                                                    info.platform_download_url(),
+                                                ));
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new("Open App Folder")
+                                                        .min_size(Vec2::new(114.0, 28.0)),
+                                                )
+                                                .clicked()
+                                            {
+                                                match crate::updater::open_app_install_folder() {
+                                                    Ok(()) => {
+                                                        next_notice = Some(Some((
+                                                            "Opened install folder.".to_string(),
+                                                            false,
+                                                        )));
+                                                    }
+                                                    Err(err) => {
+                                                        next_notice =
+                                                            Some(Some((format!("{err:#}"), true)));
+                                                    }
+                                                }
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new("Close App")
+                                                        .min_size(Vec2::new(84.0, 28.0)),
+                                                )
+                                                .on_hover_text(
+                                                    "Close PoE Wealth so you can replace poe-wealth.exe or run winget upgrade",
+                                                )
+                                                .clicked()
+                                            {
+                                                ctx.send_viewport_cmd(
+                                                    egui::ViewportCommand::Close,
+                                                );
+                                            }
+                                        });
+                                    }
+                                });
+                        }
+                        crate::updater::UpdateInstallStatus::Installing { version, stage } => {
+                            egui::Frame::new()
+                                .fill(BG_CARD)
+                                .corner_radius(CornerRadius::same(4))
+                                .stroke(Stroke::new(1.0_f32, accent))
+                                .inner_margin(Margin::same(12))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(inner_card_w);
+                                    ui.set_max_width(inner_card_w);
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Installing PoE Wealth v{version}..."
+                                            ))
+                                            .font(Self::font_semibold(11.5))
+                                            .color(accent),
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(stage)
+                                            .font(FontId::proportional(11.0))
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                });
+                        }
+                        crate::updater::UpdateInstallStatus::ReadyToRestart {
+                            version,
+                            exe_path,
+                        } => {
+                            egui::Frame::new()
+                                .fill(BG_CARD)
+                                .corner_radius(CornerRadius::same(4))
+                                .stroke(Stroke::new(1.0_f32, ACCENT_GREEN))
+                                .inner_margin(Margin::same(12))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(inner_card_w);
+                                    ui.set_max_width(inner_card_w);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Updated to v{version} · Restart to apply"
+                                        ))
+                                        .font(Self::font_semibold(12.0))
+                                        .color(ACCENT_GREEN),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "SHA-256 verified binary installed atomically at {}",
+                                                exe_path.display()
+                                            ))
+                                            .font(Self::font_mono(10.0))
+                                            .color(TEXT_MUTED),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.add_space(10.0);
+                                    ui.horizontal(|ui| {
+                                        #[cfg(target_os = "linux")]
+                                        {
+                                            let restart_btn = egui::Button::new(
+                                                RichText::new("Restart Now")
+                                                    .font(Self::font_semibold(11.5))
+                                                    .color(Color32::from_rgb(16, 18, 24)),
+                                            )
+                                            .fill(ACCENT_GREEN)
+                                            .stroke(Stroke::new(1.0_f32, ACCENT_GREEN))
+                                            .min_size(Vec2::new(112.0, 28.0));
+                                            if ui.add(restart_btn).clicked() {
+                                                match crate::updater::restart_current_executable(
+                                                    exe_path,
+                                                ) {
+                                                    Ok(()) => {
+                                                        ctx.send_viewport_cmd(
+                                                            egui::ViewportCommand::Close,
+                                                        );
+                                                    }
+                                                    Err(err) => {
+                                                        next_notice =
+                                                            Some(Some((format!("{err:#}"), true)));
+                                                    }
+                                                }
+                                            }
+                                            ui.add_space(6.0);
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::Button::new("Later")
+                                                    .min_size(Vec2::new(72.0, 28.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            *close_clicked = true;
+                                        }
+                                    });
+                                });
+                        }
+                        crate::updater::UpdateInstallStatus::Error(err) => {
+                            egui::Frame::new()
+                                .fill(BG_CARD)
+                                .corner_radius(CornerRadius::same(4))
+                                .stroke(Stroke::new(1.0_f32, ACCENT_RED))
+                                .inner_margin(Margin::same(12))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(inner_card_w);
+                                    ui.set_max_width(inner_card_w);
+                                    ui.label(
+                                        RichText::new("UPDATE CHECK / INSTALL ERROR")
+                                            .font(Self::font_semibold(11.5))
+                                            .color(ACCENT_RED),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(err)
+                                                .font(FontId::proportional(11.0))
+                                                .color(TEXT_SECONDARY),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.add_space(10.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new("Retry Check")
+                                                    .min_size(Vec2::new(96.0, 26.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            next_notice = Some(None);
+                                            send_cmd = Some(TrackerCommand::CheckForUpdates);
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::Button::new("Open Releases Page")
+                                                    .min_size(Vec2::new(128.0, 26.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            ctx.open_url(egui::OpenUrl::new_tab(
+                                                crate::updater::GITHUB_RELEASES_PAGE_URL,
+                                            ));
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::Button::new("Open App Folder")
+                                                    .min_size(Vec2::new(112.0, 26.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            let _ = crate::updater::open_app_install_folder();
+                                        }
+                                    });
+                                });
+                        }
+                    }
+
+                    if let Some((msg, is_err)) = &existing_notice {
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(msg)
+                                    .font(FontId::proportional(11.0))
+                                    .color(if *is_err { ACCENT_RED } else { ACCENT_GREEN }),
+                            )
+                            .wrap(),
+                        );
+                    }
+                });
+
+                if copied_now {
+                    self.update_copied_at = Some(Instant::now());
+                }
+                if let Some(updated_notice) = next_notice {
+                    self.update_action_notice = updated_notice;
+                }
+                if let Some(cmd) = send_cmd {
+                    self.handle.send(cmd);
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let mut auto_chk = state.config.auto_check_updates;
+                    if ui
+                        .checkbox(
+                            &mut auto_chk,
+                            RichText::new(
+                                "Check for updates on startup (queries poewealth.cc/api/latest.json)",
+                            )
+                            .font(FontId::proportional(11.0))
+                            .color(TEXT_SECONDARY),
+                        )
+                        .changed()
+                    {
+                        self.draft_cfg.auto_check_updates = auto_chk;
+                        self.handle
+                            .send(TrackerCommand::SetAutoCheckUpdates(auto_chk));
+                    }
+                });
+            },
+        );
+        self.update_modal_open = open;
     }
 
 }

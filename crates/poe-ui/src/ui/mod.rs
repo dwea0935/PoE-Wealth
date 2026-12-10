@@ -274,6 +274,9 @@ pub struct PoeWealthApp {
     policy_tab_anim_start: Instant,
     policy_tab_lip_from: Option<(f32, f32)>,
     policy_tab_last_bounds: Option<(f32, f32)>,
+    update_modal_open: bool,
+    update_copied_at: Option<Instant>,
+    update_action_notice: Option<(String, bool)>,
     modal_scroll_anims: HashMap<&'static str, ModalScrollAnim>,
 
     // Persisted window geometry (`~/.config/poe-wealth/config.ini`)
@@ -445,6 +448,9 @@ impl PoeWealthApp {
             policy_tab_anim_start: Instant::now() - Duration::from_secs(1),
             policy_tab_lip_from: None,
             policy_tab_last_bounds: None,
+            update_modal_open: false,
+            update_copied_at: None,
+            update_action_notice: None,
             modal_scroll_anims: HashMap::new(),
             window_geom,
             window_geom_dirty: false,
@@ -767,7 +773,7 @@ impl eframe::App for PoeWealthApp {
             }
         }
 
-        // Interactive Changelog, Credits & Privacy Policy modals
+        // Interactive Changelog, Credits, Privacy Policy & Update modals
         if self.changelog_open {
             self.render_changelog_modal(ctx);
         }
@@ -776,6 +782,9 @@ impl eframe::App for PoeWealthApp {
         }
         if self.privacy_open {
             self.render_privacy_modal(ctx);
+        }
+        if self.update_modal_open {
+            self.render_update_modal(ctx, &state);
         }
 
         // Custom frameless window chrome: 1px outer frame hairline + 8-direction Wayland resize handles

@@ -28,7 +28,7 @@ Decoupling `poe-core`, `poe-storage`, and `poe-backend` from `eframe`/`egui` kee
 
 ### `crates/poe-core`
 Zero-UI, zero-HTTP, zero-SQLite domain foundation:
-- `app_info.rs`: Application identity, version metadata, changelog entries, privacy policy, and SignPath code-signing notices.
+- `app_info.rs`: Application identity, version metadata, changelog entries, privacy policy, and release verification notices.
 - `config.rs`: Local config persistence (`config.json`), window geometry (`window.ini`), OS data directory resolution, `GameMode`, `CurrencyRatePair`, PoE 1 and PoE 2 `Client.txt` auto-detection, and offline screenshot consent artifact handling.
 - `models/`: Shared structs partitioned by concern (`auth.rs`, `goal.rs`, `poe_item.rs`, `snapshot.rs`, `storage.rs`).
 - `icon_keys.rs`, `item_helpers.rs`, `league.rs`: Pure formatting, key normalization, and league classification helpers.

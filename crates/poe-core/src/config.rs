@@ -98,6 +98,9 @@ pub struct AppConfig {
     /// ordering to left-to-right (`pay_base -> 1 target_quote`) ordering.
     #[serde(default)]
     pub currency_rate_pairs_v2: bool,
+    /// Opt-in startup check against `poewealth.cc/api/latest.json` for newer releases (default `false`).
+    #[serde(default)]
+    pub auto_check_updates: bool,
 }
 
 fn default_poe2_league() -> String {
@@ -145,6 +148,7 @@ impl Default for AppConfig {
                 .unwrap_or_default(),
             poe2_currency_rate_pairs: default_poe2_currency_rate_pairs(),
             currency_rate_pairs_v2: true,
+            auto_check_updates: false,
         }
     }
 }

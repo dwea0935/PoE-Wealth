@@ -244,7 +244,7 @@ def render_release_notes(manifest: dict[str, Any]) -> str:
         [
             "",
             "### Code Signing Policy & Privacy",
-            f"- [Code Signing Policy](https://poewealth.cc/code-signing) ([CODE_SIGNING.md](https://github.com/{repo}/blob/main/CODE_SIGNING.md)) — Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org) (Windows release onboarding).",
+            f"- [Binary Verification & Code Signing Policy](https://poewealth.cc/code-signing) ([CODE_SIGNING.md](https://github.com/{repo}/blob/main/CODE_SIGNING.md)): official releases are currently unsigned open-source binaries compiled publicly on GitHub Actions with `SHA256SUMS.txt` and VirusTotal verification.",
             f"- [Privacy Policy](https://poewealth.cc/privacy) ([PRIVACY.md](https://github.com/{repo}/blob/main/PRIVACY.md)) — Zero telemetry; local-only SQLite storage.",
             "",
         ]

@@ -509,6 +509,7 @@ impl TrackerHandle {
             poe2_prices_gen: 1,
             poe2_items_gen: 1,
             snapshots_gen: 1,
+            update_status: crate::updater::UpdateInstallStatus::Idle,
         };
         Self {
             state: Arc::new(Mutex::new(state)),

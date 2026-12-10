@@ -12,6 +12,7 @@ use crate::poe2_pricing::Poe2PriceTable;
 use crate::poe2_screenshot::ScreenshotParseResult;
 use crate::poe_api::{CharacterGearSnapshot, CharacterSummary};
 use crate::trade_pricing::{TradeEstimateOutcome, UniqueRollIndex};
+use crate::updater::AvailableUpdateInfo;
 use super::BatchEstimateKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -280,5 +281,17 @@ pub enum TrackerCommand {
     TakePoe2Snapshot,
     /// Deletes one recorded PoE 2 economy snapshot.
     DeletePoe2Snapshot(i64),
+    /// Checks `poewealth.cc/api/latest.json` (with GitHub Releases fallback) for a newer release.
+    CheckForUpdates,
+    /// Internal async completion of `CheckForUpdates`.
+    UpdateCheckFinished(Result<Option<Box<AvailableUpdateInfo>>, String>),
+    /// Toggles opt-in startup update checking and persists `config.json`.
+    SetAutoCheckUpdates(bool),
+    /// Linux-only: downloads, SHA-256 verifies, and atomically replaces the running executable.
+    #[cfg(target_os = "linux")]
+    InstallLinuxUpdate(Box<AvailableUpdateInfo>),
+    /// Linux-only internal async completion of `InstallLinuxUpdate`.
+    #[cfg(target_os = "linux")]
+    LinuxUpdateFinished(Result<(String, std::path::PathBuf), String>),
 }
 

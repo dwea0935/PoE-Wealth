@@ -30,6 +30,8 @@ use crate::pricing::{LeagueCatalog, PriceEntry, PriceTable};
 use crate::rate_limit::QuotaSnapshot;
 #[allow(unused_imports)]
 use crate::trade_pricing::CharacterItemEstimate;
+#[allow(unused_imports)]
+use crate::updater::UpdateInstallStatus;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PricedItemRow {
@@ -476,6 +478,8 @@ pub struct TrackerState {
     pub poe2_prices_gen: u64,
     pub poe2_items_gen: u64,
     pub snapshots_gen: u64,
+    /// Live in-app release check and (Linux-only) atomic self-update status.
+    pub update_status: UpdateInstallStatus,
 }
 
 impl TrackerState {

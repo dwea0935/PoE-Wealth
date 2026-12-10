@@ -29,7 +29,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::client_log::{spawn_client_log_watcher, ZoneEvent};
 use crate::config::{
     database_path, history_path, load_config, load_oauth_tokens, load_poesessid,
-    load_screenshot_consent,
+    load_screenshot_consent, save_config,
 };
 use crate::db::WealthDb;
 pub use poe_core::models::snapshot::*;
@@ -41,6 +41,7 @@ use crate::poe_api::PoeApiClient;
 use crate::pricing::{build_sorted_league_list, resolve_pricing_league, LeagueCatalog, PriceTable};
 use crate::rate_limit::GggRateLimiter;
 use crate::trade_pricing::{TradePriceClient, UniqueRollIndex};
+use crate::updater::UpdateInstallStatus;
 
 pub use character_service::BatchEstimateKind;
 pub use commands::TrackerCommand;
@@ -301,6 +302,7 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         .load_filtered_spikes_for_league(&config.league)
         .unwrap_or_default();
     let init_rolls = Arc::new(UniqueRollIndex::load_cached_sync());
+    let should_auto_check_updates = config.auto_check_updates;
     let mut init_state = TrackerState {
         poesessid_configured: !sess.is_empty(),
         league_catalog: init_catalog,
@@ -414,6 +416,7 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         poe2_prices_gen: 1,
         poe2_items_gen: 1,
         snapshots_gen: 1,
+        update_status: UpdateInstallStatus::Idle,
         config,
     };
     init_state.recompute_poe2_valuation();
@@ -511,6 +514,9 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
     }
     for gid in stale_poe2_goal_ids {
         let _ = cmd_tx.send(TrackerCommand::RefreshPoe2GoalDetails(gid));
+    }
+    if should_auto_check_updates {
+        let _ = cmd_tx.send(TrackerCommand::CheckForUpdates);
     }
 
     Ok(handle)
@@ -742,6 +748,99 @@ impl TrackerRuntime {
             | TrackerCommand::DeletePoe2Snapshot(..) => {
                 self.handle_poe2_command(cmd).await;
             }
+            TrackerCommand::CheckForUpdates
+            | TrackerCommand::UpdateCheckFinished(..)
+            | TrackerCommand::SetAutoCheckUpdates(..) => {
+                self.handle_update_command(cmd);
+            }
+            #[cfg(target_os = "linux")]
+            TrackerCommand::InstallLinuxUpdate(..)
+            | TrackerCommand::LinuxUpdateFinished(..) => {
+                self.handle_update_command(cmd);
+            }
+        }
+    }
+
+    fn handle_update_command(&mut self, cmd: TrackerCommand) {
+        match cmd {
+            TrackerCommand::SetAutoCheckUpdates(enabled) => {
+                let mut g = self.handle.state.lock();
+                g.config.auto_check_updates = enabled;
+                let cfg_clone = g.config.clone();
+                if let Err(err) = save_config(&cfg_clone) {
+                    g.last_error = Some(format!("Failed saving update preference: {err}"));
+                }
+                drop(g);
+                self.handle.request_repaint();
+            }
+            TrackerCommand::CheckForUpdates => {
+                {
+                    let mut g = self.handle.state.lock();
+                    if g.update_status.is_busy() {
+                        return;
+                    }
+                    g.update_status = UpdateInstallStatus::Checking;
+                }
+                self.handle.request_repaint();
+                let client = self.http_pool.clone();
+                let tx = self.handle.cmd_tx.clone();
+                tokio::spawn(async move {
+                    let res = crate::updater::check_for_updates(&client)
+                        .await
+                        .map(|opt| opt.map(Box::new))
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(TrackerCommand::UpdateCheckFinished(res));
+                });
+            }
+            TrackerCommand::UpdateCheckFinished(res) => {
+                {
+                    let mut g = self.handle.state.lock();
+                    g.update_status = match res {
+                        Ok(Some(info)) => UpdateInstallStatus::Available(info),
+                        Ok(None) => UpdateInstallStatus::UpToDate {
+                            checked_at: Utc::now().format("%H:%M").to_string(),
+                        },
+                        Err(err) => UpdateInstallStatus::Error(err),
+                    };
+                }
+                self.handle.request_repaint();
+            }
+            #[cfg(target_os = "linux")]
+            TrackerCommand::InstallLinuxUpdate(info) => {
+                {
+                    let mut g = self.handle.state.lock();
+                    if g.update_status.is_busy() {
+                        return;
+                    }
+                    g.update_status = UpdateInstallStatus::Installing {
+                        version: info.version.clone(),
+                        stage: "Downloading and verifying SHA-256 checksums...".to_string(),
+                    };
+                }
+                self.handle.request_repaint();
+                let client = self.http_pool.clone();
+                let tx = self.handle.cmd_tx.clone();
+                tokio::spawn(async move {
+                    let res = crate::updater::install_linux_atomic_update(&client, &info)
+                        .await
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(TrackerCommand::LinuxUpdateFinished(res));
+                });
+            }
+            #[cfg(target_os = "linux")]
+            TrackerCommand::LinuxUpdateFinished(res) => {
+                {
+                    let mut g = self.handle.state.lock();
+                    g.update_status = match res {
+                        Ok((version, exe_path)) => {
+                            UpdateInstallStatus::ReadyToRestart { version, exe_path }
+                        }
+                        Err(err) => UpdateInstallStatus::Error(err),
+                    };
+                }
+                self.handle.request_repaint();
+            }
+            _ => {}
         }
     }
 

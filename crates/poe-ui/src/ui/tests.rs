@@ -68,6 +68,9 @@ pub(super) fn make_test_app() -> PoeWealthApp {
         policy_tab_anim_start: Instant::now() - Duration::from_secs(1),
         policy_tab_lip_from: None,
         policy_tab_last_bounds: None,
+        update_modal_open: false,
+        update_copied_at: None,
+        update_action_notice: None,
         modal_scroll_anims: HashMap::new(),
         window_geom: WindowGeometry::default(),
         window_geom_dirty: false,
@@ -3514,8 +3517,8 @@ fn onboarding_glow_disconnect_changelog_credits_and_league_badge_work() {
     let _ = run_frame(&mut app, &ctx, 3.85, Vec::new());
     let out_cs = run_frame(&mut app, &ctx, 3.95, Vec::new());
     let tcs = collect_texts(&out_cs);
-    assert!(tcs.iter().any(|s| s == "SIGNPATH FOUNDATION CODE SIGNING"));
-    assert!(tcs.iter().any(|s| s == "1. Signing Scope"));
+    assert!(tcs.iter().any(|s| s == "RELEASE VERIFICATION & CODE SIGNING"));
+    assert!(tcs.iter().any(|s| s == "1. Signing & Release Scope"));
     assert!(tcs.iter().any(|s| s == "PRIVACY.md"));
     assert!(tcs.iter().any(|s| s == "CODE_SIGNING.md"));
 
@@ -5794,4 +5797,97 @@ fn stash_tall_hybrid_gem_tooltip_stretches_scales_and_stays_inside_stash_valuati
         app.stash_hover_size,
         app.stash_hover_scale
     );
+}
+
+#[test]
+fn in_app_update_pill_and_modal_render_for_available_and_restart_states() {
+    let ctx = egui::Context::default();
+    install_crisp_fonts(&ctx);
+    apply_obsidian_theme(&ctx);
+    let mut app = make_test_app();
+    app.active_tab = NavTab::Settings;
+
+    fn walk_shape_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+            egui::Shape::Vec(v) => {
+                for ch in v {
+                    walk_shape_texts(ch, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let collect_texts = |out: &egui::FullOutput| -> Vec<String> {
+        let mut texts = Vec::new();
+        for s in &out.shapes {
+            walk_shape_texts(&s.shape, &mut texts);
+        }
+        texts
+    };
+
+    let sample_info = crate::updater::AvailableUpdateInfo {
+        version: "9.9.9".to_string(),
+        tag: "v9.9.9".to_string(),
+        title: "AV-Safe Release Updates".to_string(),
+        published_at: "2026-12-11T12:00:00Z".to_string(),
+        release_url: "https://github.com/dwea0935/PoE-Wealth/releases/tag/v9.9.9".to_string(),
+        checksums_url: "https://github.com/dwea0935/PoE-Wealth/releases/download/v9.9.9/SHA256SUMS.txt".to_string(),
+        highlights: vec!["Added AV-safe WinGet and Linux atomic updates.".to_string()],
+        windows_url: "https://github.com/dwea0935/PoE-Wealth/releases/download/v9.9.9/poe-wealth-windows-x86_64.zip".to_string(),
+        windows_sha256: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+        windows_exe_sha256: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()),
+        linux_url: "https://github.com/dwea0935/PoE-Wealth/releases/download/v9.9.9/poe-wealth-linux-x86_64.tar.gz".to_string(),
+        linux_sha256: Some("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".to_string()),
+        linux_bin_sha256: Some("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_string()),
+    };
+
+    app.handle.state.lock().update_status =
+        crate::updater::UpdateInstallStatus::Available(Box::new(sample_info));
+    app.update_modal_open = true;
+
+    let sz = Vec2::new(1280.0, 760.0);
+    let run_once = |app: &mut PoeWealthApp, t: f64| -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                time: Some(t),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, sz)),
+                ..Default::default()
+            },
+            |ctx| {
+                let state = app.handle.state.lock().clone();
+                app.render_top_panels(ctx, &state);
+                egui::CentralPanel::default().show(ctx, |ui| app.render_settings(ui, &state));
+                if app.update_modal_open {
+                    app.render_update_modal(ctx, &state);
+                }
+            },
+        )
+    };
+    let _ = run_once(&mut app, 1.0);
+    let out_avail = run_once(&mut app, 1.1);
+    let texts_avail = collect_texts(&out_avail);
+    assert!(texts_avail.iter().any(|s| s == "Update v9.9.9"));
+    assert!(texts_avail.iter().any(|s| s == "APP UPDATES"));
+    assert!(texts_avail.iter().any(|s| s.contains("UPDATE AVAILABLE")));
+    #[cfg(target_os = "linux")]
+    assert!(texts_avail.iter().any(|s| s == "Install Update (Atomic)"));
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert!(texts_avail.iter().any(|s| s == "winget upgrade Dwea.PoEWealth"));
+        assert!(texts_avail.iter().any(|s| s == "Download v9.9.9 (Browser)"));
+    }
+
+    app.handle.state.lock().update_status =
+        crate::updater::UpdateInstallStatus::ReadyToRestart {
+            version: "9.9.9".to_string(),
+            exe_path: std::path::PathBuf::from("/tmp/poe-wealth"),
+        };
+    let _ = run_once(&mut app, 1.2);
+    let out_ready = run_once(&mut app, 1.3);
+    let texts_ready = collect_texts(&out_ready);
+    assert!(texts_ready.iter().any(|s| s == "Restart v9.9.9"));
+    assert!(texts_ready.iter().any(|s| s.contains("Updated to v9.9.9")));
+    #[cfg(target_os = "linux")]
+    assert!(texts_ready.iter().any(|s| s == "Restart Now"));
 }

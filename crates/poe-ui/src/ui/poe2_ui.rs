@@ -4340,7 +4340,7 @@ impl PoeWealthApp {
                 }
 
                 ui.add_space(14.0);
-                self.render_about_footer_bar(ui);
+                self.render_about_footer_bar(ui, state);
             });
 
         if jump_to_stash {

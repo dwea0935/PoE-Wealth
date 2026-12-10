@@ -92,7 +92,7 @@ PoE Wealth is a standalone portable binary and modifies no Windows registry keys
 
 ## Privacy & Code Signing Policy
 - **Privacy Policy** ([`PRIVACY.md`](PRIVACY.md) · [poewealth.cc/privacy](https://poewealth.cc/privacy)): This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. Zero telemetry or analytics; all data and credentials remain local on your device.
-- **Code Signing Policy** ([`CODE_SIGNING.md`](CODE_SIGNING.md) · [poewealth.cc/code-signing](https://poewealth.cc/code-signing)): Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org) (onboarding prepared for Windows releases).
+- **Binary Verification & Code Signing Policy** ([`CODE_SIGNING.md`](CODE_SIGNING.md) · [poewealth.cc/code-signing](https://poewealth.cc/code-signing)): Official releases are currently unsigned open-source binaries compiled publicly on GitHub Actions with `SHA256SUMS.txt`, `release-manifest.json` CI provenance, and VirusTotal lookups.
 
 ## License
 MIT License — Copyright (c) 2026 Dwea (dwea0935).

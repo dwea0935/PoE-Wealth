@@ -323,7 +323,7 @@ pub const CHANGELOG: &[ChangelogEntry] = &[
         ],
         technical_review: &[
             "Height-invariant tab transitions: Kept top and bottom panel margins summing to a constant pixel height during tab-switch animations so viewport height never shrinks mid-transition or flashes temporary scrollbars.",
-            "Published repository PRIVACY.md and SignPath Foundation CODE_SIGNING.md documentation detailing local file paths, owner-only session permissions, and reproducible CI build provenance.",
+            "Published repository PRIVACY.md and CODE_SIGNING.md documentation detailing local file paths, owner-only session permissions, and reproducible CI build provenance.",
         ],
     },
     ChangelogEntry {
@@ -418,7 +418,7 @@ pub const PRIVACY_POLICY_SECTIONS: &[PolicySection] = &[
         heading: "1. Local-Only Storage & Session Isolation",
         bullets: &[
             "All data stays on your device in ~/.config/poe-wealth/ (Linux) or %APPDATA%\\poe-wealth\\ (Windows): SQLite databases (poe-wealth*.db), settings (config.json / config.ini), icons (icons/), optional PoE 2 scanner opt-in (screenshot-consent.json), and your PoE 1 token (session.key).",
-            "session.key is written atomically (0600 on Linux) and sent only over HTTPS to pathofexile.com. Screenshots pasted or picked in PoE 2 are processed strictly in local memory and never uploaded.",
+            "session.key is written atomically (0600 on Linux) and sent only over HTTPS to pathofexile.com. Screenshots picked, pasted, or captured via optional Capture Area in PoE 2 are processed locally in memory and never uploaded.",
             "Sign in with Path of Exile uses an isolated ephemeral WebView2 (Windows) or runtime WebKitGTK / temporary browser profile (Linux) straight to pathofexile.com/login. Passwords and Steam/Epic logins are never read or stored.",
         ],
     },
@@ -428,7 +428,7 @@ pub const PRIVACY_POLICY_SECTIONS: &[PolicySection] = &[
             "Grinding Gear Games (pathofexile.com, api.pathofexile.com): PoE 1 login, leagues, characters, stash tabs, and Trade API queries (/api/trade*, /api/trade2*) using POESESSID strictly for pathofexile.com while obeying X-Rate-Limit headers.",
             "poe.ninja & poe2scout (poe.ninja, poe2scout.com): public, unauthenticated PoE 1 & 2 league pricing, currency rates, and price history. Zero credentials or account names are sent.",
             "PoEDB, PoE2DB, PoE CDN & Wiki (poedb.tw, poe2db.tw, cdn.poedb.tw, web.poecdn.com, poewiki.net): public item tooltips, stash icons, HD art, and Divination Card frames cached locally.",
-            "External links (GitHub, Credits, Privacy Policy, Code Signing) open in your default browser only when clicked.",
+            "Optional update checks (manual or opt-in) fetch public metadata from poewealth.cc/api/latest.json or github.com with zero credentials; external links open in your browser only when clicked.",
         ],
     },
     PolicySection {
@@ -447,36 +447,36 @@ pub const PRIVACY_POLICY_SECTIONS: &[PolicySection] = &[
     },
 ];
 
-pub const CODE_SIGNING_SUMMARY: &str = "Free Windows code signing policy prepared for SignPath.io, using a certificate by SignPath Foundation. Because open-source certificates are issued to the SignPath Foundation, Windows SmartScreen and file properties will identify SignPath Foundation as the publisher vouching that binaries match this public repository once CI signing is enabled.";
+pub const CODE_SIGNING_SUMMARY: &str = "Official PoE Wealth binaries (poe-wealth.exe and poe-wealth) are currently unsigned open-source releases. PoE Wealth is not enrolled in SignPath or any paid Authenticode certificate program; instead, every official release is compiled publicly on GitHub Actions and verified via SHA-256 checksums, release provenance, and VirusTotal reports.";
 
 pub const CODE_SIGNING_SECTIONS: &[PolicySection] = &[
     PolicySection {
-        heading: "1. Signing Scope",
+        heading: "1. Signing & Release Scope",
         bullets: &[
-            "Signed artifacts (once active): official versioned Windows release executables (poe-wealth.exe) published in poe-wealth-windows-x86_64.zip on GitHub Releases.",
-            "Not signed: local developer builds, pull request artifacts, feature branch builds, or third-party binaries. Linux release binaries are verified via SHA256SUMS.txt.",
+            "Official unsigned releases: versioned Windows (poe-wealth-windows-x86_64.zip) and Linux (poe-wealth-linux-x86_64.tar.gz) packages published on GitHub Releases.",
+            "Because Windows binaries are unsigned, Windows SmartScreen may display an 'Unknown publisher' warning on first launch until downloads accumulate reputation or you install via WinGet. Always verify SHA-256 checksums before running.",
         ],
     },
     PolicySection {
         heading: "2. Source & Build Provenance",
         bullets: &[
             "Compiled exclusively from the official public MIT repository (github.com/dwea0935/PoE-Wealth) on GitHub-hosted runners via .github/workflows/build.yml.",
-            "Every official release maps strictly to an immutable versioned Git tag (vMAJOR.MINOR.PATCH).",
-            "Private signing keys are generated and stored exclusively inside SignPath's Hardware Security Module (HSM) and are never accessible to maintainers or CI logs.",
+            "Every official release maps strictly to an immutable versioned Git tag (vMAJOR.MINOR.PATCH) with public CI build logs linked in release-manifest.json.",
+            "Dependencies are locked via Cargo.lock and built with --locked so anyone can inspect or reproduce the exact binary from source.",
         ],
     },
     PolicySection {
-        heading: "3. Team Roles & Security Safeguards",
+        heading: "3. Maintainer Security Safeguards",
         bullets: &[
-            "Sole author and maintainer: Dwea (dwea0935) holds the Committer, Reviewer, and Approver roles with Multi-Factor Authentication (MFA) enforced on GitHub and SignPath.",
-            "External pull requests are manually audited before merge (including Cargo.toml, Cargo.lock, build.rs, and workflow files), and release signing requests are verified against the tagged commit before approval.",
+            "Sole author and maintainer: Dwea (dwea0935) maintains the repository with Multi-Factor Authentication (MFA) enforced on GitHub.",
+            "External pull requests are manually audited before merge (including Cargo.toml, Cargo.lock, build.rs, and workflow files), and releases are published directly from tagged CI workflows rather than manual local uploads.",
         ],
     },
     PolicySection {
         heading: "4. Integrity Verification & Incident Response",
         bullets: &[
             "Every GitHub Release publishes SHA256SUMS.txt and release-manifest.json with SHA-256 hashes, CI run provenance, and VirusTotal report links for both release archives and extracted binaries so anyone can verify downloads.",
-            "Suspected tampering or security issues can be reported via GitHub Security Advisories or SignPath Support (support@signpath.io), triggering immediate token revocation, signing pause, and a public security advisory.",
+            "Suspected tampering or security issues can be reported via GitHub Security Advisories or dwea@poewealth.cc, triggering an immediate investigation and public advisory.",
         ],
     },
 ];
@@ -594,7 +594,7 @@ mod tests {
         assert!(CODE_SIGNING_SECTIONS
             .iter()
             .flat_map(|s| s.bullets.iter())
-            .any(|b| b.contains("SignPath")));
+            .any(|b| b.contains("SHA256SUMS.txt")));
         assert!(format_version_banner(BuildMeta::default()).contains("Developed by Dwea"));
         assert!(format_help_text().contains("--version"));
     }

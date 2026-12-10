@@ -21,4 +21,5 @@ pub mod pricing;
 pub mod rate_limit;
 pub mod tracker;
 pub mod trade_pricing;
+pub mod updater;
 pub mod viscera;

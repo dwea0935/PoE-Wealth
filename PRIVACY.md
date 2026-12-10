@@ -21,7 +21,7 @@ Files stored in this directory:
 - **`poe-wealth.db` & `poe-wealth-{7d,30d,180d}.db`**: Local SQLite 3 database and companion age-tiered compressed snapshot archives storing your synced PoE 1 stash snapshots, PoE 2 virtual tabs and snapshots, item valuations, equipped character gear/gem price estimates and upgrade history, economy deltas, goals, and cached market prices.
 - **`config.json` & `config.ini`**: Selected league, character, tracked stash tabs, user preferences, tab order, and window geometry.
 - **`session.key`**: Your Path of Exile 1 session token (`POESESSID`), isolated from `config.json`, written atomically via an owner-only (`0600`) temporary file on Linux and inside your private Windows user profile directory on Windows. It is never written to logs and is only sent over HTTPS to official `www.pathofexile.com` endpoints.
-- **`screenshot-consent.json`**: Local opt-in consent record created only when you explicitly type the required agreement phrase to unlock the PoE 2 Offline Stash Scanner. Screenshots you pick, paste, or drag into the scanner are processed strictly in local memory and are never uploaded or transmitted anywhere.
+- **`screenshot-consent.json`**: Local opt-in consent record created only when you explicitly type the required agreement phrase to unlock the PoE 2 Offline Stash Scanner (and, if separately enabled, records `screenCaptureAllowed` for the optional interactive **Capture Area** region selector). Screenshots you pick, paste, drag, or capture are processed strictly in local memory and are never uploaded or transmitted anywhere.
 - **`icons/`**: Locally cached item, currency, and UI icon assets to minimize repeat downloads.
 
 ### Ephemeral Sign-In Window
@@ -37,6 +37,7 @@ PoE Wealth connects only to the following public or official services when you s
 - **poe2scout** (`https://poe2scout.com`): Public, unauthenticated Path of Exile 2 league discovery, live market pricing, and historical price graphs. No account credentials, account names, or character names are sent.
 - **PoEDB & PoE2DB** (`https://poedb.tw`, `https://poe2db.tw`, `https://cdn.poedb.tw`): Public, unauthenticated Path of Exile 1 & 2 item tooltip details and stash-tab UI icons. See [PoEDB Privacy Policy](https://poedb.tw/us/privacy).
 - **Path of Exile CDN & Community Wiki** (`https://web.poecdn.com`, `https://www.poewiki.net`): Public, unauthenticated HD item icons and Divination Card artwork/frames, cached locally after download.
+- **Optional Release Update Checks** (`https://poewealth.cc/api/latest.json`, `https://api.github.com`, `https://github.com`): Triggered strictly when you click **Check for Updates** or explicitly opt in to **Auto-check** on startup (disabled by default). Requests fetch only public release metadata and checksums with zero credentials or account data. On Windows, updates open in your browser or run via `winget` (never downloaded in-process); on Linux, optional atomic updates verify both archive and extracted binary SHA-256 checksums over HTTPS.
 
 External documentation or repository links (such as GitHub, Credits links, or this Privacy Policy) open in your default web browser only when you explicitly click them.
 
