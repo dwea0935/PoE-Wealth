@@ -1282,29 +1282,39 @@ impl PoeWealthApp {
 
             // Left Card: Virtual PoE 2 Stash Tabs Rail
             column_card(ui, left_w, avail_h, |ui| {
+                let has_tabs = !state.poe2_tabs.is_empty();
+                if !has_tabs {
+                    self.poe2_ui.new_tab_open = false;
+                }
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!("Virtual tabs ({included_cnt}/{total_tabs})"))
                             .font(Self::font_semibold(11.5))
                             .color(TEXT_PRIMARY),
                     );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let new_btn = egui::Button::new(
-                            RichText::new(if self.poe2_ui.new_tab_open { "Close" } else { "+ New" })
+                    if has_tabs {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let new_btn = egui::Button::new(
+                                RichText::new(if self.poe2_ui.new_tab_open {
+                                    "Close"
+                                } else {
+                                    "+ New"
+                                })
                                 .font(Self::font_semibold(10.5))
                                 .color(POE2_ACCENT),
-                        )
-                        .fill(BG_CARD_ALT)
-                        .stroke(Stroke::new(1.0_f32, POE2_ACCENT_DIM))
-                        .min_size(Vec2::new(54.0, 22.0));
-                        if ui.add(new_btn).clicked() {
-                            self.poe2_ui.new_tab_open = !self.poe2_ui.new_tab_open;
-                        }
-                    });
+                            )
+                            .fill(BG_CARD_ALT)
+                            .stroke(Stroke::new(1.0_f32, POE2_ACCENT_DIM))
+                            .min_size(Vec2::new(54.0, 22.0));
+                            if ui.add(new_btn).clicked() {
+                                self.poe2_ui.new_tab_open = !self.poe2_ui.new_tab_open;
+                            }
+                        });
+                    }
                 });
 
-                // Inline virtual tab creator (also shown automatically when 0 tabs exist)
-                if self.poe2_ui.new_tab_open || state.poe2_tabs.is_empty() {
+                // Inline virtual tab creator: always shown when 0 tabs exist, toggleable via `+ New` / `Close` once >= 1 tab exists.
+                if self.poe2_ui.new_tab_open || !has_tabs {
                     ui.add_space(8.0);
                     egui::Frame::new()
                         .fill(BG_CARD_ALT)
@@ -1352,7 +1362,9 @@ impl PoeWealthApp {
                             )
                             .fill(POE2_ACCENT)
                             .min_size(Vec2::new(ui.available_width(), 24.0));
-                            if ui.add(create_btn).clicked() {
+                            let submit_enter = nr.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if ui.add(create_btn).clicked() || submit_enter {
                                 let nm = if self.poe2_ui.new_tab_name.trim().is_empty() {
                                     self.poe2_ui.new_tab_kind.clone()
                                 } else {
@@ -5225,7 +5237,7 @@ mod tests {
             other => panic!("Unexpected command: {other:?}"),
         }
 
-        // 3. Consented state with virtual tab + pending screenshot review renders preview & dispatches ApplyPoe2ParsedTab
+        // 2b. Consented state with 0 virtual tabs shows the creator form without a no-op `+ New` / `Close` toggle
         let now = Utc::now();
         state.screenshot_consent = Some(crate::config::ScreenshotConsent {
             schema_version: 1,
@@ -5235,6 +5247,17 @@ mod tests {
             app_version: crate::app_info::APP_VERSION.to_string(),
             scope: "user_provided_screenshots_only_offline_local_processing".to_string(),
         });
+        let f_zero_tabs = run_frame(&mut app, &state, Vec::new());
+        let zero_tab_texts = collect_texts(&f_zero_tabs.shapes);
+        assert!(
+            zero_tab_texts.iter().any(|s| s == "NEW VIRTUAL TAB")
+                && zero_tab_texts.iter().any(|s| s == "Create Tab")
+                && !zero_tab_texts.iter().any(|s| s == "+ New")
+                && !zero_tab_texts.iter().any(|s| s == "Close"),
+            "Empty PoE 2 virtual tabs rail must keep creator open without a dead + New / Close button; saw: {zero_tab_texts:?}"
+        );
+
+        // 3. Consented state with virtual tab + pending screenshot review renders preview & dispatches ApplyPoe2ParsedTab
         state.poe2_tabs = std::sync::Arc::new(vec![crate::db::Poe2VirtualTab {
             id: "p2_curr".to_string(),
             league: "Standard".to_string(),
