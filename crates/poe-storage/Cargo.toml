@@ -1,0 +1,21 @@
+[package]
+name = "poe-storage"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description.workspace = true
+
+[features]
+test-fixtures = []
+
+[dependencies]
+poe-core.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+flate2.workspace = true
+parking_lot.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true

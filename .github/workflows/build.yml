@@ -200,7 +200,7 @@ jobs:
             --commit "${GH_SHA}" \
             --run-id "${GH_RUN_ID}" \
             --assets-dir release-assets \
-            --app-info src/app_info.rs \
+            --app-info crates/poe-core/src/app_info.rs \
             --notes-out release-notes.md
 
       - name: Create or update GitHub Release atomically
@@ -250,7 +250,7 @@ jobs:
             --commit "${GH_SHA}" \
             --run-id "${GH_RUN_ID}" \
             --assets-dir release-assets \
-            --app-info src/app_info.rs \
+            --app-info crates/poe-core/src/app_info.rs \
             --notes-out release-notes.md \
             --scan-virustotal
           gh release upload "$TAG" --repo "$GH_REPO" --clobber release-assets/release-manifest.json

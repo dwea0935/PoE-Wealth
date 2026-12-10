@@ -1,0 +1,33 @@
+[package]
+name = "poe-ui"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description.workspace = true
+
+[features]
+default = []
+# Build-time visibility toggles for PoE 2 GGG API-dependent UI objects (`is_hidden = !cfg!(feature = ...)`).
+poe2-account-auth = []
+poe2-character-tab = []
+poe2-header-sync = []
+poe2-full-api = ["poe2-account-auth", "poe2-character-tab", "poe2-header-sync"]
+
+[dependencies]
+poe-core.workspace = true
+poe-backend.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+eframe.workspace = true
+egui.workspace = true
+image.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+poe-backend = { path = "../poe-backend", features = ["test-fixtures"] }

@@ -1,24 +1,73 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
-mod app_info;
-mod client_log;
-mod config;
-mod db;
-mod goals;
-mod icons;
-#[cfg(target_os = "linux")]
-mod linux_webview;
-mod login_window;
-mod poe_api;
-mod pricing;
-mod rate_limit;
-mod tracker;
-mod trade_pricing;
-mod ui;
-
 use anyhow::Result;
 use eframe::egui;
+use poe_backend::{login_window, tracker};
+use poe_core::app_info::{self, BuildMeta};
+use poe_core::config;
+use poe_ui::PoeWealthApp;
 use std::sync::Arc;
+
+const BUILD_META: BuildMeta = BuildMeta {
+    git_sha: env!("POE_WEALTH_GIT_SHA"),
+    target: env!("POE_WEALTH_TARGET"),
+    build_date: env!("POE_WEALTH_BUILD_DATE"),
+};
+
+// ---------------------------------------------------------------------------
+// Embedded Linux ELF Binary Header Note (`.note.poe-wealth`)
+// Kept directly in the root binary object file so linker GC never drops it and
+// git commits only recompile this thin binary crate rather than the workspace.
+// On Windows, `assets/poe-wealth.rc` embeds native Win32 PE VERSIONINFO instead.
+// ---------------------------------------------------------------------------
+#[cfg(target_os = "linux")]
+const NOTE_OWNER: &[u8] = b"PoE-Wealth\0";
+#[cfg(target_os = "linux")]
+const NOTE_DESC: &[u8] = concat!(
+    "PoE Wealth v",
+    env!("CARGO_PKG_VERSION"),
+    " | Developed by Dwea | MIT | local.poe.wealth | commit ",
+    env!("POE_WEALTH_GIT_SHA"),
+    "\0"
+)
+.as_bytes();
+
+#[cfg(target_os = "linux")]
+const NOTE_OWNER_PAD: usize = (NOTE_OWNER.len() + 3) & !3;
+#[cfg(target_os = "linux")]
+const NOTE_DESC_PAD: usize = (NOTE_DESC.len() + 3) & !3;
+
+#[cfg(target_os = "linux")]
+const fn copy_padded<const N: usize>(src: &[u8]) -> [u8; N] {
+    let mut buf = [0u8; N];
+    let mut i = 0;
+    while i < src.len() && i < N {
+        buf[i] = src[i];
+        i += 1;
+    }
+    buf
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C, align(4))]
+struct ElfAppNote {
+    namesz: u32,
+    descsz: u32,
+    note_type: u32,
+    name: [u8; NOTE_OWNER_PAD],
+    desc: [u8; NOTE_DESC_PAD],
+}
+
+#[cfg(target_os = "linux")]
+#[used]
+#[link_section = ".note.poe-wealth"]
+static POE_WEALTH_ELF_NOTE: ElfAppNote = ElfAppNote {
+    namesz: NOTE_OWNER.len() as u32,
+    descsz: NOTE_DESC.len() as u32,
+    note_type: 0x504F_4557, // "POEW"
+    name: copy_padded::<NOTE_OWNER_PAD>(NOTE_OWNER),
+    desc: copy_padded::<NOTE_DESC_PAD>(NOTE_DESC),
+};
 
 #[cfg(target_os = "windows")]
 fn attach_parent_console_if_available() {
@@ -33,7 +82,7 @@ fn attach_parent_console_if_available() {
 fn show_windows_error_dialog(message: &str) {
     use std::ptr::null_mut;
     use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
-    let title: Vec<u16> = "PoE Wealth — Startup Error\0".encode_utf16().collect();
+    let title: Vec<u16> = "PoE Wealth - Startup Error\0".encode_utf16().collect();
     let body: Vec<u16> = format!("{message}\0").encode_utf16().collect();
     unsafe {
         let _ = MessageBoxW(null_mut(), body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
@@ -99,7 +148,7 @@ fn run() -> Result<()> {
     if args.iter().any(|a| a == "-V" || a == "--version") {
         #[cfg(target_os = "windows")]
         attach_parent_console_if_available();
-        println!("{}", app_info::format_version_banner());
+        println!("{}", app_info::format_version_banner(BUILD_META));
         return Ok(());
     }
     if args.iter().any(|a| a == "-h" || a == "--help") {
@@ -114,13 +163,6 @@ fn run() -> Result<()> {
     if args.iter().any(|a| a == "--login-window") {
         return login_window::run_login_window();
     }
-
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
-        )
-        .init();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -163,7 +205,11 @@ fn run() -> Result<()> {
     eframe::run_native(
         app_info::APP_NAME,
         native_options,
-        Box::new(move |cc| Ok(Box::new(ui::PoeWealthApp::new(cc, handle, win_geom)))),
+        Box::new(move |cc| {
+            Ok(Box::new(PoeWealthApp::new(
+                cc, handle, win_geom, BUILD_META,
+            )))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("eframe exited with error: {e}"))?;
 
@@ -182,5 +228,22 @@ fn main() -> Result<()> {
             }
             Err(err)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elf_note_and_version_banner_carry_build_metadata() {
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(POE_WEALTH_ELF_NOTE.namesz as usize, NOTE_OWNER.len());
+            assert_eq!(POE_WEALTH_ELF_NOTE.descsz as usize, NOTE_DESC.len());
+        }
+        let banner = app_info::format_version_banner(BUILD_META);
+        assert!(banner.contains(BUILD_META.git_sha));
+        assert!(banner.contains("Developed by Dwea"));
     }
 }
