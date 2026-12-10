@@ -241,6 +241,71 @@ pub(super) fn right_aligned_slot(
     );
 }
 
+/// Shared toolbar control height across PoE 1 and PoE 2 action/filter strips.
+pub(super) const TOOLBAR_ROW_H: f32 = 28.0;
+
+/// Renders a fixed-height, strictly vertically centered horizontal toolbar row so labels,
+/// search inputs, combo boxes, action buttons, and right-aligned toggles all share one exact
+/// horizontal centerline (eliminating `horizontal_wrapped` top-edge drift).
+pub(super) fn toolbar_row(
+    ui: &mut egui::Ui,
+    height: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let w = ui.available_width().max(80.0);
+    ui.allocate_ui_with_layout(
+        Vec2::new(w, height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_width(w);
+            ui.set_max_width(w);
+            ui.set_min_height(height);
+            ui.set_max_height(height);
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.spacing_mut().interact_size.y = height;
+            add_contents(ui);
+        },
+    );
+}
+
+/// Fixed-height segmented toggle pill styled for the active game mode (`ModeTheme`),
+/// matching `TOOLBAR_ROW_H` cleanly alongside search inputs, combo boxes, and buttons.
+pub(super) fn toolbar_toggle_pill(
+    ui: &mut egui::Ui,
+    label: &str,
+    selected: bool,
+    height: f32,
+    theme: ModeTheme,
+) -> bool {
+    let fill = if selected {
+        theme.selection_bg
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if selected {
+        Stroke::new(1.0_f32, theme.accent)
+    } else {
+        Stroke::new(1.0_f32, Color32::TRANSPARENT)
+    };
+    let text_col = if selected {
+        TEXT_PRIMARY
+    } else {
+        TEXT_SECONDARY
+    };
+    ui.add(
+        egui::Button::new(
+            RichText::new(label)
+                .font(PoeWealthApp::font_mono(11.0))
+                .color(text_col),
+        )
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(3))
+        .min_size(Vec2::new(0.0, height)),
+    )
+    .clicked()
+}
+
 /// Paints the exact `local.poe.wealth.svg` app emblem (`viewBox="0 0 128 128"`) directly as
 /// anti-aliased vectors with the active game mode's accent tint.
 pub(super) fn paint_poe_wealth_logo_tinted(painter: &egui::Painter, rect: egui::Rect, accent: Color32) {

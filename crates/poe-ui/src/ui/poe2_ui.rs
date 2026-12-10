@@ -1307,11 +1307,12 @@ impl PoeWealthApp {
 
             // Left Card: Virtual PoE 2 Stash Tabs Rail
             column_card(ui, left_w, avail_h, |ui| {
+                let rail_w = ui.available_width();
                 let has_tabs = !state.poe2_tabs.is_empty();
                 if !has_tabs {
                     self.poe2_ui.new_tab_open = false;
                 }
-                ui.horizontal(|ui| {
+                toolbar_row(ui, 24.0, |ui| {
                     ui.label(
                         RichText::new(format!("Virtual tabs ({included_cnt}/{total_tabs})"))
                             .font(Self::font_semibold(11.5))
@@ -1330,7 +1331,7 @@ impl PoeWealthApp {
                             )
                             .fill(BG_CARD_ALT)
                             .stroke(Stroke::new(1.0_f32, POE2_ACCENT_DIM))
-                            .min_size(Vec2::new(54.0, 22.0));
+                            .min_size(Vec2::new(54.0, 24.0));
                             if ui.add(new_btn).clicked() {
                                 self.poe2_ui.new_tab_open = !self.poe2_ui.new_tab_open;
                             }
@@ -1368,7 +1369,7 @@ impl PoeWealthApp {
                             );
                             ui.add_space(6.0);
                             egui::ComboBox::from_id_salt("poe2_new_tab_kind_cb")
-                                .selected_text(format!("Layout: {}", self.poe2_ui.new_tab_kind))
+                                .selected_text(format!("Tab Type: {}", self.poe2_ui.new_tab_kind))
                                 .width(ui.available_width())
                                 .show_ui(ui, |ui| {
                                     for &k in crate::poe2_screenshot::POE2_TAB_KINDS {
@@ -1406,10 +1407,14 @@ impl PoeWealthApp {
                 }
 
                 ui.add_space(8.0);
+                let card_outer_w = rail_w;
+                let card_inner_w = (card_outer_w - 16.0).max(120.0);
                 egui::ScrollArea::vertical()
                     .id_salt("poe2_virtual_tabs_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        ui.set_min_width(card_outer_w);
+                        ui.set_max_width(card_outer_w);
                         for tab in state.poe2_tabs.iter() {
                             let is_sel = self
                                 .poe2_ui
@@ -1433,16 +1438,19 @@ impl PoeWealthApp {
                                 .corner_radius(CornerRadius::same(4))
                                 .inner_margin(Margin::symmetric(8, 6))
                                 .show(ui, |ui| {
-                                    let inner_w = ui.available_width();
-                                    ui.set_min_width(inner_w);
+                                    ui.set_min_width(card_inner_w);
+                                    ui.set_max_width(card_inner_w);
                                     ui.spacing_mut().item_spacing.y = 3.0;
 
                                     // Row 1: [checkbox] [full clickable tab name area] [Scan] [x]
                                     ui.allocate_ui_with_layout(
-                                        Vec2::new(inner_w, 22.0),
+                                        Vec2::new(card_inner_w, 22.0),
                                         egui::Layout::left_to_right(egui::Align::Center),
                                         |ui| {
+                                            ui.set_min_width(card_inner_w);
+                                            ui.set_max_width(card_inner_w);
                                             ui.spacing_mut().item_spacing.x = 6.0;
+                                            ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
                                             let mut inc = tab.included;
                                             let cb_resp = ui.checkbox(&mut inc, "");
                                             if cb_resp.hovered() || cb_resp.clicked() {
@@ -1457,11 +1465,15 @@ impl PoeWealthApp {
                                                 );
                                             }
 
-                                            let scan_w = 42.0_f32;
-                                            let del_w = 20.0_f32;
+                                            let scan_w = 48.0_f32;
+                                            let del_w = 24.0_f32;
                                             let cb_w = cb_resp.rect.width();
-                                            let name_w = (inner_w - cb_w - scan_w - del_w - 18.0)
-                                                .max(44.0);
+                                            let name_w = (card_inner_w
+                                                - cb_w
+                                                - scan_w
+                                                - del_w
+                                                - 18.0)
+                                                .max(36.0);
                                             let (name_rect, name_resp) = ui.allocate_exact_size(
                                                 Vec2::new(name_w, 22.0),
                                                 egui::Sense::click(),
@@ -1558,7 +1570,7 @@ impl PoeWealthApp {
                                         tab.tab_kind, item_cnt, scan_meta
                                     );
                                     let (meta_rect, meta_resp) = ui.allocate_exact_size(
-                                        Vec2::new(inner_w, 16.0),
+                                        Vec2::new(card_inner_w, 16.0),
                                         egui::Sense::click(),
                                     );
                                     if meta_resp.hovered() {
@@ -1586,7 +1598,10 @@ impl PoeWealthApp {
                                 });
 
                             // Also catch clicks on the card padding border when not hitting an inner button
-                            let card_rect = frame_resp.response.rect;
+                            let card_rect = egui::Rect::from_min_size(
+                                frame_resp.response.rect.min,
+                                Vec2::new(card_outer_w, frame_resp.response.rect.height()),
+                            );
                             if !inner_action_interacted {
                                 let ptr_clicked_in_card = ui.ctx().input(|i| {
                                     i.pointer.primary_clicked()
@@ -1648,19 +1663,18 @@ impl PoeWealthApp {
                     // Top Toolbar Card
                     column_card(ui, right_w, 0.0, |ui| {
                         let has_target = active_target.is_some();
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-
+                        let bar_h = TOOLBAR_ROW_H;
+                        toolbar_row(ui, bar_h, |ui| {
                             if let Some(ref tgt) = active_target {
                                 ui.label(
-                                    RichText::new(format!("Tab: {}", tgt.name))
-                                        .font(Self::font_semibold(11.5))
-                                        .color(POE2_ACCENT),
+                                    RichText::new("Tab Type Selection")
+                                        .font(Self::font_semibold(11.0))
+                                        .color(TEXT_SECONDARY),
                                 );
                                 let mut cur_kind = tgt.tab_kind.clone();
                                 egui::ComboBox::from_id_salt("poe2_active_tab_kind_cb")
                                     .selected_text(cur_kind.as_str())
-                                    .width(106.0)
+                                    .width(110.0)
                                     .show_ui(ui, |ui| {
                                         for &k in crate::poe2_screenshot::POE2_TAB_KINDS {
                                             if ui
@@ -1699,7 +1713,7 @@ impl PoeWealthApp {
                             } else {
                                 BG_CARD_ALT
                             })
-                            .min_size(Vec2::new(124.0, 26.0));
+                            .min_size(Vec2::new(124.0, bar_h));
                             if ui
                                 .add_enabled(has_target && !state.poe2_parsing_screenshot, import_btn)
                                 .on_hover_text("Choose a PoE 2 stash screenshot PNG/JPG to parse offline")
@@ -1717,7 +1731,7 @@ impl PoeWealthApp {
                                 .add_enabled(
                                     has_target && !state.poe2_parsing_screenshot,
                                     egui::Button::new("Paste (Ctrl+V)")
-                                        .min_size(Vec2::new(98.0, 26.0)),
+                                        .min_size(Vec2::new(98.0, bar_h)),
                                 )
                                 .on_hover_text("Parse a screenshot currently copied to your clipboard")
                                 .clicked()
@@ -1738,7 +1752,7 @@ impl PoeWealthApp {
                                     } else {
                                         "+ Add Item"
                                     })
-                                    .min_size(Vec2::new(88.0, 26.0)),
+                                    .min_size(Vec2::new(88.0, bar_h)),
                                 )
                                 .clicked()
                             {
@@ -1757,7 +1771,7 @@ impl PoeWealthApp {
                                     1.0_f32,
                                     if can_snap { POE2_ACCENT_DIM } else { BORDER_SUBTLE },
                                 ))
-                                .min_size(Vec2::new(102.0, 26.0));
+                                .min_size(Vec2::new(102.0, bar_h));
                                 if ui.add_enabled(can_snap, snap_btn).clicked() {
                                     self.handle.send(TrackerCommand::TakePoe2Snapshot);
                                 }
@@ -1769,8 +1783,7 @@ impl PoeWealthApp {
                                 ui.add_space(8.0);
                                 ui.separator();
                                 ui.add_space(6.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                                toolbar_row(ui, bar_h, |ui| {
                                     ui.label(
                                         RichText::new(format!("Add to \"{}\":", tgt.name))
                                             .font(Self::font_semibold(11.0))
@@ -1797,7 +1810,11 @@ impl PoeWealthApp {
                                     );
                                     let can_add = !self.poe2_ui.manual_item_query.trim().is_empty();
                                     if ui
-                                        .add_enabled(can_add, egui::Button::new("Add"))
+                                        .add_enabled(
+                                            can_add,
+                                            egui::Button::new("Add")
+                                                .min_size(Vec2::new(54.0, bar_h)),
+                                        )
                                         .clicked()
                                     {
                                         self.handle.send(TrackerCommand::AddPoe2ManualItem {
@@ -1862,12 +1879,10 @@ impl PoeWealthApp {
                         ui.separator();
                         ui.add_space(8.0);
 
-                        // Filter & unit strip
+                        // Filter & unit strip (unified fixed-height vertically centered toolbar)
                         let inner_w = ui.available_width();
-                        let search_w = (inner_w * 0.34).clamp(150.0, 290.0);
-                        let bar_h = 26.0_f32;
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                        let search_w = (inner_w - 490.0).clamp(150.0, 290.0);
+                        toolbar_row(ui, bar_h, |ui| {
                             render_search_input_with_actions(
                                 ui,
                                 "poe2_stash_search_input",
@@ -1878,7 +1893,7 @@ impl PoeWealthApp {
                             );
                             egui::ComboBox::from_id_salt("poe2_filter_cat_cb")
                                 .selected_text(format!("Category: {}", self.poe2_ui.stash_category))
-                                .width(138.0)
+                                .width(134.0)
                                 .show_ui(ui, |ui| {
                                     for &c in POE2_STASH_CATEGORIES {
                                         ui.selectable_value(
@@ -1888,41 +1903,42 @@ impl PoeWealthApp {
                                         );
                                     }
                                 });
-                            if ui
-                                .selectable_label(
-                                    self.poe2_ui.filter_to_selected_tab,
-                                    RichText::new("Selected Tab").font(Self::font_mono(11.0)),
-                                )
-                                .clicked()
-                            {
+                            if toolbar_toggle_pill(
+                                ui,
+                                "Selected Tab",
+                                self.poe2_ui.filter_to_selected_tab,
+                                bar_h,
+                                ModeTheme::poe2(),
+                            ) {
                                 self.poe2_ui.filter_to_selected_tab = true;
                             }
-                            if ui
-                                .selectable_label(
-                                    !self.poe2_ui.filter_to_selected_tab,
-                                    RichText::new("All Tabs").font(Self::font_mono(11.0)),
-                                )
-                                .clicked()
-                            {
+                            if toolbar_toggle_pill(
+                                ui,
+                                "All Tabs",
+                                !self.poe2_ui.filter_to_selected_tab,
+                                bar_h,
+                                ModeTheme::poe2(),
+                            ) {
                                 self.poe2_ui.filter_to_selected_tab = false;
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui
-                                    .selectable_label(
-                                        self.poe2_ui.table_unit == Poe2CurrencyUnit::Exalted,
-                                        RichText::new("Exalted").font(Self::font_mono(11.0)),
-                                    )
-                                    .clicked()
-                                {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if toolbar_toggle_pill(
+                                    ui,
+                                    "Exalted",
+                                    self.poe2_ui.table_unit == Poe2CurrencyUnit::Exalted,
+                                    bar_h,
+                                    ModeTheme::poe2(),
+                                ) {
                                     self.poe2_ui.table_unit = Poe2CurrencyUnit::Exalted;
                                 }
-                                if ui
-                                    .selectable_label(
-                                        self.poe2_ui.table_unit == Poe2CurrencyUnit::Divine,
-                                        RichText::new("Divine").font(Self::font_mono(11.0)),
-                                    )
-                                    .clicked()
-                                {
+                                if toolbar_toggle_pill(
+                                    ui,
+                                    "Divine",
+                                    self.poe2_ui.table_unit == Poe2CurrencyUnit::Divine,
+                                    bar_h,
+                                    ModeTheme::poe2(),
+                                ) {
                                     self.poe2_ui.table_unit = Poe2CurrencyUnit::Divine;
                                 }
                             });
@@ -5912,6 +5928,15 @@ mod tests {
                 included: true,
                 last_scanned_at: None,
             },
+            crate::db::Poe2VirtualTab {
+                id: "p2_deli".to_string(),
+                league: "Standard".to_string(),
+                name: "Delirium".to_string(),
+                tab_kind: "Delirium".to_string(),
+                sort_order: 2,
+                included: true,
+                last_scanned_at: None,
+            },
         ]);
         state.poe2_raw_items = std::sync::Arc::new(vec![
             crate::db::Poe2VirtualItem {
@@ -5988,6 +6013,97 @@ mod tests {
             !t1.iter().any(|s| s == "Greater Body Rune"),
             "Selected Tab filter must show only Currency items initially; saw: {t1:?}"
         );
+        assert!(
+            t1.iter().any(|s| s == "Tab Type Selection"),
+            "PoE 2 Stash toolbar must clearly label Tab Type Selection; saw: {t1:?}"
+        );
+
+        // 1b. Geometric alignment verification:
+        // - All 3 virtual tab cards share the exact same left/right bounds and match `+ New` right edge
+        // - Row 1 controls share one vertical centerline; Row 2 controls share one vertical centerline
+        let mut tab_card_rects: Vec<egui::Rect> = f1
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Rect(rs)
+                    if rs.rect.width() > 180.0
+                        && rs.rect.width() < 260.0
+                        && rs.rect.height() > 40.0
+                        && rs.rect.height() < 75.0
+                        && (rs.fill == Color32::from_rgb(31, 24, 21) || rs.fill == BG_CARD_ALT) =>
+                {
+                    Some(rs.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        tab_card_rects.sort_by(|a, b| a.top().total_cmp(&b.top()));
+        assert_eq!(
+            tab_card_rects.len(),
+            3,
+            "Expected 3 virtual tab card rects, got {tab_card_rects:?}"
+        );
+        for r in &tab_card_rects[1..] {
+            assert!(
+                (r.left() - tab_card_rects[0].left()).abs() < 0.5
+                    && (r.right() - tab_card_rects[0].right()).abs() < 0.5,
+                "All virtual tab cards must share identical left/right edges; got {tab_card_rects:?}"
+            );
+        }
+        let plus_new_rect = f1
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Rect(rs)
+                    if rs.stroke.color == POE2_ACCENT_DIM
+                        && rs.rect.width() > 45.0
+                        && rs.rect.width() < 70.0
+                        && rs.rect.left() < 280.0 =>
+                {
+                    Some(rs.rect)
+                }
+                _ => None,
+            })
+            .next()
+            .expect("+ New button rect must render");
+        assert!(
+            (plus_new_rect.right() - tab_card_rects[0].right()).abs() < 1.0,
+            "+ New button right edge ({}) must align with virtual tab cards right edge ({})",
+            plus_new_rect.right(),
+            tab_card_rects[0].right()
+        );
+
+        let row1_labels = [
+            "Tab Type Selection",
+            "Import Screenshot",
+            "Paste (Ctrl+V)",
+            "+ Add Item",
+            "Take Snapshot",
+        ];
+        let row1_ys: Vec<(&str, f32)> = row1_labels
+            .iter()
+            .map(|&l| (l, find_text_center(&f1.shapes, l).expect(l).y))
+            .collect();
+        let row1_ref = row1_ys[0].1;
+        for (lbl, y) in &row1_ys {
+            assert!(
+                (*y - row1_ref).abs() <= 1.5,
+                "Toolbar Row 1 control '{lbl}' misaligned vertically: y={y} vs ref={row1_ref} ({row1_ys:?})"
+            );
+        }
+
+        let row2_labels = ["Category: All", "Selected Tab", "All Tabs", "Divine", "Exalted"];
+        let row2_ys: Vec<(&str, f32)> = row2_labels
+            .iter()
+            .map(|&l| (l, find_text_center(&f1.shapes, l).expect(l).y))
+            .collect();
+        let row2_ref = row2_ys[0].1;
+        for (lbl, y) in &row2_ys {
+            assert!(
+                (*y - row2_ref).abs() <= 1.5,
+                "Toolbar Row 2 control '{lbl}' misaligned vertically: y={y} vs ref={row2_ref} ({row2_ys:?})"
+            );
+        }
 
         // 2. Clicking the second virtual tab's metadata row selects Socketables and filters items
         let sock_meta = "Socketables  ·  1 items  ·  Not scanned";

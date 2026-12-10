@@ -432,14 +432,8 @@ impl PoeWealthApp {
                             (inner_w * 0.38).clamp(172.0, 250.0)
                         };
 
-                        let bar_h = 28.0;
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(inner_w, bar_h),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.spacing_mut().interact_size.y = bar_h;
-                                ui.spacing_mut().item_spacing.x = 8.0;
-
+                        let bar_h = TOOLBAR_ROW_H;
+                        toolbar_row(ui, bar_h, |ui| {
                                 // Unified search box with inline Backspace (erase 1 char) & Clear (erase all) buttons
                                 render_search_input_with_actions(
                                     ui,
