@@ -3105,7 +3105,7 @@ dependencies = [
 
 [[package]]
 name = "poe-backend"
-version = "1.3.2"
+version = "1.3.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3128,7 +3128,7 @@ dependencies = [
 
 [[package]]
 name = "poe-core"
-version = "1.3.2"
+version = "1.3.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3138,7 +3138,7 @@ dependencies = [
 
 [[package]]
 name = "poe-storage"
-version = "1.3.2"
+version = "1.3.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3152,7 +3152,7 @@ dependencies = [
 
 [[package]]
 name = "poe-ui"
-version = "1.3.2"
+version = "1.3.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3170,7 +3170,7 @@ dependencies = [
 
 [[package]]
 name = "poe-wealth"
-version = "1.3.2"
+version = "1.3.4"
 dependencies = [
  "anyhow",
  "eframe",

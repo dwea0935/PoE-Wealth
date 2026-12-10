@@ -523,6 +523,31 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
 }
 
 
+const AUTO_UPDATE_CHECK_INTERVAL_MINS: u32 = 30;
+
+/// Writes a concise update notice into both PoE 1 and PoE 2 top-right status banners whenever
+/// a newer release is discovered or a Linux atomic update finishes staging and is ready to restart.
+pub(super) fn notify_update_status_banner(g: &mut TrackerState) {
+    match &g.update_status {
+        UpdateInstallStatus::Available(info) => {
+            let msg = format!(
+                "Update v{} available! Click Update in the header or Settings.",
+                info.version
+            );
+            g.status_banner = msg.clone();
+            g.poe2_status_banner = msg;
+        }
+        UpdateInstallStatus::ReadyToRestart { version, .. } => {
+            let msg = format!(
+                "Update v{version} installed and ready! Click Restart to finish."
+            );
+            g.status_banner = msg.clone();
+            g.poe2_status_banner = msg;
+        }
+        _ => {}
+    }
+}
+
 pub(super) struct TrackerRuntime {
     pub(super) handle: TrackerHandle,
     pub(super) api: PoeApiClient,
@@ -538,6 +563,7 @@ pub(super) struct TrackerRuntime {
     pub(super) poe2_watcher_stop: Option<oneshot::Sender<()>>,
     pub(super) mins_since_auto_stash: u32,
     pub(super) mins_since_price_refresh: u32,
+    pub(super) mins_since_update_check: u32,
     pub(super) login_in_flight: bool,
     pub(super) oauth_in_flight: bool,
     pub(super) compact_running: Arc<AtomicBool>,
@@ -611,6 +637,7 @@ impl TrackerRuntime {
             poe2_watcher_stop,
             mins_since_auto_stash: 0,
             mins_since_price_refresh: 0,
+            mins_since_update_check: 0,
             login_in_flight: false,
             oauth_in_flight: false,
             compact_running: Arc::new(AtomicBool::new(false)),
@@ -765,13 +792,34 @@ impl TrackerRuntime {
     fn handle_update_command(&mut self, cmd: TrackerCommand) {
         match cmd {
             TrackerCommand::SetAutoCheckUpdates(enabled) => {
-                let mut g = self.handle.state.lock();
-                g.config.auto_check_updates = enabled;
-                let cfg_clone = g.config.clone();
-                if let Err(err) = save_config(&cfg_clone) {
-                    g.last_error = Some(format!("Failed saving update preference: {err}"));
+                let mut should_check_now = false;
+                {
+                    let mut g = self.handle.state.lock();
+                    g.config.auto_check_updates = enabled;
+                    let cfg_clone = g.config.clone();
+                    if let Err(err) = save_config(&cfg_clone) {
+                        g.last_error = Some(format!("Failed saving update preference: {err}"));
+                    }
+                    if enabled {
+                        match g.update_status {
+                            UpdateInstallStatus::Available(_)
+                            | UpdateInstallStatus::ReadyToRestart { .. } => {
+                                notify_update_status_banner(&mut g);
+                            }
+                            UpdateInstallStatus::Idle
+                            | UpdateInstallStatus::UpToDate { .. }
+                            | UpdateInstallStatus::Error(_) => {
+                                should_check_now = true;
+                            }
+                            UpdateInstallStatus::Checking
+                            | UpdateInstallStatus::Installing { .. } => {}
+                        }
+                    }
                 }
-                drop(g);
+                self.mins_since_update_check = 0;
+                if should_check_now {
+                    let _ = self.handle.cmd_tx.send(TrackerCommand::CheckForUpdates);
+                }
                 self.handle.request_repaint();
             }
             TrackerCommand::SetLanguage(lang) => {
@@ -815,7 +863,9 @@ impl TrackerRuntime {
                         },
                         Err(err) => UpdateInstallStatus::Error(err),
                     };
+                    notify_update_status_banner(&mut g);
                 }
+                self.mins_since_update_check = 0;
                 self.handle.request_repaint();
             }
             #[cfg(target_os = "linux")]
@@ -850,6 +900,7 @@ impl TrackerRuntime {
                         }
                         Err(err) => UpdateInstallStatus::Error(err),
                     };
+                    notify_update_status_banner(&mut g);
                 }
                 self.handle.request_repaint();
             }
@@ -875,7 +926,30 @@ impl TrackerRuntime {
         }
     }
 
+    fn maybe_schedule_auto_update_check(&mut self) {
+        let should_poll = {
+            let g = self.handle.state.lock();
+            g.config.auto_check_updates
+                && matches!(
+                    g.update_status,
+                    UpdateInstallStatus::Idle
+                        | UpdateInstallStatus::UpToDate { .. }
+                        | UpdateInstallStatus::Error(_)
+                )
+        };
+        if !should_poll {
+            self.mins_since_update_check = 0;
+            return;
+        }
+        self.mins_since_update_check += 1;
+        if self.mins_since_update_check >= AUTO_UPDATE_CHECK_INTERVAL_MINS {
+            self.mins_since_update_check = 0;
+            let _ = self.handle.cmd_tx.send(TrackerCommand::CheckForUpdates);
+        }
+    }
+
     fn handle_periodic_tick(&mut self) {
+        self.maybe_schedule_auto_update_check();
         let (snap_interval, price_interval, can_snapshot, can_price) = {
             let g = self.handle.state.lock();
             let idle = !self.handle.is_stash_sync_running() && g.busy_message.is_none();

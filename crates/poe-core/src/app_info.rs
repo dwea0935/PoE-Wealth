@@ -47,6 +47,23 @@ pub struct ChangelogEntry {
 
 pub const CHANGELOG: &[ChangelogEntry] = &[
     ChangelogEntry {
+        version: "1.3.4",
+        date: "2026-12-10",
+        title: "Ukrainian & Russian Localization, Native Win32 Multi-Monitor Capture & Auto-Update Alerts",
+        changes: &[
+            "Added full English, Ukrainian, and Russian localization selectable live in Settings with native Cyrillic serif font fallback, localized top-right status messages, and authentic English Path of Exile item categories and Corrupted states preserved.",
+            "Rewrote Windows PoE 2 Capture Area as a pure native Rust Win32 GDI per-monitor overlay: fixes multi-monitor clipping and mixed-DPI scaling so all screens dim simultaneously, eliminates mouse-drag lag with pre-darkened DIBSections and dirty-rect blitting, and removes PowerShell/inline C# startup latency and AV triggers.",
+            "Fixed PoE 2 Virtual Tabs rail overlap in Ukrainian and Russian by moving All and + New onto a dedicated action row below the header, and renamed the PoE 1 Stash clear button cleanly in Russian and Ukrainian.",
+            "Added automatic periodic background update checks (on startup, immediately when enabling Auto-check, and every 30 minutes) that display clickable update-available and ready-to-restart alerts directly in the top-right status bar.",
+            "Improved Goal ETA clarity by separating zero-gain trailing hours from insufficient snapshots and localizing ETA time units and basis explanations.",
+        ],
+        technical_review: &[
+            "Native Win32 multi-monitor capture: Replaced the System-DPI-clamped PowerShell WinForms script with thread-scoped SetThreadDpiAwarenessContext(PER_MONITOR_AWARE_V2), EnumDisplayMonitors, per-monitor WS_POPUP | WS_EX_TOPMOST overlays, pre-darkened top-down BGRA DIBSections, double-buffered dirty-union WM_PAINT, and RAII GDI/HWND cleanup.",
+            "Live status-bar localization & auto-update polling: Added a zero-allocation runtime banner translator in poe-core::i18n so language switches update active banners immediately, paired with a 30-minute TrackerRuntime auto-update scheduler and clickable top-right status notification.",
+            "Typed Goal ETA basis: Extended GoalEtaEstimate with EtaBasis (Affordable, SessionRate, SnapshotRate, NoRecentGain, NeedSnapshots) so flat trailing hours render distinct localized feedback instead of a misleading pending-snapshot prompt.",
+        ],
+    },
+    ChangelogEntry {
         version: "1.3.2",
         date: "2026-12-10",
         title: "AV-Safe In-App Updates, Linux Atomic Self-Update & PoE 2 Capture Area",
@@ -567,7 +584,7 @@ mod tests {
         assert_eq!(APP_NAME, "PoE Wealth");
         assert_eq!(APP_DEVELOPER, "Dwea");
         assert_eq!(APP_ID, "local.poe.wealth");
-        assert_eq!(APP_VERSION, "1.3.2");
+        assert_eq!(APP_VERSION, "1.3.4");
         assert!(APP_REPO_URL.contains("PoE-Wealth"));
         assert!(APP_PRIVACY_URL.ends_with("/PRIVACY.md"));
         assert!(APP_CODE_SIGNING_URL.ends_with("/CODE_SIGNING.md"));

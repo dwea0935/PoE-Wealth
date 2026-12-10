@@ -1929,6 +1929,7 @@ impl PoeWealthApp {
                                     tag_galley,
                                     tag_col,
                                 );
+                                let mut p2_is_update_notice = false;
                                 let (p2_msg, p2_col) = if show_oauth_badge && state.oauth_in_flight {
                                     (
                                         t(lang, "header.poe2_oauth_waiting").to_string(),
@@ -1946,6 +1947,11 @@ impl PoeWealthApp {
                                     )
                                 } else if show_oauth_badge && state.oauth_error.is_some() {
                                     (state.oauth_error.clone().unwrap_or_default(), ACCENT_RED)
+                                } else if let Some((u_msg, u_col)) =
+                                    self.top_right_update_notice(lang, state, POE2_ACCENT)
+                                {
+                                    p2_is_update_notice = true;
+                                    (u_msg, u_col)
                                 } else if vis.settings_account_auth.is_hidden
                                     && (state.poe2_status_banner.contains("link your Path of Exile")
                                         || state.poe2_status_banner.contains("OAuth"))
@@ -1962,7 +1968,7 @@ impl PoeWealthApp {
                                 };
                                 let msg_max_w = (tag_x - BTN_GAP - status_row_rect.left()).max(40.0);
                                 let mut msg_job = egui::text::LayoutJob::single_section(
-                                    p2_msg,
+                                    p2_msg.clone(),
                                     egui::TextFormat {
                                         font_id: status_font,
                                         color: p2_col,
@@ -1982,6 +1988,33 @@ impl PoeWealthApp {
                                     msg_galley,
                                     p2_col,
                                 );
+                                if !p2_msg.is_empty() {
+                                    let msg_hit = egui::Rect::from_min_max(
+                                        status_row_rect.min,
+                                        egui::pos2((tag_x - BTN_GAP).max(status_row_rect.left()), status_row_rect.bottom()),
+                                    );
+                                    let resp = ui
+                                        .interact(
+                                            msg_hit,
+                                            ui.id().with("header_poe2_status_hover"),
+                                            if p2_is_update_notice {
+                                                egui::Sense::click()
+                                            } else {
+                                                egui::Sense::hover()
+                                            },
+                                        )
+                                        .on_hover_text(&p2_msg);
+                                    if p2_is_update_notice {
+                                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        if resp.clicked() {
+                                            self.update_modal_open = true;
+                                            self.update_action_notice = None;
+                                            self.changelog_open = false;
+                                            self.credits_open = false;
+                                            self.privacy_open = false;
+                                        }
+                                    }
+                                }
                             } else {
                             let stash_pacing = state.quota.waiting_secs >= 0.8;
                             let trade_pacing = state.trade_quota.waiting_secs >= 0.8;
@@ -1993,6 +2026,7 @@ impl PoeWealthApp {
                                 || trade_active
                                 || trade_pacing;
 
+                            let mut is_update_notice = false;
                             let (msg, col) = if let Some(busy_s) = &state.busy_message {
                                 let busy_loc = localize_status_banner(lang, busy_s);
                                 if stash_pacing {
@@ -2067,6 +2101,11 @@ impl PoeWealthApp {
                                 )
                             } else if let Some(err_s) = &state.last_error {
                                 (localize_status_banner(lang, err_s), ACCENT_RED)
+                            } else if let Some((u_msg, u_col)) =
+                                self.top_right_update_notice(lang, state, ACCENT_GOLD)
+                            {
+                                is_update_notice = true;
+                                (u_msg, u_col)
                             } else {
                                 (localize_status_banner(lang, &state.status_banner), TEXT_SECONDARY)
                             };
@@ -2286,12 +2325,27 @@ impl PoeWealthApp {
                                     status_row_rect.min,
                                     egui::pos2(right_limit_x, status_row_rect.bottom()),
                                 );
-                                ui.interact(
-                                    msg_hit,
-                                    ui.id().with("header_status_hover"),
-                                    egui::Sense::hover(),
-                                )
-                                .on_hover_text(&msg);
+                                let resp = ui
+                                    .interact(
+                                        msg_hit,
+                                        ui.id().with("header_status_hover"),
+                                        if is_update_notice {
+                                            egui::Sense::click()
+                                        } else {
+                                            egui::Sense::hover()
+                                        },
+                                    )
+                                    .on_hover_text(&msg);
+                                if is_update_notice {
+                                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    if resp.clicked() {
+                                        self.update_modal_open = true;
+                                        self.update_action_notice = None;
+                                        self.changelog_open = false;
+                                        self.credits_open = false;
+                                        self.privacy_open = false;
+                                    }
+                                }
                             }
 
                             // --- Active Progress Bar: strictly HIDDEN while idle; exact original graphics & animation when syncing! ---
@@ -2654,6 +2708,9 @@ impl PoeWealthApp {
                 ) {
                     let next = !auto_on;
                     self.draft_cfg.auto_check_updates = next;
+                    if next {
+                        self.update_banner_dismissed_ver = None;
+                    }
                     self.handle.send(TrackerCommand::SetAutoCheckUpdates(next));
                 }
             });
@@ -4176,13 +4233,46 @@ impl PoeWealthApp {
                         .changed()
                     {
                         self.draft_cfg.auto_check_updates = auto_chk;
+                        if auto_chk {
+                            self.update_banner_dismissed_ver = None;
+                        }
                         self.handle
                             .send(TrackerCommand::SetAutoCheckUpdates(auto_chk));
                     }
                 });
             },
         );
+        if self.update_modal_open && !open {
+            if let crate::updater::UpdateInstallStatus::Available(info) = &state.update_status {
+                self.update_banner_dismissed_ver = Some(info.version.clone());
+            }
+        }
         self.update_modal_open = open;
+    }
+
+    fn top_right_update_notice(
+        &self,
+        lang: AppLanguage,
+        state: &TrackerState,
+        accent: Color32,
+    ) -> Option<(String, Color32)> {
+        match &state.update_status {
+            crate::updater::UpdateInstallStatus::ReadyToRestart { version, .. } => Some((
+                tf(lang, "status.update_ready", &[("ver", version)]),
+                ACCENT_GREEN,
+            )),
+            crate::updater::UpdateInstallStatus::Available(info)
+                if state.config.auto_check_updates
+                    && self.update_banner_dismissed_ver.as_deref()
+                        != Some(info.version.as_str()) =>
+            {
+                Some((
+                    tf(lang, "status.update_available", &[("ver", &info.version)]),
+                    accent,
+                ))
+            }
+            _ => None,
+        }
     }
 
 }

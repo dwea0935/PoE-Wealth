@@ -278,6 +278,7 @@ pub struct PoeWealthApp {
     update_modal_open: bool,
     update_copied_at: Option<Instant>,
     update_action_notice: Option<(String, bool)>,
+    update_banner_dismissed_ver: Option<String>,
     modal_scroll_anims: HashMap<&'static str, ModalScrollAnim>,
 
     // Persisted window geometry (`~/.config/poe-wealth/config.ini`)
@@ -452,6 +453,7 @@ impl PoeWealthApp {
             update_modal_open: false,
             update_copied_at: None,
             update_action_notice: None,
+            update_banner_dismissed_ver: None,
             modal_scroll_anims: HashMap::new(),
             window_geom,
             window_geom_dirty: false,

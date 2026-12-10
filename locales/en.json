@@ -448,7 +448,7 @@
   "footer.update_failed_tip": "Click to inspect error details or retry",
   "footer.auto_check_on": "Auto-check: On",
   "footer.auto_check_off": "Auto-check: Off",
-  "footer.auto_check_tip": "Opt-in startup check against poewealth.cc/api/latest.json (off by default)",
+  "footer.auto_check_tip": "Opt-in automatic check on startup and every 30 min against poewealth.cc/api/latest.json with top-right status notifications",
   "updater.title": "APP UPDATES",
   "updater.installed": "Installed v{ver}",
   "updater.idle_body": "Check poewealth.cc/api/latest.json (with GitHub Releases fallback) for newer versions.",
@@ -477,7 +477,7 @@
   "updater.restart_now": "Restart Now",
   "updater.error_hdr": "UPDATE CHECK / INSTALL ERROR",
   "updater.retry_check": "Retry Check",
-  "updater.startup_checkbox": "Check for updates on startup (queries poewealth.cc/api/latest.json)",
+  "updater.startup_checkbox": "Check for updates automatically (startup + every 30 min, notify in status bar)",
   "modals.changelog_tab": "Changelog",
   "modals.tech_review_tab": "Technical Review",
   "modals.privacy_tab": "Privacy Policy",
@@ -853,5 +853,7 @@
   "status.poe2_affix_cleared": "Cleared {name} affix filters. Refreshing base price...",
   "status.poe2_parse_failed": "Screenshot parse failed: {err}",
   "status.poe2_ninja_error": "poe.ninja/poe2 error: {err}",
-  "status.poe2_consent_enabled": "Offline screenshot import enabled (saved {path})."
+  "status.poe2_consent_enabled": "Offline screenshot import enabled (saved {path}).",
+  "status.update_available": "Update v{ver} available! Click to install.",
+  "status.update_ready": "Update v{ver} ready! Click to restart."
 }

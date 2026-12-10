@@ -448,7 +448,7 @@
   "footer.update_failed_tip": "Нажмите, чтобы посмотреть ошибку или повторить",
   "footer.auto_check_on": "Автопроверка: Вкл.",
   "footer.auto_check_off": "Автопроверка: Выкл.",
-  "footer.auto_check_tip": "Добровольная проверка poewealth.cc/api/latest.json при запуске (выключено по умолчанию)",
+  "footer.auto_check_tip": "Добровольная автопроверка при запуске и каждые 30 мин через poewealth.cc/api/latest.json с уведомлением в верхнем статусе",
   "updater.title": "ОБНОВЛЕНИЯ ПРИЛОЖЕНИЯ",
   "updater.installed": "Установлено v{ver}",
   "updater.idle_body": "Проверьте poewealth.cc/api/latest.json (с резервным GitHub Releases) на наличие новых версий.",
@@ -477,7 +477,7 @@
   "updater.restart_now": "Перезапустить сейчас",
   "updater.error_hdr": "ОШИБКА ПРОВЕРКИ / УСТАНОВКИ ОБНОВЛЕНИЯ",
   "updater.retry_check": "Повторить проверку",
-  "updater.startup_checkbox": "Проверять обновления при запуске (запрос к poewealth.cc/api/latest.json)",
+  "updater.startup_checkbox": "Автоматически проверять обновления (при запуске и каждые 30 мин с уведомлением в статусе)",
   "modals.changelog_tab": "История изменений",
   "modals.tech_review_tab": "Технический обзор",
   "modals.privacy_tab": "Приватность",
@@ -853,5 +853,7 @@
   "status.poe2_affix_cleared": "Фильтры свойств {name} сброшены. Обновление базовой цены...",
   "status.poe2_parse_failed": "Ошибка распознавания скриншота: {err}",
   "status.poe2_ninja_error": "Ошибка poe.ninja/poe2: {err}",
-  "status.poe2_consent_enabled": "Офлайн-импорт скриншотов включен (сохранено {path})."
+  "status.poe2_consent_enabled": "Офлайн-импорт скриншотов включен (сохранено {path}).",
+  "status.update_available": "Доступно обновление v{ver}! Нажмите для установки.",
+  "status.update_ready": "Обновление v{ver} готово! Нажмите для перезапуска."
 }

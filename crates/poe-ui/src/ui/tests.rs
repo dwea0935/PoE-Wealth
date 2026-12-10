@@ -71,6 +71,7 @@ pub(super) fn make_test_app() -> PoeWealthApp {
         update_modal_open: false,
         update_copied_at: None,
         update_action_notice: None,
+        update_banner_dismissed_ver: None,
         modal_scroll_anims: HashMap::new(),
         window_geom: WindowGeometry::default(),
         window_geom_dirty: false,
@@ -5897,6 +5898,31 @@ fn in_app_update_pill_and_modal_render_for_available_and_restart_states() {
     assert!(texts_ready.iter().any(|s| s.contains("Updated to v9.9.9")));
     #[cfg(target_os = "linux")]
     assert!(texts_ready.iter().any(|s| s == "Restart Now"));
+
+    // Top-right status bar also displays clickable update notifications when Auto-check is ON
+    app.handle.state.lock().config.auto_check_updates = true;
+    app.handle.state.lock().busy_message = None;
+    app.handle.state.lock().sync_progress = None;
+    app.handle.state.lock().last_error = None;
+    app.update_modal_open = false;
+    let state_auto = app.handle.state.lock().clone();
+    let out_status = ctx.run(
+        egui::RawInput {
+            time: Some(3.0),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1360.0, 860.0))),
+            ..Default::default()
+        },
+        |ctx| {
+            app.render_top_panels(ctx, &state_auto);
+        },
+    );
+    let status_texts = collect_texts(&out_status);
+    assert!(
+        status_texts
+            .iter()
+            .any(|s| s.contains("Update v9.9.9 ready!")),
+        "Top-right status bar must display update-ready notification; saw: {status_texts:?}"
+    );
 }
 
 #[test]

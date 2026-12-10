@@ -625,6 +625,18 @@ pub fn localize_status_banner(lang: AppLanguage, raw: &str) -> String {
     if let Some(err) = trimmed.strip_prefix("poe.ninja/poe2 error: ") {
         return tf(lang, "status.poe2_ninja_error", &[("err", err)]);
     }
+    if let Some(ver) = trimmed
+        .strip_prefix("Update v")
+        .and_then(|s| s.strip_suffix(" available! Click Update in the header or Settings."))
+    {
+        return tf(lang, "status.update_available", &[("ver", ver)]);
+    }
+    if let Some(ver) = trimmed
+        .strip_prefix("Update v")
+        .and_then(|s| s.strip_suffix(" installed and ready! Click Restart to finish."))
+    {
+        return tf(lang, "status.update_ready", &[("ver", ver)]);
+    }
     if let Some(path) = trimmed
         .strip_prefix("Offline screenshot import enabled (saved ")
         .and_then(|s| s.strip_suffix(")."))
