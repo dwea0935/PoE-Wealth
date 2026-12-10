@@ -1456,11 +1456,9 @@ impl PoeWealthApp {
                         ui.set_min_width(card_outer_w);
                         ui.set_max_width(card_outer_w);
                         for tab in state.poe2_tabs.iter() {
-                            let is_sel = self
-                                .poe2_ui
-                                .selected_tab_id
-                                .as_deref()
-                                == Some(tab.id.as_str());
+                            let is_sel = self.poe2_ui.filter_to_selected_tab
+                                && self.poe2_ui.selected_tab_id.as_deref()
+                                    == Some(tab.id.as_str());
                             let item_cnt = state
                                 .poe2_tab_item_counts
                                 .get(&tab.id)
@@ -6187,6 +6185,18 @@ mod tests {
         }
         let t3 = collect_texts(&f3.shapes);
         assert!(t3.iter().any(|s| s == "Divine Orb") && t3.iter().any(|s| s == "Greater Body Rune"));
+        let sel_cards_after_all = f3
+            .shapes
+            .iter()
+            .filter(|cs| match &cs.shape {
+                egui::epaint::Shape::Rect(rs) => rs.fill == Color32::from_rgb(31, 24, 21),
+                _ => false,
+            })
+            .count();
+        assert_eq!(
+            sel_cards_after_all, 0,
+            "Pressing All must clear single-tab highlight from every individual virtual tab card"
+        );
 
         // 4. Quality-rejected screenshot shows warning banner and disables Apply to Tab
         state.poe2_parse_seq = 2;
