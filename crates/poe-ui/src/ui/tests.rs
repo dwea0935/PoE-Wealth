@@ -6038,10 +6038,10 @@ fn localization_renders_all_tabs_and_modals_in_en_uk_ru_and_switches_live() {
         NavTab::Settings,
     ];
 
-    for (lang, expect_stash, expect_settings) in [
-        (AppLanguage::English, "Stash", "Settings"),
-        (AppLanguage::Ukrainian, "Сховок", "Налаштування"),
-        (AppLanguage::Russian, "Тайник", "Настройки"),
+    for (lang, expect_stash, expect_snapshots, expect_settings) in [
+        (AppLanguage::English, "Stash", "Snapshots", "Settings"),
+        (AppLanguage::Ukrainian, "Сховище", "Інтервали", "Налаштування"),
+        (AppLanguage::Russian, "Тайник", "Интервалы", "Настройки"),
     ] {
         app.handle.state.lock().config.language = lang;
         app.draft_cfg.language = lang;
@@ -6055,6 +6055,10 @@ fn localization_renders_all_tabs_and_modals_in_en_uk_ru_and_switches_live() {
             assert!(
                 texts.iter().any(|(s, _)| s == expect_stash),
                 "PoE 1 {tab:?} in {lang:?} missing localized Stash nav label {expect_stash:?}"
+            );
+            assert!(
+                texts.iter().any(|(s, _)| s == expect_snapshots),
+                "PoE 1 {tab:?} in {lang:?} missing localized Snapshots nav label {expect_snapshots:?}"
             );
             assert!(
                 texts.iter().any(|(s, _)| s == expect_settings),

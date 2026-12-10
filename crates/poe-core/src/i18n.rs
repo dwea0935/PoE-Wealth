@@ -332,8 +332,14 @@ mod tests {
     #[test]
     fn ukrainian_and_russian_translation_and_categories_work() {
         assert_eq!(t(AppLanguage::English, "nav.stash"), "Stash");
-        assert_eq!(t(AppLanguage::Ukrainian, "nav.stash"), "Сховок");
+        assert_eq!(t(AppLanguage::Ukrainian, "nav.stash"), "Сховище");
         assert_eq!(t(AppLanguage::Russian, "nav.stash"), "Тайник");
+        assert_eq!(t(AppLanguage::Ukrainian, "nav.snapshots"), "Інтервали");
+        assert_eq!(t(AppLanguage::Russian, "nav.snapshots"), "Интервалы");
+        assert_eq!(t(AppLanguage::Ukrainian, "overview.net_worth"), "ЗАГАЛЬНИЙ КАПІТАЛ");
+        assert_eq!(t(AppLanguage::Russian, "overview.net_worth"), "СУММАРНЫЙ КАПИТАЛ");
+        assert_eq!(t(AppLanguage::Ukrainian, "overview.last_snapshot"), "ОСТАННІЙ ІНТЕРВАЛ");
+        assert_eq!(t(AppLanguage::Russian, "overview.last_snapshot"), "ПОСЛЕДНИЙ ИНТЕРВАЛ");
         assert_eq!(
             tf(AppLanguage::Ukrainian, "header.update_pill_avail", &[("ver", "1.3.4")]),
             "Оновлення v1.3.4"
