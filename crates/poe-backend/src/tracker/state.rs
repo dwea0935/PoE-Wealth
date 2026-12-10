@@ -464,6 +464,8 @@ pub struct TrackerState {
     pub poe2_pending_parse: Option<Arc<ScreenshotParseResult>>,
     /// Monotonic counter incremented each time a new screenshot parse result arrives.
     pub poe2_parse_seq: u64,
+    /// Monotonic `(seq, tab_id)` recorded when a new PoE 2 virtual tab is created so the UI auto-selects it.
+    pub poe2_last_created_tab: Option<(u64, String)>,
     /// Latest inline screenshot import error message.
     pub poe2_parse_error: Option<String>,
     /// Precomputed item counts per PoE 2 virtual `tab_id` (avoids per-frame `O(tabs * items)` scans).

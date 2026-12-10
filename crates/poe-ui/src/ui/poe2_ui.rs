@@ -130,6 +130,7 @@ pub(super) struct Poe2UiState {
     pub new_tab_name: String,
     pub new_tab_kind: String,
     pub selected_tab_id: Option<String>,
+    pub last_seen_created_tab_seq: u64,
     pub filter_to_selected_tab: bool,
     pub manual_add_open: bool,
     pub manual_item_query: String,
@@ -142,6 +143,7 @@ pub(super) struct Poe2UiState {
     pub review_template_count: usize,
     pub review_elapsed_ms: u64,
     pub review_rows: Vec<Poe2ReviewRow>,
+    pub review_quality_warning: Option<String>,
     pub review_take_snapshot: bool,
     pub review_preview_tex: Option<egui::TextureHandle>,
     pub review_hovered_idx: Option<usize>,
@@ -174,7 +176,8 @@ impl Default for Poe2UiState {
             new_tab_name: String::new(),
             new_tab_kind: "Currency".to_string(),
             selected_tab_id: None,
-            filter_to_selected_tab: false,
+            last_seen_created_tab_seq: 0,
+            filter_to_selected_tab: true,
             manual_add_open: false,
             manual_item_query: String::new(),
             manual_item_qty: 1,
@@ -186,6 +189,7 @@ impl Default for Poe2UiState {
             review_template_count: 0,
             review_elapsed_ms: 0,
             review_rows: Vec::new(),
+            review_quality_warning: None,
             review_take_snapshot: true,
             review_preview_tex: None,
             review_hovered_idx: None,
@@ -793,20 +797,27 @@ impl PoeWealthApp {
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
-                                                    ui.spacing_mut().item_spacing.x = 16.0;
-                                                    ui.label(
-                                                        RichText::new(format_exalted_or_div(
-                                                            row.total_exalted,
-                                                            div_rate,
-                                                        ))
-                                                        .font(Self::font_mono_bold(11.5))
-                                                        .color(POE2_ACCENT),
-                                                    );
-                                                    ui.label(
-                                                        RichText::new(format!("x{}", row.quantity))
+                                                    ui.spacing_mut().item_spacing.x = 12.0;
+                                                    right_aligned_slot(ui, 92.0, 22.0, |ui| {
+                                                        ui.label(
+                                                            RichText::new(format_exalted_or_div(
+                                                                row.total_exalted,
+                                                                div_rate,
+                                                            ))
+                                                            .font(Self::font_mono_bold(11.5))
+                                                            .color(POE2_ACCENT),
+                                                        );
+                                                    });
+                                                    right_aligned_slot(ui, 58.0, 22.0, |ui| {
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "x{}",
+                                                                row.quantity
+                                                            ))
                                                             .font(Self::font_mono(11.0))
                                                             .color(TEXT_SECONDARY),
-                                                    );
+                                                        );
+                                                    });
                                                 },
                                             );
                                         });
@@ -822,6 +833,7 @@ impl PoeWealthApp {
             self.poe2_ui.selected_snapshot_id = Some(sid);
             self.switch_tab(NavTab::Snapshots);
         } else if jump_to_stash {
+            self.poe2_ui.filter_to_selected_tab = false;
             self.switch_tab(NavTab::Inventory);
         }
     }
@@ -964,6 +976,7 @@ impl PoeWealthApp {
                 self.poe2_ui.review_detected_slots = parsed.detected_slot_count;
                 self.poe2_ui.review_template_count = parsed.template_count;
                 self.poe2_ui.review_elapsed_ms = parsed.elapsed_ms;
+                self.poe2_ui.review_quality_warning = parsed.quality_warning.clone();
                 self.poe2_ui.review_rows = parsed
                     .slots
                     .iter()
@@ -995,6 +1008,7 @@ impl PoeWealthApp {
             self.poe2_ui.review_tab_kind.clear();
             self.poe2_ui.review_source.clear();
             self.poe2_ui.review_rows.clear();
+            self.poe2_ui.review_quality_warning = None;
             self.poe2_ui.review_preview_tex = None;
             self.poe2_ui.review_hovered_idx = None;
         }
@@ -1262,6 +1276,17 @@ impl PoeWealthApp {
         // Consent granted: sync any newly completed screenshot parse into editable review state
         self.sync_poe2_pending_parse_to_draft(ui.ctx(), state);
 
+        // Auto-select newly created virtual tabs once so the user can immediately scan into them
+        if let Some((seq, ref created_id)) = state.poe2_last_created_tab {
+            if seq != self.poe2_ui.last_seen_created_tab_seq
+                && state.poe2_tabs.iter().any(|t| &t.id == created_id)
+            {
+                self.poe2_ui.last_seen_created_tab_seq = seq;
+                self.poe2_ui.selected_tab_id = Some(created_id.clone());
+                self.poe2_ui.filter_to_selected_tab = true;
+            }
+        }
+
         // Keep selected_tab_id pointing to an existing virtual tab
         if self
             .poe2_ui
@@ -1396,109 +1421,217 @@ impl PoeWealthApp {
                                 .get(&tab.id)
                                 .copied()
                                 .unwrap_or(0);
-                            let card_bg = if is_sel {
-                                Color32::from_rgb(31, 24, 21)
-                            } else {
-                                BG_CARD_ALT
-                            };
-                            let border = if is_sel { POE2_ACCENT_DIM } else { BORDER_SUBTLE };
 
-                            egui::Frame::new()
-                                .fill(card_bg)
-                                .stroke(Stroke::new(1.0_f32, border))
+                            let bg_idx = ui.painter().add(egui::Shape::Noop);
+                            let mut select_clicked = false;
+                            let mut card_hovered = false;
+                            let mut inner_action_interacted = false;
+
+                            let frame_resp = egui::Frame::new()
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE)
                                 .corner_radius(CornerRadius::same(4))
                                 .inner_margin(Margin::symmetric(8, 6))
                                 .show(ui, |ui| {
-                                    ui.set_min_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        let mut inc = tab.included;
-                                        if ui.checkbox(&mut inc, "").changed() {
-                                            self.handle.send(
-                                                TrackerCommand::TogglePoe2TabIncluded {
-                                                    tab_id: tab.id.clone(),
-                                                    included: inc,
-                                                },
+                                    let inner_w = ui.available_width();
+                                    ui.set_min_width(inner_w);
+                                    ui.spacing_mut().item_spacing.y = 3.0;
+
+                                    // Row 1: [checkbox] [full clickable tab name area] [Scan] [x]
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(inner_w, 22.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let mut inc = tab.included;
+                                            let cb_resp = ui.checkbox(&mut inc, "");
+                                            if cb_resp.hovered() || cb_resp.clicked() {
+                                                inner_action_interacted = true;
+                                            }
+                                            if cb_resp.changed() {
+                                                self.handle.send(
+                                                    TrackerCommand::TogglePoe2TabIncluded {
+                                                        tab_id: tab.id.clone(),
+                                                        included: inc,
+                                                    },
+                                                );
+                                            }
+
+                                            let scan_w = 42.0_f32;
+                                            let del_w = 20.0_f32;
+                                            let cb_w = cb_resp.rect.width();
+                                            let name_w = (inner_w - cb_w - scan_w - del_w - 18.0)
+                                                .max(44.0);
+                                            let (name_rect, name_resp) = ui.allocate_exact_size(
+                                                Vec2::new(name_w, 22.0),
+                                                egui::Sense::click(),
                                             );
-                                        }
-                                        let lbl_resp = ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&tab.name)
-                                                    .font(Self::font_semibold(12.0))
-                                                    .color(if is_sel {
-                                                        POE2_ACCENT
-                                                    } else {
-                                                        TEXT_PRIMARY
-                                                    }),
-                                            )
-                                            .sense(egui::Sense::click())
-                                            .truncate(),
-                                        );
-                                        if lbl_resp.clicked() {
-                                            self.poe2_ui.selected_tab_id = Some(tab.id.clone());
-                                        }
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui
-                                                    .small_button(
+                                            if name_resp.hovered() {
+                                                card_hovered = true;
+                                                ui.ctx()
+                                                    .set_cursor_icon(egui::CursorIcon::PointingHand);
+                                            }
+                                            if name_resp.clicked() {
+                                                select_clicked = true;
+                                            }
+                                            let np = ui.painter_at(name_rect);
+                                            let name_col = if is_sel {
+                                                POE2_ACCENT
+                                            } else {
+                                                TEXT_PRIMARY
+                                            };
+                                            let name_galley = np.layout(
+                                                tab.name.clone(),
+                                                Self::font_semibold(12.0),
+                                                name_col,
+                                                f32::INFINITY,
+                                            );
+                                            np.galley(
+                                                egui::pos2(
+                                                    name_rect.left(),
+                                                    name_rect.center().y
+                                                        - name_galley.size().y * 0.5,
+                                                ),
+                                                name_galley,
+                                                name_col,
+                                            );
+
+                                            let scan_resp = ui
+                                                .add_enabled(
+                                                    !state.poe2_parsing_screenshot,
+                                                    egui::Button::new(
+                                                        RichText::new("Scan")
+                                                            .font(Self::font_semibold(10.0))
+                                                            .color(POE2_ACCENT),
+                                                    )
+                                                    .min_size(Vec2::new(scan_w, 20.0)),
+                                                )
+                                                .on_hover_text(
+                                                    "Select a screenshot file to update this tab",
+                                                );
+                                            if scan_resp.hovered() || scan_resp.clicked() {
+                                                inner_action_interacted = true;
+                                            }
+                                            if scan_resp.clicked() {
+                                                self.poe2_ui.selected_tab_id =
+                                                    Some(tab.id.clone());
+                                                self.poe2_ui.filter_to_selected_tab = true;
+                                                self.spawn_poe2_file_picker_for_tab(
+                                                    tab.id.clone(),
+                                                    tab.tab_kind.clone(),
+                                                );
+                                            }
+
+                                            let del_resp = ui
+                                                .add(
+                                                    egui::Button::new(
                                                         RichText::new("x")
                                                             .font(Self::font_mono(10.0))
                                                             .color(TEXT_MUTED),
                                                     )
-                                                    .on_hover_text("Delete virtual tab")
-                                                    .clicked()
-                                                {
-                                                    self.handle.send(
-                                                        TrackerCommand::DeletePoe2Tab(
-                                                            tab.id.clone(),
-                                                        ),
-                                                    );
-                                                }
-                                                if ui
-                                                    .add_enabled(
-                                                        !state.poe2_parsing_screenshot,
-                                                        egui::Button::new(
-                                                            RichText::new("Scan")
-                                                                .font(Self::font_semibold(10.0))
-                                                                .color(POE2_ACCENT),
-                                                        )
-                                                        .small(),
-                                                    )
-                                                    .on_hover_text(
-                                                        "Select a screenshot file to update this tab",
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    self.poe2_ui.selected_tab_id =
-                                                        Some(tab.id.clone());
-                                                    self.spawn_poe2_file_picker_for_tab(
-                                                        tab.id.clone(),
-                                                        tab.tab_kind.clone(),
-                                                    );
-                                                }
-                                            },
-                                        );
-                                    });
-                                    ui.horizontal(|ui| {
-                                        let scan_meta = tab
-                                            .last_scanned_at
-                                            .map(|ts| {
-                                                format!(
-                                                    "Updated {}",
-                                                    ts.with_timezone(&Local).format("%H:%M")
+                                                    .min_size(Vec2::new(del_w, 20.0)),
                                                 )
-                                            })
-                                            .unwrap_or_else(|| "Not scanned".to_string());
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{}  ·  {} items  ·  {}",
-                                                tab.tab_kind, item_cnt, scan_meta
-                                            ))
-                                            .font(FontId::proportional(10.0))
-                                            .color(TEXT_MUTED),
-                                        );
-                                    });
+                                                .on_hover_text("Delete virtual tab");
+                                            if del_resp.hovered() || del_resp.clicked() {
+                                                inner_action_interacted = true;
+                                            }
+                                            if del_resp.clicked() {
+                                                self.handle.send(
+                                                    TrackerCommand::DeletePoe2Tab(tab.id.clone()),
+                                                );
+                                            }
+                                        },
+                                    );
+
+                                    // Row 2: full-width clickable tab metadata
+                                    let scan_meta = tab
+                                        .last_scanned_at
+                                        .map(|ts| {
+                                            format!(
+                                                "Updated {}",
+                                                ts.with_timezone(&Local).format("%H:%M")
+                                            )
+                                        })
+                                        .unwrap_or_else(|| "Not scanned".to_string());
+                                    let meta_txt = format!(
+                                        "{}  ·  {} items  ·  {}",
+                                        tab.tab_kind, item_cnt, scan_meta
+                                    );
+                                    let (meta_rect, meta_resp) = ui.allocate_exact_size(
+                                        Vec2::new(inner_w, 16.0),
+                                        egui::Sense::click(),
+                                    );
+                                    if meta_resp.hovered() {
+                                        card_hovered = true;
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if meta_resp.clicked() {
+                                        select_clicked = true;
+                                    }
+                                    let mp = ui.painter_at(meta_rect);
+                                    let meta_galley = mp.layout(
+                                        meta_txt,
+                                        FontId::proportional(10.0),
+                                        TEXT_MUTED,
+                                        f32::INFINITY,
+                                    );
+                                    mp.galley(
+                                        egui::pos2(
+                                            meta_rect.left(),
+                                            meta_rect.center().y - meta_galley.size().y * 0.5,
+                                        ),
+                                        meta_galley,
+                                        TEXT_MUTED,
+                                    );
                                 });
+
+                            // Also catch clicks on the card padding border when not hitting an inner button
+                            let card_rect = frame_resp.response.rect;
+                            if !inner_action_interacted {
+                                let ptr_clicked_in_card = ui.ctx().input(|i| {
+                                    i.pointer.primary_clicked()
+                                        && i.pointer
+                                            .interact_pos()
+                                            .is_some_and(|p| card_rect.contains(p))
+                                });
+                                if ptr_clicked_in_card {
+                                    select_clicked = true;
+                                }
+                            }
+
+                            if select_clicked {
+                                self.poe2_ui.selected_tab_id = Some(tab.id.clone());
+                                self.poe2_ui.filter_to_selected_tab = true;
+                            }
+
+                            let card_bg = if is_sel {
+                                Color32::from_rgb(31, 24, 21)
+                            } else if card_hovered {
+                                Color32::from_rgb(24, 29, 41)
+                            } else {
+                                BG_CARD_ALT
+                            };
+                            let border = if is_sel {
+                                POE2_ACCENT_DIM
+                            } else if card_hovered {
+                                BORDER_STRONG
+                            } else {
+                                BORDER_SUBTLE
+                            };
+                            ui.painter().set(
+                                bg_idx,
+                                egui::Shape::rect_filled(
+                                    card_rect,
+                                    CornerRadius::same(4),
+                                    card_bg,
+                                ),
+                            );
+                            ui.painter().rect_stroke(
+                                card_rect,
+                                CornerRadius::same(4),
+                                Stroke::new(1.0_f32, border),
+                                egui::StrokeKind::Inside,
+                            );
                             ui.add_space(6.0);
                         }
                     });
@@ -1755,12 +1888,24 @@ impl PoeWealthApp {
                                         );
                                     }
                                 });
-                            ui.checkbox(
-                                &mut self.poe2_ui.filter_to_selected_tab,
-                                RichText::new("Selected tab only")
-                                    .font(FontId::proportional(11.0))
-                                    .color(TEXT_SECONDARY),
-                            );
+                            if ui
+                                .selectable_label(
+                                    self.poe2_ui.filter_to_selected_tab,
+                                    RichText::new("Selected Tab").font(Self::font_mono(11.0)),
+                                )
+                                .clicked()
+                            {
+                                self.poe2_ui.filter_to_selected_tab = true;
+                            }
+                            if ui
+                                .selectable_label(
+                                    !self.poe2_ui.filter_to_selected_tab,
+                                    RichText::new("All Tabs").font(Self::font_mono(11.0)),
+                                )
+                                .clicked()
+                            {
+                                self.poe2_ui.filter_to_selected_tab = false;
+                            }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui
                                     .selectable_label(
@@ -1880,14 +2025,20 @@ impl PoeWealthApp {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         ui.spacing_mut().item_spacing.x = 8.0;
+                                        let can_apply = self.poe2_ui.review_quality_warning.is_none()
+                                            || !self.poe2_ui.review_rows.is_empty();
                                         let apply_btn = egui::Button::new(
                                             RichText::new("Apply to Tab")
                                                 .font(Self::font_semibold(11.5))
-                                                .color(Color32::from_rgb(16, 18, 24)),
+                                                .color(if can_apply {
+                                                    Color32::from_rgb(16, 18, 24)
+                                                } else {
+                                                    TEXT_MUTED
+                                                }),
                                         )
-                                        .fill(POE2_ACCENT)
+                                        .fill(if can_apply { POE2_ACCENT } else { BG_CARD_ALT })
                                         .min_size(Vec2::new(104.0, 26.0));
-                                        if ui.add(apply_btn).clicked() {
+                                        if ui.add_enabled(can_apply, apply_btn).clicked() {
                                             let items: Vec<crate::db::Poe2VirtualItem> = self
                                                 .poe2_ui
                                                 .review_rows
@@ -1946,6 +2097,31 @@ impl PoeWealthApp {
                                     },
                                 );
                             });
+
+                            if let Some(ref warn_msg) = self.poe2_ui.review_quality_warning {
+                                ui.add_space(6.0);
+                                egui::Frame::new()
+                                    .fill(Color32::from_rgb(44, 24, 22))
+                                    .stroke(Stroke::new(1.0_f32, ACCENT_RED))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .inner_margin(Margin::symmetric(10, 7))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new(
+                                                "SCAN QUALITY CHECK FAILED · ITEMS REJECTED",
+                                            )
+                                            .font(Self::font_semibold(10.5))
+                                            .color(ACCENT_RED),
+                                        );
+                                        ui.add_space(2.0);
+                                        ui.label(
+                                            RichText::new(warn_msg)
+                                                .font(FontId::proportional(11.0))
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                    });
+                            }
 
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
@@ -2063,12 +2239,19 @@ impl PoeWealthApp {
                                             .max_height(scroll_h)
                                             .show(ui, |ui| {
                                                 if self.poe2_ui.review_rows.is_empty() {
+                                                    let empty_msg = if self
+                                                        .poe2_ui
+                                                        .review_quality_warning
+                                                        .is_some()
+                                                    {
+                                                        "Scanned items were rejected because the screenshot did not match this tab layout. Discard, switch the tab layout above, and re-import the matching screenshot."
+                                                    } else {
+                                                        "No items matched automatically. Add items manually below or try another layout kind for this tab."
+                                                    };
                                                     ui.label(
-                                                        RichText::new(
-                                                            "No items matched automatically. Add items manually below or try another layout kind for this tab.",
-                                                        )
-                                                        .font(FontId::proportional(11.5))
-                                                        .color(TEXT_MUTED),
+                                                        RichText::new(empty_msg)
+                                                            .font(FontId::proportional(11.5))
+                                                            .color(TEXT_MUTED),
                                                     );
                                                 }
                                                 for (idx, row) in
@@ -2313,9 +2496,18 @@ impl PoeWealthApp {
                         let filtered_total_ex = self.poe2_ui.stash_filtered_total_ex;
 
                         column_card(ui, right_w, main_card_h, |ui| {
+                            let scope_label = if self.poe2_ui.filter_to_selected_tab {
+                                if let Some(ref tgt) = active_target {
+                                    format!("STASH ITEMS · {} ({filtered_count})", tgt.name)
+                                } else {
+                                    format!("STASH ITEMS ({filtered_count})")
+                                }
+                            } else {
+                                format!("STASH ITEMS · ALL TABS ({filtered_count})")
+                            };
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new(format!("STASH ITEMS ({filtered_count})"))
+                                    RichText::new(scope_label)
                                         .font(Self::font_semibold(10.5))
                                         .color(TEXT_MUTED),
                                 );
@@ -2340,40 +2532,120 @@ impl PoeWealthApp {
                                 );
                             });
                             ui.add_space(8.0);
+
+                            // Shared fixed column widths so header and every row align pixel-for-pixel
+                            let col_gap = 10.0_f32;
+                            let cat_w = 84.0_f32;
+                            let tab_w = 92.0_f32;
+                            let qty_w = 54.0_f32;
+                            let unit_w = 82.0_f32;
+                            let total_w = 88.0_f32;
+                            let del_w = 28.0_f32;
+                            let fixed_cols_w =
+                                cat_w + tab_w + qty_w + unit_w + total_w + del_w + col_gap * 6.0;
+                            let header_outer_w = ui.available_width();
+                            // Reserve scrollbar gutter on header when rows can scroll so columns stay aligned
+                            let scrollbar_gutter = if filtered_count > 0 { 12.0_f32 } else { 0.0_f32 };
+                            let table_row_inner_w = (header_outer_w - 16.0 - scrollbar_gutter)
+                                .max(fixed_cols_w + 100.0);
+                            let item_col_w = (table_row_inner_w - fixed_cols_w).max(100.0);
+
+                            let render_left_col =
+                                |ui: &mut egui::Ui, width: f32, height: f32, text: RichText| {
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(width, height),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.set_min_width(width);
+                                            ui.set_max_width(width);
+                                            ui.add(egui::Label::new(text).truncate());
+                                        },
+                                    );
+                                };
+
                             egui::Frame::new()
                                 .fill(BG_CARD_ALT)
                                 .corner_radius(CornerRadius::same(2))
                                 .inner_margin(Margin::symmetric(8, 5))
                                 .show(ui, |ui| {
-                                    ui.set_min_width(ui.available_width());
+                                    ui.set_min_width((header_outer_w - 16.0).max(100.0));
                                     ui.horizontal(|ui| {
-                                        ui.label(
+                                        ui.spacing_mut().item_spacing.x = col_gap;
+                                        render_left_col(
+                                            ui,
+                                            item_col_w,
+                                            16.0,
                                             RichText::new("ITEM")
                                                 .font(Self::font_semibold(10.0))
                                                 .color(TEXT_MUTED),
                                         );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.spacing_mut().item_spacing.x = 24.0;
-                                                for col in [
-                                                    "DEL", "TOTAL", "UNIT", "QTY", "TAB", "CATEGORY",
-                                                ] {
-                                                    ui.label(
-                                                        RichText::new(col)
-                                                            .font(Self::font_semibold(10.0))
-                                                            .color(TEXT_MUTED),
-                                                    );
-                                                }
-                                            },
+                                        render_left_col(
+                                            ui,
+                                            cat_w,
+                                            16.0,
+                                            RichText::new("CATEGORY")
+                                                .font(Self::font_semibold(10.0))
+                                                .color(TEXT_MUTED),
                                         );
+                                        render_left_col(
+                                            ui,
+                                            tab_w,
+                                            16.0,
+                                            RichText::new("TAB")
+                                                .font(Self::font_semibold(10.0))
+                                                .color(TEXT_MUTED),
+                                        );
+                                        right_aligned_slot(ui, qty_w, 16.0, |ui| {
+                                            ui.label(
+                                                RichText::new("QTY")
+                                                    .font(Self::font_semibold(10.0))
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        });
+                                        right_aligned_slot(ui, unit_w, 16.0, |ui| {
+                                            ui.label(
+                                                RichText::new("UNIT")
+                                                    .font(Self::font_semibold(10.0))
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        });
+                                        right_aligned_slot(ui, total_w, 16.0, |ui| {
+                                            ui.label(
+                                                RichText::new("TOTAL")
+                                                    .font(Self::font_semibold(10.0))
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        });
+                                        right_aligned_slot(ui, del_w, 16.0, |ui| {
+                                            ui.label(
+                                                RichText::new("DEL")
+                                                    .font(Self::font_semibold(10.0))
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        });
                                     });
                                 });
 
                             if filtered_count == 0 {
                                 ui.add_space(40.0);
                                 ui.vertical_centered(|ui| {
-                                    let hint = if let Some(ref tgt) = active_target {
+                                    let hint = if self.poe2_ui.filter_to_selected_tab {
+                                        if let Some(ref tgt) = active_target {
+                                            if !tgt.included {
+                                                format!(
+                                                    "Tab \"{}\" is unchecked on the left and excluded from valuation. Check its box to display its items.",
+                                                    tgt.name
+                                                )
+                                            } else {
+                                                format!(
+                                                    "Drop a PoE 2 stash screenshot here, click Import Screenshot, or press Ctrl+V to scan into \"{}\".",
+                                                    tgt.name
+                                                )
+                                            }
+                                        } else {
+                                            "Create a virtual tab on the left, then import or paste a PoE 2 stash screenshot.".to_string()
+                                        }
+                                    } else if let Some(ref tgt) = active_target {
                                         format!(
                                             "Drop a PoE 2 stash screenshot here, click Import Screenshot, or press Ctrl+V to scan into \"{}\".",
                                             tgt.name
@@ -2462,34 +2734,130 @@ impl PoeWealthApp {
                                                     .corner_radius(CornerRadius::same(2))
                                                     .inner_margin(Margin::symmetric(8, 4))
                                                     .show(ui, |ui| {
-                                                        ui.set_min_width(ui.available_width());
+                                                        ui.set_min_width(table_row_inner_w);
                                                         ui.set_min_height(22.0);
                                                         ui.set_max_height(22.0);
                                                         ui.horizontal(|ui| {
-                                                            let (ir, _) = ui.allocate_exact_size(
-                                                                Vec2::splat(22.0),
-                                                                egui::Sense::hover(),
-                                                            );
-                                                            if !row.icon.is_empty() {
-                                                                self.icons.paint_icon_in_rect(
-                                                                    ui.painter(),
-                                                                    ir,
-                                                                    &row.icon,
-                                                                );
-                                                            }
-                                                            ui.label(
-                                                                RichText::new(&row.name)
-                                                                    .font(Self::font_semibold(12.0))
-                                                                    .color(TEXT_PRIMARY),
-                                                            );
-                                                            ui.with_layout(
-                                                                egui::Layout::right_to_left(
+                                                            ui.spacing_mut().item_spacing.x =
+                                                                col_gap;
+
+                                                            // ITEM column (fixed width = item_col_w)
+                                                            ui.allocate_ui_with_layout(
+                                                                Vec2::new(item_col_w, 22.0),
+                                                                egui::Layout::left_to_right(
                                                                     egui::Align::Center,
                                                                 ),
                                                                 |ui| {
+                                                                    ui.set_min_width(item_col_w);
+                                                                    ui.set_max_width(item_col_w);
                                                                     ui.spacing_mut()
                                                                         .item_spacing
-                                                                        .x = 18.0;
+                                                                        .x = 6.0;
+                                                                    let (ir, _) =
+                                                                        ui.allocate_exact_size(
+                                                                            Vec2::splat(22.0),
+                                                                            egui::Sense::hover(),
+                                                                        );
+                                                                    if !row.icon.is_empty() {
+                                                                        let _ = self
+                                                                            .icons
+                                                                            .get_or_request(
+                                                                                &row.icon,
+                                                                            );
+                                                                        self.icons
+                                                                            .paint_icon_in_rect(
+                                                                                ui.painter(),
+                                                                                ir,
+                                                                                &row.icon,
+                                                                            );
+                                                                    }
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            RichText::new(
+                                                                                &row.name,
+                                                                            )
+                                                                            .font(
+                                                                                Self::font_semibold(
+                                                                                    12.0,
+                                                                                ),
+                                                                            )
+                                                                            .color(TEXT_PRIMARY),
+                                                                        )
+                                                                        .truncate(),
+                                                                    );
+                                                                },
+                                                            );
+
+                                                            render_left_col(
+                                                                ui,
+                                                                cat_w,
+                                                                22.0,
+                                                                RichText::new(&row.category)
+                                                                    .font(FontId::proportional(
+                                                                        11.0,
+                                                                    ))
+                                                                    .color(TEXT_MUTED),
+                                                            );
+                                                            render_left_col(
+                                                                ui,
+                                                                tab_w,
+                                                                22.0,
+                                                                RichText::new(&row.tab_name)
+                                                                    .font(FontId::proportional(
+                                                                        11.0,
+                                                                    ))
+                                                                    .color(TEXT_MUTED),
+                                                            );
+                                                            right_aligned_slot(
+                                                                ui,
+                                                                qty_w,
+                                                                22.0,
+                                                                |ui| {
+                                                                    ui.label(
+                                                                        RichText::new(format!(
+                                                                            "x{}",
+                                                                            row.quantity
+                                                                        ))
+                                                                        .font(Self::font_mono(11.0))
+                                                                        .color(TEXT_PRIMARY),
+                                                                    );
+                                                                },
+                                                            );
+                                                            right_aligned_slot(
+                                                                ui,
+                                                                unit_w,
+                                                                22.0,
+                                                                |ui| {
+                                                                    ui.label(
+                                                                        RichText::new(unit_str)
+                                                                            .font(Self::font_mono(
+                                                                                11.0,
+                                                                            ))
+                                                                            .color(TEXT_SECONDARY),
+                                                                    );
+                                                                },
+                                                            );
+                                                            right_aligned_slot(
+                                                                ui,
+                                                                total_w,
+                                                                22.0,
+                                                                |ui| {
+                                                                    ui.label(
+                                                                        RichText::new(tot_str)
+                                                                            .font(
+                                                                                Self::font_mono_bold(
+                                                                                    11.5,
+                                                                                ),
+                                                                            )
+                                                                            .color(POE2_ACCENT),
+                                                                    );
+                                                                },
+                                                            );
+                                                            right_aligned_slot(
+                                                                ui,
+                                                                del_w,
+                                                                22.0,
+                                                                |ui| {
                                                                     if ui
                                                                         .small_button(
                                                                             RichText::new("x")
@@ -2511,46 +2879,12 @@ impl PoeWealthApp {
                                                                             ),
                                                                         );
                                                                     }
-                                                                    ui.label(
-                                                                        RichText::new(tot_str)
-                                                                        .font(Self::font_mono_bold(
-                                                                            11.5,
-                                                                        ))
-                                                                        .color(POE2_ACCENT),
-                                                                );
-                                                                ui.label(
-                                                                    RichText::new(unit_str)
-                                                                        .font(Self::font_mono(11.0))
-                                                                        .color(TEXT_SECONDARY),
-                                                                );
-                                                                ui.label(
-                                                                    RichText::new(format!(
-                                                                        "x{}",
-                                                                        row.quantity
-                                                                    ))
-                                                                    .font(Self::font_mono(11.0))
-                                                                    .color(TEXT_PRIMARY),
-                                                                );
-                                                                ui.label(
-                                                                    RichText::new(&row.tab_name)
-                                                                        .font(FontId::proportional(
-                                                                            11.0,
-                                                                        ))
-                                                                        .color(TEXT_MUTED),
-                                                                );
-                                                                ui.label(
-                                                                    RichText::new(&row.category)
-                                                                        .font(FontId::proportional(
-                                                                            11.0,
-                                                                        ))
-                                                                        .color(TEXT_MUTED),
-                                                                );
-                                                            },
-                                                        );
+                                                                },
+                                                            );
+                                                        });
                                                     });
-                                                });
-                                        }
-                                    });
+                                            }
+                                        });
                                 });
                             }
                         });
@@ -5300,6 +5634,7 @@ mod tests {
                 detected_slot_count: 2,
                 template_count: 24,
                 elapsed_ms: 42,
+                quality_warning: None,
             },
         ));
         let f_review = run_frame(&mut app, &state, Vec::new());
@@ -5535,5 +5870,179 @@ mod tests {
         assert!(p1_texts.iter().any(|s| s == "Character"));
         assert_eq!(ctx.style().visuals.selection.stroke.color, ACCENT_GOLD);
         assert_eq!(ctx.style().visuals.selection.bg_fill, ACCENT_GOLD_DIM);
+    }
+
+    #[test]
+    fn poe2_virtual_tab_card_click_selects_and_filters_tab_and_quality_warning_blocks_apply() {
+        let ctx = egui::Context::default();
+        install_crisp_fonts(&ctx);
+        apply_obsidian_theme(&ctx);
+
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = make_test_app();
+        app.handle.cmd_tx = cmd_tx;
+        app.set_game_mode(GameMode::Poe2);
+        app.active_tab = NavTab::Inventory;
+
+        let mut state = app.handle.state.lock().clone();
+        state.screenshot_consent = Some(crate::config::ScreenshotConsent {
+            schema_version: 1,
+            accepted: true,
+            statement: crate::config::SCREENSHOT_CONSENT_PHRASE.to_string(),
+            accepted_at: Utc::now().to_rfc3339(),
+            app_version: crate::app_info::APP_VERSION.to_string(),
+            scope: "user_provided_screenshots_only_offline_local_processing".to_string(),
+        });
+        state.poe2_tabs = std::sync::Arc::new(vec![
+            crate::db::Poe2VirtualTab {
+                id: "p2_curr".to_string(),
+                league: "Standard".to_string(),
+                name: "Currency".to_string(),
+                tab_kind: "Currency".to_string(),
+                sort_order: 0,
+                included: true,
+                last_scanned_at: None,
+            },
+            crate::db::Poe2VirtualTab {
+                id: "p2_sock".to_string(),
+                league: "Standard".to_string(),
+                name: "Socketables".to_string(),
+                tab_kind: "Socketables".to_string(),
+                sort_order: 1,
+                included: true,
+                last_scanned_at: None,
+            },
+        ]);
+        state.poe2_raw_items = std::sync::Arc::new(vec![
+            crate::db::Poe2VirtualItem {
+                id: 1,
+                tab_id: "p2_curr".to_string(),
+                league: "Standard".to_string(),
+                name: "Divine Orb".to_string(),
+                category: "Currency".to_string(),
+                quantity: 5,
+                icon: String::new(),
+                confidence: 0.99,
+            },
+            crate::db::Poe2VirtualItem {
+                id: 2,
+                tab_id: "p2_sock".to_string(),
+                league: "Standard".to_string(),
+                name: "Greater Body Rune".to_string(),
+                category: "Rune".to_string(),
+                quantity: 57,
+                icon: String::new(),
+                confidence: 0.92,
+            },
+        ]);
+        state.recompute_poe2_valuation();
+
+        let sz = Vec2::new(1360.0, 860.0);
+        let run_frame = |app: &mut PoeWealthApp, st: &TrackerState, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, sz)),
+                    events,
+                    ..Default::default()
+                },
+                |c| {
+                    egui::CentralPanel::default().show(c, |ui| {
+                        app.render_poe2_inventory(ui, st);
+                    });
+                },
+            )
+        };
+        let click_at = |app: &mut PoeWealthApp, st: &TrackerState, pos: egui::Pos2| {
+            let _ = run_frame(
+                app,
+                st,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            let _ = run_frame(
+                app,
+                st,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            run_frame(app, st, Vec::new())
+        };
+
+        // 1. Default view filters to the first selected tab ("Currency")
+        let f1 = run_frame(&mut app, &state, Vec::new());
+        let t1 = collect_texts(&f1.shapes);
+        assert_eq!(app.poe2_ui.selected_tab_id.as_deref(), Some("p2_curr"));
+        assert!(t1.iter().any(|s| s == "Divine Orb"));
+        assert!(
+            !t1.iter().any(|s| s == "Greater Body Rune"),
+            "Selected Tab filter must show only Currency items initially; saw: {t1:?}"
+        );
+
+        // 2. Clicking the second virtual tab's metadata row selects Socketables and filters items
+        let sock_meta = "Socketables  ·  1 items  ·  Not scanned";
+        let sock_pos = find_text_center(&f1.shapes, sock_meta)
+            .expect("Socketables virtual tab metadata row must render");
+        let f2 = click_at(&mut app, &state, sock_pos);
+        let t2 = collect_texts(&f2.shapes);
+        assert_eq!(app.poe2_ui.selected_tab_id.as_deref(), Some("p2_sock"));
+        assert!(t2.iter().any(|s| s == "Greater Body Rune"));
+        assert!(
+            !t2.iter().any(|s| s == "Divine Orb"),
+            "Clicking Socketables card must show only Socketables items; saw: {t2:?}"
+        );
+
+        // 3. Clicking "All Tabs" shows items across both tabs
+        let all_pos = find_text_center(&f2.shapes, "All Tabs").expect("All Tabs toggle must render");
+        let f3 = click_at(&mut app, &state, all_pos);
+        let t3 = collect_texts(&f3.shapes);
+        assert!(t3.iter().any(|s| s == "Divine Orb") && t3.iter().any(|s| s == "Greater Body Rune"));
+
+        // 4. Quality-rejected screenshot shows warning banner and disables Apply to Tab
+        state.poe2_parse_seq = 2;
+        state.poe2_pending_parse = Some(std::sync::Arc::new(
+            crate::poe2_screenshot::ScreenshotParseResult {
+                tab_id: "p2_sock".to_string(),
+                tab_kind: "Socketables".to_string(),
+                source_label: "wrong.png".to_string(),
+                preview_rgba: [18, 20, 26, 255].repeat(64 * 64),
+                preview_size: [64, 64],
+                slots: Vec::new(),
+                detected_slot_count: 12,
+                template_count: 40,
+                elapsed_ms: 19,
+                quality_warning: Some(
+                    "The screenshot was imported, but scan quality did not meet the verification standard."
+                        .to_string(),
+                ),
+            },
+        ));
+        let f4 = run_frame(&mut app, &state, Vec::new());
+        let t4 = collect_texts(&f4.shapes);
+        assert!(
+            t4.iter()
+                .any(|s| s == "SCAN QUALITY CHECK FAILED · ITEMS REJECTED")
+                && t4
+                    .iter()
+                    .any(|s| s.contains("verification standard")),
+            "Rejected scan must render quality warning card; saw: {t4:?}"
+        );
+        let apply_pos =
+            find_text_center(&f4.shapes, "Apply to Tab").expect("Apply to Tab button must render");
+        let _ = click_at(&mut app, &state, apply_pos);
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "Apply to Tab must stay disabled when a rejected scan has 0 review rows"
+        );
     }
 }

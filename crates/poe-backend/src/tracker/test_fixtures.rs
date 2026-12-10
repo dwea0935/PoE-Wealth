@@ -501,6 +501,7 @@ impl TrackerHandle {
             poe2_parsing_screenshot: false,
             poe2_pending_parse: None,
             poe2_parse_seq: 0,
+            poe2_last_created_tab: None,
             poe2_parse_error: None,
             poe2_tab_item_counts: Arc::new(HashMap::new()),
             items_gen: 1,

@@ -58,7 +58,7 @@ fn descriptor_cache() -> &'static parking_lot::Mutex<DescriptorCacheMap> {
     CACHE.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
 }
 
-fn primary_categories_for_tab_kind(tab_kind: &str) -> &'static [&'static str] {
+pub(super) fn primary_categories_for_tab_kind(tab_kind: &str) -> &'static [&'static str] {
     match tab_kind.trim() {
         "Currency" => &["Currency"],
         "Essence" => &["Essence"],
@@ -740,7 +740,6 @@ fn score_template_shift(d: &CachedIconDesc, p: &ShiftedPatchPlane) -> f32 {
     0.62 * opp_cos + 0.38 * grad_cos
 }
 
-#[cfg(test)]
 pub(super) fn score_template_against_prepared(tmpl: &IconTemplate, prepared: &PreparedPatch) -> f32 {
     let mut best = -1.0_f32;
     for plane in &prepared.shifts {

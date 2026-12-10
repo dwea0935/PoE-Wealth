@@ -678,6 +678,11 @@ impl TrackerRuntime {
             let lg = g.config.poe2_league.clone();
             match self.db.create_poe2_tab(&lg, &name, &tab_kind) {
                 Ok(tab) => {
+                    let next_seq = g
+                        .poe2_last_created_tab
+                        .as_ref()
+                        .map_or(1, |(s, _)| s.saturating_add(1));
+                    g.poe2_last_created_tab = Some((next_seq, tab.id.clone()));
                     reload_poe2_items_only_from_db(&mut g, &self.db);
                     g.poe2_status_banner = format!(
                         "Created PoE 2 virtual tab \"{}\" ({}).",
@@ -785,12 +790,17 @@ impl TrackerRuntime {
                     let matched = parsed.slots.len();
                     let detected = parsed.detected_slot_count;
                     let ms = parsed.elapsed_ms;
+                    let quality_warn = parsed.quality_warning.clone();
                     g.poe2_pending_parse = Some(Arc::new(parsed));
                     g.poe2_parse_seq = g.poe2_parse_seq.saturating_add(1);
                     g.poe2_parse_error = None;
-                    g.poe2_status_banner = format!(
-                        "Parsed {matched} item(s) across {detected} occupied slot(s) in {ms}ms. Review and click Apply to Tab."
-                    );
+                    g.poe2_status_banner = if let Some(warn) = quality_warn {
+                        warn
+                    } else {
+                        format!(
+                            "Parsed {matched} item(s) across {detected} occupied slot(s) in {ms}ms. Review and click Apply to Tab."
+                        )
+                    };
                 }
                 Err(err) => {
                     g.poe2_parse_error = Some(err.clone());

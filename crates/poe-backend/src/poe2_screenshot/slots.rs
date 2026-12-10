@@ -666,13 +666,30 @@ pub(super) const POE2_CURRENCY_GENERIC_SLOTS: &[(f32, f32)] = &[
     (0.751, 0.893),
 ];
 
+/// Sub-pixel alignment offset and structural fit metrics for the fixed 51-slot PoE 2 Currency Tab grid.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CurrencyGridAlignment {
+    pub dx: f32,
+    pub dy: f32,
+    /// Fraction (`0.0..=1.0`) of the 51 fixed Currency slots whose interior is significantly
+    /// darker/navier than its immediate border ring.
+    pub fit_fraction: f32,
+    /// Mean `(inner_mean - ring_mean)` across all 51 fixed Currency slots.
+    pub mean_contrast: f32,
+}
+
 /// Snaps the 51-slot PoE 2 Currency Tab grid to sub-pixel alignment across full-screen and
 /// region-snipped captures using a 2D integral image over dark/navy slot interiors.
-pub(super) fn align_poe2_currency_grid(canvas: &RgbaImage) -> (f32, f32) {
+pub(super) fn align_poe2_currency_grid(canvas: &RgbaImage) -> CurrencyGridAlignment {
     let w = canvas.width() as usize;
     let h = canvas.height() as usize;
     if w < 64 || h < 64 {
-        return (0.0, 0.0);
+        return CurrencyGridAlignment {
+            dx: 0.0,
+            dy: 0.0,
+            fit_fraction: 0.0,
+            mean_contrast: 0.0,
+        };
     }
 
     let ii = IntegralImage::<f32>::from_rgba(canvas, |p| {
@@ -726,7 +743,53 @@ pub(super) fn align_poe2_currency_grid(canvas: &RgbaImage) -> (f32, f32) {
     };
 
     let (cdx, cdy) = search(0.0, 0.0, 10, 0.003);
-    search(cdx, cdy, 4, 0.0008)
+    let (dx, dy) = search(cdx, cdy, 4, 0.0008);
+
+    // Measure area-normalized interior-vs-ring fit across all 51 fixed Currency slots
+    let mut fitting = 0usize;
+    let mut total_slots = 0usize;
+    let mut contrast_sum = 0.0_f32;
+    let mut eval_fit = |sx: f32, sy: f32| {
+        let x0 = ((sx + dx) * w as f32).round() as isize;
+        let y0 = ((sy + dy) * h as f32).round() as isize;
+        let x1 = ((sx + POE2_CURRENCY_SLOT_SIZE + dx) * w as f32).round() as isize;
+        let y1 = ((sy + POE2_CURRENCY_SLOT_SIZE + dy) * h as f32).round() as isize;
+        let in_w = ((x1 - pad) - (x0 + pad)).max(0);
+        let in_h = ((y1 - pad) - (y0 + pad)).max(0);
+        let full_w = (x1 - x0).max(0);
+        let full_h = (y1 - y0).max(0);
+        let out_w = ((x1 + pad) - (x0 - pad)).max(0);
+        let out_h = ((y1 + pad) - (y0 - pad)).max(0);
+        let in_area = (in_w * in_h) as f32;
+        let ring_area = (out_w * out_h - full_w * full_h).max(1) as f32;
+        if in_area <= 4.0 {
+            return;
+        }
+        let inner_mean = ii.rect_sum_signed(x0 + pad, y0 + pad, x1 - pad, y1 - pad) / in_area;
+        let outer = ii.rect_sum_signed(x0 - pad, y0 - pad, x1 + pad, y1 + pad);
+        let full = ii.rect_sum_signed(x0, y0, x1, y1);
+        let ring_mean = (outer - full) / ring_area;
+        let contrast = inner_mean - ring_mean;
+        total_slots += 1;
+        contrast_sum += contrast;
+        if inner_mean >= 0.35 && contrast >= 0.16 {
+            fitting += 1;
+        }
+    };
+    for &(_, sx, sy) in POE2_CURRENCY_DEDICATED_SLOTS {
+        eval_fit(sx, sy);
+    }
+    for &(sx, sy) in POE2_CURRENCY_GENERIC_SLOTS {
+        eval_fit(sx, sy);
+    }
+
+    let denom = total_slots.max(1) as f32;
+    CurrencyGridAlignment {
+        dx,
+        dy,
+        fit_fraction: fitting as f32 / denom,
+        mean_contrast: contrast_sum / denom,
+    }
 }
 
 /// Classifies whether a cropped PoE 2 Currency Tab slot is occupied vs showing an empty ghost silhouette.
