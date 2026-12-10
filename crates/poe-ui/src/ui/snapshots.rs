@@ -4,6 +4,7 @@ use super::*;
 
 impl PoeWealthApp {
     pub(super) fn render_snapshots(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
+        let lang = state.config.language;
         let div_rate = state.divine_chaos();
         let total_snaps = state.snapshots.len();
         let best_delta = state
@@ -19,7 +20,7 @@ impl PoeWealthApp {
 
         // Top Summary & Control Strip
         column_card(ui, avail_w, 0.0, |ui| {
-            let snap_btn_size = Vec2::new(112.0, 24.0);
+            let snap_btn_h = 24.0_f32;
             let btn_font = Self::font_semibold(11.5);
             let paint_snap_btn = |ui: &mut egui::Ui,
                                   label: &str,
@@ -33,7 +34,13 @@ impl PoeWealthApp {
                 } else {
                     egui::Sense::hover()
                 };
-                let (rect, resp) = ui.allocate_exact_size(snap_btn_size, sense);
+                let fg = if enabled { fg_enabled } else { TEXT_MUTED };
+                let galley = ui
+                    .painter()
+                    .layout_no_wrap(label.to_string(), btn_font.clone(), fg);
+                let btn_w = (galley.size().x + 18.0).max(112.0).ceil();
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(btn_w, snap_btn_h), sense);
                 let hov = enabled && resp.hovered();
                 let down = enabled && resp.is_pointer_button_down_on();
                 if hov {
@@ -53,7 +60,6 @@ impl PoeWealthApp {
                 } else {
                     border_enabled
                 };
-                let fg = if enabled { fg_enabled } else { TEXT_MUTED };
                 let p = ui.painter();
                 p.rect(
                     rect,
@@ -62,7 +68,6 @@ impl PoeWealthApp {
                     Stroke::new(1.0_f32, stroke_col),
                     egui::StrokeKind::Inside,
                 );
-                let galley = p.layout_no_wrap(label.to_string(), btn_font.clone(), fg);
                 let gx = (rect.center().x - galley.size().x * 0.5).round();
                 let gy = (rect.center().y - galley.size().y * 0.5).round();
                 p.galley(egui::pos2(gx, gy), galley, fg);
@@ -74,11 +79,11 @@ impl PoeWealthApp {
             };
 
             ui.allocate_ui_with_layout(
-                Vec2::new(ui.available_width(), snap_btn_size.y),
+                Vec2::new(ui.available_width(), snap_btn_h),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     ui.label(
-                        RichText::new("FULL-ECONOMY SNAPSHOTS")
+                        RichText::new(t(lang, "snapshots.header"))
                             .font(Self::font_semibold(10.0))
                             .color(TEXT_MUTED),
                     );
@@ -87,43 +92,43 @@ impl PoeWealthApp {
                         if sync_running {
                             if paint_snap_btn(
                                 ui,
-                                "Stop Sync",
+                                t(lang, "header.btn_stop_sync"),
                                 true,
                                 ACCENT_RED,
                                 ACCENT_RED,
-                                Some("Stop the running stash sync"),
+                                Some(t(lang, "header.tip_stop_sync")),
                             ) {
                                 self.handle.cancel_stash_sync();
                             }
                         } else if paint_snap_btn(
                             ui,
-                            "Take Snapshot",
+                            t(lang, "snapshots.take_snapshot"),
                             !busy,
                             ACCENT_GOLD,
                             ACCENT_GOLD_DIM,
-                            Some("Sync tracked stash tabs and record a full-economy snapshot"),
+                            Some(t(lang, "snapshots.take_snapshot_tip")),
                         ) {
                             self.handle.send(TrackerCommand::RefreshTrackedStash);
                         }
 
                         if paint_snap_btn(
                             ui,
-                            "Reset Session",
+                            t(lang, "snapshots.reset_session"),
                             true,
                             ACCENT_GOLD,
                             ACCENT_GOLD_DIM,
-                            Some("Reset active session baseline and normalized 1h div/hr rate"),
+                            Some(t(lang, "snapshots.reset_session_tip")),
                         ) {
                             self.handle.send(TrackerCommand::ResetSession);
                         }
 
                         if paint_snap_btn(
                             ui,
-                            "Compact DB",
+                            t(lang, "snapshots.compact_db"),
                             true,
                             ACCENT_GOLD,
                             ACCENT_GOLD_DIM,
-                            Some("Promote aged snapshots to compressed archives (7d / 30d / 180d+) and VACUUM all SQLite tiers"),
+                            Some(t(lang, "snapshots.compact_db_tip")),
                         ) {
                             self.handle.send(TrackerCommand::CompactDatabase);
                         }
@@ -135,43 +140,70 @@ impl PoeWealthApp {
                             .db_stats
                             .total_snapshots
                             .saturating_sub(state.db_stats.archived_snapshots);
+                        let db_mb_s = format!("{db_mb:.2}");
+                        let hot_mb_s = format!("{hot_mb:.2}");
+                        let arch_mb_s = format!("{arch_mb:.2}");
+                        let hot_s = hot_snaps.to_string();
+                        let rows_s = state.db_stats.total_delta_rows.to_string();
+                        let arch_s = state.db_stats.archived_snapshots.to_string();
+                        let ram_s = state.archived_detail_cache.len().to_string();
                         ui.label(
-                            RichText::new(format!("SQLite DB: {db_mb:.2} MB"))
-                                .font(Self::font_mono(11.0))
-                                .color(TEXT_SECONDARY),
+                            RichText::new(tf(
+                                lang,
+                                "snapshots.db_size_label",
+                                &[("mb", &db_mb_s)],
+                            ))
+                            .font(Self::font_mono(11.0))
+                            .color(TEXT_SECONDARY),
                         )
-                        .on_hover_text(format!(
-                            "Hot DB (<7d): {hot_mb:.2} MB ({hot_snaps} snapshots, {} hot delta rows)\nCompressed Archives (7d / 30d / 180d+): {arch_mb:.2} MB ({} archived snapshots, {} in RAM cache)",
-                            state.db_stats.total_delta_rows,
-                            state.db_stats.archived_snapshots,
-                            state.archived_detail_cache.len(),
+                        .on_hover_text(tf(
+                            lang,
+                            "snapshots.db_size_tip",
+                            &[
+                                ("hot_mb", &hot_mb_s),
+                                ("hot_snaps", &hot_s),
+                                ("rows", &rows_s),
+                                ("arch_mb", &arch_mb_s),
+                                ("arch_snaps", &arch_s),
+                                ("ram", &ram_s),
+                            ],
                         ));
                     });
                 },
             );
             ui.add_space(5.0);
             let last_delta = state.snapshots.last().map(|s| s.delta_chaos).unwrap_or(0.0);
+            let auto_m_s = state.config.auto_snapshot_mins.to_string();
             let next_str = if state.config.auto_snapshot_mins == 0 {
-                "Auto: manual".to_string()
+                t(lang, "snapshots.auto_manual").to_string()
             } else if let Some(next_at) = state.next_auto_snapshot_at {
                 let rem_mins = next_at
                     .signed_duration_since(Utc::now())
                     .num_minutes()
                     .max(1);
-                format!(
-                    "Auto: every {}m (next ~{}m)",
-                    state.config.auto_snapshot_mins, rem_mins
+                let rem_s = rem_mins.to_string();
+                tf(
+                    lang,
+                    "snapshots.auto_every_next",
+                    &[("mins", &auto_m_s), ("next", &rem_s)],
                 )
             } else {
-                format!("Auto: every {}m", state.config.auto_snapshot_mins)
+                tf(lang, "snapshots.auto_every", &[("mins", &auto_m_s)])
             };
-            let summary = format!(
-                "Snapshots: {}   |   Last: {}   |   Best Gain: {}   |   Rate: {:.2} div/hr   |   {}",
-                total_snaps,
-                format_signed_chaos_or_div(last_delta, div_rate),
-                format_signed_chaos_or_div(best_delta, div_rate),
-                state.session_div_per_hour(),
-                next_str,
+            let tot_s = total_snaps.to_string();
+            let last_s = format_signed_chaos_or_div(last_delta, div_rate);
+            let best_s = format_signed_chaos_or_div(best_delta, div_rate);
+            let rate_s = format!("{:.2}", state.session_div_per_hour());
+            let summary = tf(
+                lang,
+                "snapshots.summary_bar",
+                &[
+                    ("count", &tot_s),
+                    ("last", &last_s),
+                    ("best", &best_s),
+                    ("rate", &rate_s),
+                    ("auto", &next_str),
+                ],
             );
             ui.add(
                 egui::Label::new(
@@ -196,18 +228,16 @@ impl PoeWealthApp {
                 ui.add_space(72.0);
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        RichText::new("No economy snapshots recorded yet")
+                        RichText::new(t(lang, "snapshots.empty_title"))
                             .font(Self::font_semibold(14.0))
                             .color(TEXT_SECONDARY),
                     );
                     ui.add_space(6.0);
                     let empty_hint = if state.config.auto_snapshot_mins > 0 {
-                        format!(
-                            "Click Take Snapshot above (or wait for the automatic {}-minute sync) to record your full stash valuation and per-item economy diffs.",
-                            state.config.auto_snapshot_mins
-                        )
+                        let mins_s = state.config.auto_snapshot_mins.to_string();
+                        tf(lang, "snapshots.empty_body_auto", &[("mins", &mins_s)])
                     } else {
-                        "Click Take Snapshot above to record your full stash valuation and per-item economy diffs.".to_string()
+                        t(lang, "snapshots.empty_body_manual").to_string()
                     };
                     ui.label(RichText::new(empty_hint).color(TEXT_MUTED));
                 });
@@ -240,19 +270,17 @@ impl PoeWealthApp {
                 );
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("SNAPSHOTS (NEWEST FIRST)")
+                        RichText::new(t(lang, "snapshots.list_title"))
                             .font(Self::font_semibold(10.5))
                             .color(TEXT_MUTED),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            RichText::new("<7d hot · 7d / 30d / 180d archives")
+                            RichText::new(t(lang, "snapshots.tiers_hint"))
                                 .font(FontId::proportional(10.0))
                                 .color(TEXT_MUTED),
                         )
-                        .on_hover_text(
-                            "Lossless 4-tier storage: <7d hot in poe-wealth.db, 7-30d in poe-wealth-7d.db (L3), 30-180d in poe-wealth-30d.db (L6), and 180d+ in poe-wealth-180d.db (L9). Full item & price details are never pruned.",
-                        );
+                        .on_hover_text(t(lang, "snapshots.tiers_tip"));
                     });
                 });
                 ui.add_space(8.0);
@@ -423,7 +451,7 @@ impl PoeWealthApp {
                         // Uniform ISO 8601 date-time (`YYYY-MM-DD HH:MM`) across every snapshot
                         let time_str = local_t.format("%Y-%m-%d %H:%M").to_string();
                         let span_str = if snap.duration_secs == 0 {
-                            "base".to_string()
+                            t(lang, "snapshots.span_base").to_string()
                         } else if snap.duration_secs < 3600 {
                             format!("{}m", (snap.duration_secs / 60).max(1))
                         } else {
@@ -650,9 +678,7 @@ impl PoeWealthApp {
                                         if del_resp.clicked() {
                                             delete_snap_id = Some(snap.id);
                                         }
-                                        del_resp.on_hover_text(
-                                            "Delete this snapshot from SQLite history",
-                                        );
+                                        del_resp.on_hover_text(t(lang, "snapshots.delete_tip"));
                                     },
                                 );
                                 (row_hovered, row_clicked)
@@ -798,7 +824,7 @@ impl PoeWealthApp {
                     let mut header_fx_anchor: Option<egui::Rect> = None;
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("ECONOMY DIFF BREAKDOWN")
+                            RichText::new(t(lang, "snapshots.diff_title"))
                                 .font(Self::font_semibold(10.5))
                                 .color(TEXT_MUTED),
                         );
@@ -806,7 +832,7 @@ impl PoeWealthApp {
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
                                 let del_btn = egui::Button::new(
-                                    RichText::new("Delete")
+                                    RichText::new(t(lang, "common.delete"))
                                         .font(FontId::proportional(10.5))
                                         .color(ACCENT_RED),
                                 )
@@ -819,7 +845,7 @@ impl PoeWealthApp {
                                 .min_size(Vec2::new(50.0, 22.0));
                                 let del_resp = ui
                                     .add(del_btn)
-                                    .on_hover_text("Delete this snapshot from SQLite history");
+                                    .on_hover_text(t(lang, "snapshots.delete_tip"));
                                 if del_resp.clicked() {
                                     self.handle.send(TrackerCommand::DeleteSnapshot(snap.id));
                                 }
@@ -888,20 +914,28 @@ impl PoeWealthApp {
                     ui.add_space(4.0);
                     let local_t = snap.timestamp.with_timezone(&Local);
                     let span_lbl = if snap.duration_secs == 0 {
-                        "baseline".to_string()
+                        t(lang, "snapshots.span_baseline").to_string()
                     } else if snap.duration_secs < 3600 {
-                        format!("{}m span", (snap.duration_secs / 60).max(1))
+                        let m_s = (snap.duration_secs / 60).max(1).to_string();
+                        tf(lang, "snapshots.span_m", &[("m", &m_s)])
                     } else {
-                        format!("{:.1}h span", snap.duration_secs as f64 / 3600.0)
+                        let h_s = format!("{:.1}", snap.duration_secs as f64 / 3600.0);
+                        tf(lang, "snapshots.span_h", &[("h", &h_s)])
                     };
+                    let ts_s = local_t.format("%Y-%m-%d %H:%M").to_string();
+                    let nw_s = format_chaos_or_div(snap.total_chaos, snap.divine_chaos);
+                    let fc_s = eff_flow_count.to_string();
                     ui.add(
                         egui::Label::new(
-                            RichText::new(format!(
-                                "{}  |  Net Worth: {}  |  {} item changes ({})",
-                                local_t.format("%Y-%m-%d %H:%M"),
-                                format_chaos_or_div(snap.total_chaos, snap.divine_chaos),
-                                eff_flow_count,
-                                span_lbl
+                            RichText::new(tf(
+                                lang,
+                                "snapshots.meta_row",
+                                &[
+                                    ("ts", &ts_s),
+                                    ("nw", &nw_s),
+                                    ("count", &fc_s),
+                                    ("span", &span_lbl),
+                                ],
                             ))
                             .font(Self::font_mono(11.0))
                             .color(TEXT_SECONDARY),
@@ -958,10 +992,11 @@ impl PoeWealthApp {
                                 ui.add(btn).clicked()
                             };
 
+                        let fc_s = eff_flow_count.to_string();
                         if render_sub_tab(
                             ui,
                             self.snapshot_diff_tab == SnapshotDiffTab::ItemFlow,
-                            format!("Item Flow ({eff_flow_count})"),
+                            tf(lang, "snapshots.tab_item_flow", &[("count", &fc_s)]),
                         ) {
                             self.snapshot_diff_tab = SnapshotDiffTab::ItemFlow;
                         }
@@ -970,10 +1005,16 @@ impl PoeWealthApp {
                             .get(&snap.id)
                             .map(Vec::len)
                             .unwrap_or(0);
+                        let pc_s = eff_price_count.to_string();
+                        let flt_s = filtered_cnt.to_string();
                         let price_tab_lbl = if filtered_cnt > 0 {
-                            format!("Price Changes ({eff_price_count} · {filtered_cnt} filtered)")
+                            tf(
+                                lang,
+                                "snapshots.tab_price_filtered",
+                                &[("count", &pc_s), ("filtered", &flt_s)],
+                            )
                         } else {
-                            format!("Price Changes ({eff_price_count})")
+                            tf(lang, "snapshots.tab_price_changes", &[("count", &pc_s)])
                         };
                         if render_sub_tab(
                             ui,
@@ -982,10 +1023,11 @@ impl PoeWealthApp {
                         ) {
                             self.snapshot_diff_tab = SnapshotDiffTab::PriceChanges;
                         }
+                        let ge_s = snap.gear_events.len().to_string();
                         if render_sub_tab(
                             ui,
                             self.snapshot_diff_tab == SnapshotDiffTab::GearUpgrades,
-                            format!("Gear Upgrades ({})", snap.gear_events.len()),
+                            tf(lang, "snapshots.tab_gear_upgrades", &[("count", &ge_s)]),
                         ) {
                             self.snapshot_diff_tab = SnapshotDiffTab::GearUpgrades;
                         }
@@ -995,16 +1037,17 @@ impl PoeWealthApp {
                                 SnapshotDiffTab::ItemFlow | SnapshotDiffTab::PriceChanges => {
                                     if archive_loading {
                                         ui.label(
-                                            RichText::new("Archive...")
+                                            RichText::new(t(lang, "snapshots.archive_loading"))
                                                 .font(Self::font_mono(10.5))
                                                 .color(TEXT_MUTED),
                                         );
                                     } else {
-                                        let (active_val, active_lbl) = match self.snapshot_diff_tab
-                                        {
-                                            SnapshotDiffTab::ItemFlow => (item_flow_chaos, "Flow"),
+                                        let (active_val, key) = match self.snapshot_diff_tab {
+                                            SnapshotDiffTab::ItemFlow => {
+                                                (item_flow_chaos, "snapshots.flow_prefix")
+                                            }
                                             SnapshotDiffTab::PriceChanges => {
-                                                (shown_price_shift, "Shift")
+                                                (shown_price_shift, "snapshots.shift_prefix")
                                             }
                                             SnapshotDiffTab::GearUpgrades => unreachable!(),
                                         };
@@ -1015,16 +1058,14 @@ impl PoeWealthApp {
                                         } else {
                                             TEXT_MUTED
                                         };
+                                        let val_s = format_signed_chaos_or_div(
+                                            active_val,
+                                            snap.divine_chaos,
+                                        );
                                         ui.label(
-                                            RichText::new(format!(
-                                                "{active_lbl}: {}",
-                                                format_signed_chaos_or_div(
-                                                    active_val,
-                                                    snap.divine_chaos
-                                                )
-                                            ))
-                                            .font(Self::font_mono(10.5))
-                                            .color(col),
+                                            RichText::new(tf(lang, key, &[("val", &val_s)]))
+                                                .font(Self::font_mono(10.5))
+                                                .color(col),
                                         );
                                     }
                                 }
@@ -1035,25 +1076,29 @@ impl PoeWealthApp {
                                         } else {
                                             ACCENT_RED
                                         };
+                                        let val_s = format_signed_chaos_or_div(
+                                            snap.build_delta_chaos,
+                                            snap.divine_chaos,
+                                        );
                                         ui.label(
-                                            RichText::new(format!(
-                                                "Build Δ: {}",
-                                                format_signed_chaos_or_div(
-                                                    snap.build_delta_chaos,
-                                                    snap.divine_chaos
-                                                )
+                                            RichText::new(tf(
+                                                lang,
+                                                "snapshots.build_delta_prefix",
+                                                &[("val", &val_s)],
                                             ))
                                             .font(Self::font_mono(10.5))
                                             .color(col),
                                         );
                                     } else if snap.build_chaos > 0.0 {
+                                        let val_s = format_chaos_or_div(
+                                            snap.build_chaos,
+                                            snap.divine_chaos,
+                                        );
                                         ui.label(
-                                            RichText::new(format!(
-                                                "Build: ~{}",
-                                                format_chaos_or_div(
-                                                    snap.build_chaos,
-                                                    snap.divine_chaos
-                                                )
+                                            RichText::new(tf(
+                                                lang,
+                                                "snapshots.build_approx_prefix",
+                                                &[("val", &val_s)],
                                             ))
                                             .font(Self::font_mono(10.5))
                                             .color(ACCENT_GOLD),
@@ -1072,7 +1117,7 @@ impl PoeWealthApp {
                             if archive_loading {
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new("Decompressing archived snapshot details...")
+                                        RichText::new(t(lang, "snapshots.decompressing"))
                                             .font(FontId::proportional(11.5))
                                             .color(TEXT_MUTED),
                                     )
@@ -1080,22 +1125,22 @@ impl PoeWealthApp {
                                 );
                             } else if deltas.is_empty() {
                                 let empty_msg = if snap.duration_secs == 0 {
-                                    format!(
-                                        "Baseline snapshot captured ({} across {} valued stacks). Your next snapshot will diff every gained and spent item against this economy state.",
-                                        format_chaos_or_div(snap.total_chaos, snap.divine_chaos),
-                                        snap.item_count
+                                    let tot_s =
+                                        format_chaos_or_div(snap.total_chaos, snap.divine_chaos);
+                                    let st_s = snap.item_count.to_string();
+                                    tf(
+                                        lang,
+                                        "snapshots.baseline_notice",
+                                        &[("total", &tot_s), ("stacks", &st_s)],
                                     )
                                 } else if snap.delta_chaos.abs() >= 1.0 {
-                                    format!(
-                                        "No item stack quantity changes recorded for this snapshot. The {} net worth change came purely from market price changes on held items (open Price Changes to inspect).",
-                                        format_signed_chaos_or_div(
-                                            snap.delta_chaos,
-                                            snap.divine_chaos
-                                        )
-                                    )
+                                    let d_s = format_signed_chaos_or_div(
+                                        snap.delta_chaos,
+                                        snap.divine_chaos,
+                                    );
+                                    tf(lang, "snapshots.pure_price_notice", &[("delta", &d_s)])
                                 } else {
-                                    "No item stack changes above your minimum item threshold recorded for this snapshot."
-                                        .to_string()
+                                    t(lang, "snapshots.no_flow_threshold").to_string()
                                 };
                                 ui.add(
                                     egui::Label::new(
@@ -1221,7 +1266,7 @@ impl PoeWealthApp {
                             if archive_loading {
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new("Decompressing archived snapshot details...")
+                                        RichText::new(t(lang, "snapshots.decompressing"))
                                             .font(FontId::proportional(11.5))
                                             .color(TEXT_MUTED),
                                     )
@@ -1279,11 +1324,13 @@ impl PoeWealthApp {
                                         ui.add(btn).clicked()
                                     };
 
+                                    let ep_s = eff_price_count.to_string();
+                                    let sf_s = snap_filtered.len().to_string();
                                     if render_price_pill(
                                         ui,
                                         !self.price_changes_show_filtered,
                                         false,
-                                        format!("Market Shifts ({eff_price_count})"),
+                                        tf(lang, "snapshots.market_shifts", &[("count", &ep_s)]),
                                     ) {
                                         self.price_changes_show_filtered = false;
                                     }
@@ -1291,22 +1338,24 @@ impl PoeWealthApp {
                                         ui,
                                         self.price_changes_show_filtered,
                                         !snap_filtered.is_empty(),
-                                        format!("Filtered Spikes ({})", snap_filtered.len()),
+                                        tf(lang, "snapshots.filtered_spikes", &[("count", &sf_s)]),
                                     ) {
                                         self.price_changes_show_filtered = true;
                                     }
 
                                     if !snap_filtered.is_empty() {
+                                        let av_s = format_chaos_or_div(
+                                            total_avoided_chaos,
+                                            snap.divine_chaos,
+                                        );
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
                                                 ui.label(
-                                                    RichText::new(format!(
-                                                        "Avoided: +{}",
-                                                        format_chaos_or_div(
-                                                            total_avoided_chaos,
-                                                            snap.divine_chaos
-                                                        )
+                                                    RichText::new(tf(
+                                                        lang,
+                                                        "snapshots.avoided_bloat",
+                                                        &[("val", &av_s)],
                                                     ))
                                                     .font(Self::font_mono(10.0))
                                                     .color(ACCENT_AMBER),
@@ -1323,33 +1372,43 @@ impl PoeWealthApp {
                                     let summary_txt = if snap_filtered.len() == 1 {
                                         let sp = &snap_filtered[0];
                                         let action_txt = match sp.action_kind.as_str() {
-                                            "vendor_cap" => "capped via 3:1 vendor rule",
-                                            "card_cap" => "capped via card turn-in reward",
-                                            "quarantined" => "held pending 7-day check",
-                                            "rejected" => "kept at historic price",
-                                            "reverted" => "scrubbed from snapshot history",
-                                            _ => "clamped to safe ceiling",
+                                            "vendor_cap" => t(lang, "snapshots.spike_act_vendor"),
+                                            "card_cap" => t(lang, "snapshots.spike_act_card"),
+                                            "quarantined" => {
+                                                t(lang, "snapshots.spike_act_quarantined")
+                                            }
+                                            "rejected" => t(lang, "snapshots.spike_act_rejected"),
+                                            "reverted" => t(lang, "snapshots.spike_act_reverted"),
+                                            _ => t(lang, "snapshots.spike_act_clamped"),
                                         };
-                                        format!(
-                                            "Spotted speculative API price on {} ({} -> {}, {action_txt})",
-                                            sp.name,
-                                            format_chaos_or_div(
-                                                sp.raw_unit_chaos,
-                                                snap.divine_chaos
-                                            ),
-                                            format_chaos_or_div(
-                                                sp.safe_unit_chaos,
-                                                snap.divine_chaos
-                                            ),
+                                        let raw_s = format_chaos_or_div(
+                                            sp.raw_unit_chaos,
+                                            snap.divine_chaos,
+                                        );
+                                        let safe_s = format_chaos_or_div(
+                                            sp.safe_unit_chaos,
+                                            snap.divine_chaos,
+                                        );
+                                        tf(
+                                            lang,
+                                            "snapshots.spotted_single_spike",
+                                            &[
+                                                ("name", &sp.name),
+                                                ("raw", &raw_s),
+                                                ("safe", &safe_s),
+                                                ("action", action_txt),
+                                            ],
                                         )
                                     } else {
-                                        format!(
-                                            "Spotted {} speculative API price spikes (+{} bloat avoided)",
-                                            snap_filtered.len(),
-                                            format_chaos_or_div(
-                                                total_avoided_chaos,
-                                                snap.divine_chaos
-                                            )
+                                        let sf_s = snap_filtered.len().to_string();
+                                        let av_s = format_chaos_or_div(
+                                            total_avoided_chaos,
+                                            snap.divine_chaos,
+                                        );
+                                        tf(
+                                            lang,
+                                            "snapshots.spotted_spikes",
+                                            &[("count", &sf_s), ("val", &av_s)],
                                         )
                                     };
 
@@ -1367,9 +1426,12 @@ impl PoeWealthApp {
                                                     ),
                                                     |ui| {
                                                         ui.label(
-                                                            RichText::new("Inspect ->")
-                                                                .font(Self::font_semibold(10.5))
-                                                                .color(ACCENT_GOLD),
+                                                            RichText::new(t(
+                                                                lang,
+                                                                "snapshots.inspect_arrow",
+                                                            ))
+                                                            .font(Self::font_semibold(10.5))
+                                                            .color(ACCENT_GOLD),
                                                         );
                                                         ui.add_space(8.0);
                                                         ui.with_layout(
@@ -1415,9 +1477,10 @@ impl PoeWealthApp {
                                     if snap_filtered.is_empty() {
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(
-                                                    "No speculative or anomalous API price spikes were spotted on held items for this snapshot.",
-                                                )
+                                                RichText::new(t(
+                                                    lang,
+                                                    "snapshots.no_filtered_spikes",
+                                                ))
                                                 .font(FontId::proportional(11.5))
                                                 .color(TEXT_MUTED),
                                             )
@@ -1441,37 +1504,37 @@ impl PoeWealthApp {
                                                 let (badge_lbl, badge_fg, badge_bg, badge_border) =
                                                     match sp.action_kind.as_str() {
                                                         "vendor_cap" => (
-                                                            "3:1 VENDOR CAP",
+                                                            t(lang, "snapshots.badge_vendor_cap"),
                                                             ACCENT_GOLD,
                                                             Color32::from_rgb(29, 24, 16),
                                                             ACCENT_GOLD_DIM,
                                                         ),
                                                         "card_cap" => (
-                                                            "CARD TURN-IN CAP",
+                                                            t(lang, "snapshots.badge_card_cap"),
                                                             ACCENT_GOLD,
                                                             Color32::from_rgb(29, 24, 16),
                                                             ACCENT_GOLD_DIM,
                                                         ),
                                                         "quarantined" => (
-                                                            "QUARANTINED",
+                                                            t(lang, "snapshots.badge_quarantined"),
                                                             ACCENT_AMBER,
                                                             Color32::from_rgb(31, 23, 15),
                                                             ACCENT_GOLD_DIM,
                                                         ),
                                                         "rejected" => (
-                                                            "EXCLUDED",
+                                                            t(lang, "snapshots.badge_excluded"),
                                                             TEXT_SECONDARY,
                                                             Color32::from_rgb(22, 26, 35),
                                                             BORDER_STRONG,
                                                         ),
                                                         "reverted" => (
-                                                            "REVERTED",
+                                                            t(lang, "snapshots.badge_reverted"),
                                                             ACCENT_GREEN,
                                                             Color32::from_rgb(16, 28, 23),
                                                             Color32::from_rgb(44, 92, 70),
                                                         ),
                                                         _ => (
-                                                            "FILTERED",
+                                                            t(lang, "snapshots.badge_filtered"),
                                                             ACCENT_GOLD,
                                                             Color32::from_rgb(29, 24, 16),
                                                             ACCENT_GOLD_DIM,
@@ -1485,13 +1548,15 @@ impl PoeWealthApp {
                                                         ),
                                                         |ui| {
                                                             ui.add_space(2.0);
+                                                            let av_item_s = format_chaos_or_div(
+                                                                sp.avoided_chaos,
+                                                                snap.divine_chaos,
+                                                            );
                                                             ui.label(
-                                                                RichText::new(format!(
-                                                                    "+{} avoided",
-                                                                    format_chaos_or_div(
-                                                                        sp.avoided_chaos,
-                                                                        snap.divine_chaos
-                                                                    )
+                                                                RichText::new(tf(
+                                                                    lang,
+                                                                    "snapshots.avoided_item",
+                                                                    &[("val", &av_item_s)],
                                                                 ))
                                                                 .font(Self::font_mono_bold(11.5))
                                                                 .color(ACCENT_AMBER),
@@ -1593,29 +1658,29 @@ impl PoeWealthApp {
                                     }
                                 } else if price_deltas.is_empty() {
                                     let empty_msg = if snap.duration_secs == 0 {
-                                        "Baseline snapshot: subsequent snapshots record per-item market price changes on all held stacks.".to_string()
+                                        t(lang, "snapshots.price_baseline_empty").to_string()
                                     } else if is_legacy_unrecorded_price_only
                                         && market_shift_chaos.abs() >= 1.0
                                     {
-                                        format!(
-                                            "Net market price shift was {}, but per-item price rows were not yet recorded for this earlier snapshot. All new snapshots track every held item's price change automatically.",
-                                            format_signed_chaos_or_div(
-                                                market_shift_chaos,
-                                                snap.divine_chaos
-                                            )
-                                        )
+                                        let sh_s = format_signed_chaos_or_div(
+                                            market_shift_chaos,
+                                            snap.divine_chaos,
+                                        );
+                                        tf(lang, "snapshots.price_legacy_empty", &[("shift", &sh_s)])
                                     } else if eff_flow_count > 0
                                         && market_shift_chaos.abs() >= 1.0
                                     {
-                                        format!(
-                                            "No market price changes on held items for this snapshot (poe.ninja prices did not update between snapshots). The {} difference between total net worth delta and the Item Flow list comes from small stack changes below your minimum item threshold.",
-                                            format_signed_chaos_or_div(
-                                                market_shift_chaos,
-                                                snap.divine_chaos
-                                            )
+                                        let sh_s = format_signed_chaos_or_div(
+                                            market_shift_chaos,
+                                            snap.divine_chaos,
+                                        );
+                                        tf(
+                                            lang,
+                                            "snapshots.price_threshold_empty",
+                                            &[("shift", &sh_s)],
                                         )
                                     } else {
-                                        "No significant market price shifts on held items for this snapshot.".to_string()
+                                        t(lang, "snapshots.price_none_empty").to_string()
                                     };
                                     ui.add(
                                         egui::Label::new(
@@ -1670,7 +1735,7 @@ impl PoeWealthApp {
                                                                         ui.add_space(2.0);
                                                                         if can_revert_spike {
                                                                             let rev_btn = egui::Button::new(
-                                                                                RichText::new("Revert Spike")
+                                                                                RichText::new(t(lang, "snapshots.revert_spike"))
                                                                                     .font(Self::font_semibold(10.0))
                                                                                     .color(ACCENT_GOLD),
                                                                             )
@@ -1682,9 +1747,10 @@ impl PoeWealthApp {
                                                                             .corner_radius(CornerRadius::same(3));
                                                                             if ui
                                                                                 .add(rev_btn)
-                                                                                .on_hover_text(
-                                                                                    "Remove this bogus price spike from this snapshot, subsequent tainted snapshots, and your rolling baseline",
-                                                                                )
+                                                                                .on_hover_text(t(
+                                                                                    lang,
+                                                                                    "snapshots.revert_spike_tip",
+                                                                                ))
                                                                                 .clicked()
                                                                             {
                                                                                 self.handle.send(
@@ -1824,17 +1890,19 @@ impl PoeWealthApp {
                                         .min_size(Vec2::new(0.0, 22.0));
                                         ui.add(btn).clicked()
                                     };
+                                let se_s = snap_events.len().to_string();
+                                let ae_s = all_events.len().to_string();
                                 if render_scope_pill(
                                     ui,
                                     !self.gear_upgrades_all_history,
-                                    format!("This Snapshot ({})", snap_events.len()),
+                                    tf(lang, "snapshots.this_snapshot", &[("count", &se_s)]),
                                 ) {
                                     self.gear_upgrades_all_history = false;
                                 }
                                 if render_scope_pill(
                                     ui,
                                     self.gear_upgrades_all_history,
-                                    format!("All History ({})", all_events.len()),
+                                    tf(lang, "snapshots.all_history", &[("count", &ae_s)]),
                                 ) {
                                     self.gear_upgrades_all_history = true;
                                 }
@@ -1844,12 +1912,15 @@ impl PoeWealthApp {
                                     |ui| {
                                         if state.char_snapshot_queued {
                                             let q_txt = if state.queued_gear_snapshot_events > 0 {
-                                                format!(
-                                                    "{} queued -> next snapshot",
-                                                    state.queued_gear_snapshot_events
+                                                let qn =
+                                                    state.queued_gear_snapshot_events.to_string();
+                                                tf(
+                                                    lang,
+                                                    "snapshots.queued_count",
+                                                    &[("count", &qn)],
                                                 )
                                             } else {
-                                                "Char sync queued -> next snapshot".to_string()
+                                                t(lang, "snapshots.queued_char").to_string()
                                             };
                                             ui.label(
                                                 RichText::new(q_txt)
@@ -1895,33 +1966,39 @@ impl PoeWealthApp {
                                                         .color(TEXT_PRIMARY),
                                                 );
                                                 ui.label(
-                                                    RichText::new("·  All Characters")
-                                                        .font(FontId::proportional(10.5))
-                                                        .color(TEXT_MUTED),
+                                                    RichText::new(t(
+                                                        lang,
+                                                        "snapshots.all_characters",
+                                                    ))
+                                                    .font(FontId::proportional(10.5))
+                                                    .color(TEXT_MUTED),
                                                 );
                                                 ui.with_layout(
                                                     egui::Layout::right_to_left(
                                                         egui::Align::Center,
                                                     ),
                                                     |ui| {
+                                                        let rec_lbl = if all_events.len() == 1 {
+                                                            t(lang, "snapshots.recorded_event_one")
+                                                                .to_string()
+                                                        } else {
+                                                            let ae_s = all_events.len().to_string();
+                                                            tf(
+                                                                lang,
+                                                                "snapshots.recorded_events",
+                                                                &[("count", &ae_s)],
+                                                            )
+                                                        };
                                                         ui.label(
-                                                            RichText::new(format!(
-                                                                "{} recorded event{}",
-                                                                all_events.len(),
-                                                                if all_events.len() == 1 {
-                                                                    ""
-                                                                } else {
-                                                                    "s"
-                                                                }
-                                                            ))
-                                                            .font(Self::font_mono(10.0))
-                                                            .color(TEXT_MUTED),
+                                                            RichText::new(rec_lbl)
+                                                                .font(Self::font_mono(10.0))
+                                                                .color(TEXT_MUTED),
                                                         );
                                                     },
                                                 );
                                             } else {
                                                 let char_display = if snap_char_name.is_empty() {
-                                                    "Character Build"
+                                                    t(lang, "snapshots.char_build")
                                                 } else {
                                                     snap_char_name
                                                 };
@@ -1945,17 +2022,22 @@ impl PoeWealthApp {
                                                         if snap.gear_chaos > 0.0
                                                             || snap.gems_chaos > 0.0
                                                         {
+                                                            let gear_s = format_chaos_or_div(
+                                                                snap.gear_chaos,
+                                                                snap.divine_chaos,
+                                                            );
+                                                            let gems_s = format_chaos_or_div(
+                                                                snap.gems_chaos,
+                                                                snap.divine_chaos,
+                                                            );
                                                             ui.label(
-                                                                RichText::new(format!(
-                                                                    "Gear ~{} · Gems ~{}",
-                                                                    format_chaos_or_div(
-                                                                        snap.gear_chaos,
-                                                                        snap.divine_chaos
-                                                                    ),
-                                                                    format_chaos_or_div(
-                                                                        snap.gems_chaos,
-                                                                        snap.divine_chaos
-                                                                    )
+                                                                RichText::new(tf(
+                                                                    lang,
+                                                                    "snapshots.gear_gems_summary",
+                                                                    &[
+                                                                        ("gear", &gear_s),
+                                                                        ("gems", &gems_s),
+                                                                    ],
                                                                 ))
                                                                 .font(Self::font_mono(10.0))
                                                                 .color(TEXT_MUTED),
@@ -1989,13 +2071,15 @@ impl PoeWealthApp {
                                                             );
                                                         }
                                                         if snap.build_chaos > 0.0 {
+                                                            let b_s = format_chaos_or_div(
+                                                                snap.build_chaos,
+                                                                snap.divine_chaos,
+                                                            );
                                                             ui.label(
-                                                                RichText::new(format!(
-                                                                    "Build ~{}",
-                                                                    format_chaos_or_div(
-                                                                        snap.build_chaos,
-                                                                        snap.divine_chaos
-                                                                    )
+                                                                RichText::new(tf(
+                                                                    lang,
+                                                                    "snapshots.build_tilde",
+                                                                    &[("val", &b_s)],
                                                                 ))
                                                                 .font(Self::font_mono_bold(10.5))
                                                                 .color(ACCENT_GOLD),
@@ -2020,17 +2104,12 @@ impl PoeWealthApp {
 
                             if active_events.is_empty() {
                                 let empty_msg = if self.gear_upgrades_all_history {
-                                    "No build upgrades recorded in this league yet. Run Sync Char on the Character tab after swapping gear or skill gems; detected upgrades queue automatically into the next global snapshot."
-                                        .to_string()
+                                    t(lang, "snapshots.no_build_upgrades_league").to_string()
                                 } else if !all_events.is_empty() {
-                                    format!(
-                                        "No gear or gem upgrades were committed in this snapshot ({} total event{} recorded across league history, open All History to inspect).",
-                                        all_events.len(),
-                                        if all_events.len() == 1 { "" } else { "s" }
-                                    )
+                                    let ae_s = all_events.len().to_string();
+                                    tf(lang, "snapshots.no_gear_upgrades", &[("count", &ae_s)])
                                 } else {
-                                    "No gear or gem upgrades recorded for this snapshot. Run Sync Char after upgrading gear or gems to queue changes into the next global snapshot."
-                                        .to_string()
+                                    t(lang, "snapshots.no_build_upgrades_snap").to_string()
                                 };
                                 ui.add(
                                     egui::Label::new(
@@ -2147,7 +2226,11 @@ impl PoeWealthApp {
                                                         ACCENT_RED,
                                                     )
                                                 } else {
-                                                    ("Unequipped".to_string(), TEXT_MUTED)
+                                                    (
+                                                        t(lang, "snapshots.event_unequipped")
+                                                            .to_string(),
+                                                        TEXT_MUTED,
+                                                    )
                                                 }
                                             }
                                             "equipped" => {
@@ -2165,7 +2248,11 @@ impl PoeWealthApp {
                                                         Color32::from_rgb(138, 200, 178),
                                                     )
                                                 } else {
-                                                    ("Equipped".to_string(), TEXT_MUTED)
+                                                    (
+                                                        t(lang, "snapshots.event_equipped")
+                                                            .to_string(),
+                                                        TEXT_MUTED,
+                                                    )
                                                 }
                                             }
                                             _ => {
@@ -2209,13 +2296,17 @@ impl PoeWealthApp {
                                         let (bot_val_txt, bot_val_col) = if let Some(pc) =
                                             ev.paid_chaos.filter(|v| *v > 0.0)
                                         {
+                                            let p_s = format_chaos_or_div(pc, ev_div);
                                             (
-                                                format!("Paid {}", format_chaos_or_div(pc, ev_div)),
+                                                tf(lang, "snapshots.event_paid", &[("val", &p_s)]),
                                                 Color32::from_rgb(138, 200, 178),
                                             )
                                         } else if ev.paid_currency.as_deref() == Some("self_found")
                                         {
-                                            ("Self-Found".to_string(), TEXT_MUTED)
+                                            (
+                                                t(lang, "character.self_found").to_string(),
+                                                TEXT_MUTED,
+                                            )
                                         } else if ev.new_est_chaos > 0.0 && ev.old_est_chaos > 0.0 {
                                             (
                                                 format!(
@@ -2252,14 +2343,14 @@ impl PoeWealthApp {
                                                 Color32::from_rgb(16, 36, 38),
                                                 Color32::from_rgb(44, 146, 140),
                                                 Color32::from_rgb(86, 206, 200),
-                                                "GEM",
+                                                t(lang, "snapshots.pill_gem"),
                                             )
                                         } else {
                                             (
                                                 Color32::from_rgb(38, 30, 18),
                                                 ACCENT_GOLD_DIM,
                                                 ACCENT_GOLD,
-                                                "GEAR",
+                                                t(lang, "snapshots.pill_gear"),
                                             )
                                         };
                                         rp.rect_filled(pill_r, CornerRadius::same(2), pill_bg);
@@ -2285,7 +2376,7 @@ impl PoeWealthApp {
                                         let mut title_txt =
                                             format!("{} · {}", ev.new_name, ev.slot_label);
                                         if ev.snapshot_id.is_none() {
-                                            title_txt.push_str(" · Queued");
+                                            title_txt.push_str(t(lang, "snapshots.event_queued_sfx"));
                                         }
                                         rp.with_clip_rect(top_clip).text(
                                             egui::pos2(title_left, row_r.top() + 14.0),
@@ -2302,14 +2393,23 @@ impl PoeWealthApp {
                                         let action_desc = match ev.event_kind.as_str() {
                                             "upgraded" if !ev.old_name.is_empty() => {
                                                 if ev.old_name.eq_ignore_ascii_case(&ev.new_name) {
-                                                    "Upgraded roll".to_string()
+                                                    t(lang, "snapshots.event_upgraded_roll")
+                                                        .to_string()
                                                 } else {
-                                                    format!("Replaced {}", ev.old_name)
+                                                    tf(
+                                                        lang,
+                                                        "snapshots.event_replaced",
+                                                        &[("name", &ev.old_name)],
+                                                    )
                                                 }
                                             }
-                                            "equipped" => "Equipped".to_string(),
-                                            "unequipped" => "Unequipped".to_string(),
-                                            _ => "Updated".to_string(),
+                                            "equipped" => {
+                                                t(lang, "snapshots.event_equipped").to_string()
+                                            }
+                                            "unequipped" => {
+                                                t(lang, "snapshots.event_unequipped").to_string()
+                                            }
+                                            _ => t(lang, "snapshots.event_updated").to_string(),
                                         };
                                         let sub_txt = if show_all {
                                             let ts_local = ev.timestamp.with_timezone(&Local);
@@ -2359,6 +2459,7 @@ impl PoeWealthApp {
         outer_w: f32,
         div_rate: f64,
     ) {
+        let lang = state.config.language;
         let Some(spike) = state.pending_price_spikes.first() else {
             return;
         };
@@ -2392,13 +2493,22 @@ impl PoeWealthApp {
 
                         let paint_gate_btn = |ui: &mut egui::Ui,
                                               label: &str,
-                                              size: Vec2,
+                                              min_size: Vec2,
                                               fg_col: Color32,
                                               border_col: Color32,
                                               hover_border: Color32,
                                               tip: &str|
                          -> bool {
-                            let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+                            let galley = ui.painter().layout_no_wrap(
+                                label.to_string(),
+                                Self::font_semibold(11.0),
+                                fg_col,
+                            );
+                            let sz = Vec2::new(
+                                (galley.size().x + 18.0).max(min_size.x).ceil(),
+                                min_size.y,
+                            );
+                            let (rect, resp) = ui.allocate_exact_size(sz, egui::Sense::click());
                             let hov = resp.hovered();
                             let down = resp.is_pointer_button_down_on();
                             if hov {
@@ -2420,11 +2530,6 @@ impl PoeWealthApp {
                                 Stroke::new(1.0_f32, stroke_c),
                                 egui::StrokeKind::Inside,
                             );
-                            let galley = p.layout_no_wrap(
-                                label.to_string(),
-                                Self::font_semibold(11.0),
-                                fg_col,
-                            );
                             let gx = (rect.center().x - galley.size().x * 0.5).round();
                             let gy = (rect.center().y - galley.size().y * 0.5).round();
                             p.galley(egui::pos2(gx, gy), galley, fg_col);
@@ -2441,31 +2546,31 @@ impl PoeWealthApp {
 
                                 if paint_gate_btn(
                                     ui,
-                                    "Keep Historic",
+                                    t(lang, "snapshots.spike_keep_historic"),
                                     Vec2::new(100.0, 26.0),
                                     TEXT_PRIMARY,
                                     BORDER_STRONG,
                                     ACCENT_RED,
-                                    "Reject this spike as a wash-trade or outlier, keep clamped to historic price, and dismiss alert",
+                                    t(lang, "snapshots.spike_keep_historic_tip"),
                                 ) {
                                     action_decision = Some((spike.item_key.clone(), false));
                                 }
 
                                 if paint_gate_btn(
                                     ui,
-                                    "Confirm Organic",
+                                    t(lang, "snapshots.spike_confirm_organic"),
                                     Vec2::new(116.0, 26.0),
                                     ACCENT_GOLD,
                                     ACCENT_GOLD_DIM,
                                     ACCENT_GOLD,
-                                    "Confirm this 7-day price growth is genuine and unlock it in Net Worth, Stash, and future Snapshots",
+                                    t(lang, "snapshots.spike_confirm_organic_tip"),
                                 ) {
                                     action_decision = Some((spike.item_key.clone(), true));
                                 }
 
                                 if inner_w >= 680.0 {
                                     ui.add_space(4.0);
-                                    render_spike_verification_graph(ui, spike, div_rate);
+                                    render_spike_verification_graph(ui, lang, spike, div_rate);
                                     ui.add_space(4.0);
                                 }
 
@@ -2493,9 +2598,18 @@ impl PoeWealthApp {
                                                 } else {
                                                     format!(" [{}]", spike.variant_label)
                                                 };
-                                                let line1 = format!(
-                                                    "SUSPICIOUS GROWTH{queue_tag}  ·  {}× {}{var_tag} ({}) · Is this spike organic?",
-                                                    spike.quantity, spike.name, spike.category
+                                                let qty_s = spike.quantity.to_string();
+                                                let cat_disp = t_category(lang, &spike.category);
+                                                let line1 = tf(
+                                                    lang,
+                                                    "snapshots.spike_strip_line1",
+                                                    &[
+                                                        ("queue", &queue_tag),
+                                                        ("qty", &qty_s),
+                                                        ("name", &spike.name),
+                                                        ("var", &var_tag),
+                                                        ("cat", &cat_disp),
+                                                    ],
                                                 );
                                                 ui.add(
                                                     egui::Label::new(
@@ -2518,9 +2632,15 @@ impl PoeWealthApp {
                                                     spike.stack_jump_chaos,
                                                     div_rate,
                                                 );
-                                                let line2 = format!(
-                                                    "Historic: {hist_s} -> poe.ninja: {spiked_s} (+{jump_s} held out of Net Worth, div/hr & Snapshots) · {}",
-                                                    spike.reason_summary
+                                                let line2 = tf(
+                                                    lang,
+                                                    "snapshots.spike_strip_line2",
+                                                    &[
+                                                        ("hist", &hist_s),
+                                                        ("spiked", &spiked_s),
+                                                        ("jump", &jump_s),
+                                                        ("reason", &spike.reason_summary),
+                                                    ],
                                                 );
                                                 ui.add(
                                                     egui::Label::new(

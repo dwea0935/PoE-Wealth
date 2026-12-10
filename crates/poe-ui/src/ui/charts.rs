@@ -144,12 +144,14 @@ pub(super) fn nearest_x_point_index(pts: &[egui::Pos2], target_x: f32) -> Option
 
 pub(super) fn render_net_worth_chart(
     ui: &mut egui::Ui,
+    lang: AppLanguage,
     history: &[NetWorthPoint],
     use_div: bool,
     chart_h: f32,
 ) -> Option<usize> {
     render_net_worth_chart_styled(
         ui,
+        lang,
         history,
         use_div,
         "c",
@@ -530,8 +532,10 @@ fn render_time_series_chart<T>(
     clicked_dot
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_net_worth_chart_styled(
     ui: &mut egui::Ui,
+    lang: AppLanguage,
     history: &[NetWorthPoint],
     use_div: bool,
     base_unit_sfx: &str,
@@ -607,10 +611,11 @@ pub(super) fn render_net_worth_chart_styled(
                 .to_string();
             let div_v = pt.total_chaos / pt.divine_chaos.max(min_div);
             let val_line = format!("{div_v:.2} div  |  {:.0} {base_unit_sfx}", pt.total_chaos);
+            let cnt_s = pt.item_count.to_string();
             let split_line = if is_direct_dot {
-                format!("{} stacks · Click dot to open", pt.item_count)
+                tf(lang, "overview.chart_click_dot", &[("count", &cnt_s)])
             } else {
-                format!("{} valued stacks", pt.item_count)
+                tf(lang, "overview.valued_stacks", &[("count", &cnt_s)])
             };
             let top_right = if idx > 0 {
                 let d = values[idx] - values[idx - 1];
@@ -651,6 +656,7 @@ pub(super) fn render_net_worth_chart_styled(
 /// and interactive hover readout.
 pub(super) fn render_goal_7d_mini_chart(
     ui: &mut egui::Ui,
+    lang: AppLanguage,
     width: f32,
     height: f32,
     points: &[f32],
@@ -682,7 +688,7 @@ pub(super) fn render_goal_7d_mini_chart(
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     ui.label(
-                        RichText::new("7-DAY PRICE TREND")
+                        RichText::new(t(lang, "goals.trend_7d"))
                             .font(PoeWealthApp::font_semibold(9.0))
                             .color(TEXT_MUTED),
                     );
@@ -781,7 +787,7 @@ pub(super) fn render_goal_7d_mini_chart(
                         let s = if v > 0.05 { "+" } else { "" };
                         let days_ago = raw_pts.len().saturating_sub(1 + idx);
                         let day_lbl = if days_ago == 0 {
-                            "Today".to_string()
+                            t(lang, "common.today").to_string()
                         } else {
                             format!("-{days_ago}d")
                         };
@@ -1002,6 +1008,7 @@ pub(super) fn paint_sparkline_fill_and_stroke(
 /// highlighting untraded `null` days as hollow circles (`○`) and active trade days as a curve (`●`).
 pub(super) fn render_spike_verification_graph(
     ui: &mut egui::Ui,
+    lang: AppLanguage,
     spike: &crate::tracker::PendingPriceSpike,
     div_rate: f64,
 ) {
@@ -1141,19 +1148,21 @@ pub(super) fn render_spike_verification_graph(
             PoeWealthApp::font_mono_bold(10.5),
             TEXT_PRIMARY,
         );
+        let days_s = spike.active_trade_days.to_string();
         p.text(
             egui::pos2(meta_r.left(), meta_r.bottom() - 8.0),
             egui::Align2::LEFT_CENTER,
-            format!("{}/7 days", spike.active_trade_days),
+            tf(lang, "charts.spike_days", &[("days", &days_s)]),
             PoeWealthApp::font_mono(10.0),
             days_col,
         );
 
         let hist_s = format_chaos_or_div(spike.historic_unit_chaos, div_rate);
         let spk_s = format_chaos_or_div(spike.spiked_unit_chaos, div_rate);
-        box_resp.on_hover_text(format!(
-            "7-Day poe.ninja Verification ({} of 7 days with recorded trades)\nHistoric floor: {hist_s} (dashed line)  •  Current poe.ninja: {spk_s}\nHollow circles mark days with zero trades; isolated 1-day spikes typically indicate Faustus wash-trades.",
-            spike.active_trade_days
+        box_resp.on_hover_text(tf(
+            lang,
+            "charts.spike_verify_tip",
+            &[("days", &days_s), ("hist", &hist_s), ("spiked", &spk_s)],
         ));
     });
 }

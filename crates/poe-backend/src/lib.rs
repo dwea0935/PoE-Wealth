@@ -1,5 +1,6 @@
 pub use poe_core::app_info;
 pub use poe_core::config;
+pub use poe_core::i18n;
 pub use poe_core::icon_keys;
 pub use poe_core::item_helpers;
 pub use poe_core::league;

@@ -5571,7 +5571,14 @@ fn goal_item_tooltip_renders_foulborn_mutated_mods_clean_variant_and_single_line
         },
         |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                app.render_poe_item_tooltip(ui, &foulborn, 705_376.0, 200.0, Some(12.0));
+                app.render_poe_item_tooltip(
+                    ui,
+                    AppLanguage::English,
+                    &foulborn,
+                    705_376.0,
+                    200.0,
+                    Some(12.0),
+                );
             });
         },
     );
@@ -5890,4 +5897,341 @@ fn in_app_update_pill_and_modal_render_for_available_and_restart_states() {
     assert!(texts_ready.iter().any(|s| s.contains("Updated to v9.9.9")));
     #[cfg(target_os = "linux")]
     assert!(texts_ready.iter().any(|s| s == "Restart Now"));
+}
+
+#[test]
+fn cyrillic_and_ukrainian_glyphs_have_full_coverage_across_all_font_families() {
+    let ctx = egui::Context::default();
+    install_crisp_fonts(&ctx);
+    apply_obsidian_theme(&ctx);
+
+    let mut chars: std::collections::BTreeSet<char> =
+        crate::i18n::all_locale_unique_chars().into_iter().collect();
+    for ch in "АБВГҐДЕЄЖЗИІЇЙКЛМНОПРСТУФХЦЧШЩЬЮЯабвгґдеєжзиіїйклмнопрстуфхцчшщьюяЁёЪъЫыЭэ".chars() {
+        chars.insert(ch);
+    }
+
+    let families = [
+        ("Proportional", egui::FontFamily::Proportional),
+        ("Monospace", egui::FontFamily::Monospace),
+        ("SemiBold", egui::FontFamily::Name("SemiBold".into())),
+        ("Italic", egui::FontFamily::Name("Italic".into())),
+        ("MonoBold", egui::FontFamily::Name("MonoBold".into())),
+        ("PoeRegular", egui::FontFamily::Name("PoeRegular".into())),
+        ("PoeBold", egui::FontFamily::Name("PoeBold".into())),
+        ("PoeItalic", egui::FontFamily::Name("PoeItalic".into())),
+        ("PoeSmallCaps", egui::FontFamily::Name("PoeSmallCaps".into())),
+    ];
+
+    let mut missing: Vec<String> = Vec::new();
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(640.0, 480.0))),
+            ..Default::default()
+        },
+        |ctx| {
+            ctx.fonts(|fonts| {
+                for (fam_name, fam) in &families {
+                    let fid = FontId::new(14.0, fam.clone());
+                    for &ch in &chars {
+                        if ch.is_whitespace() || ch == '\u{feff}' {
+                            continue;
+                        }
+                        if !fonts.has_glyph(&fid, ch) {
+                            missing.push(format!("{fam_name}: '{}' (U+{:04X})", ch, ch as u32));
+                        }
+                    }
+                }
+            });
+        },
+    );
+
+    assert!(
+        missing.is_empty(),
+        "Missing glyphs across installed font fallback chains ({} missing): {:?}",
+        missing.len(),
+        missing.iter().take(25).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn localization_renders_all_tabs_and_modals_in_en_uk_ru_and_switches_live() {
+    let ctx = egui::Context::default();
+    install_crisp_fonts(&ctx);
+    apply_obsidian_theme(&ctx);
+    let mut app = make_test_app();
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+    app.handle.cmd_tx = cmd_tx;
+
+    fn walk_texts_with_rects(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::Shape::Text(t) => {
+                out.push((t.galley.text().trim().to_string(), shape.visual_bounding_rect()));
+            }
+            egui::Shape::Vec(v) => {
+                for ch in v {
+                    walk_texts_with_rects(ch, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let collect = |out: &egui::FullOutput| -> Vec<(String, egui::Rect)> {
+        let mut items = Vec::new();
+        for cs in &out.shapes {
+            walk_texts_with_rects(&cs.shape, &mut items);
+        }
+        items
+    };
+
+    let min_sz = Vec2::new(1024.0, 680.0);
+    let mut frame_t = 1.0_f64;
+    let mut render_frame = |app: &mut PoeWealthApp, events: Vec<egui::Event>| -> egui::FullOutput {
+        frame_t += 0.05;
+        ctx.run(
+            egui::RawInput {
+                time: Some(frame_t),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, min_sz)),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                let state = app.handle.state.lock().clone();
+                app.render_top_panels(ctx, &state);
+                egui::CentralPanel::default().show(ctx, |ui| match app.game_mode {
+                    GameMode::Poe1 => match app.active_tab {
+                        NavTab::Overview => app.render_overview(ui, &state),
+                        NavTab::Goals => app.render_goals(ui, &state),
+                        NavTab::Inventory => app.render_inventory(ui, &state),
+                        NavTab::Snapshots => app.render_snapshots(ui, &state),
+                        NavTab::Character => app.render_character(ui, &state),
+                        NavTab::Settings => app.render_settings(ui, &state),
+                    },
+                    GameMode::Poe2 => match app.active_tab {
+                        NavTab::Overview => app.render_poe2_overview(ui, &state),
+                        NavTab::Goals => app.render_goals(ui, &state),
+                        NavTab::Inventory => app.render_poe2_inventory(ui, &state),
+                        NavTab::Snapshots => app.render_poe2_snapshots(ui, &state),
+                        NavTab::Character => app.render_poe2_character(ui, state.config.language),
+                        NavTab::Settings => app.render_poe2_settings(ui, &state),
+                    },
+                });
+                if app.privacy_open {
+                    app.render_privacy_modal(ctx);
+                }
+                if app.credits_open {
+                    app.render_credits_modal(ctx);
+                }
+                if app.update_modal_open {
+                    app.render_update_modal(ctx, &state);
+                }
+            },
+        )
+    };
+
+    let all_tabs = [
+        NavTab::Overview,
+        NavTab::Goals,
+        NavTab::Inventory,
+        NavTab::Snapshots,
+        NavTab::Character,
+        NavTab::Settings,
+    ];
+
+    for (lang, expect_stash, expect_settings) in [
+        (AppLanguage::English, "Stash", "Settings"),
+        (AppLanguage::Ukrainian, "Сховок", "Налаштування"),
+        (AppLanguage::Russian, "Тайник", "Настройки"),
+    ] {
+        app.handle.state.lock().config.language = lang;
+        app.draft_cfg.language = lang;
+
+        // PoE 1: render every tab at MIN_WINDOW without panic and verify localized nav labels
+        app.game_mode = GameMode::Poe1;
+        for tab in all_tabs {
+            app.active_tab = tab;
+            let out = render_frame(&mut app, vec![]);
+            let texts = collect(&out);
+            assert!(
+                texts.iter().any(|(s, _)| s == expect_stash),
+                "PoE 1 {tab:?} in {lang:?} missing localized Stash nav label {expect_stash:?}"
+            );
+            assert!(
+                texts.iter().any(|(s, _)| s == expect_settings),
+                "PoE 1 {tab:?} in {lang:?} missing localized Settings nav label {expect_settings:?}"
+            );
+        }
+
+        // PoE 2: render all tabs including Stash consent gate with localized consent phrase
+        app.game_mode = GameMode::Poe2;
+        app.handle.state.lock().screenshot_consent = None;
+        for tab in [
+            NavTab::Overview,
+            NavTab::Goals,
+            NavTab::Inventory,
+            NavTab::Snapshots,
+            NavTab::Settings,
+        ] {
+            app.active_tab = tab;
+            let out = render_frame(&mut app, vec![]);
+            let texts = collect(&out);
+            if tab == NavTab::Inventory {
+                let phrase = crate::i18n::screenshot_consent_phrase(lang);
+                assert!(
+                    crate::config::screenshot_consent_matches(phrase),
+                    "Localized consent phrase for {lang:?} must be accepted by screenshot_consent_matches"
+                );
+                assert!(
+                    texts.iter().any(|(s, _)| s == phrase),
+                    "PoE 2 Stash consent gate in {lang:?} must display localized phrase {phrase:?}"
+                );
+            }
+        }
+
+        // Modals: Privacy Policy, Code Signing, Credits, Update modal
+        app.game_mode = GameMode::Poe1;
+        app.active_tab = NavTab::Settings;
+        app.privacy_open = true;
+        app.policy_tab = PolicyTab::Privacy;
+        let _ = render_frame(&mut app, vec![]);
+        let out_priv = render_frame(&mut app, vec![]);
+        let priv_texts = collect(&out_priv);
+        assert!(
+            priv_texts
+                .iter()
+                .any(|(s, _)| s == t(lang, "policy.privacy.title")),
+            "Privacy Policy modal missing localized title in {lang:?}"
+        );
+        app.policy_tab = PolicyTab::CodeSigning;
+        let _ = render_frame(&mut app, vec![]);
+        let out_sign = render_frame(&mut app, vec![]);
+        let sign_texts = collect(&out_sign);
+        assert!(
+            sign_texts
+                .iter()
+                .any(|(s, _)| s == t(lang, "policy.signing.title")),
+            "Code Signing modal missing localized title in {lang:?}"
+        );
+        app.privacy_open = false;
+
+        app.credits_open = true;
+        let _ = render_frame(&mut app, vec![]);
+        let out_cred = render_frame(&mut app, vec![]);
+        let cred_texts = collect(&out_cred);
+        assert!(
+            cred_texts
+                .iter()
+                .any(|(s, _)| s == t(lang, "modals.credits_title")),
+            "Credits modal missing localized title in {lang:?}"
+        );
+        app.credits_open = false;
+
+        app.update_modal_open = true;
+        let _ = render_frame(&mut app, vec![]);
+        let out_upd = render_frame(&mut app, vec![]);
+        let upd_texts = collect(&out_upd);
+        assert!(
+            upd_texts
+                .iter()
+                .any(|(s, _)| s == t(lang, "updater.title")),
+            "Update modal missing localized title in {lang:?}"
+        );
+        app.update_modal_open = false;
+    }
+
+    // Live click test 1: Click "Українська" in PoE 1 Settings -> emits SetLanguage(Ukrainian)
+    app.handle.state.lock().config.language = AppLanguage::English;
+    app.draft_cfg.language = AppLanguage::English;
+    app.game_mode = GameMode::Poe1;
+    app.active_tab = NavTab::Settings;
+    let _ = render_frame(&mut app, vec![]);
+    let out_set1 = render_frame(&mut app, vec![]);
+    let uk_pos = collect(&out_set1)
+        .into_iter()
+        .find(|(s, _)| s == "Українська")
+        .map(|(_, r)| r.center())
+        .expect("PoE 1 Settings must render Українська language button");
+    let _ = render_frame(&mut app, vec![egui::Event::PointerMoved(uk_pos)]);
+    let _ = render_frame(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(uk_pos),
+            egui::Event::PointerButton {
+                pos: uk_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    let _ = render_frame(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(uk_pos),
+            egui::Event::PointerButton {
+                pos: uk_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    let mut saw_uk_cmd = false;
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        if matches!(cmd, TrackerCommand::SetLanguage(AppLanguage::Ukrainian)) {
+            saw_uk_cmd = true;
+        }
+    }
+    assert!(
+        saw_uk_cmd,
+        "Clicking Українська in PoE 1 Settings must emit TrackerCommand::SetLanguage(Ukrainian)"
+    );
+
+    // Live click test 2: Click "Русский" in PoE 2 Settings -> emits SetLanguage(Russian)
+    app.handle.state.lock().config.language = AppLanguage::Ukrainian;
+    app.draft_cfg.language = AppLanguage::Ukrainian;
+    app.game_mode = GameMode::Poe2;
+    app.active_tab = NavTab::Settings;
+    let _ = render_frame(&mut app, vec![]);
+    let out_set2 = render_frame(&mut app, vec![]);
+    let ru_pos = collect(&out_set2)
+        .into_iter()
+        .find(|(s, _)| s == "Русский")
+        .map(|(_, r)| r.center())
+        .expect("PoE 2 Settings must render Русский language button");
+    let _ = render_frame(&mut app, vec![egui::Event::PointerMoved(ru_pos)]);
+    let _ = render_frame(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(ru_pos),
+            egui::Event::PointerButton {
+                pos: ru_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    let _ = render_frame(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(ru_pos),
+            egui::Event::PointerButton {
+                pos: ru_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    let mut saw_ru_cmd = false;
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        if matches!(cmd, TrackerCommand::SetLanguage(AppLanguage::Russian)) {
+            saw_ru_cmd = true;
+        }
+    }
+    assert!(
+        saw_ru_cmd,
+        "Clicking Русский in PoE 2 Settings must emit TrackerCommand::SetLanguage(Russian)"
+    );
 }

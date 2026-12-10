@@ -197,6 +197,7 @@ impl PoeWealthApp {
     /// identically to the top-left Character Picker (no borders/arrows, soft drop shadow, thin
     /// semi-transparent scrollbar shown strictly when > 5 matches exist).
     pub(super) fn render_goal_search_popup(&mut self, ctx: &egui::Context, state: &TrackerState) {
+        let lang = state.config.language;
         let is_poe2 = self.game_mode == GameMode::Poe2;
         if is_poe2 {
             self.ensure_poe2_goal_search_index(&state.poe2_prices);
@@ -364,7 +365,7 @@ impl PoeWealthApp {
                             ui.painter_at(row_r).text(
                                 egui::pos2(row_r.left() + 8.0, row_r.center().y),
                                 egui::Align2::LEFT_CENTER,
-                                "No matching league items found",
+                                t(lang, "goals.no_matches"),
                                 FontId::proportional(11.5),
                                 TEXT_MUTED,
                             );
@@ -466,10 +467,11 @@ impl PoeWealthApp {
                                         };
                                         let name_g = ui.painter().layout_job(name_job);
 
+                                        let cat_disp = t_category(lang, &entry.category);
                                         let sub_txt = if entry.variant.is_empty() {
-                                            entry.category.clone()
+                                            cat_disp
                                         } else {
-                                            format!("{}  |  {}", entry.variant, entry.category)
+                                            format!("{}  |  {cat_disp}", entry.variant)
                                         };
                                         let mut sub_job = egui::text::LayoutJob::single_section(
                                             sub_txt,
@@ -541,6 +543,7 @@ impl PoeWealthApp {
 
     pub(super) fn render_goals(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
         apply_mode_visuals(ui.ctx(), self.game_mode);
+        let lang = state.config.language;
         let is_poe2 = self.game_mode == GameMode::Poe2;
         let theme = ModeTheme::for_mode(self.game_mode);
         let goals = if is_poe2 {
@@ -660,9 +663,10 @@ impl PoeWealthApp {
                         self.ensure_goal_search_index(&state.prices);
                     }
                     column_card(ui, left_w, 0.0, |ui| {
+                        let priced_s = priced_count.to_string();
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("TRACK AN ITEM")
+                                RichText::new(t(lang, "goals.track_item"))
                                     .font(Self::font_semibold(10.0))
                                     .color(TEXT_MUTED),
                             );
@@ -670,9 +674,13 @@ impl PoeWealthApp {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.label(
-                                        RichText::new(format!("{priced_count} priced"))
-                                            .font(Self::font_mono(10.0))
-                                            .color(TEXT_MUTED),
+                                        RichText::new(tf(
+                                            lang,
+                                            "goals.priced_count",
+                                            &[("count", &priced_s)],
+                                        ))
+                                        .font(Self::font_mono(10.0))
+                                        .color(TEXT_MUTED),
                                     );
                                 },
                             );
@@ -681,9 +689,9 @@ impl PoeWealthApp {
 
                         let search_w = ui.available_width();
                         let search_hint = if is_poe2 {
-                            "Search PoE 2 item (e.g. Mageblood, Headhunter)..."
+                            t(lang, "goals.search_poe2")
                         } else {
-                            "Search item (e.g. Mageblood)..."
+                            t(lang, "goals.search_poe1")
                         };
                         let search_out = render_search_input_with_actions(
                             ui,
@@ -724,9 +732,10 @@ impl PoeWealthApp {
                     // 2. Persistent Tracked Items List Card
                     let list_card_h = ui.available_height().max(180.0);
                     column_card(ui, left_w, list_card_h, |ui| {
+                        let gcnt = goals.len().to_string();
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(format!("TRACKED LIST ({})", goals.len()))
+                                RichText::new(tf(lang, "goals.tracked_list", &[("count", &gcnt)]))
                                     .font(Self::font_semibold(10.0))
                                     .color(TEXT_MUTED),
                             );
@@ -736,9 +745,9 @@ impl PoeWealthApp {
                         if goals.is_empty() {
                             ui.add_space(28.0);
                                 let empty_list_msg = if is_poe2 {
-                                    "No items tracked yet. Search any PoE 2 unique or exchange item above to add it and track live prices, daily history, and poe2db item stats."
+                                    t(lang, "goals.empty_poe2")
                                 } else {
-                                    "No items tracked yet. Search any item above to add it and track price history, PoE stats, and farming ETA."
+                                    t(lang, "goals.empty_poe1")
                                 };
                             ui.add(
                                 egui::Label::new(
@@ -932,7 +941,7 @@ impl PoeWealthApp {
                                                     let mut has_prefix = false;
                                                     if goal.is_active_goal {
                                                         bot_job.append(
-                                                            "GOAL",
+                                                            t(lang, "goals.badge_goal"),
                                                             0.0,
                                                             egui::TextFormat {
                                                                 font_id: Self::font_mono_bold(9.5),
@@ -944,7 +953,7 @@ impl PoeWealthApp {
                                                     }
                                                     if goal.notify_on_reach {
                                                         bot_job.append(
-                                                            "ALERT",
+                                                            t(lang, "goals.badge_alert"),
                                                             if has_prefix { 8.0 } else { 0.0 },
                                                             egui::TextFormat {
                                                                 font_id: Self::font_mono_bold(9.5),
@@ -1020,7 +1029,7 @@ impl PoeWealthApp {
                                                         delete_goal_id = Some(goal.id);
                                                     }
                                                     del_resp
-                                                        .on_hover_text("Remove from tracked list");
+                                                        .on_hover_text(t(lang, "goals.remove_tip"));
                                                 },
                                             );
                                             (row_hovered, row_clicked)
@@ -1097,15 +1106,15 @@ impl PoeWealthApp {
                             ui.add_space((col_h * 0.30).max(40.0));
                             ui.vertical_centered(|ui| {
                                 ui.label(
-                                    RichText::new("Goal Tracking & Economy Inspector")
+                                    RichText::new(t(lang, "goals.inspector_title"))
                                         .font(Self::font_poe_smallcaps(18.0))
                                         .color(accent),
                                 );
                                 ui.add_space(8.0);
                                 let empty_inspector_msg = if is_poe2 {
-                                    "Search for any Path of Exile 2 unique or exchange item on the left to inspect its live price, multi-day price curve, and poe2db item stats, then pin it as your active goal."
+                                    t(lang, "goals.inspector_body_poe2")
                                 } else {
-                                    "Search for any Path of Exile item on the left to inspect its live price, historic price curve, and authentic PoE stats, then set it as your active goal to estimate remaining farming time from your SQLite snapshots."
+                                    t(lang, "goals.inspector_body_poe1")
                                 };
                                 ui.add(
                                     egui::Label::new(
@@ -1211,23 +1220,23 @@ impl PoeWealthApp {
                                         self.handle.send(cmd);
                                     }
                                     bell_resp.on_hover_text(if goal.notify_on_reach {
-                                        "Goal alert ARMED (GNOME urgent notification + chime).\nClick to mute  |  Right-click to send test alert."
+                                        t(lang, "goals.alert_armed_tip")
                                     } else {
-                                        "Goal alert OFF (click to notify when budget covers target).\nRight-click to send test alert."
+                                        t(lang, "goals.alert_off_tip")
                                     });
 
                                     // Refresh details button (exact 24px tall)
                                     if ui
                                         .add(
                                             egui::Button::new(
-                                                RichText::new("Sync")
+                                                RichText::new(t(lang, "common.sync"))
                                                     .font(FontId::proportional(10.5))
                                                     .color(TEXT_SECONDARY),
                                             )
                                             .corner_radius(CornerRadius::same(4))
                                             .min_size(Vec2::new(42.0, CTRL_H)),
                                         )
-                                        .on_hover_text("Refresh price history and item stats")
+                                        .on_hover_text(t(lang, "goals.refresh_tip"))
                                         .clicked()
                                     {
                                         let cmd = if is_poe2 {
@@ -1240,8 +1249,20 @@ impl PoeWealthApp {
 
                                     // Active Goal badge / button (exact 24px tall)
                                     if goal.is_active_goal {
+                                        let active_lbl = t(lang, "goals.active_btn");
+                                        let active_w = (ui
+                                            .painter()
+                                            .layout_no_wrap(
+                                                active_lbl.to_string(),
+                                                Self::font_mono_bold(9.5),
+                                                accent,
+                                            )
+                                            .size()
+                                            .x
+                                            + 14.0)
+                                            .max(54.0);
                                         let (badge_r, _) = ui.allocate_exact_size(
-                                            Vec2::new(54.0, CTRL_H),
+                                            Vec2::new(active_w, CTRL_H),
                                             egui::Sense::hover(),
                                         );
                                         let p = ui.painter();
@@ -1259,14 +1280,14 @@ impl PoeWealthApp {
                                         p.text(
                                             badge_r.center(),
                                             egui::Align2::CENTER_CENTER,
-                                            "ACTIVE",
+                                            active_lbl,
                                             Self::font_mono_bold(9.5),
                                             accent,
                                         );
                                     } else if ui
                                         .add(
                                             egui::Button::new(
-                                                RichText::new("Set Goal")
+                                                RichText::new(t(lang, "goals.set_goal_btn"))
                                                     .font(Self::font_semibold(10.5))
                                                     .color(accent),
                                             )
@@ -1346,9 +1367,9 @@ impl PoeWealthApp {
                                         egui::Layout::left_to_right(egui::Align::Center),
                                         |ui| {
                                             let hdr_lbl = if inner_w < 300.0 {
-                                                "GOAL"
+                                                t(lang, "goals.badge_goal")
                                             } else {
-                                                "GOAL TRACKING"
+                                                t(lang, "goals.goal_tracking")
                                             };
                                             ui.add(
                                                 egui::Label::new(
@@ -1449,13 +1470,25 @@ impl PoeWealthApp {
                                             ui.spacing_mut().item_spacing.y = 3.0;
                                             ui.add_space(2.0);
                                             let (eta_main, eta_col) = match eta.eta_hours {
-                                                Some(h) if h <= 0.01 => {
-                                                    ("Can buy now".to_string(), ACCENT_GREEN)
-                                                }
+                                                Some(h) if h <= 0.01 => (
+                                                    t(lang, "goals.can_buy_now").to_string(),
+                                                    ACCENT_GREEN,
+                                                ),
                                                 Some(h) => {
-                                                    (format!("Est. {}", format_eta_hours(h)), accent)
+                                                    let eta_s = format_eta_hours(h);
+                                                    (
+                                                        tf(
+                                                            lang,
+                                                            "goals.est_eta",
+                                                            &[("eta", &eta_s)],
+                                                        ),
+                                                        accent,
+                                                    )
                                                 }
-                                                None => ("ETA pending".to_string(), TEXT_MUTED),
+                                                None => (
+                                                    t(lang, "goals.eta_pending").to_string(),
+                                                    TEXT_MUTED,
+                                                ),
                                             };
                                             let (eta_sz, _) = fit_single_font_size(
                                                 ui.painter(),
@@ -1474,13 +1507,13 @@ impl PoeWealthApp {
                                                 .truncate(),
                                             );
                                             let eta_sub = if eta.remaining_chaos <= 0.5 {
-                                                "Ready to trade".to_string()
+                                                t(lang, "goals.ready_to_trade").to_string()
                                             } else if let Some(c_hr) = eta.chaos_per_hour {
                                                 format!("{:.1} div/hr", c_hr / div_rate)
                                             } else if is_poe2 {
-                                                "Stash sync pending".to_string()
+                                                t(lang, "goals.stash_sync_pending").to_string()
                                             } else {
-                                                "Sync 2+ snapshots".to_string()
+                                                t(lang, "goals.sync_two_snapshots").to_string()
                                             };
                                             ui.add(
                                                 egui::Label::new(
@@ -1524,9 +1557,12 @@ impl PoeWealthApp {
                                                     ui.spacing_mut().item_spacing.y = 2.0;
                                                     ui.add(
                                                         egui::Label::new(
-                                                            RichText::new("BUDGET / TARGET COST")
-                                                                .font(Self::font_semibold(9.5))
-                                                                .color(TEXT_MUTED),
+                                                            RichText::new(t(
+                                                                lang,
+                                                                "goals.budget_target",
+                                                            ))
+                                                            .font(Self::font_semibold(9.5))
+                                                            .color(TEXT_MUTED),
                                                         )
                                                         .truncate(),
                                                     );
@@ -1579,7 +1615,7 @@ impl PoeWealthApp {
                                                             (current_budget - target_chaos)
                                                                 .max(0.0);
                                                         (
-                                                            "SURPLUS",
+                                                            t(lang, "goals.surplus"),
                                                             format!(
                                                                 "+{}",
                                                                 format_goal_currency(
@@ -1590,7 +1626,7 @@ impl PoeWealthApp {
                                                         )
                                                     } else {
                                                         (
-                                                            "REMAINING",
+                                                            t(lang, "goals.remaining"),
                                                             format_goal_currency(
                                                                 eta.remaining_chaos,
                                                                 div_rate,
@@ -1667,6 +1703,7 @@ impl PoeWealthApp {
                                 let trend_box_h = (avail_mid_h - 20.0).clamp(64.0, 260.0).floor();
                                 render_goal_7d_mini_chart(
                                     ui,
+                                    lang,
                                     inner_w,
                                     trend_box_h,
                                     &trend_pts,
@@ -1682,7 +1719,7 @@ impl PoeWealthApp {
                             ui.horizontal(|ui| {
                                 ui.set_min_height(15.0);
                                 let basis_txt = if is_poe2 && eta.chaos_per_hour.is_none() {
-                                    "Live PoE 2 market target"
+                                    t(lang, "goals.live_poe2_target")
                                 } else {
                                     eta.basis_label.as_str()
                                 };
@@ -1758,7 +1795,7 @@ impl PoeWealthApp {
                                     ui.spacing_mut().interact_size.y = 24.0;
                                     ui.spacing_mut().button_padding = Vec2::new(8.0, 0.0);
                                     ui.label(
-                                        RichText::new("ITEM TOOLTIP")
+                                        RichText::new(t(lang, "goals.item_tooltip"))
                                             .font(Self::font_semibold(10.0))
                                             .color(TEXT_MUTED),
                                     );
@@ -1778,9 +1815,9 @@ impl PoeWealthApp {
                                                 );
                                             }
                                             let copy_lbl = if just_copied {
-                                                "Copied"
+                                                t(lang, "goals.copied_short")
                                             } else {
-                                                "Copy Name"
+                                                t(lang, "goals.copy_name")
                                             };
                                             let copy_btn = egui::Button::new(
                                                 RichText::new(copy_lbl)
@@ -1804,9 +1841,7 @@ impl PoeWealthApp {
                                             .min_size(Vec2::new(68.0, 22.0));
                                             if ui
                                                 .add(copy_btn)
-                                                .on_hover_text(
-                                                    "Copy exact item name to clipboard",
-                                                )
+                                                .on_hover_text(t(lang, "goals.copy_name_tip"))
                                                 .clicked()
                                             {
                                                 ui.ctx().copy_text(goal.name.clone());
@@ -1815,17 +1850,26 @@ impl PoeWealthApp {
                                             }
 
                                             if is_custom_poe2_mageblood {
+                                                let lc_s = goal.listing_count.to_string();
                                                 let (lbl, col, hover) = if goal.listing_count > 0 {
                                                     (
-                                                        format!("{} on Trade 2", goal.listing_count),
+                                                        tf(
+                                                            lang,
+                                                            "goals.on_trade2",
+                                                            &[("count", &lc_s)],
+                                                        ),
                                                         accent,
-                                                        "Live GGG Trade 2 securable listings matching your selected Mage's Legacy affixes.",
+                                                        t(lang, "goals.on_trade2_tip"),
                                                     )
                                                 } else {
                                                     (
-                                                        "0 on Trade 2".to_string(),
+                                                        tf(
+                                                            lang,
+                                                            "goals.on_trade2",
+                                                            &[("count", "0")],
+                                                        ),
                                                         TEXT_MUTED,
-                                                        "No live GGG Trade 2 securable listings currently match this exact roll; showing base Mageblood price.",
+                                                        t(lang, "goals.zero_trade2_tip"),
                                                     )
                                                 };
                                                 ui.label(
@@ -1835,10 +1879,12 @@ impl PoeWealthApp {
                                                 )
                                                 .on_hover_text(hover);
                                             } else if goal.listing_count > 0 {
+                                                let lc_s = goal.listing_count.to_string();
                                                 ui.label(
-                                                    RichText::new(format!(
-                                                        "{} listed",
-                                                        goal.listing_count
+                                                    RichText::new(tf(
+                                                        lang,
+                                                        "goals.listed",
+                                                        &[("count", &lc_s)],
                                                     ))
                                                     .font(Self::font_mono(10.5))
                                                     .color(TEXT_MUTED),
@@ -1866,11 +1912,12 @@ impl PoeWealthApp {
                             }
                             let tip_out = sa.show(ui, |ui| {
                                 if is_poe2_mageblood {
-                                    self.render_poe2_mageblood_affix_selector(ui, goal);
+                                    self.render_poe2_mageblood_affix_selector(ui, lang, goal);
                                     ui.add_space(6.0);
                                 }
                                 self.render_poe_item_tooltip(
                                     ui,
+                                    lang,
                                     goal,
                                     unit_chaos,
                                     div_rate,
@@ -1912,7 +1959,7 @@ impl PoeWealthApp {
                         ui.horizontal(|ui| {
                             ui.set_min_height(24.0);
                             ui.label(
-                                RichText::new("HISTORIC PRICE")
+                                RichText::new(t(lang, "goals.historic_price"))
                                     .font(Self::font_semibold(10.0))
                                     .color(TEXT_MUTED),
                             );
@@ -1930,9 +1977,15 @@ impl PoeWealthApp {
                                         scout_lg
                                     };
                                     (
-                                        format!("Base: {base_lg} | Roll: Trade 2 ({price_lg})"),
-                                        format!(
-                                            "Chart plots the 90-day base Mageblood curve from poe2scout ({base_lg}); Goal Tracking uses live GGG Trade 2 listings in {price_lg} matching your selected Mage's Legacy affixes."
+                                        tf(
+                                            lang,
+                                            "goals.badge_roll",
+                                            &[("base", base_lg), ("league", price_lg)],
+                                        ),
+                                        tf(
+                                            lang,
+                                            "goals.badge_roll_tip",
+                                            &[("base", base_lg), ("league", price_lg)],
                                         ),
                                     )
                                 } else if goal.raw_category.starts_with("Unique") {
@@ -1940,30 +1993,36 @@ impl PoeWealthApp {
                                         && !scout_lg.eq_ignore_ascii_case(price_lg)
                                     {
                                         (
-                                            format!("poe2scout: {scout_lg} (scaled to {price_lg})"),
-                                            format!(
-                                                "poe2scout indexes unique history in {scout_lg}. Daily prices are scaled to {price_lg}'s Divine/Exalted rate so the curve matches Goal Tracking."
+                                            tf(
+                                                lang,
+                                                "goals.badge_scaled",
+                                                &[("scout", scout_lg), ("league", price_lg)],
+                                            ),
+                                            tf(
+                                                lang,
+                                                "goals.badge_scaled_tip",
+                                                &[("scout", scout_lg), ("league", price_lg)],
                                             ),
                                         )
                                     } else if !scout_lg.is_empty() {
                                         (
                                             format!("poe2scout: {scout_lg}"),
-                                            format!(
-                                                "90-day unique price history from poe2scout ({scout_lg})."
-                                            ),
+                                            tf(lang, "goals.badge_scout_tip", &[("scout", scout_lg)]),
                                         )
                                     } else {
                                         (
-                                            format!("Economy: {price_lg}"),
-                                            format!("Price history for {price_lg}."),
+                                            tf(lang, "goals.badge_economy", &[("league", price_lg)]),
+                                            tf(
+                                                lang,
+                                                "goals.badge_economy_tip",
+                                                &[("league", price_lg)],
+                                            ),
                                         )
                                     }
                                 } else {
                                     (
                                         format!("poe.ninja: {price_lg}"),
-                                        format!(
-                                            "Exchange price history from poe.ninja/poe2 ({price_lg})."
-                                        ),
+                                        tf(lang, "goals.badge_ninja_tip", &[("league", price_lg)]),
                                     )
                                 };
                                 ui.add_space(4.0);
@@ -1990,8 +2049,12 @@ impl PoeWealthApp {
                                     if ui
                                         .selectable_label(
                                             self.goal_chart_unit == CurrencyUnit::Chaos,
-                                            RichText::new(if is_poe2 { "Exalted" } else { "Chaos" })
-                                                .font(Self::font_mono(11.0)),
+                                            RichText::new(if is_poe2 {
+                                                t(lang, "common.exalted")
+                                            } else {
+                                                t(lang, "common.chaos")
+                                            })
+                                            .font(Self::font_mono(11.0)),
                                         )
                                         .clicked()
                                     {
@@ -2000,7 +2063,8 @@ impl PoeWealthApp {
                                     if ui
                                         .selectable_label(
                                             self.goal_chart_unit == CurrencyUnit::Divine,
-                                            RichText::new("Divine").font(Self::font_mono(11.0)),
+                                            RichText::new(t(lang, "common.divine"))
+                                                .font(Self::font_mono(11.0)),
                                         )
                                         .clicked()
                                     {
@@ -2035,25 +2099,35 @@ impl PoeWealthApp {
                             let pct_str = match span_pct {
                                 Some(p) if p.abs() >= 0.5 => {
                                     let s = if p > 0.0 { "+" } else { "" };
-                                    format!("Trend {s}{p:.1}%")
+                                    let ps = format!("{p:.1}");
+                                    tf(lang, "goals.trend_val", &[("sign", s), ("pct", &ps)])
                                 }
-                                _ => "Trend 0%".to_string(),
+                                _ => t(lang, "goals.trend_zero").to_string(),
                             };
+                            let low_s = format_goal_currency(low_c, div_rate, is_poe2);
+                            let high_s = format_goal_currency(high_c, div_rate, is_poe2);
+                            let cur_s = format_goal_currency(unit_chaos, div_rate, is_poe2);
                             let stats_line = if is_custom_poe2_mageblood {
-                                format!(
-                                    "Base Low {}   |   Base High {}   |   Roll {}   |   Base {}",
-                                    format_goal_currency(low_c, div_rate, is_poe2),
-                                    format_goal_currency(high_c, div_rate, is_poe2),
-                                    format_goal_currency(unit_chaos, div_rate, is_poe2),
-                                    pct_str
+                                tf(
+                                    lang,
+                                    "goals.stats_line_roll",
+                                    &[
+                                        ("low", &low_s),
+                                        ("high", &high_s),
+                                        ("cur", &cur_s),
+                                        ("trend", &pct_str),
+                                    ],
                                 )
                             } else {
-                                format!(
-                                    "Low {}   |   High {}   |   Current {}   |   {}",
-                                    format_goal_currency(low_c, div_rate, is_poe2),
-                                    format_goal_currency(high_c, div_rate, is_poe2),
-                                    format_goal_currency(unit_chaos, div_rate, is_poe2),
-                                    pct_str
+                                tf(
+                                    lang,
+                                    "goals.stats_line",
+                                    &[
+                                        ("low", &low_s),
+                                        ("high", &high_s),
+                                        ("cur", &cur_s),
+                                        ("trend", &pct_str),
+                                    ],
                                 )
                             };
                             ui.add(
@@ -2073,9 +2147,9 @@ impl PoeWealthApp {
                             ui.vertical_centered(|ui| {
                                 ui.label(
                                     RichText::new(if is_poe2 {
-                                        "Loading PoE 2 price history..."
+                                        t(lang, "goals.loading_history_poe2")
                                     } else {
-                                        "Loading poe.ninja price history..."
+                                        t(lang, "goals.loading_history_poe1")
                                     })
                                     .font(FontId::proportional(11.5))
                                     .color(TEXT_MUTED),
@@ -2104,7 +2178,12 @@ impl PoeWealthApp {
     /// Renders the 4-slot PoE 2 `Mage's Legacy` affix selector above the `Mageblood` tooltip,
     /// letting players choose any combination (including duplicate stacks) and fetch live Trade 2
     /// pricing for that exact roll.
-    pub(super) fn render_poe2_mageblood_affix_selector(&mut self, ui: &mut egui::Ui, goal: &TrackedGoal) {
+    pub(super) fn render_poe2_mageblood_affix_selector(
+        &mut self,
+        ui: &mut egui::Ui,
+        lang: AppLanguage,
+        goal: &TrackedGoal,
+    ) {
         let mut slots = crate::goals::parse_poe2_mageblood_slots(&goal.variant);
         let any_selected = slots.iter().any(|s| s.is_some());
         let mut changed = false;
@@ -2123,7 +2202,7 @@ impl PoeWealthApp {
                 // Header row: title + live Trade 2 note + optional Clear button
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("MAGE'S LEGACY AFFIXES")
+                        RichText::new(t(lang, "goals.mages_legacy_title"))
                             .font(Self::font_semibold(9.5))
                             .color(POE2_ACCENT),
                     );
@@ -2133,7 +2212,7 @@ impl PoeWealthApp {
                             && ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Clear")
+                                        RichText::new(t(lang, "common.clear"))
                                             .font(FontId::proportional(10.0))
                                             .color(TEXT_SECONDARY),
                                     )
@@ -2142,7 +2221,7 @@ impl PoeWealthApp {
                                     .corner_radius(CornerRadius::same(3))
                                     .min_size(Vec2::new(40.0, 18.0)),
                                 )
-                                .on_hover_text("Clear affix filters and revert to base Mageblood")
+                                .on_hover_text(t(lang, "goals.mages_legacy_clear_tip"))
                                 .clicked()
                         {
                             slots = [None; 4];
@@ -2153,9 +2232,7 @@ impl PoeWealthApp {
                                 .font(Self::font_mono(9.0))
                                 .color(TEXT_MUTED),
                         )
-                        .on_hover_text(
-                            "Selecting any Mage's Legacy affix queries live GGG Trade 2 listings for that exact combination and stack count.",
-                        );
+                        .on_hover_text(t(lang, "goals.mages_legacy_trade_tip"));
                     });
                 });
 
@@ -2167,9 +2244,10 @@ impl PoeWealthApp {
                         ui.spacing_mut().item_spacing.x = col_gap;
                         for offset in 0..2 {
                             let idx = row_start + offset;
+                            let slot_n = (idx + 1).to_string();
                             let cur_label = match slots[idx] {
-                                Some(name) => format!("{}: {name}", idx + 1),
-                                None => format!("{}: Any", idx + 1),
+                                Some(name) => format!("{slot_n}: {name}"),
+                                None => tf(lang, "goals.slot_any", &[("slot", &slot_n)]),
                             };
                             let prev = slots[idx];
                             let combo_resp = egui::ComboBox::from_id_salt((
@@ -2188,7 +2266,11 @@ impl PoeWealthApp {
                                     }),
                             )
                             .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut slots[idx], None, "Any (unfiltered)");
+                                ui.selectable_value(
+                                    &mut slots[idx],
+                                    None,
+                                    t(lang, "goals.any_unfiltered"),
+                                );
                                 for leg in crate::goals::POE2_MAGES_LEGACIES {
                                     let opt_label = format!("{} ({})", leg.name, leg.short_effect);
                                     ui.selectable_value(&mut slots[idx], Some(leg.name), opt_label)
@@ -2216,16 +2298,28 @@ impl PoeWealthApp {
                 // Duplicate-stacking summary footer
                 let dupes = crate::goals::poe2_mageblood_duplicate_count(&slots);
                 let note = if !slots.iter().any(|s| s.is_some()) {
-                    "Pick up to 4 Legacies (duplicates stack) to price exact rolls live.".to_string()
+                    t(lang, "goals.mages_legacy_hint").to_string()
                 } else if dupes > 0 {
-                    format!(
-                        "{dupes} duplicate {} -> +{}% to +{}% effect on all Legacies",
-                        if dupes == 1 { "Legacy" } else { "Legacies" },
-                        dupes * 25,
-                        dupes * 50
+                    let dup_s = dupes.to_string();
+                    let min_s = (dupes * 25).to_string();
+                    let max_s = (dupes * 50).to_string();
+                    let word = if dupes == 1 {
+                        t(lang, "goals.legacy_one")
+                    } else {
+                        t(lang, "goals.legacy_many")
+                    };
+                    tf(
+                        lang,
+                        "goals.mages_legacy_dupes",
+                        &[
+                            ("dupes", &dup_s),
+                            ("word", word),
+                            ("min", &min_s),
+                            ("max", &max_s),
+                        ],
                     )
                 } else {
-                    "No duplicate Legacies selected (0% duplicate bonus).".to_string()
+                    t(lang, "goals.mages_legacy_no_dupes").to_string()
                 };
                 ui.add(
                     egui::Label::new(

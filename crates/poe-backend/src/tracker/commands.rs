@@ -287,6 +287,8 @@ pub enum TrackerCommand {
     UpdateCheckFinished(Result<Option<Box<AvailableUpdateInfo>>, String>),
     /// Toggles opt-in startup update checking and persists `config.json`.
     SetAutoCheckUpdates(bool),
+    /// Switches the active UI language (`en` / `uk` / `ru`) live and persists `config.json`.
+    SetLanguage(crate::i18n::AppLanguage),
     /// Linux-only: downloads, SHA-256 verifies, and atomically replaces the running executable.
     #[cfg(target_os = "linux")]
     InstallLinuxUpdate(Box<AvailableUpdateInfo>),

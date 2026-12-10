@@ -1518,6 +1518,9 @@ impl PoeWealthApp {
                 })
                 .unwrap_or_default();
 
+            let lang = state.config.language;
+            let qty_s = row.quantity.to_string();
+            let cat_disp = t_category(lang, &row.category);
             egui::Frame::new()
                 .fill(Color32::from_rgb(8, 10, 14))
                 .corner_radius(CornerRadius::same(2))
@@ -1538,17 +1541,27 @@ impl PoeWealthApp {
                     ui.vertical_centered(|ui| {
                         ui.spacing_mut().item_spacing.y = 1.5;
                         ui.label(
-                            RichText::new(format!(
-                                "Unit {unit_s}  |  Total ({}x) {total_s}{trend_s}",
-                                row.quantity
+                            RichText::new(tf(
+                                lang,
+                                "tooltip.unit_total_footer",
+                                &[
+                                    ("unit", &unit_s),
+                                    ("qty", &qty_s),
+                                    ("total", &total_s),
+                                    ("trend", &trend_s),
+                                ],
                             ))
                             .font(Self::font_mono(10.0))
                             .color(ACCENT_GOLD),
                         );
                         ui.label(
-                            RichText::new(format!("Tab: {}  |  {}", row.source_tab, row.category))
-                                .font(FontId::proportional(9.5))
-                                .color(TEXT_MUTED),
+                            RichText::new(tf(
+                                lang,
+                                "tooltip.tab_footer",
+                                &[("tab", &row.source_tab), ("cat", &cat_disp)],
+                            ))
+                            .font(FontId::proportional(9.5))
+                            .color(TEXT_MUTED),
                         );
                     });
                 });
@@ -1570,6 +1583,7 @@ impl PoeWealthApp {
         font_scale: f32,
         has_side_card_art: bool,
     ) {
+        let lang = state.config.language;
         let style = TooltipPlateStyle::stash(font_scale);
         let item_class = row.effective_item_class();
 
@@ -1610,38 +1624,56 @@ impl PoeWealthApp {
                 prop_lines.push(crate::poe_api::style_plain_property_line("Viscera"));
             }
             if matches!(item_class, 5 | 6) || row.quantity > 1 {
-                prop_lines.push(crate::poe_api::style_plain_property_line(&format!(
-                    "Stack Size: {}",
-                    row.quantity
+                let qs = row.quantity.to_string();
+                prop_lines.push(crate::poe_api::style_plain_property_line(&tf(
+                    lang,
+                    "tooltip.stack_size",
+                    &[("qty", &qs)],
                 )));
             }
             if let Some(lv) = row.gem_level {
-                prop_lines.push(crate::poe_api::style_plain_property_line(&format!(
-                    "Level: {lv}"
+                let lvs = lv.to_string();
+                prop_lines.push(crate::poe_api::style_plain_property_line(&tf(
+                    lang,
+                    "tooltip.level",
+                    &[("lv", &lvs)],
                 )));
                 let q = row.gem_quality.unwrap_or(0);
                 if q > 0 {
-                    prop_lines.push(crate::poe_api::style_plain_property_line(&format!(
-                        "Quality: +{q}%"
+                    let qs = q.to_string();
+                    prop_lines.push(crate::poe_api::style_plain_property_line(&tf(
+                        lang,
+                        "tooltip.quality",
+                        &[("q", &qs)],
                     )));
                 } else {
-                    prop_lines.push(crate::poe_api::style_plain_property_line("Quality: 0%"));
+                    prop_lines.push(crate::poe_api::style_plain_property_line(t(
+                        lang,
+                        "tooltip.quality_zero",
+                    )));
                 }
             }
             if let Some(tier) = row.map_tier {
-                prop_lines.push(crate::poe_api::style_plain_property_line(&format!(
-                    "Map Tier: {tier}"
+                let ts = tier.to_string();
+                prop_lines.push(crate::poe_api::style_plain_property_line(&tf(
+                    lang,
+                    "tooltip.map_tier",
+                    &[("tier", &ts)],
                 )));
             }
             if let Some(ref hint) = row.map_hint {
-                prop_lines.push(crate::poe_api::style_plain_property_line(&format!(
-                    "Influence / Type: {hint}"
+                prop_lines.push(crate::poe_api::style_plain_property_line(&tf(
+                    lang,
+                    "tooltip.influence_type",
+                    &[("hint", hint)],
                 )));
             }
             if row.links >= 4 {
-                prop_lines.push(crate::poe_api::style_plain_property_line(&format!(
-                    "Sockets: {}-Link",
-                    row.links
+                let ls = row.links.to_string();
+                prop_lines.push(crate::poe_api::style_plain_property_line(&tf(
+                    lang,
+                    "tooltip.sockets_link",
+                    &[("links", &ls)],
                 )));
             }
         } else if item_class == 4 {
@@ -1651,8 +1683,11 @@ impl PoeWealthApp {
                         .to_ascii_lowercase()
                         .starts_with("quality")
                 }) {
-                    prop_lines.push(crate::poe_api::style_plain_property_line(&format!(
-                        "Quality: +{q}%"
+                    let qs = q.to_string();
+                    prop_lines.push(crate::poe_api::style_plain_property_line(&tf(
+                        lang,
+                        "tooltip.quality",
+                        &[("q", &qs)],
                     )));
                 }
             }
@@ -1660,9 +1695,11 @@ impl PoeWealthApp {
 
         let ilvl_line: Option<crate::poe_api::StyledTooltipLine> =
             if row.ilvl > 0 && !matches!(item_class, 4..=6) {
-                Some(crate::poe_api::style_plain_property_line(&format!(
-                    "Item Level: {}",
-                    row.ilvl
+                let is = row.ilvl.to_string();
+                Some(crate::poe_api::style_plain_property_line(&tf(
+                    lang,
+                    "tooltip.item_level",
+                    &[("ilvl", &is)],
                 )))
             } else {
                 legacy_ilvl_line
@@ -1679,8 +1716,11 @@ impl PoeWealthApp {
                     .filter(|l| !l.is_empty())
                     .collect()
             } else if let Some(lv) = goal_fallback.and_then(|g| g.level_required) {
-                vec![crate::poe_api::style_plain_requirement_line(&format!(
-                    "Requires Level {lv}"
+                let lvs = lv.to_string();
+                vec![crate::poe_api::style_plain_requirement_line(&tf(
+                    lang,
+                    "tooltip.requires_level",
+                    &[("lv", &lvs)],
                 ))]
             } else {
                 Vec::new()
@@ -1717,11 +1757,9 @@ impl PoeWealthApp {
             row.tooltip.descr_text.clone()
         } else if item_class == 15 && row.tooltip.implicit_mods.is_empty() {
             if !row.variant_label.is_empty() {
-                "Mod template from poe.ninja. Sync Stash to inspect exact rolled values."
-                    .to_string()
+                t(lang, "tooltip.mod_template_note").to_string()
             } else {
-                "Multiple possible implicit mods. Sync Stash to inspect this item's rolled mod."
-                    .to_string()
+                t(lang, "tooltip.implicit_multi_note").to_string()
             }
         } else if let Some(g) = goal_fallback.filter(|g| !g.description.is_empty()) {
             g.description.clone()
@@ -1743,12 +1781,15 @@ impl PoeWealthApp {
         };
         let mut flag_lines: Vec<(String, Color32)> = Vec::new();
         if !row.identified {
-            flag_lines.push(("Unidentified".to_string(), POE_CORRUPT_COL));
+            flag_lines.push((t(lang, "tooltip.unidentified").to_string(), POE_CORRUPT_COL));
         }
         if row.tooltip.twice_corrupted {
-            flag_lines.push(("Twice Corrupted".to_string(), POE_CORRUPT_COL));
+            flag_lines.push((
+                t(lang, "tooltip.twice_corrupted").to_string(),
+                POE_CORRUPT_COL,
+            ));
         } else if row.corrupted {
-            flag_lines.push(("Corrupted".to_string(), POE_CORRUPT_COL));
+            flag_lines.push((t(lang, "tooltip.corrupted").to_string(), POE_CORRUPT_COL));
         }
 
         let plate_data = ItemTooltipPlateData {
@@ -1801,18 +1842,30 @@ impl PoeWealthApp {
                         }
                     })
                     .unwrap_or_default();
+                let qty_s = row.quantity.to_string();
+                let cat_disp = t_category(lang, &row.category);
                 ui.label(
-                    RichText::new(format!(
-                        "Unit {unit_s}  |  Total ({}x) {total_s}{trend_s}",
-                        row.quantity
+                    RichText::new(tf(
+                        lang,
+                        "tooltip.unit_total_footer",
+                        &[
+                            ("unit", &unit_s),
+                            ("qty", &qty_s),
+                            ("total", &total_s),
+                            ("trend", &trend_s),
+                        ],
                     ))
                     .font(Self::font_mono(style.fs(10.5)))
                     .color(ACCENT_GOLD),
                 );
                 ui.label(
-                    RichText::new(format!("Tab: {}  |  {}", row.source_tab, row.category))
-                        .font(FontId::proportional(style.fs(10.0)))
-                        .color(TEXT_MUTED),
+                    RichText::new(tf(
+                        lang,
+                        "tooltip.tab_footer",
+                        &[("tab", &row.source_tab), ("cat", &cat_disp)],
+                    ))
+                    .font(FontId::proportional(style.fs(10.0)))
+                    .color(TEXT_MUTED),
                 );
             },
         );
@@ -1827,6 +1880,7 @@ impl PoeWealthApp {
     pub(super) fn render_poe_item_tooltip(
         &mut self,
         ui: &mut egui::Ui,
+        lang: AppLanguage,
         goal: &TrackedGoal,
         unit_chaos: f64,
         div_rate: f64,
@@ -1983,8 +2037,10 @@ impl PoeWealthApp {
                             // and suppresses internal poe.ninja bucket tags already shown elsewhere)
                             let compact_variant = Self::clean_goal_variant_for_tooltip(goal);
                             if !compact_variant.is_empty() {
-                                let var_line = crate::poe_api::style_plain_property_line(&format!(
-                                    "Variant: {compact_variant}"
+                                let var_line = crate::poe_api::style_plain_property_line(&tf(
+                                    lang,
+                                    "tooltip.variant",
+                                    &[("val", &compact_variant)],
                                 ));
                                 ui.add(
                                     egui::Label::new(styled_tooltip_layout_job(
@@ -2010,8 +2066,9 @@ impl PoeWealthApp {
                                     );
                                 }
                                 if let Some(lv) = goal.level_required {
+                                    let lvs = lv.to_string();
                                     let req_line = crate::poe_api::style_plain_requirement_line(
-                                        &format!("Requires Level {lv}"),
+                                        &tf(lang, "tooltip.requires_level", &[("lv", &lvs)]),
                                     );
                                     ui.add(
                                         egui::Label::new(styled_tooltip_layout_job(
@@ -2120,7 +2177,7 @@ impl PoeWealthApp {
                                     paint_sep(ui, &mut self.icons);
                                 }
                                 ui.label(
-                                    RichText::new("Corrupted")
+                                    RichText::new(t(lang, "tooltip.corrupted"))
                                         .font(Self::font_poe_smallcaps(13.0))
                                         .color(poe_corrupt_col),
                                 );
@@ -2171,18 +2228,25 @@ impl PoeWealthApp {
                                 }
                                 if goal.tooltip_rev < crate::goals::GOAL_TOOLTIP_REV {
                                     ui.label(
-                                        RichText::new("Loading item tooltip...")
+                                        RichText::new(t(lang, "tooltip.loading"))
                                             .font(Self::font_poe_italic(12.0))
                                             .color(TEXT_MUTED),
                                     );
                                 } else {
                                     let is_poe2 = self.game_mode == GameMode::Poe2;
                                     let base_sfx = if is_poe2 { "ex" } else { "c" };
+                                    let fmt_val =
+                                        format_goal_currency(unit_chaos, div_rate, is_poe2);
+                                    let raw_s = format!("{unit_chaos:.1}");
                                     ui.label(
-                                        RichText::new(format!(
-                                            "Unit Price: {} ({:.1} {base_sfx})",
-                                            format_goal_currency(unit_chaos, div_rate, is_poe2),
-                                            unit_chaos
+                                        RichText::new(tf(
+                                            lang,
+                                            "tooltip.unit_price",
+                                            &[
+                                                ("val", &fmt_val),
+                                                ("raw", &raw_s),
+                                                ("sfx", base_sfx),
+                                            ],
                                         ))
                                         .font(Self::font_poe_smallcaps(12.5))
                                         .color(if is_poe2 { POE2_ACCENT } else { ACCENT_GOLD }),
@@ -2196,10 +2260,13 @@ impl PoeWealthApp {
                                         } else {
                                             TEXT_MUTED
                                         };
+                                        let pct_s = format!("{pct:.1}");
                                         ui.add_space(2.0);
                                         ui.label(
-                                            RichText::new(format!(
-                                                "7-Day Change: {sign}{pct:.1}%"
+                                            RichText::new(tf(
+                                                lang,
+                                                "tooltip.change_7d",
+                                                &[("sign", sign), ("pct", &pct_s)],
                                             ))
                                             .font(Self::font_poe_smallcaps(12.0))
                                             .color(col),

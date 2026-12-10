@@ -153,32 +153,44 @@ pub(super) fn format_signed_chaos_or_div(chaos: f64, divine_chaos: f64) -> Strin
 }
 
 
-pub(super) fn format_relative_age(ts: chrono::DateTime<Utc>, now: chrono::DateTime<Utc>) -> String {
+pub(super) fn format_relative_age_i18n(
+    lang: AppLanguage,
+    ts: chrono::DateTime<Utc>,
+    now: chrono::DateTime<Utc>,
+) -> String {
     let secs = now.signed_duration_since(ts).num_seconds().max(0);
     if secs < 60 {
-        "just now".to_string()
+        t(lang, "common.just_now").to_string()
     } else if secs < 3600 {
         let m = secs / 60;
         if m == 1 {
-            "1 minute ago".to_string()
+            t(lang, "common.min_ago_one").to_string()
         } else {
-            format!("{m} minutes ago")
+            let ms = m.to_string();
+            tf(lang, "common.min_ago_many", &[("m", &ms)])
         }
     } else if secs < 86_400 {
         let h = secs / 3600;
         if h == 1 {
-            "1 hour ago".to_string()
+            t(lang, "common.hour_ago_one").to_string()
         } else {
-            format!("{h} hours ago")
+            let hs = h.to_string();
+            tf(lang, "common.hour_ago_many", &[("h", &hs)])
         }
     } else {
         let d = secs / 86_400;
         if d == 1 {
-            "1 day ago".to_string()
+            t(lang, "common.day_ago_one").to_string()
         } else {
-            format!("{d} days ago")
+            let ds = d.to_string();
+            tf(lang, "common.day_ago_many", &[("d", &ds)])
         }
     }
+}
+
+#[cfg(test)]
+pub(super) fn format_relative_age(ts: chrono::DateTime<Utc>, now: chrono::DateTime<Utc>) -> String {
+    format_relative_age_i18n(AppLanguage::English, ts, now)
 }
 
 pub(super) fn category_color(cat: &str) -> Color32 {
@@ -207,7 +219,16 @@ pub(super) fn install_crisp_fonts(ctx: &egui::Context) {
     };
 
     #[cfg(target_os = "windows")]
-    let (reg_paths, italic_paths, semi_paths, mono_paths, mono_bold_paths) = {
+    let (
+        reg_paths,
+        italic_paths,
+        semi_paths,
+        mono_paths,
+        mono_bold_paths,
+        serif_reg_paths,
+        serif_bold_paths,
+        serif_italic_paths,
+    ) = {
         let win_fonts = std::env::var_os("WINDIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
@@ -232,11 +253,32 @@ pub(super) fn install_crisp_fonts(ctx: &egui::Context) {
                 win_fonts.join("consolab.ttf"),
                 win_fonts.join("consola.ttf"),
             ],
+            vec![
+                win_fonts.join("georgia.ttf"),
+                win_fonts.join("times.ttf"),
+            ],
+            vec![
+                win_fonts.join("georgiab.ttf"),
+                win_fonts.join("timesbd.ttf"),
+            ],
+            vec![
+                win_fonts.join("georgiai.ttf"),
+                win_fonts.join("timesi.ttf"),
+            ],
         )
     };
 
     #[cfg(not(target_os = "windows"))]
-    let (reg_paths, italic_paths, semi_paths, mono_paths, mono_bold_paths) = (
+    let (
+        reg_paths,
+        italic_paths,
+        semi_paths,
+        mono_paths,
+        mono_bold_paths,
+        serif_reg_paths,
+        serif_bold_paths,
+        serif_italic_paths,
+    ) = (
         vec![
             std::path::PathBuf::from("/usr/share/fonts/noto/NotoSans-Regular.ttf"),
             std::path::PathBuf::from("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
@@ -287,6 +329,36 @@ pub(super) fn install_crisp_fonts(ctx: &egui::Context) {
             ),
             std::path::PathBuf::from("/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf"),
         ],
+        vec![
+            std::path::PathBuf::from("/usr/share/fonts/noto/NotoSerif-Regular.ttf"),
+            std::path::PathBuf::from("/usr/share/fonts/truetype/noto/NotoSerif-Regular.ttf"),
+            std::path::PathBuf::from("/usr/share/fonts/liberation/LiberationSerif-Regular.ttf"),
+            std::path::PathBuf::from(
+                "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
+            ),
+            std::path::PathBuf::from("/usr/share/fonts/TTF/DejaVuSerif.ttf"),
+            std::path::PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"),
+        ],
+        vec![
+            std::path::PathBuf::from("/usr/share/fonts/noto/NotoSerif-Bold.ttf"),
+            std::path::PathBuf::from("/usr/share/fonts/truetype/noto/NotoSerif-Bold.ttf"),
+            std::path::PathBuf::from("/usr/share/fonts/liberation/LiberationSerif-Bold.ttf"),
+            std::path::PathBuf::from(
+                "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
+            ),
+            std::path::PathBuf::from("/usr/share/fonts/TTF/DejaVuSerif-Bold.ttf"),
+            std::path::PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"),
+        ],
+        vec![
+            std::path::PathBuf::from("/usr/share/fonts/noto/NotoSerif-Italic.ttf"),
+            std::path::PathBuf::from("/usr/share/fonts/truetype/noto/NotoSerif-Italic.ttf"),
+            std::path::PathBuf::from("/usr/share/fonts/liberation/LiberationSerif-Italic.ttf"),
+            std::path::PathBuf::from(
+                "/usr/share/fonts/truetype/liberation/LiberationSerif-Italic.ttf",
+            ),
+            std::path::PathBuf::from("/usr/share/fonts/TTF/DejaVuSerif-Italic.ttf"),
+            std::path::PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSerif-Italic.ttf"),
+        ],
     );
 
     if let Some(regular) = load_font(&reg_paths) {
@@ -321,13 +393,13 @@ pub(super) fn install_crisp_fonts(ctx: &egui::Context) {
     if let Some(italic) = load_font(&italic_paths) {
         fonts.font_data.insert("ui_italic".into(), italic.into());
         let mut chain = vec!["ui_italic".into(), "poe_fontin_italic".into()];
-        chain.extend(prop_fallback);
+        chain.extend(prop_fallback.clone());
         fonts
             .families
             .insert(FontFamily::Name("Italic".into()), chain);
     } else {
         let mut chain = vec!["poe_fontin_italic".into()];
-        chain.extend(prop_fallback);
+        chain.extend(prop_fallback.clone());
         fonts
             .families
             .insert(FontFamily::Name("Italic".into()), chain);
@@ -382,35 +454,88 @@ pub(super) fn install_crisp_fonts(ctx: &egui::Context) {
         ))
         .into(),
     );
-    fonts.families.insert(
-        FontFamily::Name("PoeRegular".into()),
-        vec!["poe_fontin_regular".into(), "ui_regular".into()],
-    );
-    fonts.families.insert(
-        FontFamily::Name("PoeBold".into()),
-        vec![
-            "poe_fontin_bold".into(),
-            "poe_fontin_regular".into(),
-            "ui_regular".into(),
-        ],
-    );
-    fonts.families.insert(
-        FontFamily::Name("PoeItalic".into()),
-        vec![
-            "poe_fontin_italic".into(),
-            "poe_fontin_regular".into(),
-            "ui_regular".into(),
-        ],
-    );
-    fonts.families.insert(
-        FontFamily::Name("PoeSmallCaps".into()),
-        vec![
-            "poe_fontin_smallcaps".into(),
-            "poe_fontin_bold".into(),
-            "poe_fontin_regular".into(),
-            "ui_regular".into(),
-        ],
-    );
+    // Optional system serif fallbacks for full Cyrillic/Ukrainian coverage (`Ґ ґ Є є І і Ї ї`)
+    // in Path of Exile Fontin families while keeping Latin glyphs 100% authentic Fontin.
+    let has_serif_reg = if let Some(sr) = load_font(&serif_reg_paths) {
+        fonts.font_data.insert("ui_serif_reg".into(), sr.into());
+        true
+    } else {
+        false
+    };
+    let has_serif_bold = if let Some(sb) = load_font(&serif_bold_paths) {
+        fonts.font_data.insert("ui_serif_bold".into(), sb.into());
+        true
+    } else {
+        false
+    };
+    let has_serif_italic = if let Some(si) = load_font(&serif_italic_paths) {
+        fonts.font_data.insert("ui_serif_italic".into(), si.into());
+        true
+    } else {
+        false
+    };
+    let has_ui_semibold = fonts.font_data.contains_key("ui_semibold");
+
+    let mut poe_reg_chain = vec!["poe_fontin_regular".to_string()];
+    if has_serif_reg {
+        poe_reg_chain.push("ui_serif_reg".into());
+    }
+    poe_reg_chain.extend(prop_fallback.clone());
+    fonts
+        .families
+        .insert(FontFamily::Name("PoeRegular".into()), poe_reg_chain);
+
+    let mut poe_bold_chain = vec![
+        "poe_fontin_bold".to_string(),
+        "poe_fontin_regular".to_string(),
+    ];
+    if has_serif_bold {
+        poe_bold_chain.push("ui_serif_bold".into());
+    }
+    if has_serif_reg {
+        poe_bold_chain.push("ui_serif_reg".into());
+    }
+    if has_ui_semibold {
+        poe_bold_chain.push("ui_semibold".into());
+    }
+    poe_bold_chain.extend(prop_fallback.clone());
+    fonts
+        .families
+        .insert(FontFamily::Name("PoeBold".into()), poe_bold_chain);
+
+    let mut poe_italic_chain = vec![
+        "poe_fontin_italic".to_string(),
+        "poe_fontin_regular".to_string(),
+    ];
+    if has_serif_italic {
+        poe_italic_chain.push("ui_serif_italic".into());
+    }
+    if has_serif_reg {
+        poe_italic_chain.push("ui_serif_reg".into());
+    }
+    poe_italic_chain.extend(prop_fallback.clone());
+    fonts
+        .families
+        .insert(FontFamily::Name("PoeItalic".into()), poe_italic_chain);
+
+    let mut poe_sc_chain = vec![
+        "poe_fontin_smallcaps".to_string(),
+        "poe_fontin_bold".to_string(),
+        "poe_fontin_regular".to_string(),
+    ];
+    if has_serif_bold {
+        poe_sc_chain.push("ui_serif_bold".into());
+    }
+    if has_serif_reg {
+        poe_sc_chain.push("ui_serif_reg".into());
+    }
+    if has_ui_semibold {
+        poe_sc_chain.push("ui_semibold".into());
+    }
+    poe_sc_chain.extend(prop_fallback);
+    fonts
+        .families
+        .insert(FontFamily::Name("PoeSmallCaps".into()), poe_sc_chain);
 
     ctx.set_fonts(fonts);
 }

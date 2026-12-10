@@ -215,6 +215,7 @@ impl PoeWealthApp {
             return;
         }
 
+        let lang = state.config.language;
         let is_poe2 = self.game_mode == GameMode::Poe2;
         let popup_w = 232.0_f32;
         let mut picked_char: Option<String> = None;
@@ -251,11 +252,11 @@ impl PoeWealthApp {
                                 28.0,
                                 4,
                                 popup_w,
-                                "No PoE 2 characters in this league",
+                                t(lang, "header.no_poe2_chars_in_league"),
                                 if state.oauth_connected {
-                                    "Load PoE 2 characters from GGG"
+                                    t(lang, "header.load_poe2_chars_ggg")
                                 } else {
-                                    "Connect OAuth 2.1 in Settings"
+                                    t(lang, "header.connect_oauth_settings")
                                 },
                                 state.oauth_connected,
                                 POE2_ACCENT,
@@ -271,8 +272,8 @@ impl PoeWealthApp {
                                 28.0,
                                 4,
                                 popup_w,
-                                "No characters in this league",
-                                "Load characters from GGG",
+                                t(lang, "header.no_chars_in_league"),
+                                t(lang, "header.load_chars_ggg"),
                                 true,
                                 ACCENT_GOLD,
                             )
@@ -317,6 +318,7 @@ impl PoeWealthApp {
 
 
     pub(super) fn render_folder_tabs(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
+        let lang = state.config.language;
         let full_rect = ui.max_rect();
         let shelf_y = full_rect.bottom();
 
@@ -350,7 +352,7 @@ impl PoeWealthApp {
                 };
                 let galley =
                     ui.painter()
-                        .layout_no_wrap(tab.label().to_string(), font, TEXT_PRIMARY);
+                        .layout_no_wrap(tab.label(lang).to_string(), font, TEXT_PRIMARY);
                 let tab_w = (galley.size().x + 30.0).max(96.0);
                 let (slot, resp) =
                     ui.allocate_exact_size(Vec2::new(tab_w, tab_h), egui::Sense::click_and_drag());
@@ -533,7 +535,7 @@ impl PoeWealthApp {
          -> (f32, f32, f32) {
             paint_folder_tab_cap_accent(
                 ui,
-                tab.label(),
+                tab.label(lang),
                 x,
                 w,
                 slot_top,
@@ -602,7 +604,7 @@ impl PoeWealthApp {
             let pill_spec: Option<(String, Color32, Color32, Color32, &'static str)> =
                 match &state.update_status {
                     crate::updater::UpdateInstallStatus::Available(info) => Some((
-                        format!("Update v{}", info.version),
+                        tf(lang, "header.update_pill_avail", &[("ver", &info.version)]),
                         mode_accent,
                         Color32::from_rgba_unmultiplied(
                             mode_accent.r(),
@@ -611,10 +613,10 @@ impl PoeWealthApp {
                             26,
                         ),
                         mode_accent,
-                        "A newer PoE Wealth release is available. Click to view release notes and update options.",
+                        t(lang, "header.update_pill_tip_avail"),
                     )),
                     crate::updater::UpdateInstallStatus::Installing { version, .. } => Some((
-                        format!("Updating v{version}..."),
+                        tf(lang, "header.update_pill_installing", &[("ver", version)]),
                         mode_accent,
                         Color32::from_rgba_unmultiplied(
                             mode_accent.r(),
@@ -623,10 +625,10 @@ impl PoeWealthApp {
                             22,
                         ),
                         BORDER_STRONG,
-                        "Downloading and verifying release checksums...",
+                        t(lang, "header.update_pill_tip_installing"),
                     )),
                     crate::updater::UpdateInstallStatus::ReadyToRestart { version, .. } => Some((
-                        format!("Restart v{version}"),
+                        tf(lang, "header.update_pill_restart", &[("ver", version)]),
                         ACCENT_GREEN,
                         Color32::from_rgba_unmultiplied(
                             ACCENT_GREEN.r(),
@@ -635,7 +637,7 @@ impl PoeWealthApp {
                             28,
                         ),
                         ACCENT_GREEN,
-                        "Update installed atomically. Click to restart PoE Wealth into the new version.",
+                        t(lang, "header.update_pill_tip_restart"),
                     )),
                     _ => None,
                 };
@@ -776,14 +778,14 @@ impl PoeWealthApp {
             );
 
             if r1
-                .on_hover_text("Switch to Path of Exile 1 (live stash, pricing & snapshots)")
+                .on_hover_text(t(lang, "header.tip_switch_poe1"))
                 .clicked()
             {
                 self.set_game_mode(GameMode::Poe1);
                 ui.ctx().request_repaint();
             }
             if r2
-                .on_hover_text("Switch to Path of Exile 2 (economy pricing, goals & screenshot stash)")
+                .on_hover_text(t(lang, "header.tip_switch_poe2"))
                 .clicked()
             {
                 self.set_game_mode(GameMode::Poe2);
@@ -894,8 +896,7 @@ impl PoeWealthApp {
         const BOT_ROW_H: f32 = 17.0;
         const CONTENT_H: f32 = TOP_ROW_H + ROW_GAP + BOT_ROW_H; // 48.0px
         const BTN_GAP: f32 = 8.0;
-        // Exact sum: 108 + 8 + 92 + 8 + 96 + 8 + 1 + 8 + (32+2+32+2+32) = 429.0px
-        const RIGHT_BLOCK_W: f32 = 429.0;
+        let lang = state.config.language;
 
         // Window dragging & double-click maximize strictly restricted to the top command bar
         // (inset by 6px when unmaximized so perimeter North/West/East resize handles never contend)
@@ -960,6 +961,25 @@ impl PoeWealthApp {
         let status_cap_off = cap_center_offset(ui.painter(), status_font.clone());
         let mono_cap_off = cap_center_offset(ui.painter(), mono_status_font.clone());
 
+        let measure_btn_w = |lbl: &str, min_w: f32| -> f32 {
+            (ui.painter()
+                .layout_no_wrap(lbl.to_string(), btn_font.clone(), TEXT_PRIMARY)
+                .size()
+                .x
+                + 18.0)
+                .ceil()
+                .max(min_w)
+        };
+        let stash_btn_w = measure_btn_w(t(lang, "header.btn_sync_stash"), 96.0)
+            .max(measure_btn_w(t(lang, "header.btn_stop_sync"), 96.0));
+        let char_btn_w = measure_btn_w(t(lang, "header.btn_sync_char"), 92.0)
+            .max(measure_btn_w(t(lang, "header.btn_syncing"), 92.0));
+        let price_btn_w = measure_btn_w(t(lang, "header.btn_update_prices"), 108.0)
+            .max(measure_btn_w(t(lang, "header.btn_updating"), 108.0));
+        // Exact sum in English: 108 + 8 + 92 + 8 + 96 + 8 + 1 + 8 + (32+2+32+2+32) = 429.0px
+        let right_block_w =
+            price_btn_w + BTN_GAP + char_btn_w + BTN_GAP + stash_btn_w + BTN_GAP + 1.0 + BTN_GAP + 100.0;
+
         ui.allocate_ui_with_layout(
             Vec2::new(full_w, CONTENT_H),
             egui::Layout::left_to_right(egui::Align::Min),
@@ -995,7 +1015,7 @@ impl PoeWealthApp {
                 } else if !state.config.league.trim().is_empty() {
                     state.config.league.trim().to_string()
                 } else {
-                    "Select League".to_string()
+                    t(lang, "header.select_league").to_string()
                 };
                 let vis = self.active_visibility();
                 let show_char_picker = !vis.header_character_picker.is_hidden;
@@ -1005,14 +1025,14 @@ impl PoeWealthApp {
                     if !state.config.poe2_character_name.trim().is_empty() {
                         state.config.poe2_character_name.as_str()
                     } else if !state.poe2_characters.is_empty() || state.oauth_connected {
-                        "Select character"
+                        t(lang, "header.select_character")
                     } else {
-                        "No PoE 2 character"
+                        t(lang, "header.no_poe2_char")
                     }
                 } else if !state.config.character_name.is_empty() {
                     state.config.character_name.as_str()
                 } else {
-                    "Select character"
+                    t(lang, "header.select_character")
                 };
 
                 let mut poe2_has_char_meta = false;
@@ -1026,9 +1046,14 @@ impl PoeWealthApp {
                         });
                         if let Some(ch) = char_meta {
                             poe2_has_char_meta = true;
+                            let lv_s = ch.level.to_string();
                             match (ch.level > 0, !ch.class.is_empty()) {
-                                (true, true) => format!("Lv. {}, {}", ch.level, ch.class),
-                                (true, false) => format!("Lv. {}", ch.level),
+                                (true, true) => tf(
+                                    lang,
+                                    "header.lv_dot_class",
+                                    &[("lv", &lv_s), ("class", &ch.class)],
+                                ),
+                                (true, false) => tf(lang, "header.lv_dot", &[("lv", &lv_s)]),
                                 (false, true) => ch.class.clone(),
                                 (false, false) => "PoE 2".to_string(),
                             }
@@ -1061,9 +1086,12 @@ impl PoeWealthApp {
                         .filter(|s| !s.is_empty())
                         .or_else(|| char_meta.map(|c| c.class.as_str()))
                         .unwrap_or("");
+                    let lv_s = lv.to_string();
                     match (lv > 0, !asc.is_empty()) {
-                        (true, true) => format!("Lv. {lv}, {asc}"),
-                        (true, false) => format!("Lv. {lv}"),
+                        (true, true) => {
+                            tf(lang, "header.lv_dot_class", &[("lv", &lv_s), ("class", asc)])
+                        }
+                        (true, false) => tf(lang, "header.lv_dot", &[("lv", &lv_s)]),
                         (false, true) => asc.to_string(),
                         (false, false) => String::new(),
                     }
@@ -1102,7 +1130,7 @@ impl PoeWealthApp {
                 let col_gap = 14.0_f32;
                 let col2_w = league_raw_w.max(meta_raw_w).ceil();
                 let left_block_w = (col1_w + col_gap + col2_w)
-                    .min((full_w - CONTENT_H - 12.0 - RIGHT_BLOCK_W - 24.0).max(200.0));
+                    .min((full_w - CONTENT_H - 12.0 - right_block_w - 24.0).max(200.0));
 
                 let (left_rect, _) = ui.allocate_exact_size(
                     Vec2::new(left_block_w, CONTENT_H),
@@ -1179,22 +1207,22 @@ impl PoeWealthApp {
                     self.open_settings_league_next_frame = true;
                     ui.ctx().request_repaint();
                 }
-                let mut league_tip = if is_poe2 {
-                    format!("Active PoE 2 League: {active_league}\nClick to open League selector in Settings")
+                let league_tip = if is_poe2 {
+                    tf(lang, "header.tip_active_poe2_league", &[("league", &active_league)])
                 } else {
-                    let mut tip = format!("Active League: {active_league}");
+                    let mut tip = tf(lang, "header.tip_active_league", &[("league", &active_league)]);
                     if !state.prices.league.is_empty()
                         && !state.prices.league.eq_ignore_ascii_case(&active_league)
                     {
-                        tip.push_str(&format!(
-                            "\nPricing reference: {} (poe.ninja)",
-                            state.prices.league
+                        tip.push_str(&tf(
+                            lang,
+                            "header.tip_pricing_ref",
+                            &[("ref", &state.prices.league)],
                         ));
                     }
-                    tip.push_str("\nClick to open League selector in Settings");
+                    tip.push_str(t(lang, "header.tip_open_league_settings"));
                     tip
                 };
-                let _ = &mut league_tip;
                 league_resp.on_hover_text(league_tip);
 
                 // Row 2 Col 1: Clickable underscored CharacterName (or static subtitle when hidden)
@@ -1265,9 +1293,9 @@ impl PoeWealthApp {
                         self.char_picker_open = !self.char_picker_open;
                     }
                     char_resp.on_hover_text(if is_poe2 {
-                        "Click to switch active PoE 2 character"
+                        t(lang, "header.tip_switch_poe2_char")
                     } else {
-                        "Click to switch active character"
+                        t(lang, "header.tip_switch_char")
                     });
                 } else {
                     let sub_galley = ui.painter().layout_no_wrap(
@@ -1302,7 +1330,7 @@ impl PoeWealthApp {
 
                 // --- RIGHT 2-ROW COMMAND & STATUS BLOCK (pixel-aligned to Row 1 & Row 2) ---
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                    let block_w = RIGHT_BLOCK_W.min(ui.available_width().max(320.0));
+                    let block_w = right_block_w.min(ui.available_width().max(320.0));
 
                     ui.allocate_ui_with_layout(
                         Vec2::new(block_w, CONTENT_H),
@@ -1378,7 +1406,7 @@ impl PoeWealthApp {
                                     let (close_r, close_clicked) = render_win_btn(
                                         ui,
                                         "win_ctrl_close_anim",
-                                        "Close",
+                                        t(lang, "header.win_close"),
                                         &|p, r, fg| {
                                             let c = r.center();
                                             let cr = 4.5_f32;
@@ -1405,7 +1433,11 @@ impl PoeWealthApp {
                                     ui.add_space(2.0);
 
                                     // 2. Maximize / Restore button
-                                    let max_tip = if is_max { "Restore" } else { "Maximize" };
+                                    let max_tip = if is_max {
+                                        t(lang, "header.win_restore")
+                                    } else {
+                                        t(lang, "header.win_maximize")
+                                    };
                                     let (max_r, max_clicked) = render_win_btn(
                                         ui,
                                         "win_ctrl_max_anim",
@@ -1475,7 +1507,7 @@ impl PoeWealthApp {
                                     let (min_r, min_clicked) = render_win_btn(
                                         ui,
                                         "win_ctrl_min_anim",
-                                        "Minimize",
+                                        t(lang, "header.win_minimize"),
                                         &|p, r, fg| {
                                             let c = r.center();
                                             p.line_segment(
@@ -1577,12 +1609,12 @@ impl PoeWealthApp {
                                         if !vis.header_sync_stash_btn.is_hidden {
                                             let _ = render_action_btn(
                                                 ui,
-                                                "Sync Stash",
-                                                96.0,
+                                                t(lang, "header.btn_sync_stash"),
+                                                stash_btn_w,
                                                 false,
                                                 POE2_ACCENT,
                                                 POE2_ACCENT_DIM,
-                                                Some("PoE 2 stash API integration pending"),
+                                                Some(t(lang, "header.tip_poe2_stash_pending")),
                                             );
                                             need_gap = true;
                                         }
@@ -1592,12 +1624,12 @@ impl PoeWealthApp {
                                             }
                                             let _ = render_action_btn(
                                                 ui,
-                                                "Sync Char",
-                                                92.0,
+                                                t(lang, "header.btn_sync_char"),
+                                                char_btn_w,
                                                 false,
                                                 POE2_ACCENT,
                                                 POE2_ACCENT_DIM,
-                                                Some("PoE 2 character API integration pending"),
+                                                Some(t(lang, "header.tip_poe2_char_pending")),
                                             );
                                             need_gap = true;
                                         }
@@ -1606,18 +1638,18 @@ impl PoeWealthApp {
                                                 ui.add_space(BTN_GAP);
                                             }
                                             let p2_price_lbl = if state.poe2_prices_loading {
-                                                "Updating..."
+                                                t(lang, "header.btn_updating")
                                             } else {
-                                                "Update Prices"
+                                                t(lang, "header.btn_update_prices")
                                             };
                                             if render_action_btn(
                                                 ui,
                                                 p2_price_lbl,
-                                                108.0,
+                                                price_btn_w,
                                                 !state.poe2_prices_loading,
                                                 POE2_ACCENT,
                                                 POE2_ACCENT_DIM,
-                                                Some("Fetch latest poe.ninja/poe2 prices and official PoE 2 icons"),
+                                                Some(t(lang, "header.tip_update_poe2_prices")),
                                             ) {
                                                 self.handle.send(TrackerCommand::RefreshPoe2Prices {
                                                     force: true,
@@ -1629,28 +1661,28 @@ impl PoeWealthApp {
                                     if sync_running {
                                         if render_action_btn(
                                             ui,
-                                            "Stop Sync",
-                                            96.0,
+                                            t(lang, "header.btn_stop_sync"),
+                                            stash_btn_w,
                                             true,
                                             ACCENT_RED,
                                             ACCENT_RED,
-                                            Some("Stop the running stash sync"),
+                                            Some(t(lang, "header.tip_stop_sync")),
                                         ) {
                                             self.handle.cancel_stash_sync();
                                         }
                                     } else if needs_first_sync && !busy {
-                                        let (t, focused) =
+                                        let (t_now, focused) =
                                             ui.ctx().input(|i| (i.time, i.focused));
                                         let pulse = if focused {
                                             ui.ctx()
                                                 .request_repaint_after(Duration::from_millis(50));
-                                            (0.5 + 0.5 * (t * 3.0).sin()) as f32
+                                            (0.5 + 0.5 * (t_now * 3.0).sin()) as f32
                                         } else {
                                             0.5_f32
                                         };
 
                                         let (btn_rect, btn_resp) = ui.allocate_exact_size(
-                                            Vec2::new(96.0, TOP_ROW_H),
+                                            Vec2::new(stash_btn_w, TOP_ROW_H),
                                             egui::Sense::click(),
                                         );
                                         let pointer_in_btn = ui.ctx().input(|i| {
@@ -1661,6 +1693,7 @@ impl PoeWealthApp {
                                         let hovered = !self.changelog_open
                                             && !self.credits_open
                                             && !self.privacy_open
+                                            && !self.update_modal_open
                                             && !self.char_picker_open
                                             && !self.rates_picker_open
                                             && !self.settings_league_open
@@ -1699,7 +1732,7 @@ impl PoeWealthApp {
                                             egui::StrokeKind::Inside,
                                         );
                                         let galley = p.layout_no_wrap(
-                                            "Sync Stash".to_string(),
+                                            t(lang, "header.btn_sync_stash").to_string(),
                                             btn_font.clone(),
                                             Color32::from_rgb(16, 18, 24),
                                         );
@@ -1723,14 +1756,13 @@ impl PoeWealthApp {
                                             ));
                                             let inner_w = tip_w - 24.0;
                                             let title_g = tp.layout(
-                                                "NO LOCAL SNAPSHOTS IN DATABASE".to_string(),
+                                                t(lang, "header.no_snapshots_title").to_string(),
                                                 Self::font_semibold(10.5),
                                                 ACCENT_GOLD,
                                                 inner_w,
                                             );
                                             let body_g = tp.layout(
-                                                "There are no local snapshots in the database yet. Click Sync Stash to scan your selected tabs and record your first snapshot."
-                                                    .to_string(),
+                                                t(lang, "header.no_snapshots_body").to_string(),
                                                 FontId::proportional(11.5),
                                                 TEXT_PRIMARY,
                                                 inner_w,
@@ -1774,8 +1806,8 @@ impl PoeWealthApp {
                                         }
                                     } else if render_action_btn(
                                         ui,
-                                        "Sync Stash",
-                                        96.0,
+                                        t(lang, "header.btn_sync_stash"),
+                                        stash_btn_w,
                                         !busy,
                                         ACCENT_GOLD,
                                         ACCENT_GOLD_DIM,
@@ -1791,37 +1823,35 @@ impl PoeWealthApp {
                                         && !state.config.character_name.trim().is_empty()
                                         && !state.character_gear_loading;
                                     let char_btn_label = if state.character_gear_loading {
-                                        "Syncing..."
+                                        t(lang, "header.btn_syncing")
                                     } else {
-                                        "Sync Char"
+                                        t(lang, "header.btn_sync_char")
                                     };
                                     let char_tip = if !state.is_account_bound()
                                         || state.config.character_name.trim().is_empty()
                                     {
-                                        "Sign in and select a character to sync equipped gear & jewels"
-                                            .to_string()
+                                        t(lang, "header.tip_sync_char_sign_in").to_string()
                                     } else if let Some(ref snap) = state.character_gear {
                                         let ago = (Utc::now() - snap.fetched_at)
                                             .num_seconds()
                                             .max(0);
                                         let age_s = if ago < 60 {
-                                            "just now".to_string()
+                                            t(lang, "common.just_now").to_string()
                                         } else if ago < 3600 {
-                                            format!("{}m ago", ago / 60)
+                                            let m = (ago / 60).to_string();
+                                            tf(lang, "common.mins_ago", &[("m", &m)])
                                         } else {
-                                            format!("{}h ago", ago / 3600)
+                                            let h = (ago / 3600).to_string();
+                                            tf(lang, "common.hours_ago", &[("h", &h)])
                                         };
-                                        format!(
-                                            "Fetch equipped gear, gems, flasks & passive jewels (last synced {age_s})"
-                                        )
+                                        format!("{} ({age_s})", t(lang, "header.tip_sync_char"))
                                     } else {
-                                        "Fetch equipped gear, gems, flasks & passive jewels from pathofexile.com"
-                                            .to_string()
+                                        t(lang, "header.tip_sync_char").to_string()
                                     };
                                     if render_action_btn(
                                         ui,
                                         char_btn_label,
-                                        92.0,
+                                        char_btn_w,
                                         can_sync_char,
                                         ACCENT_GOLD,
                                         ACCENT_GOLD_DIM,
@@ -1836,27 +1866,31 @@ impl PoeWealthApp {
 
                                     // 6. Update Prices button
                                     let price_tip = if state.config.auto_price_refresh_mins == 0 {
-                                        "Fetch latest poe.ninja prices for all tabs (auto-refresh off)"
-                                            .to_string()
+                                        t(lang, "header.tip_update_prices_manual").to_string()
                                     } else if let Some(next_p) = state.next_price_refresh_at {
                                         let rem = next_p
                                             .signed_duration_since(Utc::now())
                                             .num_minutes()
                                             .max(1);
-                                        format!(
-                                            "Fetch latest poe.ninja prices for all tabs (auto every {}m, next ~{}m)",
-                                            state.config.auto_price_refresh_mins, rem
+                                        let iv = state.config.auto_price_refresh_mins.to_string();
+                                        let rem_s = rem.to_string();
+                                        tf(
+                                            lang,
+                                            "header.tip_update_prices_auto_next",
+                                            &[("interval", &iv), ("next", &rem_s)],
                                         )
                                     } else {
-                                        format!(
-                                            "Fetch latest poe.ninja prices for all tabs (auto every {}m)",
-                                            state.config.auto_price_refresh_mins
+                                        let iv = state.config.auto_price_refresh_mins.to_string();
+                                        tf(
+                                            lang,
+                                            "header.tip_update_prices_auto",
+                                            &[("interval", &iv)],
                                         )
                                     };
                                     if render_action_btn(
                                         ui,
-                                        "Update Prices",
-                                        108.0,
+                                        t(lang, "header.btn_update_prices"),
+                                        price_btn_w,
                                         !busy,
                                         ACCENT_GOLD,
                                         ACCENT_GOLD_DIM,
@@ -1897,18 +1931,17 @@ impl PoeWealthApp {
                                 );
                                 let (p2_msg, p2_col) = if show_oauth_badge && state.oauth_in_flight {
                                     (
-                                        "Waiting for Path of Exile OAuth 2.1 sign-in...".to_string(),
+                                        t(lang, "header.poe2_oauth_waiting").to_string(),
                                         POE2_ACCENT,
                                     )
                                 } else if show_oauth_badge && state.poe2_characters_loading {
                                     (
-                                        "Fetching PoE 2 profile, leagues, and characters..."
-                                            .to_string(),
+                                        t(lang, "header.poe2_fetching_profile").to_string(),
                                         POE2_ACCENT,
                                     )
                                 } else if state.poe2_prices_loading {
                                     (
-                                        "Fetching poe.ninja/poe2 prices and icons...".to_string(),
+                                        t(lang, "header.poe2_fetching_prices").to_string(),
                                         POE2_ACCENT,
                                     )
                                 } else if show_oauth_badge && state.oauth_error.is_some() {
@@ -1918,8 +1951,7 @@ impl PoeWealthApp {
                                         || state.poe2_status_banner.contains("OAuth"))
                                 {
                                     (
-                                        "PoE 2 ready. Click Update Prices to refresh live poe.ninja economy data."
-                                            .to_string(),
+                                        t(lang, "header.poe2_ready_banner").to_string(),
                                         TEXT_SECONDARY,
                                     )
                                 } else {
@@ -1996,13 +2028,14 @@ impl PoeWealthApp {
                                 let label = state
                                     .trade_busy_message
                                     .clone()
-                                    .unwrap_or_else(|| "Querying GGG Trade API...".to_string());
+                                    .unwrap_or_else(|| t(lang, "header.querying_trade").to_string());
                                 (label, ACCENT_GOLD)
                             } else if state.character_gear_loading {
                                 (
-                                    format!(
-                                        "Syncing character {}...",
-                                        state.config.character_name
+                                    tf(
+                                        lang,
+                                        "header.syncing_char",
+                                        &[("name", &state.config.character_name)],
                                     ),
                                     ACCENT_GOLD,
                                 )
@@ -2017,21 +2050,11 @@ impl PoeWealthApp {
                                 || (self.active_tab == NavTab::Character
                                     && state.trade_quota.total_requests_sent > 0);
                             let (quota_bracket, quota_col) = if stash_pacing {
-                                (
-                                    format!(
-                                        "[Quota wait {:.0}s]",
-                                        state.quota.waiting_secs.ceil()
-                                    ),
-                                    ACCENT_AMBER,
-                                )
+                                let secs = format!("{:.0}", state.quota.waiting_secs.ceil());
+                                (tf(lang, "header.quota_wait", &[("secs", &secs)]), ACCENT_AMBER)
                             } else if trade_pacing {
-                                (
-                                    format!(
-                                        "[Trade wait {:.0}s]",
-                                        state.trade_quota.waiting_secs.ceil()
-                                    ),
-                                    ACCENT_AMBER,
-                                )
+                                let secs = format!("{:.0}", state.trade_quota.waiting_secs.ceil());
+                                (tf(lang, "header.trade_wait", &[("secs", &secs)]), ACCENT_AMBER)
                             } else if show_trade_quota {
                                 // Show the highest-utilization GGG Trade rolling window (10s / 60s / 300s)
                                 let busiest = state
@@ -2046,8 +2069,10 @@ impl PoeWealthApp {
                                     .copied();
                                 if let Some((used, max, _)) = busiest {
                                     let near_cap = used + 1 >= max;
+                                    let u = used.to_string();
+                                    let m = max.to_string();
                                     (
-                                        format!("[Trade {used}/{max}]"),
+                                        tf(lang, "header.trade_quota", &[("used", &u), ("max", &m)]),
                                         if near_cap {
                                             ACCENT_AMBER
                                         } else if trade_active {
@@ -2057,15 +2082,17 @@ impl PoeWealthApp {
                                         },
                                     )
                                 } else {
-                                    ("[Trade safe]".to_string(), TEXT_MUTED)
+                                    (t(lang, "header.trade_safe").to_string(), TEXT_MUTED)
                                 }
                             } else if let Some(&(used, max, _)) = state.quota.rules.first() {
+                                let u = used.to_string();
+                                let m = max.to_string();
                                 (
-                                    format!("[Quota {used}/{max}]"),
+                                    tf(lang, "header.quota_used", &[("used", &u), ("max", &m)]),
                                     if show_bar { ACCENT_GREEN } else { TEXT_MUTED },
                                 )
                             } else {
-                                ("[Quota safe]".to_string(), TEXT_MUTED)
+                                (t(lang, "header.quota_safe").to_string(), TEXT_MUTED)
                             };
 
                             let (status_row_rect, _) = ui.allocate_exact_size(
@@ -2096,38 +2123,40 @@ impl PoeWealthApp {
                             )
                             .on_hover_ui(|ui| {
                                 ui.label(
-                                    RichText::new("GGG Stash API Rate-Limit Windows")
+                                    RichText::new(t(lang, "header.quota_stash_title"))
                                         .font(Self::font_semibold(11.0))
                                         .color(TEXT_PRIMARY),
                                 );
                                 for &(used, max, period) in &state.quota.rules {
                                     ui.label(
                                         RichText::new(format!(
-                                            "{period}s window: {used}/{max}"
+                                            "{period}s: {used}/{max}"
                                         ))
                                         .font(Self::font_mono(10.5))
                                         .color(TEXT_SECONDARY),
                                     );
                                 }
+                                let s_sent = state.quota.total_requests_sent.to_string();
+                                let s_429 = state.quota.total_429s.to_string();
                                 ui.label(
-                                    RichText::new(format!(
-                                        "Sent: {}   429s: {}",
-                                        state.quota.total_requests_sent,
-                                        state.quota.total_429s
+                                    RichText::new(tf(
+                                        lang,
+                                        "header.quota_sent",
+                                        &[("sent", &s_sent), ("hits", &s_429)],
                                     ))
                                     .font(Self::font_mono(10.0))
                                     .color(TEXT_MUTED),
                                 );
                                 ui.add_space(6.0);
                                 ui.label(
-                                    RichText::new("GGG Trade API Rate-Limit Windows")
+                                    RichText::new(t(lang, "header.quota_trade_title"))
                                         .font(Self::font_semibold(11.0))
                                         .color(ACCENT_GOLD),
                                 );
                                 for &(used, max, period) in &state.trade_quota.rules {
                                     ui.label(
                                         RichText::new(format!(
-                                            "{period}s window: {used}/{max}"
+                                            "{period}s: {used}/{max}"
                                         ))
                                         .font(Self::font_mono(10.5))
                                         .color(TEXT_SECONDARY),
@@ -2139,20 +2168,24 @@ impl PoeWealthApp {
                                         .pacing_reason
                                         .as_deref()
                                         .unwrap_or("GGG Trade cooldown");
+                                    let secs = format!("{:.0}", state.trade_quota.waiting_secs.ceil());
                                     ui.label(
-                                        RichText::new(format!(
-                                            "Cooldown: {:.0}s ({why})",
-                                            state.trade_quota.waiting_secs.ceil()
+                                        RichText::new(tf(
+                                            lang,
+                                            "header.quota_cooldown",
+                                            &[("secs", &secs), ("why", why)],
                                         ))
                                         .font(Self::font_mono(10.5))
                                         .color(ACCENT_AMBER),
                                     );
                                 }
+                                let t_sent = state.trade_quota.total_requests_sent.to_string();
+                                let t_429 = state.trade_quota.total_429s.to_string();
                                 ui.label(
-                                    RichText::new(format!(
-                                        "Sent: {}   429s: {}",
-                                        state.trade_quota.total_requests_sent,
-                                        state.trade_quota.total_429s
+                                    RichText::new(tf(
+                                        lang,
+                                        "header.quota_sent",
+                                        &[("sent", &t_sent), ("hits", &t_429)],
                                     ))
                                     .font(Self::font_mono(10.0))
                                     .color(TEXT_MUTED),
@@ -2431,6 +2464,7 @@ impl PoeWealthApp {
     }
 
     pub(super) fn render_about_footer_bar(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
+        let lang = state.config.language;
         let mode_accent = self.active_mode_accent();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
@@ -2441,7 +2475,7 @@ impl PoeWealthApp {
             );
 
             let ver_label = format!("v{}", crate::app_info::APP_VERSION);
-            if Self::render_hyperlink_text(ui, &ver_label, "View version changelog") {
+            if Self::render_hyperlink_text(ui, &ver_label, t(lang, "footer.changelog_tip")) {
                 self.changelog_open = true;
                 self.credits_open = false;
                 self.privacy_open = false;
@@ -2456,8 +2490,8 @@ impl PoeWealthApp {
 
             if Self::render_hyperlink_text(
                 ui,
-                "Credits",
-                "View external data sources, creators, and fair-use attribution",
+                t(lang, "footer.credits"),
+                t(lang, "footer.credits_tip"),
             ) {
                 self.credits_open = true;
                 self.changelog_open = false;
@@ -2473,8 +2507,8 @@ impl PoeWealthApp {
 
             if Self::render_hyperlink_text(
                 ui,
-                "Privacy Policy",
-                "View local-only privacy policy and release verification policy",
+                t(lang, "footer.privacy"),
+                t(lang, "footer.privacy_tip"),
             ) {
                 self.privacy_open = true;
                 self.policy_tab = PolicyTab::Privacy;
@@ -2491,21 +2525,17 @@ impl PoeWealthApp {
                     .color(TEXT_MUTED),
             );
 
-            if Self::render_hyperlink_text(
-                ui,
-                "GitHub",
-                &format!("Open {}", crate::app_info::APP_REPO_URL),
-            ) {
+            let repo_tip = tf(lang, "footer.open_url", &[("url", crate::app_info::APP_REPO_URL)]);
+            if Self::render_hyperlink_text(ui, t(lang, "footer.github"), &repo_tip) {
                 ui.ctx()
                     .open_url(egui::OpenUrl::new_tab(crate::app_info::APP_REPO_URL));
             }
 
             ui.label(
-                RichText::new(format!(
-                    "· {} · {} License ({})",
-                    crate::app_info::APP_CREDIT,
-                    crate::app_info::APP_LICENSE,
-                    self.build_meta.git_sha
+                RichText::new(tf(
+                    lang,
+                    "footer.credit_license",
+                    &[("sha", self.build_meta.git_sha)],
                 ))
                 .font(Self::font_mono(10.5))
                 .color(TEXT_MUTED),
@@ -2515,45 +2545,45 @@ impl PoeWealthApp {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                 let (upd_label, upd_col, upd_tip, trigger_check) = match &state.update_status {
                     crate::updater::UpdateInstallStatus::Idle => (
-                        "Check for Updates".to_string(),
+                        t(lang, "footer.check_updates").to_string(),
                         Color32::from_rgb(196, 206, 222),
-                        "Check poewealth.cc/api/latest.json for a newer release",
+                        t(lang, "footer.check_updates_tip"),
                         true,
                     ),
                     crate::updater::UpdateInstallStatus::Checking => (
-                        "Checking updates...".to_string(),
+                        t(lang, "footer.checking_updates").to_string(),
                         TEXT_MUTED,
-                        "Checking poewealth.cc/api/latest.json...",
+                        t(lang, "updater.checking_body"),
                         false,
                     ),
                     crate::updater::UpdateInstallStatus::UpToDate { checked_at } => (
-                        format!("Up to date ({checked_at})"),
+                        tf(lang, "footer.up_to_date", &[("time", checked_at)]),
                         ACCENT_GREEN,
-                        "Running the latest published release. Click to check again.",
+                        t(lang, "footer.up_to_date_tip"),
                         true,
                     ),
                     crate::updater::UpdateInstallStatus::Available(info) => (
-                        format!("Update v{}", info.version),
+                        tf(lang, "footer.update_avail", &[("ver", &info.version)]),
                         mode_accent,
-                        "A newer release is available. Click to open update options.",
+                        t(lang, "footer.update_avail_tip"),
                         false,
                     ),
                     crate::updater::UpdateInstallStatus::Installing { version, .. } => (
-                        format!("Updating v{version}..."),
+                        tf(lang, "footer.updating", &[("ver", version)]),
                         mode_accent,
-                        "Downloading and verifying SHA-256 checksums...",
+                        t(lang, "header.update_pill_tip_installing"),
                         false,
                     ),
                     crate::updater::UpdateInstallStatus::ReadyToRestart { version, .. } => (
-                        format!("Restart to v{version}"),
+                        tf(lang, "footer.restart_to", &[("ver", version)]),
                         ACCENT_GREEN,
-                        "Update installed atomically. Click to restart.",
+                        t(lang, "footer.restart_tip"),
                         false,
                     ),
                     crate::updater::UpdateInstallStatus::Error(_) => (
-                        "Update Check Failed".to_string(),
+                        t(lang, "footer.update_failed").to_string(),
                         ACCENT_RED,
-                        "Click to inspect error details or retry",
+                        t(lang, "footer.update_failed_tip"),
                         false,
                     ),
                 };
@@ -2584,9 +2614,9 @@ impl PoeWealthApp {
 
                 let auto_on = state.config.auto_check_updates;
                 let auto_label = if auto_on {
-                    "Auto-check: On"
+                    t(lang, "footer.auto_check_on")
                 } else {
-                    "Auto-check: Off"
+                    t(lang, "footer.auto_check_off")
                 };
                 if Self::render_styled_hyperlink(
                     ui,
@@ -2594,7 +2624,7 @@ impl PoeWealthApp {
                     Self::font_mono(10.5),
                     if auto_on { mode_accent } else { TEXT_MUTED },
                     mode_accent,
-                    "Opt-in startup check against poewealth.cc/api/latest.json (off by default)",
+                    t(lang, "footer.auto_check_tip"),
                 ) {
                     let next = !auto_on;
                     self.draft_cfg.auto_check_updates = next;
@@ -2804,10 +2834,10 @@ impl PoeWealthApp {
         }
     }
 
-    fn render_modal_close_button(ui: &mut egui::Ui) -> bool {
+    fn render_modal_close_button(ui: &mut egui::Ui, lang: AppLanguage) -> bool {
         ui.add(
             egui::Button::new(
-                RichText::new("Close")
+                RichText::new(t(lang, "common.close"))
                     .font(Self::font_semibold(11.0))
                     .color(TEXT_PRIMARY),
             )
@@ -2822,6 +2852,7 @@ impl PoeWealthApp {
     fn render_tabbed_modal_header<T: Copy + PartialEq>(
         ctx: &egui::Context,
         ui: &mut egui::Ui,
+        lang: AppLanguage,
         modal_w: f32,
         tabs: &[(T, &str)],
         active_tab: &mut T,
@@ -2882,7 +2913,7 @@ impl PoeWealthApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.set_height(tab_h - 4.0);
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        if Self::render_modal_close_button(ui) {
+                        if Self::render_modal_close_button(ui, lang) {
                             *close_clicked = true;
                         }
                         right_extra(ui);
@@ -2969,6 +3000,7 @@ impl PoeWealthApp {
     }
 
     pub(super) fn render_changelog_modal(&mut self, ctx: &egui::Context) {
+        let lang = self.handle.state.lock().config.language;
         let screen = ctx.screen_rect();
         let modal_w = (screen.width() - 64.0).clamp(560.0, 760.0);
         let modal_max_h = (screen.height() - 48.0).clamp(320.0, 780.0);
@@ -2985,12 +3017,13 @@ impl PoeWealthApp {
                 Self::render_tabbed_modal_header(
                     ctx,
                     ui,
+                    lang,
                     modal_w,
                     &[
-                        (ChangelogTab::Changelog, ChangelogTab::Changelog.label()),
+                        (ChangelogTab::Changelog, ChangelogTab::Changelog.label(lang)),
                         (
                             ChangelogTab::TechnicalReview,
-                            ChangelogTab::TechnicalReview.label(),
+                            ChangelogTab::TechnicalReview.label(lang),
                         ),
                     ],
                     &mut self.changelog_tab,
@@ -3094,6 +3127,7 @@ impl PoeWealthApp {
     }
 
     pub(super) fn render_credits_modal(&mut self, ctx: &egui::Context) {
+        let lang = self.handle.state.lock().config.language;
         let screen = ctx.screen_rect();
         let modal_w = (screen.width() - 64.0).clamp(520.0, 760.0);
         let mut open = self.credits_open;
@@ -3107,12 +3141,12 @@ impl PoeWealthApp {
             |ui, close_clicked| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("CREDITS & EXTERNAL SOURCES")
+                        RichText::new(t(lang, "modals.credits_title"))
                             .font(Self::font_semibold(13.0))
                             .color(ACCENT_GOLD),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if Self::render_modal_close_button(ui) {
+                        if Self::render_modal_close_button(ui, lang) {
                             *close_clicked = true;
                         }
                     });
@@ -3144,10 +3178,13 @@ impl PoeWealthApp {
                                         .color(TEXT_PRIMARY),
                                     );
                                     ui.label(
-                                        RichText::new(format!(
-                                            "by {} ({} License)",
-                                            crate::app_info::APP_CREDIT,
-                                            crate::app_info::APP_LICENSE
+                                        RichText::new(tf(
+                                            lang,
+                                            "modals.credits_by_license",
+                                            &[
+                                                ("author", crate::app_info::APP_DEVELOPER),
+                                                ("license", crate::app_info::APP_LICENSE),
+                                            ],
                                         ))
                                         .font(FontId::proportional(11.5))
                                         .color(TEXT_SECONDARY),
@@ -3158,10 +3195,15 @@ impl PoeWealthApp {
                                             let repo_display = crate::app_info::APP_REPO_URL
                                                 .trim_start_matches("https://")
                                                 .trim_start_matches("http://");
+                                            let open_repo_tip = tf(
+                                                lang,
+                                                "footer.open_url",
+                                                &[("url", crate::app_info::APP_REPO_URL)],
+                                            );
                                             if Self::render_hyperlink_text(
                                                 ui,
                                                 repo_display,
-                                                &format!("Open {}", crate::app_info::APP_REPO_URL),
+                                                &open_repo_tip,
                                             ) {
                                                 ui.ctx().open_url(egui::OpenUrl::new_tab(
                                                     crate::app_info::APP_REPO_URL,
@@ -3174,7 +3216,7 @@ impl PoeWealthApp {
 
                         ui.add_space(10.0);
                         ui.label(
-                            RichText::new("DATA SOURCES, ASSETS & CREATORS")
+                            RichText::new(t(lang, "modals.credits_sources_hdr"))
                                 .font(Self::font_semibold(10.5))
                                 .color(TEXT_MUTED),
                         );
@@ -3194,7 +3236,11 @@ impl PoeWealthApp {
                                             ui.set_min_width(card_w);
                                             ui.set_max_width(card_w);
                                             ui.horizontal(|ui| {
-                                                let open_tip = format!("Open {}", entry.url);
+                                                let open_tip = tf(
+                                                    lang,
+                                                    "footer.open_url",
+                                                    &[("url", entry.url)],
+                                                );
                                                 if Self::render_styled_hyperlink(
                                                     ui,
                                                     entry.project,
@@ -3208,9 +3254,13 @@ impl PoeWealthApp {
                                                     ));
                                                 }
                                                 ui.label(
-                                                    RichText::new(format!("by {}", entry.author))
-                                                        .font(FontId::proportional(11.5))
-                                                        .color(TEXT_PRIMARY),
+                                                    RichText::new(tf(
+                                                        lang,
+                                                        "modals.credits_by",
+                                                        &[("author", entry.author)],
+                                                    ))
+                                                    .font(FontId::proportional(11.5))
+                                                    .color(TEXT_PRIMARY),
                                                 );
                                                 ui.with_layout(
                                                     egui::Layout::right_to_left(
@@ -3236,9 +3286,16 @@ impl PoeWealthApp {
                                                 );
                                             });
                                             ui.add_space(2.0);
+                                            let role_txt =
+                                                crate::i18n::credit_role_for_project(lang, entry.project);
+                                            let role_final = if role_txt.is_empty() {
+                                                entry.role
+                                            } else {
+                                                role_txt
+                                            };
                                             ui.add(
                                                 egui::Label::new(
-                                                    RichText::new(entry.role)
+                                                    RichText::new(role_final)
                                                         .font(FontId::proportional(11.0))
                                                         .color(TEXT_SECONDARY),
                                                 )
@@ -3260,7 +3317,7 @@ impl PoeWealthApp {
                                 ui.set_max_width(card_w);
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(crate::app_info::AUTHOR_ATTRIBUTION_NOTE)
+                                        RichText::new(t(lang, "modals.credits_author_note"))
                                             .font(FontId::proportional(11.0))
                                             .color(TEXT_SECONDARY),
                                     )
@@ -3269,7 +3326,7 @@ impl PoeWealthApp {
                                 ui.add_space(5.0);
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(crate::app_info::FAIR_USE_DISCLAIMER)
+                                        RichText::new(t(lang, "modals.credits_fair_use"))
                                             .font(FontId::proportional(10.5))
                                             .color(TEXT_MUTED),
                                     )
@@ -3282,6 +3339,7 @@ impl PoeWealthApp {
     }
 
     pub(super) fn render_privacy_modal(&mut self, ctx: &egui::Context) {
+        let lang = self.handle.state.lock().config.language;
         let screen = ctx.screen_rect();
         let modal_w = (screen.width() - 64.0).clamp(560.0, 760.0);
         let modal_max_h = (screen.height() - 40.0).clamp(320.0, 810.0);
@@ -3298,10 +3356,11 @@ impl PoeWealthApp {
                 Self::render_tabbed_modal_header(
                     ctx,
                     ui,
+                    lang,
                     modal_w,
                     &[
-                        (PolicyTab::Privacy, PolicyTab::Privacy.label()),
-                        (PolicyTab::CodeSigning, PolicyTab::CodeSigning.label()),
+                        (PolicyTab::Privacy, PolicyTab::Privacy.label(lang)),
+                        (PolicyTab::CodeSigning, PolicyTab::CodeSigning.label(lang)),
                     ],
                     &mut self.policy_tab,
                     &mut self.policy_tab_lip_from,
@@ -3310,11 +3369,12 @@ impl PoeWealthApp {
                     close_clicked,
                     |ui| {
                         ui.add_space(6.0);
-                        if Self::render_hyperlink_text(
-                            ui,
-                            "CODE_SIGNING.md",
-                            &format!("Open {}", crate::app_info::APP_CODE_SIGNING_URL),
-                        ) {
+                        let cs_tip = tf(
+                            lang,
+                            "footer.open_url",
+                            &[("url", crate::app_info::APP_CODE_SIGNING_URL)],
+                        );
+                        if Self::render_hyperlink_text(ui, "CODE_SIGNING.md", &cs_tip) {
                             ui.ctx().open_url(egui::OpenUrl::new_tab(
                                 crate::app_info::APP_CODE_SIGNING_URL,
                             ));
@@ -3324,11 +3384,12 @@ impl PoeWealthApp {
                                 .font(Self::font_mono(10.5))
                                 .color(TEXT_MUTED),
                         );
-                        if Self::render_hyperlink_text(
-                            ui,
-                            "PRIVACY.md",
-                            &format!("Open {}", crate::app_info::APP_PRIVACY_URL),
-                        ) {
+                        let pr_tip = tf(
+                            lang,
+                            "footer.open_url",
+                            &[("url", crate::app_info::APP_PRIVACY_URL)],
+                        );
+                        if Self::render_hyperlink_text(ui, "PRIVACY.md", &pr_tip) {
                             ui.ctx().open_url(egui::OpenUrl::new_tab(
                                 crate::app_info::APP_PRIVACY_URL,
                             ));
@@ -3354,17 +3415,21 @@ impl PoeWealthApp {
                             match self.policy_tab {
                                 PolicyTab::Privacy => (
                                     "privacy_modal_scroll",
-                                    "LOCAL-FIRST & ZERO TELEMETRY",
-                                    format!("Effective {}", crate::app_info::PRIVACY_EFFECTIVE_DATE),
-                                    crate::app_info::PRIVACY_POLICY_SUMMARY,
-                                    crate::app_info::PRIVACY_POLICY_SECTIONS,
+                                    t(lang, "policy.privacy.title"),
+                                    tf(
+                                        lang,
+                                        "policy.privacy.effective",
+                                        &[("date", crate::app_info::PRIVACY_EFFECTIVE_DATE)],
+                                    ),
+                                    t(lang, "policy.privacy.summary"),
+                                    crate::i18n::privacy_policy_sections(lang),
                                 ),
                                 PolicyTab::CodeSigning => (
                                     "code_signing_modal_scroll",
-                                    "RELEASE VERIFICATION & CODE SIGNING",
-                                    "Unsigned · SHA-256 Verified".to_string(),
-                                    crate::app_info::CODE_SIGNING_SUMMARY,
-                                    crate::app_info::CODE_SIGNING_SECTIONS,
+                                    t(lang, "policy.signing.title"),
+                                    t(lang, "policy.signing.badge").to_string(),
+                                    t(lang, "policy.signing.summary"),
+                                    crate::i18n::code_signing_sections(lang),
                                 ),
                             };
 
@@ -3408,7 +3473,7 @@ impl PoeWealthApp {
                                     );
                                 });
 
-                            for sec in sections {
+                            for (heading, bullets) in &sections {
                                 ui.add_space(8.0);
                                 egui::Frame::new()
                                     .fill(BG_CARD)
@@ -3419,12 +3484,12 @@ impl PoeWealthApp {
                                         ui.set_min_width(sec_inner_w);
                                         ui.set_max_width(sec_inner_w);
                                         ui.label(
-                                            RichText::new(sec.heading)
+                                            RichText::new(*heading)
                                                 .font(Self::font_semibold(12.0))
                                                 .color(TEXT_PRIMARY),
                                         );
                                         ui.add_space(5.0);
-                                        Self::render_gold_bullet_list(ui, sec.bullets, 2.0);
+                                        Self::render_gold_bullet_list(ui, bullets, 2.0);
                                     });
                             }
                         });
@@ -3435,6 +3500,7 @@ impl PoeWealthApp {
     }
 
     pub(super) fn render_update_modal(&mut self, ctx: &egui::Context, state: &TrackerState) {
+        let lang = state.config.language;
         let screen = ctx.screen_rect();
         let modal_w = (screen.width() - 80.0).clamp(480.0, 620.0);
         let modal_max_h = (screen.height() - 100.0).clamp(320.0, 560.0);
@@ -3452,18 +3518,22 @@ impl PoeWealthApp {
                 let body_w = modal_w - 36.0;
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("APP UPDATES")
+                        RichText::new(t(lang, "updater.title"))
                             .font(Self::font_semibold(12.0))
                             .color(accent),
                     );
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new(format!("Installed v{}", crate::app_info::APP_VERSION))
-                            .font(Self::font_mono(10.5))
-                            .color(TEXT_MUTED),
+                        RichText::new(tf(
+                            lang,
+                            "updater.installed",
+                            &[("ver", crate::app_info::APP_VERSION)],
+                        ))
+                        .font(Self::font_mono(10.5))
+                        .color(TEXT_MUTED),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if Self::render_modal_close_button(ui) {
+                        if Self::render_modal_close_button(ui, lang) {
                             *close_clicked = true;
                         }
                     });
@@ -3495,14 +3565,17 @@ impl PoeWealthApp {
                                 .show(ui, |ui| {
                                     ui.set_min_width(inner_card_w);
                                     ui.set_max_width(inner_card_w);
-                                    ui.label(
-                                        RichText::new("Check poewealth.cc/api/latest.json (with GitHub Releases fallback) for newer versions.")
-                                            .font(FontId::proportional(11.5))
-                                            .color(TEXT_SECONDARY),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(t(lang, "updater.idle_body"))
+                                                .font(FontId::proportional(11.5))
+                                                .color(TEXT_SECONDARY),
+                                        )
+                                        .wrap(),
                                     );
                                     ui.add_space(10.0);
                                     let btn = egui::Button::new(
-                                        RichText::new("Check for Updates")
+                                        RichText::new(t(lang, "footer.check_updates"))
                                             .font(Self::font_semibold(11.5))
                                             .color(accent),
                                     )
@@ -3527,7 +3600,7 @@ impl PoeWealthApp {
                                         ui.spinner();
                                         ui.add_space(6.0);
                                         ui.label(
-                                            RichText::new("Checking poewealth.cc/api/latest.json...")
+                                            RichText::new(t(lang, "updater.checking_body"))
                                                 .font(FontId::proportional(11.5))
                                                 .color(TEXT_SECONDARY),
                                         );
@@ -3544,9 +3617,13 @@ impl PoeWealthApp {
                                     ui.set_min_width(inner_card_w);
                                     ui.set_max_width(inner_card_w);
                                     ui.label(
-                                        RichText::new(format!(
-                                            "PoE Wealth v{} is up to date (checked at {checked_at}).",
-                                            crate::app_info::APP_VERSION
+                                        RichText::new(tf(
+                                            lang,
+                                            "updater.up_to_date_body",
+                                            &[
+                                                ("ver", crate::app_info::APP_VERSION),
+                                                ("time", checked_at),
+                                            ],
                                         ))
                                         .font(Self::font_semibold(11.5))
                                         .color(ACCENT_GREEN),
@@ -3555,7 +3632,7 @@ impl PoeWealthApp {
                                     ui.horizontal(|ui| {
                                         if ui
                                             .add(
-                                                egui::Button::new("Check Again")
+                                                egui::Button::new(t(lang, "updater.check_again"))
                                                     .min_size(Vec2::new(98.0, 26.0)),
                                             )
                                             .clicked()
@@ -3564,7 +3641,7 @@ impl PoeWealthApp {
                                         }
                                         if ui
                                             .add(
-                                                egui::Button::new("Open Releases Page")
+                                                egui::Button::new(t(lang, "updater.open_releases"))
                                                     .min_size(Vec2::new(128.0, 26.0)),
                                             )
                                             .clicked()
@@ -3587,9 +3664,10 @@ impl PoeWealthApp {
                                     ui.set_max_width(inner_card_w);
                                     ui.horizontal(|ui| {
                                         ui.label(
-                                            RichText::new(format!(
-                                                "UPDATE AVAILABLE · v{}",
-                                                info.version
+                                            RichText::new(tf(
+                                                lang,
+                                                "updater.avail_header",
+                                                &[("ver", &info.version)],
                                             ))
                                             .font(Self::font_semibold(12.0))
                                             .color(accent),
@@ -3631,7 +3709,7 @@ impl PoeWealthApp {
                                         ui.add_space(10.0);
                                         ui.horizontal(|ui| {
                                             ui.label(
-                                                RichText::new("ARCHIVE SHA-256")
+                                                RichText::new(t(lang, "updater.archive_sha"))
                                                     .font(Self::font_semibold(9.5))
                                                     .color(TEXT_MUTED),
                                             );
@@ -3641,11 +3719,11 @@ impl PoeWealthApp {
                                                     if Self::render_hyperlink_text(
                                                         ui,
                                                         if copied_recent {
-                                                            "Copied!"
+                                                            t(lang, "common.copied")
                                                         } else {
-                                                            "Copy SHA-256"
+                                                            t(lang, "updater.copy_sha")
                                                         },
-                                                        "Copy official release archive SHA-256 checksum",
+                                                        t(lang, "updater.copy_sha_tip"),
                                                     ) {
                                                         ctx.copy_text(sha.to_string());
                                                         copied_now = true;
@@ -3659,7 +3737,7 @@ impl PoeWealthApp {
                                                         if Self::render_hyperlink_text(
                                                             ui,
                                                             "SHA256SUMS.txt",
-                                                            "Open published checksums file",
+                                                            t(lang, "updater.open_sums_tip"),
                                                         ) {
                                                             ctx.open_url(egui::OpenUrl::new_tab(
                                                                 &info.checksums_url,
@@ -3688,7 +3766,7 @@ impl PoeWealthApp {
                                     {
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new("Linux atomic update downloads the official archive over HTTPS, verifies both archive and extracted ELF binary SHA-256 checksums, and atomically replaces the executable.")
+                                                RichText::new(t(lang, "updater.linux_note"))
                                                     .font(FontId::proportional(11.0))
                                                     .color(TEXT_MUTED),
                                             )
@@ -3700,7 +3778,7 @@ impl PoeWealthApp {
                                             let can_atomic = info.linux_sha256.is_some()
                                                 && !info.linux_url.is_empty();
                                             let install_btn = egui::Button::new(
-                                                RichText::new("Install Update (Atomic)")
+                                                RichText::new(t(lang, "updater.install_atomic"))
                                                     .font(Self::font_semibold(11.5))
                                                     .color(if can_atomic {
                                                         Color32::from_rgb(16, 18, 24)
@@ -3721,8 +3799,11 @@ impl PoeWealthApp {
                                             }
                                             if ui
                                                 .add(
-                                                    egui::Button::new("Download in Browser")
-                                                        .min_size(Vec2::new(134.0, 28.0)),
+                                                    egui::Button::new(t(
+                                                        lang,
+                                                        "updater.download_browser",
+                                                    ))
+                                                    .min_size(Vec2::new(134.0, 28.0)),
                                                 )
                                                 .clicked()
                                             {
@@ -3732,15 +3813,19 @@ impl PoeWealthApp {
                                             }
                                             if ui
                                                 .add(
-                                                    egui::Button::new("Open App Folder")
-                                                        .min_size(Vec2::new(114.0, 28.0)),
+                                                    egui::Button::new(t(
+                                                        lang,
+                                                        "updater.open_folder",
+                                                    ))
+                                                    .min_size(Vec2::new(114.0, 28.0)),
                                                 )
                                                 .clicked()
                                             {
                                                 match crate::updater::open_app_install_folder() {
                                                     Ok(()) => {
                                                         next_notice = Some(Some((
-                                                            "Opened install folder.".to_string(),
+                                                            t(lang, "updater.opened_folder")
+                                                                .to_string(),
                                                             false,
                                                         )));
                                                     }
@@ -3757,7 +3842,7 @@ impl PoeWealthApp {
                                     {
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new("To keep this unsigned portable executable free of antivirus dropper alerts, PoE Wealth never downloads or overwrites executables in-process. Update cleanly via WinGet or download the ZIP in your browser.")
+                                                RichText::new(t(lang, "updater.windows_note"))
                                                     .font(FontId::proportional(11.0))
                                                     .color(TEXT_MUTED),
                                             )
@@ -3785,9 +3870,9 @@ impl PoeWealthApp {
                                                         |ui| {
                                                             if ui
                                                                 .small_button(if copied_recent {
-                                                                    "Copied!"
+                                                                    t(lang, "common.copied")
                                                                 } else {
-                                                                    "Copy Command"
+                                                                    t(lang, "updater.copy_cmd")
                                                                 })
                                                                 .clicked()
                                                             {
@@ -3805,9 +3890,10 @@ impl PoeWealthApp {
                                         ui.horizontal_wrapped(|ui| {
                                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                                             let dl_btn = egui::Button::new(
-                                                RichText::new(format!(
-                                                    "Download v{} (Browser)",
-                                                    info.version
+                                                RichText::new(tf(
+                                                    lang,
+                                                    "updater.download_ver_browser",
+                                                    &[("ver", &info.version)],
                                                 ))
                                                 .font(Self::font_semibold(11.5))
                                                 .color(Color32::from_rgb(16, 18, 24)),
@@ -3822,15 +3908,19 @@ impl PoeWealthApp {
                                             }
                                             if ui
                                                 .add(
-                                                    egui::Button::new("Open App Folder")
-                                                        .min_size(Vec2::new(114.0, 28.0)),
+                                                    egui::Button::new(t(
+                                                        lang,
+                                                        "updater.open_folder",
+                                                    ))
+                                                    .min_size(Vec2::new(114.0, 28.0)),
                                                 )
                                                 .clicked()
                                             {
                                                 match crate::updater::open_app_install_folder() {
                                                     Ok(()) => {
                                                         next_notice = Some(Some((
-                                                            "Opened install folder.".to_string(),
+                                                            t(lang, "updater.opened_folder")
+                                                                .to_string(),
                                                             false,
                                                         )));
                                                     }
@@ -3842,12 +3932,10 @@ impl PoeWealthApp {
                                             }
                                             if ui
                                                 .add(
-                                                    egui::Button::new("Close App")
+                                                    egui::Button::new(t(lang, "updater.close_app"))
                                                         .min_size(Vec2::new(84.0, 28.0)),
                                                 )
-                                                .on_hover_text(
-                                                    "Close PoE Wealth so you can replace poe-wealth.exe or run winget upgrade",
-                                                )
+                                                .on_hover_text(t(lang, "updater.close_app_tip"))
                                                 .clicked()
                                             {
                                                 ctx.send_viewport_cmd(
@@ -3871,8 +3959,10 @@ impl PoeWealthApp {
                                         ui.spinner();
                                         ui.add_space(6.0);
                                         ui.label(
-                                            RichText::new(format!(
-                                                "Installing PoE Wealth v{version}..."
+                                            RichText::new(tf(
+                                                lang,
+                                                "updater.installing_hdr",
+                                                &[("ver", version)],
                                             ))
                                             .font(Self::font_semibold(11.5))
                                             .color(accent),
@@ -3899,18 +3989,22 @@ impl PoeWealthApp {
                                     ui.set_min_width(inner_card_w);
                                     ui.set_max_width(inner_card_w);
                                     ui.label(
-                                        RichText::new(format!(
-                                            "Updated to v{version} · Restart to apply"
+                                        RichText::new(tf(
+                                            lang,
+                                            "updater.ready_hdr",
+                                            &[("ver", version)],
                                         ))
                                         .font(Self::font_semibold(12.0))
                                         .color(ACCENT_GREEN),
                                     );
                                     ui.add_space(4.0);
+                                    let p_str = exe_path.display().to_string();
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(format!(
-                                                "SHA-256 verified binary installed atomically at {}",
-                                                exe_path.display()
+                                            RichText::new(tf(
+                                                lang,
+                                                "updater.ready_path",
+                                                &[("path", &p_str)],
                                             ))
                                             .font(Self::font_mono(10.0))
                                             .color(TEXT_MUTED),
@@ -3922,7 +4016,7 @@ impl PoeWealthApp {
                                         #[cfg(target_os = "linux")]
                                         {
                                             let restart_btn = egui::Button::new(
-                                                RichText::new("Restart Now")
+                                                RichText::new(t(lang, "updater.restart_now"))
                                                     .font(Self::font_semibold(11.5))
                                                     .color(Color32::from_rgb(16, 18, 24)),
                                             )
@@ -3948,7 +4042,7 @@ impl PoeWealthApp {
                                         }
                                         if ui
                                             .add(
-                                                egui::Button::new("Later")
+                                                egui::Button::new(t(lang, "common.later"))
                                                     .min_size(Vec2::new(72.0, 28.0)),
                                             )
                                             .clicked()
@@ -3968,7 +4062,7 @@ impl PoeWealthApp {
                                     ui.set_min_width(inner_card_w);
                                     ui.set_max_width(inner_card_w);
                                     ui.label(
-                                        RichText::new("UPDATE CHECK / INSTALL ERROR")
+                                        RichText::new(t(lang, "updater.error_hdr"))
                                             .font(Self::font_semibold(11.5))
                                             .color(ACCENT_RED),
                                     );
@@ -3985,7 +4079,7 @@ impl PoeWealthApp {
                                     ui.horizontal_wrapped(|ui| {
                                         if ui
                                             .add(
-                                                egui::Button::new("Retry Check")
+                                                egui::Button::new(t(lang, "updater.retry_check"))
                                                     .min_size(Vec2::new(96.0, 26.0)),
                                             )
                                             .clicked()
@@ -3995,7 +4089,7 @@ impl PoeWealthApp {
                                         }
                                         if ui
                                             .add(
-                                                egui::Button::new("Open Releases Page")
+                                                egui::Button::new(t(lang, "updater.open_releases"))
                                                     .min_size(Vec2::new(128.0, 26.0)),
                                             )
                                             .clicked()
@@ -4006,7 +4100,7 @@ impl PoeWealthApp {
                                         }
                                         if ui
                                             .add(
-                                                egui::Button::new("Open App Folder")
+                                                egui::Button::new(t(lang, "updater.open_folder"))
                                                     .min_size(Vec2::new(112.0, 26.0)),
                                             )
                                             .clicked()
@@ -4049,11 +4143,9 @@ impl PoeWealthApp {
                     if ui
                         .checkbox(
                             &mut auto_chk,
-                            RichText::new(
-                                "Check for updates on startup (queries poewealth.cc/api/latest.json)",
-                            )
-                            .font(FontId::proportional(11.0))
-                            .color(TEXT_SECONDARY),
+                            RichText::new(t(lang, "updater.startup_checkbox"))
+                                .font(FontId::proportional(11.0))
+                                .color(TEXT_SECONDARY),
                         )
                         .changed()
                     {

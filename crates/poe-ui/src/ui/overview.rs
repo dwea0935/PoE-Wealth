@@ -7,6 +7,7 @@ impl PoeWealthApp {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_asset_allocation_card(
         ui: &mut egui::Ui,
+        lang: AppLanguage,
         width: f32,
         height: f32,
         category_totals: &[(String, f64)],
@@ -22,7 +23,7 @@ impl PoeWealthApp {
             ui.horizontal(|ui| {
                 ui.set_min_height(22.0);
                 ui.label(
-                    RichText::new("ASSET ALLOCATION")
+                    RichText::new(t(lang, "overview.asset_allocation"))
                         .font(Self::font_semibold(10.5))
                         .color(TEXT_MUTED),
                 );
@@ -59,7 +60,7 @@ impl PoeWealthApp {
                                 |ui| {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(cat)
+                                            RichText::new(t_category(lang, cat))
                                                 .font(FontId::proportional(12.0))
                                                 .color(TEXT_PRIMARY),
                                         )
@@ -107,6 +108,7 @@ impl PoeWealthApp {
         };
         self.render_currency_rates_card_themed(
             ui,
+            state.config.language,
             width,
             ModeTheme::poe1(),
             &pairs,
@@ -121,9 +123,11 @@ impl PoeWealthApp {
     /// Shared themed Currency Rates KPI card used by both PoE 1 (`ModeTheme::poe1()`)
     /// and PoE 2 (`ModeTheme::poe2()`), keeping Row 2 icons and Row 3 rates pixel-aligned
     /// with peer KPI cards.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_currency_rates_card_themed(
         &mut self,
         ui: &mut egui::Ui,
+        lang: AppLanguage,
         width: f32,
         theme: ModeTheme,
         pairs: &[CurrencyRatePair],
@@ -145,14 +149,15 @@ impl PoeWealthApp {
 
             // Header row: eyebrow + subtle clickable Edit trigger (exact 16px)
             let lbl = if self.rates_picker_open {
-                "DONE"
+                t(lang, "common.done").to_uppercase()
             } else {
-                "EDIT"
+                t(lang, "common.edit").to_uppercase()
             };
+            let rates_hdr = t(lang, "overview.currency_rates");
             let (hdr_sz, _, _) = fit_paired_font_size(
                 ui.painter(),
-                "CURRENCY RATES",
-                lbl,
+                rates_hdr,
+                &lbl,
                 8.0,
                 inner_w,
                 Self::font_semibold,
@@ -164,7 +169,7 @@ impl PoeWealthApp {
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     ui.label(
-                        RichText::new("CURRENCY RATES")
+                        RichText::new(rates_hdr)
                             .font(Self::font_semibold(hdr_sz))
                             .color(TEXT_MUTED),
                     );
@@ -172,7 +177,7 @@ impl PoeWealthApp {
                         let font = Self::font_semibold(hdr_sz);
                         let galley =
                             ui.painter()
-                                .layout_no_wrap(lbl.to_string(), font.clone(), TEXT_MUTED);
+                                .layout_no_wrap(lbl.clone(), font.clone(), TEXT_MUTED);
                         let (r, resp) = ui.allocate_exact_size(
                             Vec2::new(galley.size().x + 4.0, 16.0),
                             egui::Sense::click(),
@@ -180,7 +185,7 @@ impl PoeWealthApp {
                         let active_vis = self.rates_picker_open || resp.hovered();
                         let col = if active_vis { theme.accent } else { TEXT_MUTED };
                         ui.painter()
-                            .text(r.center(), egui::Align2::CENTER_CENTER, lbl, font, col);
+                            .text(r.center(), egui::Align2::CENTER_CENTER, &lbl, font, col);
                         if active_vis {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             ui.painter().line_segment(
@@ -358,6 +363,7 @@ impl PoeWealthApp {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_currency_rate_pair_rows(
         ui: &mut egui::Ui,
+        lang: AppLanguage,
         pairs: &mut Vec<CurrencyRatePair>,
         currency_names: &[String],
         id_prefix: &str,
@@ -417,7 +423,7 @@ impl PoeWealthApp {
                             .corner_radius(CornerRadius::same(4))
                             .min_size(Vec2::new(swap_w, ROW_H)),
                         )
-                        .on_hover_text("Swap conversion direction")
+                        .on_hover_text(t(lang, "overview.swap_pair_tip"))
                         .clicked()
                     {
                         std::mem::swap(&mut pair.base, &mut pair.quote);
@@ -462,7 +468,7 @@ impl PoeWealthApp {
                             .frame(false)
                             .min_size(Vec2::new(del_w, ROW_H)),
                         )
-                        .on_hover_text("Remove pair")
+                        .on_hover_text(t(lang, "overview.remove_pair_tip"))
                         .clicked()
                     {
                         remove_idx = Some(idx);
@@ -531,6 +537,7 @@ impl PoeWealthApp {
             return;
         }
 
+        let lang = state.config.language;
         let is_poe2 = self.game_mode == GameMode::Poe2;
         let (mut pairs, currency_names) = if is_poe2 {
             Self::collect_poe2_rate_pairs_and_names(state)
@@ -566,14 +573,14 @@ impl PoeWealthApp {
 
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("CONFIGURE CURRENCY RATES (1-3)")
+                                RichText::new(t(lang, "overview.configure_rates"))
                                     .font(Self::font_semibold(10.0))
                                     .color(TEXT_MUTED),
                             );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.small_button("Close").clicked() {
+                                    if ui.small_button(t(lang, "common.close")).clicked() {
                                         close_now = true;
                                     }
                                 },
@@ -583,6 +590,7 @@ impl PoeWealthApp {
 
                         if Self::render_currency_rate_pair_rows(
                             ui,
+                            lang,
                             &mut pairs,
                             &currency_names,
                             if is_poe2 { "poe2_rate_pop" } else { "rate_pop" },
@@ -597,7 +605,9 @@ impl PoeWealthApp {
 
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            if pairs.len() < 3 && ui.small_button("+ Add Pair").clicked() {
+                            if pairs.len() < 3
+                                && ui.small_button(t(lang, "overview.add_pair")).clicked()
+                            {
                                 let next = if is_poe2 {
                                     match pairs.len() {
                                         1 => CurrencyRatePair {
@@ -618,7 +628,10 @@ impl PoeWealthApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.small_button("Reset Defaults").clicked() {
+                                    if ui
+                                        .small_button(t(lang, "overview.reset_defaults"))
+                                        .clicked()
+                                    {
                                         pairs = if is_poe2 {
                                             crate::config::default_poe2_currency_rate_pairs()
                                         } else {
@@ -665,6 +678,7 @@ impl PoeWealthApp {
 
 
     pub(super) fn render_overview(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
+        let lang = state.config.language;
         let div_rate = state.divine_chaos();
         let total_div = state.total_chaos / div_rate;
         let last_snap = state.snapshots.last();
@@ -700,10 +714,8 @@ impl PoeWealthApp {
             Some(s) => {
                 // Keep the relative age readout fresh (~0% CPU: at most once every 30s)
                 ui.ctx().request_repaint_after(Duration::from_secs(30));
-                let age_hdr = format!(
-                    "TAKEN {}",
-                    format_relative_age(s.timestamp, Utc::now()).to_ascii_uppercase()
-                );
+                let ago_up = format_relative_age_i18n(lang, s.timestamp, Utc::now()).to_uppercase();
+                let age_hdr = tf(lang, "overview.taken_ago", &[("ago", &ago_up)]);
                 let sign = if s.delta_chaos >= 0.0 { "+" } else { "" };
                 let alt_val = if s.delta_chaos.abs() >= last_div_rate.max(20.0) * 0.95 {
                     format!("{sign}{:.0} c", s.delta_chaos)
@@ -712,7 +724,11 @@ impl PoeWealthApp {
                 };
                 let flow_n = s.effective_flow_count();
                 if s.duration_secs == 0 {
-                    (Some(age_hdr), "Baseline snapshot".to_string(), None)
+                    (
+                        Some(age_hdr),
+                        t(lang, "overview.baseline_snapshot").to_string(),
+                        None,
+                    )
                 } else if let Some(wd) = last_watchdog.as_ref().filter(|w| w.is_sign_inversion)
                 {
                     (
@@ -723,39 +739,42 @@ impl PoeWealthApp {
                 } else if flow_n == 0 && s.delta_chaos < -0.05 {
                     (
                         Some(age_hdr),
-                        format!("{alt_val} · Loss purely from price changes"),
-                        Some(
-                            "No items were lost. This value decrease is entirely from market price shifts on held items."
-                                .to_string(),
-                        ),
+                        tf(lang, "overview.loss_pure_price", &[("alt", &alt_val)]),
+                        Some(t(lang, "overview.pure_price_drop").to_string()),
                     )
                 } else if flow_n == 0 && s.delta_chaos > 0.05 {
                     (
                         Some(age_hdr),
-                        format!("{alt_val} · Gain purely from price changes"),
-                        Some(
-                            "No item stacks changed. This value increase is entirely from market price shifts on held items."
-                                .to_string(),
-                        ),
+                        tf(lang, "overview.gain_pure_price", &[("alt", &alt_val)]),
+                        Some(t(lang, "overview.pure_price_gain").to_string()),
                     )
                 } else if flow_n > 0 {
-                    let word = if flow_n == 1 {
-                        "item change"
+                    let cnt_s = flow_n.to_string();
+                    let flow_txt = if flow_n == 1 {
+                        tf(lang, "overview.item_change_one", &[("count", &cnt_s)])
                     } else {
-                        "item changes"
+                        tf(lang, "overview.item_change_many", &[("count", &cnt_s)])
                     };
-                    (Some(age_hdr), format!("{alt_val} · {flow_n} {word}"), None)
+                    (Some(age_hdr), format!("{alt_val} · {flow_txt}"), None)
                 } else {
-                    (Some(age_hdr), format!("{alt_val} · No changes"), None)
+                    (
+                        Some(age_hdr),
+                        tf(lang, "overview.no_changes", &[("alt", &alt_val)]),
+                        None,
+                    )
                 }
             }
-            None => (None, "No snapshots yet".to_string(), None),
+            None => (None, t(lang, "overview.no_snapshots_yet").to_string(), None),
         };
         let div_hr = state.session_div_per_hour();
         let chaos_hr = state.session_chaos_per_hour();
         let rate_label = format!("{div_hr:.2} div/hr");
-        let rate_hover = format!(
-            "Session farming rate: {div_hr:.2} div/hr ({chaos_hr:.0} c/hr, normalized 1h)"
+        let div_hr_s = format!("{div_hr:.2}");
+        let chaos_hr_s = format!("{chaos_hr:.0}");
+        let rate_hover = tf(
+            lang,
+            "overview.session_rate_tip",
+            &[("div_hr", &div_hr_s), ("chaos_hr", &chaos_hr_s)],
         );
 
         let active_goal = state
@@ -772,6 +791,7 @@ impl PoeWealthApp {
                 .or_else(|| goal.history.last().map(|p| p.chaos_value))
                 .unwrap_or(0.0);
             build_active_goal_card_info(
+                lang,
                 goal,
                 unit_chaos,
                 state.total_chaos,
@@ -791,10 +811,11 @@ impl PoeWealthApp {
             let gap = 12.0;
 
                 // 4 KPI Cards: 4-across on normal/wide screens, 2x2 grid when narrow
+                let items_cnt_s = state.items.len().to_string();
                 let net_worth_sub = format!(
-                    "{:.0} c  |  {} valued stacks",
+                    "{:.0} c  |  {}",
                     state.total_chaos,
-                    state.items.len()
+                    tf(lang, "overview.valued_stacks", &[("count", &items_cnt_s)])
                 );
                 let build_approx = (state.build_approx_chaos > 0.0).then_some(BuildApproxCardInfo {
                     total_chaos: state.build_approx_chaos,
@@ -815,6 +836,7 @@ impl PoeWealthApp {
                 render_kpi_grid_4(ui, avail_w, gap, |ui, idx, card_w| match idx {
                     0 => render_net_worth_kpi_card(
                         ui,
+                        lang,
                         card_w,
                         &net_worth_val,
                         &net_worth_sub,
@@ -837,6 +859,7 @@ impl PoeWealthApp {
                     ),
                     2 => render_active_goal_kpi_card(
                         ui,
+                        lang,
                         Some(&mut self.icons),
                         card_w,
                         active_goal_info.as_ref(),
@@ -867,7 +890,7 @@ impl PoeWealthApp {
                         ui.horizontal(|ui| {
                             ui.set_min_height(22.0);
                             ui.label(
-                                RichText::new("NET WORTH HISTORY")
+                                RichText::new(t(lang, "overview.net_worth_history"))
                                     .font(Self::font_semibold(10.5))
                                     .color(TEXT_MUTED),
                             );
@@ -877,7 +900,8 @@ impl PoeWealthApp {
                                     if ui
                                         .selectable_label(
                                             *chart_unit == CurrencyUnit::Chaos,
-                                            RichText::new("Chaos").font(Self::font_mono(11.0)),
+                                            RichText::new(t(lang, "common.chaos"))
+                                                .font(Self::font_mono(11.0)),
                                         )
                                         .clicked()
                                     {
@@ -886,7 +910,8 @@ impl PoeWealthApp {
                                     if ui
                                         .selectable_label(
                                             *chart_unit == CurrencyUnit::Divine,
-                                            RichText::new("Divine").font(Self::font_mono(11.0)),
+                                            RichText::new(t(lang, "common.divine"))
+                                                .font(Self::font_mono(11.0)),
                                         )
                                         .clicked()
                                     {
@@ -901,16 +926,15 @@ impl PoeWealthApp {
                             ui.add_space(if compact_mid { 64.0 } else { 96.0 });
                             ui.vertical_centered(|ui| {
                                 ui.label(
-                                    RichText::new(
-                                        "No stash snapshots recorded yet. Click Sync Stash to begin tracking.",
-                                    )
-                                    .color(TEXT_MUTED),
+                                    RichText::new(t(lang, "overview.empty_history_poe1"))
+                                        .color(TEXT_MUTED),
                                 );
                             });
                         } else {
                             let chart_h = ui.available_height().max(160.0);
                             if let Some(dot_idx) = render_net_worth_chart(
                                 ui,
+                                lang,
                                 &state.net_worth_history,
                                 *chart_unit == CurrencyUnit::Divine,
                                 chart_h,
@@ -924,13 +948,14 @@ impl PoeWealthApp {
                 let render_alloc_card = |ui: &mut egui::Ui, w: f32| {
                     Self::render_asset_allocation_card(
                         ui,
+                        lang,
                         w,
                         mid_card_h,
                         &state.category_totals,
                         state.total_chaos,
                         alloc_take,
                         if compact_mid { 64.0 } else { 96.0 },
-                        "Category breakdown appears after your first sync.",
+                        t(lang, "overview.empty_alloc_poe1"),
                         ACCENT_GOLD,
                         |chaos| format_chaos_or_div(chaos, div_rate),
                     );
@@ -968,16 +993,21 @@ impl PoeWealthApp {
                 let used_above_h = (ui.cursor().top() - content_top_y).max(0.0);
                 let remaining_h = (outer_avail_h - used_above_h).floor().max(180.0);
                 column_card(ui, avail_w, remaining_h, |ui| {
+                    let holdings_cnt = stash_holdings.len().to_string();
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!("TOP HOLDINGS ({})", stash_holdings.len()))
-                                .font(Self::font_semibold(10.5))
-                                .color(TEXT_MUTED),
+                            RichText::new(tf(
+                                lang,
+                                "overview.top_holdings",
+                                &[("count", &holdings_cnt)],
+                            ))
+                            .font(Self::font_semibold(10.5))
+                            .color(TEXT_MUTED),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .button(
-                                    RichText::new("View All Items")
+                                    RichText::new(t(lang, "overview.view_all_items"))
                                         .font(FontId::proportional(11.5))
                                         .color(ACCENT_GOLD),
                                 )
@@ -990,7 +1020,7 @@ impl PoeWealthApp {
                     ui.add_space(8.0);
                     if stash_holdings.is_empty() {
                         ui.label(
-                            RichText::new("No priced items loaded yet.").color(TEXT_MUTED),
+                            RichText::new(t(lang, "overview.no_priced_items")).color(TEXT_MUTED),
                         );
                     } else {
                         // Compute exact remaining vertical space inside `column_card` and subtract
@@ -999,7 +1029,13 @@ impl PoeWealthApp {
                         let card_inner_rem =
                             (ui.max_rect().bottom() - ui.cursor().top()).max(110.0);
                         let table_h = (card_inner_rem - 24.0).floor().max(76.0);
-                        self.render_compact_top_table(ui, &stash_holdings, div_rate, table_h);
+                        self.render_compact_top_table(
+                            ui,
+                            lang,
+                            &stash_holdings,
+                            div_rate,
+                            table_h,
+                        );
                     }
                 });
         });
@@ -1008,6 +1044,7 @@ impl PoeWealthApp {
     pub(super) fn render_compact_top_table(
         &mut self,
         ui: &mut egui::Ui,
+        lang: AppLanguage,
         rows: &[&PricedItemRow],
         div_rate: f64,
         table_h: f32,
@@ -1030,13 +1067,13 @@ impl PoeWealthApp {
             ColWidth::Exact(122.0),
         ];
         let titles = [
-            "ITEM",
-            "CATEGORY",
-            "SOURCE",
-            "QTY",
-            "UNIT",
-            "TOTAL",
-            "LAST 7 DAYS",
+            t(lang, "overview.col_item"),
+            t(lang, "overview.col_category"),
+            t(lang, "overview.col_source"),
+            t(lang, "overview.col_qty"),
+            t(lang, "overview.col_unit"),
+            t(lang, "overview.col_total"),
+            t(lang, "overview.col_last_7d"),
         ];
         egui::ScrollArea::horizontal()
             .id_salt("top_holdings_hscroll")
@@ -1074,7 +1111,7 @@ impl PoeWealthApp {
                             r.col(|ui| {
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(&row.category)
+                                        RichText::new(t_category(lang, &row.category))
                                             .font(FontId::proportional(11.5))
                                             .color(TEXT_SECONDARY),
                                     )

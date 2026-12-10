@@ -190,6 +190,7 @@ pub(super) fn layout_poe_smallcaps_fitted_name(
 
 pub(super) fn render_net_worth_kpi_card(
     ui: &mut egui::Ui,
+    lang: AppLanguage,
     width: f32,
     value: &str,
     sub: &str,
@@ -223,36 +224,53 @@ pub(super) fn render_net_worth_kpi_card(
             };
             let mut breakdown_lines = String::new();
             if b.gems_total > 0 || b.viscera_total > 0 {
-                breakdown_lines.push_str(&format!(
-                    "Equipped Gear: ~{} ({}/{} priced)\n",
-                    format_chaos_or_div(b.gear_chaos, dr),
-                    b.gear_priced,
-                    b.gear_total,
+                let gv = format_chaos_or_div(b.gear_chaos, dr);
+                let gp = b.gear_priced.to_string();
+                let gt = b.gear_total.to_string();
+                breakdown_lines.push_str(&tf(
+                    lang,
+                    "overview.equipped_gear_line",
+                    &[("val", &gv), ("priced", &gp), ("total", &gt)],
                 ));
                 if b.gems_total > 0 {
-                    breakdown_lines.push_str(&format!(
-                        "Equipped Gems: ~{} ({}/{} priced)\n",
-                        format_chaos_or_div(b.gems_chaos, dr),
-                        b.gems_priced,
-                        b.gems_total,
+                    let mv = format_chaos_or_div(b.gems_chaos, dr);
+                    let mp = b.gems_priced.to_string();
+                    let mt = b.gems_total.to_string();
+                    breakdown_lines.push_str(&tf(
+                        lang,
+                        "overview.equipped_gems_line",
+                        &[("val", &mv), ("priced", &mp), ("total", &mt)],
                     ));
                 }
                 if b.viscera_total > 0 {
-                    breakdown_lines.push_str(&format!(
-                        "Equipped Viscera: ~{} ({}/{} priced)\n",
-                        format_chaos_or_div(b.viscera_chaos, dr),
-                        b.viscera_priced,
-                        b.viscera_total,
+                    let vv = format_chaos_or_div(b.viscera_chaos, dr);
+                    let vp = b.viscera_priced.to_string();
+                    let vt = b.viscera_total.to_string();
+                    breakdown_lines.push_str(&tf(
+                        lang,
+                        "overview.equipped_viscera_line",
+                        &[("val", &vv), ("priced", &vp), ("total", &vt)],
                     ));
                 }
             }
-            let tip = format!(
-                "Approximate equipped build value ({}/{} items priced from saved Trade checks, poe.ninja & Paid costs)\n\
-                 {breakdown_lines}\
-                 Total Estimate: ~{hi_div:.1} div ({:.0}c)\n\
-                 Conservative resale range (-15% to 0%): {:.0}-{:.0} div\n\
-                 Tracked separately so equipped gear, gems & viscera never inflate liquid Stash Net Worth.",
-                b.priced, b.total, mid_c, lo_div, hi_div
+            let p_s = b.priced.to_string();
+            let t_s = b.total.to_string();
+            let hi_s = format!("{hi_div:.1}");
+            let ch_s = format!("{mid_c:.0}");
+            let lo_r = format!("{lo_div:.0}");
+            let hi_r = format!("{hi_div:.0}");
+            let tip = tf(
+                lang,
+                "overview.build_approx_tip",
+                &[
+                    ("priced", &p_s),
+                    ("total", &t_s),
+                    ("breakdown", &breakdown_lines),
+                    ("hi_div", &hi_s),
+                    ("chaos", &ch_s),
+                    ("lo", &lo_r),
+                    ("hi", &hi_r),
+                ],
             );
             (approx_str, range_txt, tip)
         });
@@ -260,11 +278,13 @@ pub(super) fn render_net_worth_kpi_card(
         // Row 1 (`16px`): identical font, size, Y position, and color on both sides
         let (r1, _) = ui.allocate_exact_size(Vec2::new(inner_w, 16.0), egui::Sense::hover());
         let p = ui.painter();
+        let nw_hdr = t(lang, "overview.net_worth");
+        let build_hdr = t(lang, "overview.build_price_approx");
         if build_info.is_some() {
             let (hdr_sz, left_hdr_meas, right_hdr_meas) = fit_paired_font_size(
                 p,
-                "NET WORTH",
-                "BUILD PRICE APPROX",
+                nw_hdr,
+                build_hdr,
                 col_gap,
                 inner_w,
                 PoeWealthApp::font_semibold,
@@ -285,7 +305,7 @@ pub(super) fn render_net_worth_kpi_card(
             .text(
                 egui::pos2(r1.left(), r1.center().y),
                 egui::Align2::LEFT_CENTER,
-                "NET WORTH",
+                nw_hdr,
                 hdr_font.clone(),
                 TEXT_MUTED,
             );
@@ -299,14 +319,14 @@ pub(super) fn render_net_worth_kpi_card(
             p.with_clip_rect(r1_right).text(
                 egui::pos2(r1.right(), r1.center().y),
                 egui::Align2::RIGHT_CENTER,
-                "BUILD PRICE APPROX",
+                build_hdr,
                 hdr_font,
                 TEXT_MUTED,
             );
         } else {
             let (hdr_sz, _) = fit_single_font_size(
                 p,
-                "NET WORTH",
+                nw_hdr,
                 PoeWealthApp::font_semibold,
                 inner_w,
                 10.0,
@@ -315,7 +335,7 @@ pub(super) fn render_net_worth_kpi_card(
             p.with_clip_rect(r1).text(
                 egui::pos2(r1.left(), r1.center().y),
                 egui::Align2::LEFT_CENTER,
-                "NET WORTH",
+                nw_hdr,
                 PoeWealthApp::font_semibold(hdr_sz),
                 TEXT_MUTED,
             );
@@ -492,28 +512,32 @@ pub(super) fn render_net_worth_kpi_card(
     });
 }
 
-pub(super) fn format_kpi_eta_caps(hours: f64) -> String {
+pub(super) fn format_kpi_eta_caps(lang: AppLanguage, hours: f64) -> String {
     if hours <= 0.01 {
-        return "AFFORDABLE".to_string();
+        return t(lang, "overview.goal_affordable").to_string();
     }
     let total_mins = (hours * 60.0).round() as u64;
     if total_mins < 60 {
-        return format!("ETA ~{}M", total_mins.max(1));
+        let ms = total_mins.max(1).to_string();
+        return tf(lang, "overview.goal_eta_m", &[("m", &ms)]);
     }
     let h = total_mins / 60;
     let m = total_mins % 60;
     if h < 48 {
+        let hs = h.to_string();
         if m == 0 {
-            format!("ETA ~{h}H")
+            tf(lang, "overview.goal_eta_h", &[("h", &hs)])
         } else {
-            format!("ETA ~{h}H {m}M")
+            let ms = m.to_string();
+            tf(lang, "overview.goal_eta_hm", &[("h", &hs), ("m", &ms)])
         }
     } else {
         let d = (hours / 24.0).round().max(1.0) as u64;
         if d == 1 {
-            "ETA ~1 DAY".to_string()
+            t(lang, "overview.goal_eta_1d").to_string()
         } else {
-            format!("ETA ~{d} DAYS")
+            let ds = d.to_string();
+            tf(lang, "overview.goal_eta_days", &[("d", &ds)])
         }
     }
 }
@@ -531,6 +555,7 @@ pub(super) struct ActiveGoalCardInfo {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_active_goal_card_info(
+    lang: AppLanguage,
     goal: &TrackedGoal,
     unit_val: f64,
     cur_val: f64,
@@ -549,9 +574,9 @@ pub(super) fn build_active_goal_card_info(
     };
     let affordable = target_val > 0.0 && cur_val >= target_val;
     let header_right = if affordable {
-        "AFFORDABLE".to_string()
+        t(lang, "overview.goal_affordable").to_string()
     } else if let Some(hrs) = eta.eta_hours {
-        format_kpi_eta_caps(hrs)
+        format_kpi_eta_caps(lang, hrs)
     } else if let Some(p) = fallback_change_7d.filter(|p| p.abs() >= 0.5) {
         let sign = if p > 0.0 { "+" } else { "" };
         format!("7D {sign}{p:.0}%")
@@ -563,7 +588,8 @@ pub(super) fn build_active_goal_card_info(
     } else {
         (progress * 100.0).round().min(99.0) as u32
     };
-    let pct_label = format!("{pct}% done");
+    let pct_s = pct.to_string();
+    let pct_label = tf(lang, "overview.goal_pct_done", &[("pct", &pct_s)]);
     let ratio_label = if target_val <= 0.0 {
         "--".to_string()
     } else if target_val >= div_rate * 0.95 {
@@ -607,6 +633,7 @@ pub(super) fn build_active_goal_card_info(
 /// and PoE 2 (matching empty/ready state), aligned pixel-for-pixel with `NET WORTH` and `LAST SNAPSHOT`.
 pub(super) fn render_active_goal_kpi_card(
     ui: &mut egui::Ui,
+    lang: AppLanguage,
     icons: Option<&mut IconCache>,
     width: f32,
     goal: Option<&ActiveGoalCardInfo>,
@@ -615,6 +642,7 @@ pub(super) fn render_active_goal_kpi_card(
     column_card(ui, width, 104.0, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         let inner_w = ui.available_width();
+        let active_goal_hdr = t(lang, "overview.active_goal");
 
         if let Some(g) = goal {
             // Row 1 (`16px`): ALL-CAPS `ACTIVE GOAL` left | ALL-CAPS `ETA ~...` (or `AFFORDABLE`) right
@@ -623,7 +651,7 @@ pub(super) fn render_active_goal_kpi_card(
             if g.header_right.is_empty() {
                 let (hdr_sz, _) = fit_single_font_size(
                     p,
-                    "ACTIVE GOAL",
+                    active_goal_hdr,
                     PoeWealthApp::font_semibold,
                     inner_w,
                     10.0,
@@ -632,14 +660,14 @@ pub(super) fn render_active_goal_kpi_card(
                 p.with_clip_rect(r1).text(
                     egui::pos2(r1.left(), r1.center().y),
                     egui::Align2::LEFT_CENTER,
-                    "ACTIVE GOAL",
+                    active_goal_hdr,
                     PoeWealthApp::font_semibold(hdr_sz),
                     TEXT_MUTED,
                 );
             } else {
                 let (hdr_sz, left_hdr_w, right_hdr_w) = fit_paired_font_size(
                     p,
-                    "ACTIVE GOAL",
+                    active_goal_hdr,
                     &g.header_right,
                     8.0,
                     inner_w,
@@ -658,7 +686,7 @@ pub(super) fn render_active_goal_kpi_card(
                     .text(
                         egui::pos2(r1.left(), r1.center().y),
                         egui::Align2::LEFT_CENTER,
-                        "ACTIVE GOAL",
+                        active_goal_hdr,
                         hdr_font.clone(),
                         TEXT_MUTED,
                     );
@@ -796,7 +824,7 @@ pub(super) fn render_active_goal_kpi_card(
             let (r1, _) = ui.allocate_exact_size(Vec2::new(inner_w, 16.0), egui::Sense::hover());
             let (hdr_sz, _) = fit_single_font_size(
                 ui.painter(),
-                "ACTIVE GOAL",
+                active_goal_hdr,
                 PoeWealthApp::font_semibold,
                 inner_w,
                 10.0,
@@ -805,7 +833,7 @@ pub(super) fn render_active_goal_kpi_card(
             ui.painter().with_clip_rect(r1).text(
                 egui::pos2(r1.left(), r1.center().y),
                 egui::Align2::LEFT_CENTER,
-                "ACTIVE GOAL",
+                active_goal_hdr,
                 PoeWealthApp::font_semibold(hdr_sz),
                 TEXT_MUTED,
             );
@@ -815,7 +843,7 @@ pub(super) fn render_active_goal_kpi_card(
             ui.painter().with_clip_rect(r2).text(
                 egui::pos2(r2.left(), r2.center().y),
                 egui::Align2::LEFT_CENTER,
-                "None",
+                t(lang, "common.none"),
                 PoeWealthApp::font_mono_bold(21.0),
                 TEXT_MUTED,
             );
@@ -823,7 +851,7 @@ pub(super) fn render_active_goal_kpi_card(
             // Row 3 (`16px`): Guidance prompt aligned on `r3.center().y`
             let (r3, _) = ui.allocate_exact_size(Vec2::new(inner_w, 16.0), egui::Sense::hover());
             let p = ui.painter();
-            let empty_msg = "Pin a target in Goals to track ETA";
+            let empty_msg = t(lang, "overview.goal_pin_hint");
             let (sub_sz, _) = fit_single_font_size(
                 p,
                 empty_msg,
@@ -903,18 +931,19 @@ pub(super) fn render_fx_watchdog_card_contents(
     wd: &crate::tracker::SnapshotWatchdogNotice,
     card_w: f32,
 ) {
+    let lang = state.config.language;
     ui.set_min_width(card_w);
     ui.set_max_width(card_w);
 
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new("CURRENCY SHIFT")
+            RichText::new(t(lang, "overview.fx_title"))
                 .font(PoeWealthApp::font_semibold(10.0))
                 .color(ACCENT_GOLD),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
-                RichText::new("Buying Power Breakdown")
+                RichText::new(t(lang, "overview.fx_subtitle"))
                     .font(FontId::proportional(9.5))
                     .color(TEXT_MUTED),
             );
@@ -966,14 +995,14 @@ pub(super) fn render_fx_watchdog_card_contents(
 
     render_metric_row(
         &div_url,
-        "1 Divine",
+        t(lang, "overview.fx_one_div"),
         format!("{:.1}c -> {:.1}c", wd.prev_divine_rate, wd.curr_divine_rate),
         format!("{:+.1}%", wd.divine_rate_pct),
         ACCENT_AMBER,
     );
     render_metric_row(
         &chaos_url,
-        "Chaos Total",
+        t(lang, "overview.fx_chaos_total"),
         format!(
             "{}c -> {}c",
             crate::tracker::format_grouped_int(wd.prev_chaos),
@@ -988,7 +1017,7 @@ pub(super) fn render_fx_watchdog_card_contents(
     );
     render_metric_row(
         &div_url,
-        "Buying Power",
+        t(lang, "overview.fx_buying_power"),
         format!("{:.1}d -> {:.1}d", wd.prev_total_div, wd.curr_total_div),
         format!("{:+.1} div", wd.real_div_delta),
         if wd.real_div_delta >= 0.0 {
@@ -1138,13 +1167,15 @@ pub(super) fn render_last_snapshot_kpi_card(
         ui.spacing_mut().item_spacing.y = 0.0;
         let inner_w = ui.available_width();
 
+        let lang = state.config.language;
+        let last_snap_hdr = t(lang, "overview.last_snapshot");
         // Row 1 (`16px`): ALL-CAPS `LAST SNAPSHOT` left | ALL-CAPS `TAKEN ... AGO` right (exact NET WORTH grid)
         let (r1, _) = ui.allocate_exact_size(Vec2::new(inner_w, 16.0), egui::Sense::hover());
         let p = ui.painter();
         if let Some(hr) = header_right {
             let (hdr_sz, left_hdr_w, right_hdr_w) = fit_paired_font_size(
                 p,
-                "LAST SNAPSHOT",
+                last_snap_hdr,
                 hr,
                 8.0,
                 inner_w,
@@ -1163,7 +1194,7 @@ pub(super) fn render_last_snapshot_kpi_card(
                 .text(
                     egui::pos2(r1.left(), r1.center().y),
                     egui::Align2::LEFT_CENTER,
-                    "LAST SNAPSHOT",
+                    last_snap_hdr,
                     hdr_font.clone(),
                     TEXT_MUTED,
                 );
@@ -1181,7 +1212,7 @@ pub(super) fn render_last_snapshot_kpi_card(
         } else {
             let (hdr_sz, _) = fit_single_font_size(
                 p,
-                "LAST SNAPSHOT",
+                last_snap_hdr,
                 PoeWealthApp::font_semibold,
                 inner_w,
                 10.0,
@@ -1190,7 +1221,7 @@ pub(super) fn render_last_snapshot_kpi_card(
             p.with_clip_rect(r1).text(
                 egui::pos2(r1.left(), r1.center().y),
                 egui::Align2::LEFT_CENTER,
-                "LAST SNAPSHOT",
+                last_snap_hdr,
                 PoeWealthApp::font_semibold(hdr_sz),
                 TEXT_MUTED,
             );

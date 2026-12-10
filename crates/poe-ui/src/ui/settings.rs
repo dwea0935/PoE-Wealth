@@ -90,13 +90,14 @@ impl PoeWealthApp {
         char_placeholder: bool,
         show_character: bool,
     ) {
+        let lang = self.handle.state.lock().config.language;
         ui.add_space(16.0);
         let inner_w = ui.available_width();
         if !show_character {
             self.settings_char_open = false;
             self.settings_char_rect = egui::Rect::NOTHING;
             ui.label(
-                RichText::new("League")
+                RichText::new(t(lang, "settings.league"))
                     .font(Self::font_semibold(12.0))
                     .color(TEXT_PRIMARY),
             );
@@ -125,7 +126,7 @@ impl PoeWealthApp {
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
                     ui.label(
-                        RichText::new("League")
+                        RichText::new(t(lang, "settings.league"))
                             .font(Self::font_semibold(12.0))
                             .color(TEXT_PRIMARY),
                     );
@@ -154,7 +155,7 @@ impl PoeWealthApp {
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
                     ui.label(
-                        RichText::new("Character")
+                        RichText::new(t(lang, "settings.character"))
                             .font(Self::font_semibold(12.0))
                             .color(TEXT_PRIMARY),
                     );
@@ -184,6 +185,7 @@ impl PoeWealthApp {
     /// Shared `Client.txt` path field + Auto-detect button for PoE 1 & PoE 2 Settings.
     pub(super) fn render_settings_client_log_row(
         ui: &mut egui::Ui,
+        lang: AppLanguage,
         label: &str,
         path: &mut String,
         hint: Option<&str>,
@@ -200,7 +202,10 @@ impl PoeWealthApp {
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add(egui::Button::new("Auto-detect").min_size(Vec2::new(88.0, 24.0)))
+                    .add(
+                        egui::Button::new(t(lang, "settings.auto_detect"))
+                            .min_size(Vec2::new(88.0, 24.0)),
+                    )
                     .clicked()
                 {
                     if let Some(p) = auto_detect() {
@@ -221,6 +226,54 @@ impl PoeWealthApp {
         });
     }
 
+    /// Shared 1-click live Language selector (`English | Українська | Русский`) for PoE 1 & PoE 2 Settings.
+    pub(super) fn render_settings_language_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &TrackerState,
+        accent: Color32,
+        accent_dim: Color32,
+    ) {
+        let cur = state.config.language;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(t(cur, "lang.label"))
+                    .font(FontId::proportional(12.0))
+                    .color(TEXT_SECONDARY),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                for &lang_opt in AppLanguage::ALL.iter().rev() {
+                    let active = cur == lang_opt;
+                    let fill = if active {
+                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 28)
+                    } else {
+                        BG_CARD_ALT
+                    };
+                    let stroke = if active { accent_dim } else { BORDER_SUBTLE };
+                    let fg = if active { accent } else { TEXT_SECONDARY };
+                    let btn = egui::Button::new(
+                        RichText::new(lang_opt.native_name())
+                            .font(if active {
+                                Self::font_semibold(11.0)
+                            } else {
+                                FontId::proportional(11.0)
+                            })
+                            .color(fg),
+                    )
+                    .fill(fill)
+                    .stroke(Stroke::new(1.0_f32, stroke))
+                    .corner_radius(CornerRadius::same(3))
+                    .min_size(Vec2::new(66.0, 22.0));
+                    if ui.add(btn).clicked() && !active {
+                        self.draft_cfg.language = lang_opt;
+                        self.handle.send(TrackerCommand::SetLanguage(lang_opt));
+                    }
+                }
+            });
+        });
+    }
+
     /// Shared Disconnect Account / Confirm Reset footer for PoE 1 & PoE 2 Settings.
     pub(super) fn render_settings_disconnect_section(
         &mut self,
@@ -228,19 +281,20 @@ impl PoeWealthApp {
         hover_tip: &str,
         confirm_prompt: &str,
     ) {
+        let lang = self.handle.state.lock().config.language;
         ui.add_space(14.0);
         ui.separator();
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             if !self.disconnect_confirm {
                 ui.label(
-                    RichText::new("Unbind account and reset local data")
+                    RichText::new(t(lang, "settings.disconnect_title"))
                         .font(FontId::proportional(11.0))
                         .color(TEXT_MUTED),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let disc_btn = egui::Button::new(
-                        RichText::new("Disconnect Account")
+                        RichText::new(t(lang, "settings.disconnect_account"))
                             .font(Self::font_semibold(11.5))
                             .color(ACCENT_RED),
                     )
@@ -262,7 +316,7 @@ impl PoeWealthApp {
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let confirm_btn = egui::Button::new(
-                        RichText::new("Confirm Reset")
+                        RichText::new(t(lang, "settings.confirm_reset"))
                             .font(Self::font_semibold(11.5))
                             .color(Color32::from_rgb(250, 240, 240)),
                     )
@@ -275,7 +329,10 @@ impl PoeWealthApp {
                     }
                     ui.add_space(6.0);
                     if ui
-                        .add(egui::Button::new("Cancel").min_size(Vec2::new(62.0, 28.0)))
+                        .add(
+                            egui::Button::new(t(lang, "common.cancel"))
+                                .min_size(Vec2::new(62.0, 28.0)),
+                        )
                         .clicked()
                     {
                         self.disconnect_confirm = false;
@@ -288,6 +345,7 @@ impl PoeWealthApp {
     /// Shared `OVERVIEW CURRENCY RATES (N/3 PAIRS)` configurator block for PoE 1 & PoE 2 Settings.
     pub(super) fn render_settings_rates_section(
         ui: &mut egui::Ui,
+        lang: AppLanguage,
         pairs: &mut Vec<CurrencyRatePair>,
         currency_names: &[String],
         id_prefix: &str,
@@ -295,18 +353,19 @@ impl PoeWealthApp {
         next_pair: impl FnOnce(usize) -> CurrencyRatePair,
     ) -> bool {
         let mut rates_changed = false;
+        let cnt_s = pairs.len().to_string();
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new(format!("OVERVIEW CURRENCY RATES ({}/3 PAIRS)", pairs.len()))
+                RichText::new(tf(lang, "settings.rates_header", &[("count", &cnt_s)]))
                     .font(Self::font_semibold(10.0))
                     .color(TEXT_MUTED),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Reset").clicked() {
+                if ui.small_button(t(lang, "common.reset")).clicked() {
                     *pairs = default_pairs();
                     rates_changed = true;
                 }
-                if pairs.len() < 3 && ui.small_button("+ Add").clicked() {
+                if pairs.len() < 3 && ui.small_button(t(lang, "settings.add_short")).clicked() {
                     pairs.push(next_pair(pairs.len()));
                     rates_changed = true;
                 }
@@ -316,6 +375,7 @@ impl PoeWealthApp {
         let row_w = ui.available_width();
         if Self::render_currency_rate_pair_rows(
             ui,
+            lang,
             pairs,
             currency_names,
             id_prefix,
@@ -331,6 +391,7 @@ impl PoeWealthApp {
     }
 
     pub(super) fn render_settings(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
+        let lang = state.config.language;
         let outer_avail_w = ui.available_width().max(320.0);
         ui.vertical(|ui| {
             let avail_w = outer_avail_w.min(ui.available_width()).floor().max(300.0);
@@ -344,12 +405,12 @@ impl PoeWealthApp {
                     ui,
                     avail_w,
                     GameMode::Poe1,
-                    "GET STARTED · BIND YOUR PATH OF EXILE ACCOUNT",
-                    "Sign in with Path of Exile to bind your account. Once connected, PoE Wealth will take you straight to the Stash tab to select which tabs to track and run your first snapshot.",
+                    t(lang, "settings.onboard_title"),
+                    t(lang, "settings.onboard_body"),
                     178.0,
                     |ui, btn_w| {
                         let cta_btn = egui::Button::new(
-                            RichText::new("Sign in with Path of Exile")
+                            RichText::new(t(lang, "settings.sign_in_poe"))
                                 .font(Self::font_semibold(12.0))
                                 .color(if busy {
                                     TEXT_MUTED
@@ -410,21 +471,22 @@ impl PoeWealthApp {
         col_w: f32,
         min_h: f32,
     ) {
+        let lang = state.config.language;
         // Left column: Account & Auth
         column_card(ui, col_w, min_h, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("ACCOUNT & AUTHENTICATION")
+                    RichText::new(t(lang, "settings.account_auth"))
                         .font(Self::font_semibold(10.5))
                         .color(TEXT_MUTED),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let badge = if state.poesessid_configured {
-                        RichText::new("CONNECTED")
+                        RichText::new(t(lang, "common.connected"))
                             .font(Self::font_mono_bold(10.0))
                             .color(ACCENT_GREEN)
                     } else {
-                        RichText::new("NOT SIGNED IN")
+                        RichText::new(t(lang, "common.not_signed_in"))
                             .font(Self::font_mono_bold(10.0))
                             .color(ACCENT_AMBER)
                     };
@@ -436,9 +498,9 @@ impl PoeWealthApp {
             // Primary in-app WebKit login button (Steam / email / 2FA)
             let busy = state.busy_message.is_some();
             let login_label = if state.poesessid_configured {
-                "Re-authenticate with Path of Exile"
+                t(lang, "settings.reauth_poe")
             } else {
-                "Sign in with Path of Exile"
+                t(lang, "settings.sign_in_poe")
             };
             let login_btn = egui::Button::new(
                 RichText::new(login_label)
@@ -457,9 +519,9 @@ impl PoeWealthApp {
             }
             ui.add_space(4.0);
             #[cfg(target_os = "windows")]
-            let login_hint = "Opens a clean ephemeral login window (Steam, Epic, or email). Saves POESESSID locally in your Windows user profile and auto-fills Account Name.";
+            let login_hint = t(lang, "settings.ephemeral_win");
             #[cfg(not(target_os = "windows"))]
-            let login_hint = "Opens a clean ephemeral login window (Steam, Epic, or email). Saves POESESSID locally with 0600 permissions and auto-fills Account Name.";
+            let login_hint = t(lang, "settings.ephemeral_linux");
             ui.add(
                 egui::Label::new(
                     RichText::new(login_hint)
@@ -474,7 +536,7 @@ impl PoeWealthApp {
             ui.add_space(10.0);
 
             ui.label(
-                RichText::new("Account Name")
+                RichText::new(t(lang, "settings.account_name"))
                     .font(Self::font_semibold(12.0))
                     .color(TEXT_PRIMARY),
             );
@@ -487,7 +549,7 @@ impl PoeWealthApp {
                 ui,
                 &acct_resp,
                 self.draft_cfg.account_name.is_empty(),
-                "Name#1234 (auto-filled on sign-in)",
+                t(lang, "settings.account_placeholder"),
                 12.5,
                 6.0,
             );
@@ -498,17 +560,17 @@ impl PoeWealthApp {
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Manual POESESSID Override")
+                    RichText::new(t(lang, "settings.manual_poesessid"))
                         .font(Self::font_semibold(11.5))
                         .color(TEXT_SECONDARY),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let badge = if state.poesessid_configured {
-                        RichText::new("STORED")
+                        RichText::new(t(lang, "common.stored"))
                             .font(Self::font_mono_bold(10.0))
                             .color(ACCENT_GREEN)
                     } else {
-                        RichText::new("OPTIONAL")
+                        RichText::new(t(lang, "common.optional"))
                             .font(Self::font_mono_bold(10.0))
                             .color(TEXT_MUTED)
                     };
@@ -520,8 +582,12 @@ impl PoeWealthApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add(
-                            egui::Button::new(if self.show_poesessid { "Hide" } else { "Show" })
-                                .min_size(Vec2::new(56.0, 24.0)),
+                            egui::Button::new(if self.show_poesessid {
+                                t(lang, "common.hide")
+                            } else {
+                                t(lang, "common.show")
+                            })
+                            .min_size(Vec2::new(56.0, 24.0)),
                         )
                         .clicked()
                     {
@@ -538,9 +604,9 @@ impl PoeWealthApp {
                             &resp,
                             self.draft_poesessid.is_empty(),
                             if state.poesessid_configured {
-                                "Leave blank to keep stored session"
+                                t(lang, "settings.poesessid_stored_hint")
                             } else {
-                                "Or paste 32-char POESESSID manually"
+                                t(lang, "settings.poesessid_paste_hint")
                             },
                             12.5,
                             6.0,
@@ -553,7 +619,7 @@ impl PoeWealthApp {
             });
 
             let selected_league = if self.draft_cfg.league.trim().is_empty() {
-                "Select league".to_string()
+                t(lang, "settings.select_league").to_string()
             } else {
                 self.draft_cfg.league.clone()
             };
@@ -565,11 +631,18 @@ impl PoeWealthApp {
             let (selected_char, char_placeholder) = if !self.draft_cfg.character_name.is_empty() {
                 (self.draft_cfg.character_name.clone(), false)
             } else if state.characters.is_empty() {
-                ("Load characters...".to_string(), true)
+                (t(lang, "settings.load_characters_ell").to_string(), true)
             } else if !has_league_chars {
-                (format!("No {} characters", self.draft_cfg.league), true)
+                (
+                    tf(
+                        lang,
+                        "settings.no_league_chars",
+                        &[("league", &self.draft_cfg.league)],
+                    ),
+                    true,
+                )
             } else {
-                ("Select character".to_string(), true)
+                (t(lang, "settings.select_character").to_string(), true)
             };
             self.render_settings_league_char_row(
                 ui,
@@ -583,7 +656,8 @@ impl PoeWealthApp {
 
             Self::render_settings_client_log_row(
                 ui,
-                "Client.txt Path",
+                lang,
+                t(lang, "settings.client_log_path"),
                 &mut self.draft_cfg.client_log_path,
                 None,
                 &mut self.settings_dirty,
@@ -594,7 +668,7 @@ impl PoeWealthApp {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
                 let save_btn = egui::Button::new(
-                    RichText::new("Save Settings")
+                    RichText::new(t(lang, "settings.save_settings"))
                         .font(Self::font_semibold(12.0))
                         .color(ACCENT_GOLD),
                 )
@@ -613,13 +687,19 @@ impl PoeWealthApp {
                 }
 
                 if ui
-                    .add_sized(Vec2::new(112.0, 30.0), egui::Button::new("Load Characters"))
+                    .add_sized(
+                        Vec2::new(112.0, 30.0),
+                        egui::Button::new(t(lang, "settings.load_characters")),
+                    )
                     .clicked()
                 {
                     self.handle.send(TrackerCommand::FetchCharacters);
                 }
                 if ui
-                    .add_sized(Vec2::new(110.0, 30.0), egui::Button::new("Load Stash Tabs"))
+                    .add_sized(
+                        Vec2::new(110.0, 30.0),
+                        egui::Button::new(t(lang, "settings.load_stash_tabs")),
+                    )
                     .clicked()
                 {
                     self.handle.send(TrackerCommand::FetchStashTabList);
@@ -629,8 +709,8 @@ impl PoeWealthApp {
             if state.poesessid_configured || !state.config.account_name.trim().is_empty() {
                 self.render_settings_disconnect_section(
                     ui,
-                    "Disconnect Path of Exile account, clear saved POESESSID, and reset local snapshots and settings to default",
-                    "Clear session, config & local DB?",
+                    t(lang, "settings.disconnect_tip"),
+                    t(lang, "settings.disconnect_confirm"),
                 );
             }
         });
@@ -1015,12 +1095,21 @@ impl PoeWealthApp {
         };
         let anchor = egui::pos2(trig.left(), anchor_y);
 
+        let lang = state.config.language;
         let mut picked_char: Option<String> = None;
         let mut request_fetch = false;
         let empty_lbl = if is_poe2 {
-            format!("No PoE 2 characters in {target_league}")
+            tf(
+                lang,
+                "settings.no_poe2_chars_in_league_named",
+                &[("league", target_league)],
+            )
         } else {
-            format!("No characters in {target_league}")
+            tf(
+                lang,
+                "settings.no_chars_in_league_named",
+                &[("league", target_league)],
+            )
         };
 
         let area_resp = egui::Area::new(egui::Id::new("settings_char_floating_popup"))
@@ -1060,12 +1149,12 @@ impl PoeWealthApp {
                             &empty_lbl,
                             if is_poe2 {
                                 if state.oauth_connected {
-                                    "Load PoE 2 characters from GGG"
+                                    t(lang, "header.load_poe2_chars_ggg")
                                 } else {
-                                    "Connect OAuth 2.1 to load characters"
+                                    t(lang, "settings.connect_oauth_load_chars")
                                 }
                             } else {
-                                "Load characters from GGG"
+                                t(lang, "header.load_chars_ggg")
                             },
                             !is_poe2 || state.oauth_connected,
                             if is_poe2 { POE2_ACCENT } else { ACCENT_GOLD },
@@ -1114,14 +1203,18 @@ impl PoeWealthApp {
         col_w: f32,
         min_h: f32,
     ) {
+        let lang = state.config.language;
         // Right column: Tracking & Stash Tabs
         column_card(ui, col_w, min_h, |ui| {
             ui.label(
-                RichText::new("TRACKING & STASH TABS")
+                RichText::new(t(lang, "settings.tracking_stash_tabs"))
                     .font(Self::font_semibold(10.5))
                     .color(TEXT_MUTED),
             );
-            ui.add_space(14.0);
+            ui.add_space(12.0);
+
+            self.render_settings_language_row(ui, state, ACCENT_GOLD, ACCENT_GOLD_DIM);
+            ui.add_space(10.0);
 
             let playable_cnt = state
                 .stash_tabs
@@ -1129,10 +1222,14 @@ impl PoeWealthApp {
                 .filter(|t| !t.hidden && !t.tab_type.eq_ignore_ascii_case("Folder"))
                 .count();
             let checked_cnt = state.config.tracked_tab_ids.len();
+            let chk_s = checked_cnt.to_string();
+            let tot_s = playable_cnt.to_string();
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(format!(
-                        "Queried stash tabs ({checked_cnt} / {playable_cnt} selected)"
+                    RichText::new(tf(
+                        lang,
+                        "settings.queried_tabs_row",
+                        &[("checked", &chk_s), ("total", &tot_s)],
                     ))
                     .font(FontId::proportional(12.0))
                     .color(TEXT_SECONDARY),
@@ -1140,11 +1237,11 @@ impl PoeWealthApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .button(
-                            RichText::new("Configure")
+                            RichText::new(t(lang, "common.configure"))
                                 .font(FontId::proportional(11.5))
                                 .color(ACCENT_GOLD),
                         )
-                        .on_hover_text("Open Stash to check or uncheck queried stash tabs")
+                        .on_hover_text(t(lang, "settings.configure_tabs_tip"))
                         .clicked()
                     {
                         self.switch_tab(NavTab::Inventory);
@@ -1155,7 +1252,7 @@ impl PoeWealthApp {
 
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Minimum item value")
+                    RichText::new(t(lang, "settings.min_item_value"))
                         .font(FontId::proportional(12.0))
                         .color(TEXT_SECONDARY),
                 );
@@ -1176,7 +1273,7 @@ impl PoeWealthApp {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Auto economy snapshot interval (0 = manual)")
+                    RichText::new(t(lang, "settings.auto_snapshot_interval"))
                         .font(FontId::proportional(12.0))
                         .color(TEXT_SECONDARY),
                 );
@@ -1189,9 +1286,7 @@ impl PoeWealthApp {
                                     .range(0..=180)
                                     .suffix(" min"),
                             )
-                            .on_hover_text(
-                                "Default 30 min aligns with GGG's 1800s stash quota (1 full sync per 30m leaves plenty of headroom for manual snapshots).",
-                            )
+                            .on_hover_text(t(lang, "settings.auto_snapshot_tip"))
                             .changed()
                         {
                             self.settings_dirty = true;
@@ -1202,7 +1297,7 @@ impl PoeWealthApp {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Auto price refresh interval (0 = manual)")
+                    RichText::new(t(lang, "settings.auto_price_interval"))
                         .font(FontId::proportional(12.0))
                         .color(TEXT_SECONDARY),
                 );
@@ -1228,6 +1323,7 @@ impl PoeWealthApp {
             let (mut pairs, currency_names) = Self::collect_rate_pairs_and_names(state);
             if Self::render_settings_rates_section(
                 ui,
+                lang,
                 &mut pairs,
                 &currency_names,
                 "set_rate",
@@ -1245,27 +1341,33 @@ impl PoeWealthApp {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .small_button("Compact DB")
-                        .on_hover_text(
-                            "Promote aged snapshots (>7d / >30d / >180d) into compressed archive DBs and run SQLite VACUUM",
-                        )
+                        .small_button(t(lang, "snapshots.compact_db"))
+                        .on_hover_text(t(lang, "snapshots.compact_db_tip"))
                         .clicked()
                     {
                         self.handle.send(TrackerCommand::CompactDatabase);
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        let mb = state.db_stats.db_size_bytes as f64 / (1024.0 * 1024.0);
-                        let hot_mb = state.db_stats.hot_size_bytes as f64 / (1024.0 * 1024.0);
-                        let arch_mb = state.db_stats.archive_size_bytes as f64 / (1024.0 * 1024.0);
+                        let mb = format!("{:.2}", state.db_stats.db_size_bytes as f64 / (1024.0 * 1024.0));
+                        let hot_mb = format!("{:.2}", state.db_stats.hot_size_bytes as f64 / (1024.0 * 1024.0));
+                        let arch_mb = format!("{:.2}", state.db_stats.archive_size_bytes as f64 / (1024.0 * 1024.0));
+                        let snaps_s = state.db_stats.total_snapshots.to_string();
                         let db_line = if state.db_stats.archive_size_bytes > 0 {
-                            format!(
-                                "SQLite DB: {mb:.2} MB ({hot_mb:.2} hot + {arch_mb:.2} archived)  |  {} snapshots (<7d hot · 7d/30d/180d+ lossless)",
-                                state.db_stats.total_snapshots
+                            tf(
+                                lang,
+                                "settings.db_line_archived",
+                                &[
+                                    ("mb", &mb),
+                                    ("hot", &hot_mb),
+                                    ("arch", &arch_mb),
+                                    ("snaps", &snaps_s),
+                                ],
                             )
                         } else {
-                            format!(
-                                "SQLite DB: {mb:.2} MB  |  {} snapshots  (<7d hot · 7d / 30d / 180d+ lossless archives)",
-                                state.db_stats.total_snapshots
+                            tf(
+                                lang,
+                                "settings.db_line",
+                                &[("mb", &mb), ("snaps", &snaps_s)],
                             )
                         };
                         ui.add(

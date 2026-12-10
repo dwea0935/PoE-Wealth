@@ -1,3 +1,4 @@
+use crate::i18n::AppLanguage;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -101,6 +102,9 @@ pub struct AppConfig {
     /// Opt-in startup check against `poewealth.cc/api/latest.json` for newer releases (default `false`).
     #[serde(default)]
     pub auto_check_updates: bool,
+    /// Active UI language (`en`, `uk`, `ru`; default `en`).
+    #[serde(default)]
+    pub language: AppLanguage,
 }
 
 fn default_poe2_league() -> String {
@@ -149,6 +153,7 @@ impl Default for AppConfig {
             poe2_currency_rate_pairs: default_poe2_currency_rate_pairs(),
             currency_rate_pairs_v2: true,
             auto_check_updates: false,
+            language: AppLanguage::English,
         }
     }
 }
@@ -210,16 +215,22 @@ pub fn screenshot_consent_path() -> PathBuf {
 pub const SCREENSHOT_CONSENT_PHRASE: &str =
     "I agree to allow PoE Wealth to read screenshots I provide";
 
-/// Checks whether the user typed the required screenshot consent phrase (case-insensitive,
-/// tolerating leading/trailing whitespace and an optional trailing period).
+/// Checks whether the user typed the required screenshot consent phrase in any supported
+/// language (Unicode case-insensitive, tolerating extra whitespace and an optional trailing period).
 pub fn screenshot_consent_matches(typed: &str) -> bool {
     let normalized = typed
         .trim()
         .trim_end_matches('.')
         .split_whitespace()
         .collect::<Vec<_>>()
-        .join(" ");
-    normalized.eq_ignore_ascii_case(SCREENSHOT_CONSENT_PHRASE)
+        .join(" ")
+        .to_lowercase();
+    if normalized == SCREENSHOT_CONSENT_PHRASE.to_lowercase() {
+        return true;
+    }
+    crate::i18n::all_screenshot_consent_phrases()
+        .iter()
+        .any(|phrase| normalized == phrase.to_lowercase())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

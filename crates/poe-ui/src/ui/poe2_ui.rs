@@ -220,6 +220,7 @@ fn render_poe2_last_snapshot_kpi_card(
     state: &TrackerState,
     width: f32,
 ) {
+    let lang = state.config.language;
     let div_rate = state.poe2_divine_exalted();
     let (left_val, left_col, sub_txt) = if let Some(snap) = state.poe2_snapshots.first() {
         let delta_div = snap.delta_exalted / div_rate;
@@ -231,17 +232,22 @@ fn render_poe2_last_snapshot_kpi_card(
         } else {
             TEXT_PRIMARY
         };
-        let ts = snap.timestamp.with_timezone(&Local).format("%H:%M");
+        let ts = snap.timestamp.with_timezone(&Local).format("%H:%M").to_string();
+        let cnt_s = state.poe2_snapshots.len().to_string();
         (
             format!("{sign}{delta_div:.2} div"),
             col,
-            format!("Last: {ts}  |  {} snapshots", state.poe2_snapshots.len()),
+            tf(
+                lang,
+                "overview.last_snaps_meta",
+                &[("ts", &ts), ("count", &cnt_s)],
+            ),
         )
     } else {
         (
             "+0.00 div".to_string(),
             TEXT_PRIMARY,
-            "No snapshots yet".to_string(),
+            t(lang, "overview.no_snapshots_yet").to_string(),
         )
     };
     let rate_div_hr = state.poe2_session_div_per_hour();
@@ -501,6 +507,7 @@ impl PoeWealthApp {
         };
         self.render_currency_rates_card_themed(
             ui,
+            state.config.language,
             width,
             ModeTheme::poe2(),
             &pairs,
@@ -536,6 +543,7 @@ impl PoeWealthApp {
     /// 4 equal KPI cards -> 50/50 Net Worth History & Asset Allocation -> full-width Top Holdings).
     pub(super) fn render_poe2_overview(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
         apply_mode_visuals(ui.ctx(), GameMode::Poe2);
+        let lang = state.config.language;
         let vis = *self.visibility.for_mode(GameMode::Poe2);
         let outer_avail_w = ui.available_width().max(320.0);
         let outer_avail_h = ui.available_height();
@@ -544,10 +552,11 @@ impl PoeWealthApp {
         let div_rate = state.poe2_divine_exalted();
         let nw_val = format!("{:.2} div", state.poe2_total_exalted / div_rate);
         let nw_sub = if !state.poe2_priced_items.is_empty() {
+            let cnt_s = state.poe2_priced_items.len().to_string();
             format!(
-                "{} ex  |  {} valued stacks",
+                "{} ex  |  {}",
                 crate::tracker::format_grouped_int(state.poe2_total_exalted),
-                state.poe2_priced_items.len()
+                tf(lang, "overview.valued_stacks", &[("count", &cnt_s)])
             )
         } else if state.poe2_prices.divine_exalted > 0.0 {
             format!(
@@ -555,7 +564,10 @@ impl PoeWealthApp {
                 crate::poe2_pricing::format_poe2_rate(state.poe2_prices.divine_exalted)
             )
         } else {
-            "0 ex  |  0 valued stacks".to_string()
+            format!(
+                "0 ex  |  {}",
+                tf(lang, "overview.valued_stacks", &[("count", "0")])
+            )
         };
 
         let active_goal = state
@@ -567,6 +579,7 @@ impl PoeWealthApp {
             let price_entry = state.lookup_poe2_goal_price(goal);
             let unit_ex = state.poe2_goal_unit_exalted(goal);
             build_active_goal_card_info(
+                lang,
                 goal,
                 unit_ex,
                 state.poe2_total_exalted,
@@ -586,10 +599,11 @@ impl PoeWealthApp {
             // Row 1: Exact 4 KPI Cards (`NET WORTH` | `LAST SNAPSHOT` + rate | `ACTIVE GOAL` | `CURRENCY RATES`)
             if !vis.overview_kpi_row.is_hidden {
                 render_kpi_grid_4(ui, avail_w, gap, |ui, idx, card_w| match idx {
-                    0 => render_net_worth_kpi_card(ui, card_w, &nw_val, &nw_sub, None),
+                    0 => render_net_worth_kpi_card(ui, lang, card_w, &nw_val, &nw_sub, None),
                     1 => render_poe2_last_snapshot_kpi_card(ui, &mut self.icons, state, card_w),
                     2 => render_active_goal_kpi_card(
                         ui,
+                        lang,
                         Some(&mut self.icons),
                         card_w,
                         active_goal_info.as_ref(),
@@ -613,7 +627,7 @@ impl PoeWealthApp {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("NET WORTH HISTORY")
+                            RichText::new(t(lang, "overview.net_worth_history"))
                                 .font(Self::font_semibold(10.5))
                                 .color(TEXT_MUTED),
                         );
@@ -621,7 +635,8 @@ impl PoeWealthApp {
                             if ui
                                 .selectable_label(
                                     *unit == Poe2CurrencyUnit::Exalted,
-                                    RichText::new("Exalted").font(Self::font_mono(11.0)),
+                                    RichText::new(t(lang, "common.exalted"))
+                                        .font(Self::font_mono(11.0)),
                                 )
                                 .clicked()
                             {
@@ -630,7 +645,8 @@ impl PoeWealthApp {
                             if ui
                                 .selectable_label(
                                     *unit == Poe2CurrencyUnit::Divine,
-                                    RichText::new("Divine").font(Self::font_mono(11.0)),
+                                    RichText::new(t(lang, "common.divine"))
+                                        .font(Self::font_mono(11.0)),
                                 )
                                 .clicked()
                             {
@@ -643,16 +659,15 @@ impl PoeWealthApp {
                         ui.add_space(96.0);
                         ui.vertical_centered(|ui| {
                             ui.label(
-                                RichText::new(
-                                    "No PoE 2 snapshots recorded yet. Import a stash screenshot or record a snapshot to begin tracking.",
-                                )
-                                .color(TEXT_MUTED),
+                                RichText::new(t(lang, "overview.empty_history_poe2"))
+                                    .color(TEXT_MUTED),
                             );
                         });
                     } else {
                         let chart_h = ui.available_height().max(160.0);
                         if let Some(dot_idx) = render_net_worth_chart_styled(
                             ui,
+                            lang,
                             &state.poe2_net_worth_history,
                             *unit == Poe2CurrencyUnit::Divine,
                             "ex",
@@ -668,13 +683,14 @@ impl PoeWealthApp {
             let render_alloc_card = |ui: &mut egui::Ui, w: f32| {
                 Self::render_asset_allocation_card(
                     ui,
+                    lang,
                     w,
                     mid_card_h,
                     &state.poe2_category_totals,
                     state.poe2_total_exalted,
                     7,
                     96.0,
-                    "Category breakdown appears after you populate a PoE 2 stash tab.",
+                    t(lang, "overview.empty_alloc_poe2"),
                     POE2_ACCENT,
                     |ex_val| format_exalted_or_div(ex_val, div_rate),
                 );
@@ -733,15 +749,16 @@ impl PoeWealthApp {
                 let remaining_h = (outer_avail_h - used_above_h).floor().max(180.0);
                 column_card(ui, avail_w, remaining_h, |ui| {
                 ui.horizontal(|ui| {
+                    let cnt_s = state.poe2_priced_items.len().to_string();
                     ui.label(
-                        RichText::new(format!("TOP HOLDINGS ({})", state.poe2_priced_items.len()))
+                        RichText::new(tf(lang, "overview.top_holdings", &[("count", &cnt_s)]))
                             .font(Self::font_semibold(10.5))
                             .color(TEXT_MUTED),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .button(
-                                RichText::new("View All Items")
+                                RichText::new(t(lang, "overview.view_all_items"))
                                     .font(FontId::proportional(11.5))
                                     .color(POE2_ACCENT),
                             )
@@ -753,7 +770,7 @@ impl PoeWealthApp {
                 });
                 ui.add_space(8.0);
                 if state.poe2_priced_items.is_empty() {
-                    ui.label(RichText::new("No priced items loaded yet.").color(TEXT_MUTED));
+                    ui.label(RichText::new(t(lang, "overview.no_priced_items")).color(TEXT_MUTED));
                 } else {
                     egui::ScrollArea::vertical()
                         .id_salt("poe2_top_holdings_scroll")
@@ -793,7 +810,8 @@ impl PoeWealthApp {
                                             ui.label(
                                                 RichText::new(format!(
                                                     "{}  ·  {}",
-                                                    row.category, row.tab_name
+                                                    t_category(lang, &row.category),
+                                                    row.tab_name
                                                 ))
                                                 .font(FontId::proportional(10.5))
                                                 .color(TEXT_MUTED),
@@ -1092,6 +1110,7 @@ impl PoeWealthApp {
     ///   and live Exalted/Divine valuation table.
     pub(super) fn render_poe2_inventory(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
         apply_mode_visuals(ui.ctx(), GameMode::Poe2);
+        let lang = state.config.language;
         let avail_w = ui.available_width().max(320.0);
         let avail_h = ui.available_height().max(380.0);
         let gap = 14.0_f32;
@@ -1100,35 +1119,36 @@ impl PoeWealthApp {
         let div_rate = state.poe2_divine_exalted();
 
         if state.screenshot_consent.is_none() {
+            let consent_phrase = crate::i18n::screenshot_consent_phrase(lang);
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
 
                 // Left Rail: Explains virtual tabs unlock after opt-in consent
                 column_card(ui, left_w, avail_h, |ui| {
                     ui.label(
-                        RichText::new("Virtual tabs (0/0)")
-                            .font(Self::font_semibold(11.5))
-                            .color(TEXT_PRIMARY),
+                        RichText::new(tf(
+                            lang,
+                            "poe2.virtual_tabs",
+                            &[("inc", "0"), ("tot", "0")],
+                        ))
+                        .font(Self::font_semibold(11.5))
+                        .color(TEXT_PRIMARY),
                     );
                     ui.add_space(6.0);
                     ui.add(
                         egui::Label::new(
-                            RichText::new(
-                                "Grinding Gear Games does not yet provide a Path of Exile 2 Stash API endpoint.",
-                            )
-                            .font(FontId::proportional(11.5))
-                            .color(TEXT_MUTED),
+                            RichText::new(t(lang, "poe2.stash_api_missing_body"))
+                                .font(FontId::proportional(11.5))
+                                .color(TEXT_MUTED),
                         )
                         .wrap(),
                     );
                     ui.add_space(8.0);
                     ui.add(
                         egui::Label::new(
-                            RichText::new(
-                                "Enable opt-in offline screenshot import on the right to create your own virtual PoE 2 stash tabs and refresh each tab whenever you provide a screenshot.",
-                            )
-                            .font(FontId::proportional(11.0))
-                            .color(TEXT_SECONDARY),
+                            RichText::new(t(lang, "poe2.stash_api_missing_hint"))
+                                .font(FontId::proportional(11.0))
+                                .color(TEXT_SECONDARY),
                         )
                         .wrap(),
                     );
@@ -1141,24 +1161,22 @@ impl PoeWealthApp {
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.label(
-                                RichText::new("POE 2 STASH API NOT YET AVAILABLE")
+                                RichText::new(t(lang, "poe2.stash_api_missing_title"))
                                     .font(Self::font_semibold(10.5))
                                     .color(POE2_ACCENT),
                             );
                             ui.add_space(6.0);
                             ui.label(
-                                RichText::new("Opt-In Offline Screenshot Stash Import")
+                                RichText::new(t(lang, "poe2.stash_api_missing_sub"))
                                     .font(Self::font_semibold(16.0))
                                     .color(TEXT_PRIMARY),
                             );
                             ui.add_space(8.0);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(
-                                        "Path of Exile 2 does not yet expose an official stash tab API. Until GGG adds stash endpoints, PoE Wealth can parse screenshots that you explicitly point it to (via file picker, drag-and-drop, or paste) so you can create virtual stash tabs, value your items live, and record economy snapshots.",
-                                    )
-                                    .font(FontId::proportional(12.0))
-                                    .color(TEXT_SECONDARY),
+                                    RichText::new(t(lang, "poe2.consent_intro_body"))
+                                        .font(FontId::proportional(12.0))
+                                        .color(TEXT_SECONDARY),
                                 )
                                 .wrap(),
                             );
@@ -1172,7 +1190,7 @@ impl PoeWealthApp {
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
                                     ui.label(
-                                        RichText::new("EXPERIMENTAL FEATURE")
+                                        RichText::new(t(lang, "poe2.experimental_badge"))
                                             .font(Self::font_semibold(10.0))
                                             .color(ACCENT_AMBER),
                                     );
@@ -1180,16 +1198,17 @@ impl PoeWealthApp {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0;
                                         ui.label(
-                                            RichText::new(
-                                                "Offline screenshot parsing is an experimental best-effort feature while PoE 2 lacks a Stash API. If any currency or tab you paste does not parse as expected, please email the screenshot to",
-                                            )
+                                            RichText::new(t(
+                                                lang,
+                                                "poe2.experimental_consent_body",
+                                            ))
                                             .font(FontId::proportional(11.5))
                                             .color(TEXT_SECONDARY),
                                         );
                                         if Self::render_hyperlink_text(
                                             ui,
                                             "dwea@poewealth.cc",
-                                            "Email screenshot feedback to dwea@poewealth.cc (also copies address)",
+                                            t(lang, "poe2.email_feedback_tip"),
                                         ) {
                                             ui.ctx().copy_text("dwea@poewealth.cc".to_string());
                                             ui.ctx().open_url(egui::OpenUrl::new_tab(
@@ -1208,16 +1227,16 @@ impl PoeWealthApp {
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
                                     ui.label(
-                                        RichText::new("LOCAL PRIVACY GUARANTEES")
+                                        RichText::new(t(lang, "poe2.privacy_guarantees"))
                                             .font(Self::font_semibold(10.0))
                                             .color(TEXT_MUTED),
                                     );
                                     ui.add_space(6.0);
-                                    for bullet in [
-                                        "Zero background screen capture, window watching, or game-client hooks.",
-                                        "Reads only the exact screenshot file or pasted image you provide.",
-                                        "100% local offline parsing against cached PoE 2 icons; screenshots are never uploaded.",
-                                        "Saves a local consent file next to session.key and poe-wealth.db; revoke and delete anytime in PoE 2 Settings.",
+                                    for key in [
+                                        "poe2.privacy_b1",
+                                        "poe2.privacy_b2",
+                                        "poe2.privacy_b3",
+                                        "poe2.privacy_b4",
                                     ] {
                                         ui.horizontal_top(|ui| {
                                             ui.label(
@@ -1227,7 +1246,7 @@ impl PoeWealthApp {
                                             );
                                             ui.add(
                                                 egui::Label::new(
-                                                    RichText::new(bullet)
+                                                    RichText::new(t(lang, key))
                                                         .font(FontId::proportional(11.5))
                                                         .color(TEXT_PRIMARY),
                                                 )
@@ -1237,10 +1256,13 @@ impl PoeWealthApp {
                                         ui.add_space(3.0);
                                     }
                                     ui.add_space(6.0);
+                                    let path_s =
+                                        crate::config::screenshot_consent_path().display().to_string();
                                     ui.label(
-                                        RichText::new(format!(
-                                            "Consent artifact path: {}",
-                                            crate::config::screenshot_consent_path().display()
+                                        RichText::new(tf(
+                                            lang,
+                                            "poe2.consent_path",
+                                            &[("path", &path_s)],
                                         ))
                                         .font(Self::font_mono(10.5))
                                         .color(TEXT_MUTED),
@@ -1249,7 +1271,7 @@ impl PoeWealthApp {
 
                             ui.add_space(16.0);
                             ui.label(
-                                RichText::new("Type the exact line below to enable offline screenshot import:")
+                                RichText::new(t(lang, "poe2.consent_prompt"))
                                     .font(Self::font_semibold(12.0))
                                     .color(TEXT_PRIMARY),
                             );
@@ -1262,7 +1284,7 @@ impl PoeWealthApp {
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
                                     ui.label(
-                                        RichText::new(crate::config::SCREENSHOT_CONSENT_PHRASE)
+                                        RichText::new(consent_phrase)
                                             .font(Self::font_mono_bold(12.0))
                                             .color(POE2_ACCENT),
                                     );
@@ -1278,7 +1300,7 @@ impl PoeWealthApp {
                                 ui,
                                 &input_resp,
                                 self.poe2_ui.consent_input.is_empty(),
-                                crate::config::SCREENSHOT_CONSENT_PHRASE,
+                                consent_phrase,
                                 12.0,
                                 6.0,
                             );
@@ -1289,7 +1311,7 @@ impl PoeWealthApp {
                             ui.add_space(10.0);
                             ui.horizontal(|ui| {
                                 let enable_btn = egui::Button::new(
-                                    RichText::new("Enable Screenshot Import")
+                                    RichText::new(t(lang, "poe2.enable_import_btn"))
                                         .font(Self::font_semibold(12.0))
                                         .color(if matched {
                                             Color32::from_rgb(16, 18, 24)
@@ -1322,7 +1344,7 @@ impl PoeWealthApp {
 
                                 if !self.poe2_ui.consent_input.is_empty() && !matched {
                                     ui.label(
-                                        RichText::new("Type the exact phrase above to unlock.")
+                                        RichText::new(t(lang, "poe2.consent_unlock_hint"))
                                             .font(FontId::proportional(11.0))
                                             .color(TEXT_MUTED),
                                     );
@@ -1383,19 +1405,25 @@ impl PoeWealthApp {
                     self.poe2_ui.new_tab_open = false;
                 }
                 toolbar_row(ui, 24.0, |ui| {
+                    let inc_s = included_cnt.to_string();
+                    let tot_s = total_tabs.to_string();
                     ui.label(
-                        RichText::new(format!("Virtual tabs ({included_cnt}/{total_tabs})"))
-                            .font(Self::font_semibold(11.5))
-                            .color(TEXT_PRIMARY),
+                        RichText::new(tf(
+                            lang,
+                            "poe2.virtual_tabs",
+                            &[("inc", &inc_s), ("tot", &tot_s)],
+                        ))
+                        .font(Self::font_semibold(11.5))
+                        .color(TEXT_PRIMARY),
                     );
                     if has_tabs {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             let new_btn = egui::Button::new(
                                 RichText::new(if self.poe2_ui.new_tab_open {
-                                    "Close"
+                                    t(lang, "common.close")
                                 } else {
-                                    "+ New"
+                                    t(lang, "poe2.new_tab_btn")
                                 })
                                 .font(Self::font_semibold(10.5))
                                 .color(POE2_ACCENT),
@@ -1410,7 +1438,7 @@ impl PoeWealthApp {
                             let all_active = !self.poe2_ui.filter_to_selected_tab
                                 && included_cnt == total_tabs;
                             let all_btn = egui::Button::new(
-                                RichText::new("All")
+                                RichText::new(t(lang, "common.all"))
                                     .font(Self::font_semibold(10.5))
                                     .color(if all_active {
                                         TEXT_PRIMARY
@@ -1434,7 +1462,7 @@ impl PoeWealthApp {
                             .min_size(Vec2::new(34.0, 24.0));
                             if ui
                                 .add(all_btn)
-                                .on_hover_text("Select and display all virtual tabs at once")
+                                .on_hover_text(t(lang, "poe2.all_tabs_tip"))
                                 .clicked()
                             {
                                 for t in state.poe2_tabs.iter().filter(|t| !t.included) {
@@ -1460,7 +1488,7 @@ impl PoeWealthApp {
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.label(
-                                RichText::new("NEW VIRTUAL TAB")
+                                RichText::new(t(lang, "poe2.new_virtual_tab"))
                                     .font(Self::font_semibold(9.5))
                                     .color(TEXT_MUTED),
                             );
@@ -1473,26 +1501,30 @@ impl PoeWealthApp {
                                 ui,
                                 &nr,
                                 self.poe2_ui.new_tab_name.is_empty(),
-                                "e.g. Currency, Ritual, Dump",
+                                t(lang, "poe2.new_tab_name_hint"),
                                 11.5,
                                 5.0,
                             );
                             ui.add_space(6.0);
                             egui::ComboBox::from_id_salt("poe2_new_tab_kind_cb")
-                                .selected_text(format!("Tab Type: {}", self.poe2_ui.new_tab_kind))
+                                .selected_text(tf(
+                                    lang,
+                                    "poe2.tab_type_combo",
+                                    &[("kind", &t_category(lang, &self.poe2_ui.new_tab_kind))],
+                                ))
                                 .width(ui.available_width())
                                 .show_ui(ui, |ui| {
                                     for &k in crate::poe2_screenshot::POE2_TAB_KINDS {
                                         ui.selectable_value(
                                             &mut self.poe2_ui.new_tab_kind,
                                             k.to_string(),
-                                            k,
+                                            t_category(lang, k),
                                         );
                                     }
                                 });
                             ui.add_space(6.0);
                             let create_btn = egui::Button::new(
-                                RichText::new("Create Tab")
+                                RichText::new(t(lang, "poe2.create_tab_btn"))
                                     .font(Self::font_semibold(11.0))
                                     .color(Color32::from_rgb(16, 18, 24)),
                             )
@@ -1620,15 +1652,13 @@ impl PoeWealthApp {
                                                 .add_enabled(
                                                     !state.poe2_parsing_screenshot,
                                                     egui::Button::new(
-                                                        RichText::new("Scan")
+                                                        RichText::new(t(lang, "poe2.scan_btn"))
                                                             .font(Self::font_semibold(10.0))
                                                             .color(POE2_ACCENT),
                                                     )
                                                     .min_size(Vec2::new(scan_w, 20.0)),
                                                 )
-                                                .on_hover_text(
-                                                    "Select a screenshot file to update this tab",
-                                                );
+                                                .on_hover_text(t(lang, "poe2.scan_tip"));
                                             if scan_resp.hovered() || scan_resp.clicked() {
                                                 inner_action_interacted = true;
                                             }
@@ -1651,7 +1681,7 @@ impl PoeWealthApp {
                                                     )
                                                     .min_size(Vec2::new(del_w, 20.0)),
                                                 )
-                                                .on_hover_text("Delete virtual tab");
+                                                .on_hover_text(t(lang, "poe2.delete_tab_tip"));
                                             if del_resp.hovered() || del_resp.clicked() {
                                                 inner_action_interacted = true;
                                             }
@@ -1667,15 +1697,19 @@ impl PoeWealthApp {
                                     let scan_meta = tab
                                         .last_scanned_at
                                         .map(|ts| {
-                                            format!(
-                                                "Updated {}",
-                                                ts.with_timezone(&Local).format("%H:%M")
-                                            )
+                                            let tm = ts.with_timezone(&Local).format("%H:%M").to_string();
+                                            tf(lang, "poe2.updated_at", &[("time", &tm)])
                                         })
-                                        .unwrap_or_else(|| "Not scanned".to_string());
-                                    let meta_txt = format!(
-                                        "{}  ·  {} items  ·  {}",
-                                        tab.tab_kind, item_cnt, scan_meta
+                                        .unwrap_or_else(|| t(lang, "poe2.not_scanned").to_string());
+                                    let cnt_s = item_cnt.to_string();
+                                    let meta_txt = tf(
+                                        lang,
+                                        "poe2.tab_meta_row",
+                                        &[
+                                            ("kind", &t_category(lang, &tab.tab_kind)),
+                                            ("count", &cnt_s),
+                                            ("scan", &scan_meta),
+                                        ],
                                     );
                                     let (meta_rect, meta_resp) = ui.allocate_exact_size(
                                         Vec2::new(card_inner_w, 16.0),
@@ -1786,21 +1820,25 @@ impl PoeWealthApp {
                             if let Some(ref tgt) = active_target {
                                 ui.label(
                                     RichText::new(if wide_row1 {
-                                        "Tab Type Selection"
+                                        t(lang, "poe2.tab_type_selection")
                                     } else {
-                                        "Tab Type"
+                                        t(lang, "poe2.tab_type_short")
                                     })
                                     .font(Self::font_semibold(11.0))
                                     .color(TEXT_SECONDARY),
                                 );
                                 let mut cur_kind = tgt.tab_kind.clone();
                                 egui::ComboBox::from_id_salt("poe2_active_tab_kind_cb")
-                                    .selected_text(cur_kind.as_str())
+                                    .selected_text(t_category(lang, cur_kind.as_str()))
                                     .width(if wide_row1 { 108.0 } else { 96.0 })
                                     .show_ui(ui, |ui| {
                                         for &k in crate::poe2_screenshot::POE2_TAB_KINDS {
                                             if ui
-                                                .selectable_value(&mut cur_kind, k.to_string(), k)
+                                                .selectable_value(
+                                                    &mut cur_kind,
+                                                    k.to_string(),
+                                                    t_category(lang, k),
+                                                )
                                                 .changed()
                                             {
                                                 self.handle.send(
@@ -1815,7 +1853,7 @@ impl PoeWealthApp {
                                     });
                             } else {
                                 ui.label(
-                                    RichText::new("Create a virtual tab on the left to begin")
+                                    RichText::new(t(lang, "poe2.create_tab_hint"))
                                         .font(FontId::proportional(11.5))
                                         .color(TEXT_MUTED),
                                 );
@@ -1823,9 +1861,9 @@ impl PoeWealthApp {
 
                             let capture_btn = egui::Button::new(
                                 RichText::new(if capturing {
-                                    "Capturing..."
+                                    t(lang, "poe2.capturing")
                                 } else {
-                                    "Capture Area"
+                                    t(lang, "poe2.capture_area_btn")
                                 })
                                 .font(Self::font_semibold(11.5))
                                 .color(if has_target && !busy {
@@ -1842,9 +1880,7 @@ impl PoeWealthApp {
                             .min_size(Vec2::new(98.0, bar_h));
                             if ui
                                 .add_enabled(has_target && !busy, capture_btn)
-                                .on_hover_text(
-                                    "Select a region over Path of Exile 2, save it to your Screenshots folder, and scan it offline",
-                                )
+                                .on_hover_text(t(lang, "poe2.capture_area_tip"))
                                 .clicked()
                             {
                                 if capture_allowed {
@@ -1864,9 +1900,9 @@ impl PoeWealthApp {
 
                             let import_btn = egui::Button::new(
                                 RichText::new(if wide_row1 {
-                                    "Import Screenshot"
+                                    t(lang, "poe2.import_screenshot_btn")
                                 } else {
-                                    "Import"
+                                    t(lang, "common.import")
                                 })
                                 .font(Self::font_semibold(11.5))
                                 .color(if has_target && !busy {
@@ -1887,7 +1923,7 @@ impl PoeWealthApp {
                             .min_size(Vec2::new(if wide_row1 { 122.0 } else { 66.0 }, bar_h));
                             if ui
                                 .add_enabled(has_target && !busy, import_btn)
-                                .on_hover_text("Choose a PoE 2 stash screenshot PNG/JPG to parse offline")
+                                .on_hover_text(t(lang, "poe2.import_screenshot_tip"))
                                 .clicked()
                             {
                                 if let Some(ref tgt) = active_target {
@@ -1902,13 +1938,13 @@ impl PoeWealthApp {
                                 .add_enabled(
                                     has_target && !busy,
                                     egui::Button::new(if wide_row1 {
-                                        "Paste (Ctrl+V)"
+                                        t(lang, "poe2.paste_btn")
                                     } else {
-                                        "Paste"
+                                        t(lang, "poe2.paste_short")
                                     })
                                     .min_size(Vec2::new(if wide_row1 { 96.0 } else { 56.0 }, bar_h)),
                                 )
-                                .on_hover_text("Parse a screenshot currently copied to your clipboard")
+                                .on_hover_text(t(lang, "poe2.paste_tip"))
                                 .clicked()
                             {
                                 if let Some(ref tgt) = active_target {
@@ -1923,11 +1959,15 @@ impl PoeWealthApp {
                                 .add_enabled(
                                     has_target,
                                     egui::Button::new(if self.poe2_ui.manual_add_open {
-                                        if wide_row1 { "Hide Add Item" } else { "Hide" }
+                                        if wide_row1 {
+                                            t(lang, "poe2.hide_add_item")
+                                        } else {
+                                            t(lang, "common.hide")
+                                        }
                                     } else if wide_row1 {
-                                        "+ Add Item"
+                                        t(lang, "poe2.add_item_btn")
                                     } else {
-                                        "+ Item"
+                                        t(lang, "poe2.add_item_short")
                                     })
                                     .min_size(Vec2::new(if wide_row1 { 86.0 } else { 60.0 }, bar_h)),
                                 )
@@ -1940,9 +1980,9 @@ impl PoeWealthApp {
                                 let can_snap = !state.poe2_priced_items.is_empty();
                                 let snap_btn = egui::Button::new(
                                     RichText::new(if wide_row1 {
-                                        "Take Snapshot"
+                                        t(lang, "snapshots.take_snapshot")
                                     } else {
-                                        "Snapshot"
+                                        t(lang, "poe2.snapshot_short")
                                     })
                                     .font(Self::font_semibold(11.0))
                                     .color(if can_snap { POE2_ACCENT } else { TEXT_MUTED }),
@@ -1970,7 +2010,7 @@ impl PoeWealthApp {
                                     ui.set_min_width(ui.available_width());
                                     ui.horizontal(|ui| {
                                         ui.label(
-                                            RichText::new("ALLOW INTERACTIVE SCREEN AREA CAPTURE?")
+                                            RichText::new(t(lang, "poe2.capture_perm_title"))
                                                 .font(Self::font_semibold(10.5))
                                                 .color(POE2_ACCENT),
                                         );
@@ -1978,7 +2018,7 @@ impl PoeWealthApp {
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
                                                 let cancel_btn = egui::Button::new(
-                                                    RichText::new("Cancel")
+                                                    RichText::new(t(lang, "common.cancel"))
                                                         .font(FontId::proportional(11.0))
                                                         .color(TEXT_SECONDARY),
                                                 )
@@ -1989,7 +2029,7 @@ impl PoeWealthApp {
                                                         false;
                                                 }
                                                 let allow_btn = egui::Button::new(
-                                                    RichText::new("Allow & Capture Area")
+                                                    RichText::new(t(lang, "poe2.allow_capture_btn"))
                                                         .font(Self::font_semibold(11.0))
                                                         .color(Color32::from_rgb(16, 18, 24)),
                                                 )
@@ -2015,10 +2055,14 @@ impl PoeWealthApp {
                                         );
                                     });
                                     ui.add_space(4.0);
+                                    let dir_s = crate::poe2_screenshot::default_screenshots_dir()
+                                        .display()
+                                        .to_string();
                                     ui.label(
-                                        RichText::new(format!(
-                                            "When you click Capture Area, PoE Wealth minimizes briefly so Path of Exile 2 is visible, lets you select and confirm a stash area, saves the PNG into {} (like a normal screenshot), and immediately scans it offline. Nothing is ever captured automatically or uploaded. Saved locally in screenshot-consent.json and revocable anytime in Settings.",
-                                            crate::poe2_screenshot::default_screenshots_dir().display()
+                                        RichText::new(tf(
+                                            lang,
+                                            "poe2.capture_perm_body_dir",
+                                            &[("dir", &dir_s)],
                                         ))
                                         .font(FontId::proportional(10.8))
                                         .color(TEXT_SECONDARY),
@@ -2033,9 +2077,13 @@ impl PoeWealthApp {
                                 ui.add_space(6.0);
                                 toolbar_row(ui, bar_h, |ui| {
                                     ui.label(
-                                        RichText::new(format!("Add to \"{}\":", tgt.name))
-                                            .font(Self::font_semibold(11.0))
-                                            .color(TEXT_SECONDARY),
+                                        RichText::new(tf(
+                                            lang,
+                                            "poe2.add_to_tab",
+                                            &[("tab", &tgt.name)],
+                                        ))
+                                        .font(Self::font_semibold(11.0))
+                                        .color(TEXT_SECONDARY),
                                     );
                                     let qr = ui.add(
                                         egui::TextEdit::singleline(
@@ -2054,13 +2102,13 @@ impl PoeWealthApp {
                                     ui.add(
                                         egui::DragValue::new(&mut self.poe2_ui.manual_item_qty)
                                             .range(1..=999_999)
-                                            .prefix("Qty "),
+                                            .prefix(t(lang, "poe2.qty_prefix")),
                                     );
                                     let can_add = !self.poe2_ui.manual_item_query.trim().is_empty();
                                     if ui
                                         .add_enabled(
                                             can_add,
-                                            egui::Button::new("Add")
+                                            egui::Button::new(t(lang, "common.add"))
                                                 .min_size(Vec2::new(54.0, bar_h)),
                                         )
                                         .clicked()
@@ -2129,31 +2177,36 @@ impl PoeWealthApp {
 
                         // Filter & unit strip (unified fixed-height vertically centered toolbar)
                         let inner_w = ui.available_width();
-                        let search_w = (inner_w - 490.0).clamp(150.0, 290.0);
+                        let cat_cb_w = if lang == AppLanguage::English { 134.0 } else { 150.0 };
+                        let search_w = (inner_w - 490.0).clamp(140.0, 290.0);
                         toolbar_row(ui, bar_h, |ui| {
                             render_search_input_with_actions(
                                 ui,
                                 "poe2_stash_search_input",
                                 &mut self.poe2_ui.stash_search,
-                                "Filter item, rune, essence...",
+                                t(lang, "poe2.filter_placeholder"),
                                 search_w,
                                 bar_h,
                             );
                             egui::ComboBox::from_id_salt("poe2_filter_cat_cb")
-                                .selected_text(format!("Category: {}", self.poe2_ui.stash_category))
-                                .width(134.0)
+                                .selected_text(tf(
+                                    lang,
+                                    "stash.category_filter",
+                                    &[("cat", &t_category(lang, &self.poe2_ui.stash_category))],
+                                ))
+                                .width(cat_cb_w)
                                 .show_ui(ui, |ui| {
                                     for &c in POE2_STASH_CATEGORIES {
                                         ui.selectable_value(
                                             &mut self.poe2_ui.stash_category,
                                             c.to_string(),
-                                            c,
+                                            t_category(lang, c),
                                         );
                                     }
                                 });
                             if toolbar_toggle_pill(
                                 ui,
-                                "Selected Tab",
+                                t(lang, "poe2.selected_tab_btn"),
                                 self.poe2_ui.filter_to_selected_tab,
                                 bar_h,
                                 ModeTheme::poe2(),
@@ -2162,7 +2215,7 @@ impl PoeWealthApp {
                             }
                             if toolbar_toggle_pill(
                                 ui,
-                                "All Tabs",
+                                t(lang, "poe2.all_tabs_btn"),
                                 !self.poe2_ui.filter_to_selected_tab,
                                 bar_h,
                                 ModeTheme::poe2(),
@@ -2173,7 +2226,7 @@ impl PoeWealthApp {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 if toolbar_toggle_pill(
                                     ui,
-                                    "Exalted",
+                                    t(lang, "common.exalted"),
                                     self.poe2_ui.table_unit == Poe2CurrencyUnit::Exalted,
                                     bar_h,
                                     ModeTheme::poe2(),
@@ -2182,7 +2235,7 @@ impl PoeWealthApp {
                                 }
                                 if toolbar_toggle_pill(
                                     ui,
-                                    "Divine",
+                                    t(lang, "common.divine"),
                                     self.poe2_ui.table_unit == Poe2CurrencyUnit::Divine,
                                     bar_h,
                                     ModeTheme::poe2(),
@@ -2204,9 +2257,13 @@ impl PoeWealthApp {
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
                                     ui.label(
-                                        RichText::new(format!(
-                                            "Drop screenshot to scan offline into \"{}\" ({})",
-                                            tgt.name, tgt.tab_kind
+                                        RichText::new(tf(
+                                            lang,
+                                            "poe2.drop_banner",
+                                            &[
+                                                ("tab", &tgt.name),
+                                                ("kind", &t_category(lang, &tgt.tab_kind)),
+                                            ],
                                         ))
                                         .font(Self::font_semibold(12.0))
                                         .color(POE2_ACCENT),
@@ -2225,11 +2282,9 @@ impl PoeWealthApp {
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
                                 ui.label(
-                                    RichText::new(
-                                        "Parsing screenshot offline against cached PoE 2 icons...",
-                                    )
-                                    .font(Self::font_semibold(11.5))
-                                    .color(POE2_ACCENT),
+                                    RichText::new(t(lang, "poe2.parsing_offline"))
+                                        .font(Self::font_semibold(11.5))
+                                        .color(POE2_ACCENT),
                                 );
                             });
                     } else if let Some(ref err) = state.poe2_parse_error {
@@ -2262,25 +2317,33 @@ impl PoeWealthApp {
                                 .iter()
                                 .find(|t| t.id == self.poe2_ui.review_tab_id)
                                 .map(|t| t.name.clone())
-                                .unwrap_or_else(|| "Selected Tab".to_string());
+                                .unwrap_or_else(|| t(lang, "poe2.selected_tab_btn").to_string());
 
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
-                                    RichText::new(format!(
-                                        "VERIFY SCREENSHOT -> {}",
-                                        target_tab_name
+                                    RichText::new(tf(
+                                        lang,
+                                        "poe2.verify_screenshot",
+                                        &[("tab", &target_tab_name)],
                                     ))
                                     .font(Self::font_semibold(11.0))
                                     .color(POE2_ACCENT),
                                 );
+                                let slots_s = self.poe2_ui.review_detected_slots.to_string();
+                                let matched_s = self.poe2_ui.review_rows.len().to_string();
+                                let icons_s = self.poe2_ui.review_template_count.to_string();
+                                let ms_s = self.poe2_ui.review_elapsed_ms.to_string();
                                 ui.label(
-                                    RichText::new(format!(
-                                        "{}  ·  {} occupied slots  ·  {} matched ({} icons, {}ms)",
-                                        self.poe2_ui.review_source,
-                                        self.poe2_ui.review_detected_slots,
-                                        self.poe2_ui.review_rows.len(),
-                                        self.poe2_ui.review_template_count,
-                                        self.poe2_ui.review_elapsed_ms
+                                    RichText::new(tf(
+                                        lang,
+                                        "poe2.review_stats",
+                                        &[
+                                            ("src", &self.poe2_ui.review_source),
+                                            ("slots", &slots_s),
+                                            ("matched", &matched_s),
+                                            ("icons", &icons_s),
+                                            ("ms", &ms_s),
+                                        ],
                                     ))
                                     .font(Self::font_mono(10.5))
                                     .color(TEXT_MUTED),
@@ -2292,7 +2355,7 @@ impl PoeWealthApp {
                                         let can_apply = self.poe2_ui.review_quality_warning.is_none()
                                             || !self.poe2_ui.review_rows.is_empty();
                                         let apply_btn = egui::Button::new(
-                                            RichText::new("Apply to Tab")
+                                            RichText::new(t(lang, "poe2.apply_to_tab"))
                                                 .font(Self::font_semibold(11.5))
                                                 .color(if can_apply {
                                                     Color32::from_rgb(16, 18, 24)
@@ -2344,7 +2407,7 @@ impl PoeWealthApp {
                                         }
                                         if ui
                                             .add(
-                                                egui::Button::new("Discard")
+                                                egui::Button::new(t(lang, "common.discard"))
                                                     .min_size(Vec2::new(68.0, 26.0)),
                                             )
                                             .clicked()
@@ -2354,7 +2417,7 @@ impl PoeWealthApp {
                                         }
                                         ui.checkbox(
                                             &mut self.poe2_ui.review_take_snapshot,
-                                            RichText::new("Record snapshot")
+                                            RichText::new(t(lang, "poe2.record_snapshot"))
                                                 .font(FontId::proportional(11.0))
                                                 .color(TEXT_SECONDARY),
                                         );
@@ -2372,11 +2435,9 @@ impl PoeWealthApp {
                                     .show(ui, |ui| {
                                         ui.set_min_width(ui.available_width());
                                         ui.label(
-                                            RichText::new(
-                                                "SCAN QUALITY CHECK FAILED · ITEMS REJECTED",
-                                            )
-                                            .font(Self::font_semibold(10.5))
-                                            .color(ACCENT_RED),
+                                            RichText::new(t(lang, "poe2.quality_failed"))
+                                                .font(Self::font_semibold(10.5))
+                                                .color(ACCENT_RED),
                                         );
                                         ui.add_space(2.0);
                                         ui.label(
@@ -2391,21 +2452,19 @@ impl PoeWealthApp {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 ui.label(
-                                    RichText::new("Experimental:")
+                                    RichText::new(t(lang, "poe2.experimental_prefix"))
                                         .font(Self::font_semibold(10.5))
                                         .color(ACCENT_AMBER),
                                 );
                                 ui.label(
-                                    RichText::new(
-                                        "best-effort local parsing. If any currency here is misread or missing, email the screenshot to",
-                                    )
-                                    .font(FontId::proportional(10.5))
-                                    .color(TEXT_MUTED),
+                                    RichText::new(t(lang, "poe2.experimental_review_note"))
+                                        .font(FontId::proportional(10.5))
+                                        .color(TEXT_MUTED),
                                 );
                                 if Self::render_hyperlink_text(
                                     ui,
                                     "dwea@poewealth.cc",
-                                    "Email screenshot feedback to dwea@poewealth.cc (also copies address)",
+                                    t(lang, "poe2.email_feedback_tip"),
                                 ) {
                                     ui.ctx().copy_text("dwea@poewealth.cc".to_string());
                                     ui.ctx().open_url(egui::OpenUrl::new_tab(
@@ -2508,9 +2567,9 @@ impl PoeWealthApp {
                                                         .review_quality_warning
                                                         .is_some()
                                                     {
-                                                        "Scanned items were rejected because the screenshot did not match this tab layout. Discard, switch the tab layout above, and re-import the matching screenshot."
+                                                        t(lang, "poe2.review_rejected_empty")
                                                     } else {
-                                                        "No items matched automatically. Add items manually below or try another layout kind for this tab."
+                                                        t(lang, "poe2.review_no_matches")
                                                     };
                                                     ui.label(
                                                         RichText::new(empty_msg)
@@ -2654,7 +2713,7 @@ impl PoeWealthApp {
                                                 ui,
                                                 &ar,
                                                 self.poe2_ui.review_add_query.is_empty(),
-                                                "Add missed item...",
+                                                t(lang, "poe2.add_missed_placeholder"),
                                                 11.0,
                                                 5.0,
                                             );
@@ -2668,7 +2727,7 @@ impl PoeWealthApp {
                                             if ui
                                                 .add_enabled(
                                                     !self.poe2_ui.review_add_query.trim().is_empty(),
-                                                    egui::Button::new("+ Add Row"),
+                                                    egui::Button::new(t(lang, "poe2.add_row_btn")),
                                                 )
                                                 .clicked()
                                             {
@@ -2760,14 +2819,19 @@ impl PoeWealthApp {
                         let filtered_total_ex = self.poe2_ui.stash_filtered_total_ex;
 
                         column_card(ui, right_w, main_card_h, |ui| {
+                            let fc_s = filtered_count.to_string();
                             let scope_label = if self.poe2_ui.filter_to_selected_tab {
                                 if let Some(ref tgt) = active_target {
-                                    format!("STASH ITEMS · {} ({filtered_count})", tgt.name)
+                                    tf(
+                                        lang,
+                                        "poe2.stash_items_tab_hdr",
+                                        &[("tab", &tgt.name), ("count", &fc_s)],
+                                    )
                                 } else {
-                                    format!("STASH ITEMS ({filtered_count})")
+                                    tf(lang, "poe2.stash_items_hdr", &[("count", &fc_s)])
                                 }
                             } else {
-                                format!("STASH ITEMS · ALL TABS ({filtered_count})")
+                                tf(lang, "poe2.stash_items_all_hdr", &[("count", &fc_s)])
                             };
                             ui.horizontal(|ui| {
                                 ui.label(
@@ -2778,15 +2842,17 @@ impl PoeWealthApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        let sum_txt = match self.poe2_ui.table_unit {
+                                        let val_s = match self.poe2_ui.table_unit {
                                             Poe2CurrencyUnit::Divine => {
-                                                format!("Total: {:.2} div", filtered_total_ex / div_rate)
+                                                format!("{:.2} div", filtered_total_ex / div_rate)
                                             }
                                             Poe2CurrencyUnit::Exalted => format!(
-                                                "Total: {} ex",
+                                                "{} ex",
                                                 crate::tracker::format_grouped_int(filtered_total_ex)
                                             ),
                                         };
+                                        let sum_txt =
+                                            tf(lang, "poe2.total_lbl", &[("val", &val_s)]);
                                         ui.label(
                                             RichText::new(sum_txt)
                                                 .font(Self::font_mono_bold(11.5))
@@ -2839,7 +2905,7 @@ impl PoeWealthApp {
                                             ui,
                                             item_col_w,
                                             16.0,
-                                            RichText::new("ITEM")
+                                            RichText::new(t(lang, "overview.col_item"))
                                                 .font(Self::font_semibold(10.0))
                                                 .color(TEXT_MUTED),
                                         );
@@ -2847,7 +2913,7 @@ impl PoeWealthApp {
                                             ui,
                                             cat_w,
                                             16.0,
-                                            RichText::new("CATEGORY")
+                                            RichText::new(t(lang, "overview.col_category"))
                                                 .font(Self::font_semibold(10.0))
                                                 .color(TEXT_MUTED),
                                         );
@@ -2855,34 +2921,34 @@ impl PoeWealthApp {
                                             ui,
                                             tab_w,
                                             16.0,
-                                            RichText::new("TAB")
+                                            RichText::new(t(lang, "overview.col_tab"))
                                                 .font(Self::font_semibold(10.0))
                                                 .color(TEXT_MUTED),
                                         );
                                         right_aligned_slot(ui, qty_w, 16.0, |ui| {
                                             ui.label(
-                                                RichText::new("QTY")
+                                                RichText::new(t(lang, "overview.col_qty"))
                                                     .font(Self::font_semibold(10.0))
                                                     .color(TEXT_MUTED),
                                             );
                                         });
                                         right_aligned_slot(ui, unit_w, 16.0, |ui| {
                                             ui.label(
-                                                RichText::new("UNIT")
+                                                RichText::new(t(lang, "overview.col_unit"))
                                                     .font(Self::font_semibold(10.0))
                                                     .color(TEXT_MUTED),
                                             );
                                         });
                                         right_aligned_slot(ui, total_w, 16.0, |ui| {
                                             ui.label(
-                                                RichText::new("TOTAL")
+                                                RichText::new(t(lang, "overview.col_total"))
                                                     .font(Self::font_semibold(10.0))
                                                     .color(TEXT_MUTED),
                                             );
                                         });
                                         right_aligned_slot(ui, del_w, 16.0, |ui| {
                                             ui.label(
-                                                RichText::new("DEL")
+                                                RichText::new(t(lang, "overview.col_del"))
                                                     .font(Self::font_semibold(10.0))
                                                     .color(TEXT_MUTED),
                                             );
@@ -2896,47 +2962,54 @@ impl PoeWealthApp {
                                     let hint = if self.poe2_ui.filter_to_selected_tab {
                                         if let Some(ref tgt) = active_target {
                                             if !tgt.included {
-                                                format!(
-                                                    "Tab \"{}\" is unchecked on the left and excluded from valuation. Check its box to display its items.",
-                                                    tgt.name
+                                                tf(
+                                                    lang,
+                                                    "poe2.empty_tab_unchecked",
+                                                    &[("tab", &tgt.name)],
                                                 )
                                             } else {
-                                                format!(
-                                                    "Drop a PoE 2 stash screenshot here, click Import Screenshot, or press Ctrl+V to scan into \"{}\".",
-                                                    tgt.name
+                                                tf(
+                                                    lang,
+                                                    "poe2.empty_drop_into_tab",
+                                                    &[("tab", &tgt.name)],
                                                 )
                                             }
                                         } else {
-                                            "Create a virtual tab on the left, then import or paste a PoE 2 stash screenshot.".to_string()
+                                            t(lang, "poe2.empty_create_tab").to_string()
                                         }
                                     } else if let Some(ref tgt) = active_target {
-                                        format!(
-                                            "Drop a PoE 2 stash screenshot here, click Import Screenshot, or press Ctrl+V to scan into \"{}\".",
-                                            tgt.name
+                                        tf(
+                                            lang,
+                                            "poe2.empty_drop_into_tab",
+                                            &[("tab", &tgt.name)],
                                         )
                                     } else {
-                                        "Create a virtual tab on the left, then import or paste a PoE 2 stash screenshot.".to_string()
+                                        t(lang, "poe2.empty_create_tab").to_string()
                                     };
                                     ui.label(RichText::new(hint).color(TEXT_MUTED));
                                     ui.add_space(10.0);
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0;
                                         ui.label(
-                                            RichText::new("Experimental feature:")
-                                                .font(Self::font_semibold(10.5))
-                                                .color(ACCENT_AMBER),
+                                            RichText::new(t(
+                                                lang,
+                                                "poe2.experimental_feature_prefix",
+                                            ))
+                                            .font(Self::font_semibold(10.5))
+                                            .color(ACCENT_AMBER),
                                         );
                                         ui.label(
-                                            RichText::new(
-                                                "best-effort local parsing. If any currency you paste does not parse as expected, email the screenshot to",
-                                            )
+                                            RichText::new(t(
+                                                lang,
+                                                "poe2.experimental_footer_note",
+                                            ))
                                             .font(FontId::proportional(10.5))
                                             .color(TEXT_MUTED),
                                         );
                                         if Self::render_hyperlink_text(
                                             ui,
                                             "dwea@poewealth.cc",
-                                            "Email screenshot feedback to dwea@poewealth.cc (also copies address)",
+                                            t(lang, "poe2.email_feedback_tip"),
                                         ) {
                                             ui.ctx().copy_text("dwea@poewealth.cc".to_string());
                                             ui.ctx().open_url(egui::OpenUrl::new_tab(
@@ -3056,11 +3129,12 @@ impl PoeWealthApp {
                                                                 ui,
                                                                 cat_w,
                                                                 22.0,
-                                                                RichText::new(&row.category)
-                                                                    .font(FontId::proportional(
-                                                                        11.0,
-                                                                    ))
-                                                                    .color(TEXT_MUTED),
+                                                                RichText::new(t_category(
+                                                                    lang,
+                                                                    &row.category,
+                                                                ))
+                                                                .font(FontId::proportional(11.0))
+                                                                .color(TEXT_MUTED),
                                                             );
                                                             render_left_col(
                                                                 ui,
@@ -3132,9 +3206,10 @@ impl PoeWealthApp {
                                                                                 )
                                                                                 .color(TEXT_MUTED),
                                                                         )
-                                                                        .on_hover_text(
-                                                                            "Remove item from tab",
-                                                                        )
+                                                                        .on_hover_text(t(
+                                                                            lang,
+                                                                            "poe2.remove_item_tip",
+                                                                        ))
                                                                         .clicked()
                                                                     {
                                                                         self.handle.send(
@@ -3162,6 +3237,7 @@ impl PoeWealthApp {
     /// and interactive Item Flow & Held Items breakdown.
     pub(super) fn render_poe2_snapshots(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
         apply_mode_visuals(ui.ctx(), GameMode::Poe2);
+        let lang = state.config.language;
         let avail_w = (ui.available_width() - 2.0).max(320.0);
         let snap_btn_size = Vec2::new(112.0, 24.0);
         let div_rate = state.poe2_divine_exalted();
@@ -3195,14 +3271,14 @@ impl PoeWealthApp {
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     ui.label(
-                        RichText::new("FULL-ECONOMY SNAPSHOTS")
+                        RichText::new(t(lang, "snapshots.header"))
                             .font(Self::font_semibold(10.0))
                             .color(TEXT_MUTED),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         let snap_btn = egui::Button::new(
-                            RichText::new("Take Snapshot")
+                            RichText::new(t(lang, "snapshots.take_snapshot"))
                                 .font(Self::font_semibold(11.5))
                                 .color(if can_take_snap { POE2_ACCENT } else { TEXT_MUTED }),
                         )
@@ -3219,9 +3295,7 @@ impl PoeWealthApp {
                         .min_size(snap_btn_size);
                         if ui
                             .add_enabled(can_take_snap, snap_btn)
-                            .on_disabled_hover_text(
-                                "Populate at least one virtual PoE 2 stash tab first",
-                            )
+                            .on_disabled_hover_text(t(lang, "snapshots.poe2_populate_tab_first"))
                             .clicked()
                         {
                             self.handle.send(TrackerCommand::TakePoe2Snapshot);
@@ -3231,10 +3305,20 @@ impl PoeWealthApp {
             );
             ui.add_space(8.0);
             let last_sign = if latest_delta_div >= 0.0 { "+" } else { "" };
+            let cnt_s = state.poe2_snapshots.len().to_string();
+            let last_s = format!("{last_sign}{latest_delta_div:.2}");
+            let best_s = format!("{best_gain_div:.2}");
+            let rate_s = format!("{rate_div_hr:.2}");
             ui.label(
-                RichText::new(format!(
-                    "Snapshots: {}   |   Last: {last_sign}{latest_delta_div:.2} div   |   Best Gain: +{best_gain_div:.2} div   |   Rate: {rate_div_hr:.2} div/hr",
-                    state.poe2_snapshots.len()
+                RichText::new(tf(
+                    lang,
+                    "snapshots.poe2_summary_bar",
+                    &[
+                        ("count", &cnt_s),
+                        ("last", &last_s),
+                        ("best", &best_s),
+                        ("rate", &rate_s),
+                    ],
                 ))
                 .font(Self::font_mono(11.0))
                 .color(TEXT_SECONDARY),
@@ -3259,15 +3343,19 @@ impl PoeWealthApp {
             column_card(ui, left_w, list_h, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("SNAPSHOTS (NEWEST FIRST)")
+                        RichText::new(t(lang, "snapshots.list_title"))
                             .font(Self::font_semibold(10.5))
                             .color(TEXT_MUTED),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            RichText::new(format!("League: {}", state.config.poe2_league))
-                                .font(FontId::proportional(10.0))
-                                .color(TEXT_MUTED),
+                            RichText::new(tf(
+                                lang,
+                                "snapshots.poe2_league_lbl",
+                                &[("league", &state.config.poe2_league)],
+                            ))
+                            .font(FontId::proportional(10.0))
+                            .color(TEXT_MUTED),
                         );
                     });
                 });
@@ -3276,11 +3364,9 @@ impl PoeWealthApp {
                     ui.add_space(28.0);
                     ui.vertical_centered(|ui| {
                         ui.label(
-                            RichText::new(
-                                "No PoE 2 snapshots recorded yet. Import a stash screenshot or click Take Snapshot.",
-                            )
-                            .font(FontId::proportional(11.5))
-                            .color(TEXT_MUTED),
+                            RichText::new(t(lang, "snapshots.poe2_empty"))
+                                .font(FontId::proportional(11.5))
+                                .color(TEXT_MUTED),
                         );
                     });
                 } else {
@@ -3362,7 +3448,10 @@ impl PoeWealthApp {
                                                                         .font(Self::font_mono(10.0))
                                                                         .color(TEXT_MUTED),
                                                                 )
-                                                                .on_hover_text("Delete snapshot")
+                                                                .on_hover_text(t(
+                                                                    lang,
+                                                                    "snapshots.delete_short_tip",
+                                                                ))
                                                                 .clicked()
                                                             {
                                                                 self.handle.send(
@@ -3382,14 +3471,22 @@ impl PoeWealthApp {
                                                     );
                                                 });
                                                 ui.horizontal(|ui| {
+                                                    let div_s = format!("{tot_div:.2}");
+                                                    let ex_s = crate::tracker::format_grouped_int(
+                                                        snap.total_exalted,
+                                                    );
+                                                    let st_s = snap.item_count.to_string();
+                                                    let ch_s = snap.flows.len().to_string();
                                                     ui.label(
-                                                        RichText::new(format!(
-                                                            "{tot_div:.2} div ({} ex)  ·  {} stacks  ·  {} changes",
-                                                            crate::tracker::format_grouped_int(
-                                                                snap.total_exalted
-                                                            ),
-                                                            snap.item_count,
-                                                            snap.flows.len()
+                                                        RichText::new(tf(
+                                                            lang,
+                                                            "snapshots.poe2_card_meta",
+                                                            &[
+                                                                ("div", &div_s),
+                                                                ("ex", &ex_s),
+                                                                ("stacks", &st_s),
+                                                                ("changes", &ch_s),
+                                                            ],
                                                         ))
                                                         .font(Self::font_mono(10.5))
                                                         .color(TEXT_SECONDARY),
@@ -3423,16 +3520,25 @@ impl PoeWealthApp {
                         let ts = snap
                             .timestamp
                             .with_timezone(&Local)
-                            .format("%b %d, %H:%M");
+                            .format("%b %d, %H:%M")
+                            .to_string();
+                        let div_s =
+                            format!("{:.2}", snap.total_exalted / snap.divine_exalted.max(1.0));
+                        let ex_s = crate::tracker::format_grouped_int(snap.total_exalted);
+                        let ch_s = snap.flows.len().to_string();
                         (
                             format!("{sign}{d_div:.2} div"),
                             col,
-                            format!(
-                                "{ts}  ·  {}  |  Net Worth: {:.2} div ({} ex)  |  {} item changes",
-                                snap.league,
-                                snap.total_exalted / snap.divine_exalted.max(1.0),
-                                crate::tracker::format_grouped_int(snap.total_exalted),
-                                snap.flows.len()
+                            tf(
+                                lang,
+                                "snapshots.poe2_diff_meta",
+                                &[
+                                    ("ts", &ts),
+                                    ("league", &snap.league),
+                                    ("div", &div_s),
+                                    ("ex", &ex_s),
+                                    ("changes", &ch_s),
+                                ],
                             ),
                             snap.flows.len(),
                             snap.items.len(),
@@ -3441,8 +3547,7 @@ impl PoeWealthApp {
                         (
                             "+0.00 div".to_string(),
                             TEXT_MUTED,
-                            "No snapshot selected  |  Net Worth: 0 ex  |  0 item changes"
-                                .to_string(),
+                            t(lang, "snapshots.poe2_diff_none").to_string(),
                             0,
                             0,
                         )
@@ -3450,7 +3555,7 @@ impl PoeWealthApp {
 
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("ECONOMY DIFF BREAKDOWN")
+                        RichText::new(t(lang, "snapshots.diff_title"))
                             .font(Self::font_semibold(10.5))
                             .color(TEXT_MUTED),
                     );
@@ -3472,9 +3577,11 @@ impl PoeWealthApp {
 
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
+                    let fc_s = flow_cnt.to_string();
+                    let ic_s = item_cnt.to_string();
                     if poe2_subtab_button(
                         ui,
-                        &format!("Item Flow ({flow_cnt})"),
+                        &tf(lang, "snapshots.tab_item_flow", &[("count", &fc_s)]),
                         self.poe2_ui.snapshot_diff_tab == SnapshotDiffTab::ItemFlow,
                         24.0,
                     ) {
@@ -3482,7 +3589,7 @@ impl PoeWealthApp {
                     }
                     if poe2_subtab_button(
                         ui,
-                        &format!("Snapshot Items ({item_cnt})"),
+                        &tf(lang, "snapshots.tab_snapshot_items", &[("count", &ic_s)]),
                         self.poe2_ui.snapshot_diff_tab == SnapshotDiffTab::PriceChanges,
                         24.0,
                     ) {
@@ -3545,9 +3652,12 @@ impl PoeWealthApp {
                                                                 .color(TEXT_PRIMARY),
                                                         );
                                                         ui.label(
-                                                            RichText::new(&fl.category)
-                                                                .font(FontId::proportional(10.0))
-                                                                .color(TEXT_MUTED),
+                                                            RichText::new(t_category(
+                                                                lang,
+                                                                &fl.category,
+                                                            ))
+                                                            .font(FontId::proportional(10.0))
+                                                            .color(TEXT_MUTED),
                                                         );
                                                         ui.with_layout(
                                                             egui::Layout::right_to_left(
@@ -3577,13 +3687,18 @@ impl PoeWealthApp {
                                                                         .font(Self::font_mono(11.0))
                                                                         .color(col),
                                                                     )
-                                                                    .on_hover_text(format!(
-                                                                        "Unit: {}",
-                                                                        format_exalted_or_div(
-                                                                            fl.unit_exalted,
-                                                                            s_div
+                                                                    .on_hover_text({
+                                                                        let u_s =
+                                                                            format_exalted_or_div(
+                                                                                fl.unit_exalted,
+                                                                                s_div,
+                                                                            );
+                                                                        tf(
+                                                                            lang,
+                                                                            "snapshots.unit_hover",
+                                                                            &[("val", &u_s)],
                                                                         )
-                                                                    ));
+                                                                    });
                                                                 });
                                                             },
                                                         );
@@ -3595,11 +3710,9 @@ impl PoeWealthApp {
                         } else {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(
-                                        "No item stack quantity changes recorded yet. Take two snapshots after updating your virtual PoE 2 tabs to compare gained and spent currency.",
-                                    )
-                                    .font(FontId::proportional(11.5))
-                                    .color(TEXT_MUTED),
+                                    RichText::new(t(lang, "snapshots.poe2_no_flow"))
+                                        .font(FontId::proportional(11.5))
+                                        .color(TEXT_MUTED),
                                 )
                                 .wrap(),
                             );
@@ -3689,7 +3802,7 @@ impl PoeWealthApp {
                         } else {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new("No items recorded in this snapshot.")
+                                    RichText::new(t(lang, "snapshots.poe2_no_items"))
                                         .font(FontId::proportional(11.5))
                                         .color(TEXT_MUTED),
                                 )
@@ -3704,7 +3817,7 @@ impl PoeWealthApp {
 
     /// Character tab in PoE 2 mode (1:1 structural parity with PoE 1 `render_character`,
     /// paired with the authentic Path of Exile 2 inventory silhouette: 2 Flasks + 3 Charms + Weapon Sets I/II).
-    pub(super) fn render_poe2_character(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn render_poe2_character(&mut self, ui: &mut egui::Ui, lang: AppLanguage) {
         let avail_w = ui.available_width().max(480.0);
         let body_h = ui.available_height().max(420.0);
         let col_gap = 16.0_f32;
@@ -3757,19 +3870,19 @@ impl PoeWealthApp {
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.label(
-                                RichText::new("GEAR ESTIMATES")
+                                RichText::new(t(lang, "character.gear_estimates"))
                                     .font(Self::font_semibold(10.5))
                                     .color(TEXT_MUTED),
                             );
                             ui.label(
-                                RichText::new("0 items · Spirit -- / -- · Est. 0 ex")
+                                RichText::new(t(lang, "poe2.char_summary_zero"))
                                     .font(Self::font_mono(10.5))
                                     .color(TEXT_SECONDARY),
                             );
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let est_btn = egui::Button::new(
-                                RichText::new("Estimate Gear")
+                                RichText::new(t(lang, "character.estimate_gear"))
                                     .font(FontId::proportional(11.0))
                                     .color(TEXT_MUTED),
                             )
@@ -3778,7 +3891,7 @@ impl PoeWealthApp {
                             .corner_radius(CornerRadius::same(4))
                             .min_size(Vec2::new(0.0, 26.0));
                             ui.add_enabled(false, est_btn)
-                                .on_disabled_hover_text("PoE 2 Trade API valuation pending");
+                                .on_disabled_hover_text(t(lang, "poe2.char_trade_pending"));
                         });
                     });
 
@@ -3787,7 +3900,7 @@ impl PoeWealthApp {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         if poe2_subtab_button(
                             ui,
-                            "Gear (0)",
+                            &tf(lang, "character.subtab_gear", &[("count", "0")]),
                             self.poe2_ui.char_tab == Poe2CharEstimatesTab::Gear,
                             24.0,
                         ) {
@@ -3795,7 +3908,7 @@ impl PoeWealthApp {
                         }
                         if poe2_subtab_button(
                             ui,
-                            "Skills & Spirit Gems (0)",
+                            t(lang, "poe2.char_skills_subtab"),
                             self.poe2_ui.char_tab == Poe2CharEstimatesTab::SkillsAndSpirit,
                             24.0,
                         ) {
@@ -3805,12 +3918,8 @@ impl PoeWealthApp {
                     ui.add_space(16.0);
 
                     let msg = match self.poe2_ui.char_tab {
-                        Poe2CharEstimatesTab::Gear => {
-                            "No PoE 2 character synced yet. Equipped weapons, Focus/Offhand, armour, jewellery, Runes, Soul Cores, Flasks, and Belt Charms will list here once synced."
-                        }
-                        Poe2CharEstimatesTab::SkillsAndSpirit => {
-                            "No PoE 2 Skill or Spirit Gems synced yet. Equipped Skill Gems, Support Gems, jeweller sockets, and Spirit reservations will list here once synced."
-                        }
+                        Poe2CharEstimatesTab::Gear => t(lang, "poe2.char_gear_empty"),
+                        Poe2CharEstimatesTab::SkillsAndSpirit => t(lang, "poe2.char_skills_empty"),
                     };
                     ui.add(
                         egui::Label::new(
@@ -3880,7 +3989,7 @@ impl PoeWealthApp {
                                 tp.text(
                                     plaque.center(),
                                     egui::Align2::CENTER_CENTER,
-                                    "INVENTORY",
+                                    t(lang, "character.inventory"),
                                     Self::font_poe_smallcaps((14.0 * scale_k).clamp(14.0, 18.0)),
                                     POE2_ACCENT,
                                 );
@@ -4024,15 +4133,15 @@ impl PoeWealthApp {
                                 };
 
                                 let set_tag = if self.poe2_ui.weapon_set_two {
-                                    "Set II"
+                                    t(lang, "poe2.slot.set2")
                                 } else {
-                                    "Set I"
+                                    t(lang, "poe2.slot.set1")
                                 };
                                 paint_slot(
                                     ui,
                                     "weapon",
                                     layout.weapon,
-                                    &format!("Main Hand\n({set_tag})"),
+                                    &tf(lang, "poe2.slot.main_hand", &[("set", set_tag)]),
                                     &format!("Main Hand ({set_tag}) - PoE 2 Weapon Set"),
                                     None,
                                 );
@@ -4040,7 +4149,7 @@ impl PoeWealthApp {
                                     ui,
                                     "offhand",
                                     layout.offhand,
-                                    &format!("Offhand /\nFocus ({set_tag})"),
+                                    &tf(lang, "poe2.slot.offhand_focus", &[("set", set_tag)]),
                                     &format!(
                                         "Offhand / Focus / Shield / Quiver ({set_tag}) - PoE 2 Weapon Set"
                                     ),
@@ -4050,7 +4159,7 @@ impl PoeWealthApp {
                                     ui,
                                     "helm",
                                     layout.helm,
-                                    "Helmet",
+                                    t(lang, "poe2.slot.helmet"),
                                     "Helmet slot (supports PoE 2 Runes & Soul Cores)",
                                     None,
                                 );
@@ -4058,7 +4167,7 @@ impl PoeWealthApp {
                                     ui,
                                     "body",
                                     layout.body,
-                                    "Body\nArmour",
+                                    t(lang, "poe2.slot.body_armour"),
                                     "Body Armour slot (supports PoE 2 Runes & Soul Cores)",
                                     None,
                                 );
@@ -4066,7 +4175,7 @@ impl PoeWealthApp {
                                     ui,
                                     "belt",
                                     layout.belt,
-                                    "Belt",
+                                    t(lang, "character.slot.belt"),
                                     "Belt slot (unlocks up to 3 Charm slots below)",
                                     None,
                                 );
@@ -4074,7 +4183,7 @@ impl PoeWealthApp {
                                     ui,
                                     "gloves",
                                     layout.gloves,
-                                    "Gloves",
+                                    t(lang, "character.slot.gloves"),
                                     "Gloves slot",
                                     None,
                                 );
@@ -4082,7 +4191,7 @@ impl PoeWealthApp {
                                     ui,
                                     "boots",
                                     layout.boots,
-                                    "Boots",
+                                    t(lang, "character.slot.boots"),
                                     "Boots slot",
                                     None,
                                 );
@@ -4090,7 +4199,7 @@ impl PoeWealthApp {
                                     ui,
                                     "ring_l",
                                     layout.ring_l,
-                                    "Ring",
+                                    t(lang, "character.slot.ring"),
                                     "Left Ring slot",
                                     None,
                                 );
@@ -4098,7 +4207,7 @@ impl PoeWealthApp {
                                     ui,
                                     "ring_r",
                                     layout.ring_r,
-                                    "Ring",
+                                    t(lang, "character.slot.ring"),
                                     "Right Ring slot",
                                     None,
                                 );
@@ -4106,7 +4215,7 @@ impl PoeWealthApp {
                                     ui,
                                     "amulet",
                                     layout.amulet,
-                                    "Amulet",
+                                    t(lang, "character.slot.amulet"),
                                     "Amulet slot (supports Distilled Emotion anoints)",
                                     None,
                                 );
@@ -4128,7 +4237,7 @@ impl PoeWealthApp {
                                     ui,
                                     "life_flask",
                                     layout.life_flask,
-                                    "Life\nFlask",
+                                    t(lang, "poe2.slot.life_flask"),
                                     "Life Flask (PoE 2 uses 1 Life Flask + 1 Mana Flask)",
                                     Some(Color32::from_rgb(112, 52, 56)),
                                 );
@@ -4136,16 +4245,17 @@ impl PoeWealthApp {
                                     ui,
                                     "mana_flask",
                                     layout.mana_flask,
-                                    "Mana\nFlask",
+                                    t(lang, "poe2.slot.mana_flask"),
                                     "Mana Flask (PoE 2 uses 1 Life Flask + 1 Mana Flask)",
                                     Some(Color32::from_rgb(52, 78, 122)),
                                 );
                                 for (ci, c_rect) in layout.charms.iter().enumerate() {
+                                    let cn = (ci + 1).to_string();
                                     paint_slot(
                                         ui,
                                         &format!("charm_{ci}"),
                                         *c_rect,
-                                        &format!("Charm\n{}", ci + 1),
+                                        &tf(lang, "poe2.slot.charm", &[("n", &cn)]),
                                         &format!(
                                             "Belt Charm Slot {} (PoE 2 automatic defensive charm)",
                                             ci + 1
@@ -4166,7 +4276,7 @@ impl PoeWealthApp {
                                         ui,
                                         &format!("jewel_{ji}"),
                                         *j_rect,
-                                        "Jewel",
+                                        t(lang, "character.slot.jewel"),
                                         "Passive Tree Jewel slot (PoE 2)",
                                         None,
                                     );
@@ -4182,6 +4292,7 @@ impl PoeWealthApp {
     /// onboarding banner + equal 50/50 Account & Tracking cards + shared About footer bar).
     pub(super) fn render_poe2_settings(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
         apply_mode_visuals(ui.ctx(), GameMode::Poe2);
+        let lang = state.config.language;
         let vis = *self.visibility.for_mode(GameMode::Poe2);
         let avail_w = ui.available_width().max(320.0);
         let avail_h = ui.available_height().max(400.0);
@@ -4200,18 +4311,18 @@ impl PoeWealthApp {
                 if !vis.settings_onboarding_banner.is_hidden && !state.oauth_connected {
                     let (title_txt, body_txt) = if has_oauth_cid {
                         (
-                            "GET STARTED · CONNECT PATH OF EXILE 2",
-                            "Sign in with your Path of Exile account via official GGG OAuth 2.1 to load all PoE 2 leagues and characters.",
+                            t(lang, "poe2.settings_onboard_oauth_title"),
+                            t(lang, "poe2.settings_onboard_oauth_body"),
                         )
                     } else if has_shared_acct {
                         (
-                            "GGG ACCOUNT LINKED · POE 2 OAUTH PENDING APPROVAL",
-                            "Your shared Path of Exile account is linked and live PoE 2 leagues are loaded. Official GGG OAuth 2.1 character sync will activate once GGG approves the app registration.",
+                            t(lang, "poe2.settings_onboard_linked_title"),
+                            t(lang, "poe2.settings_onboard_linked_body"),
                         )
                     } else {
                         (
-                            "GET STARTED · BIND YOUR PATH OF EXILE ACCOUNT",
-                            "Path of Exile 1 and Path of Exile 2 share the same GGG account tag. Sign in to link your account and browse live PoE 2 leagues.",
+                            t(lang, "poe2.settings_onboard_bind_title"),
+                            t(lang, "poe2.settings_onboard_bind_body"),
                         )
                     };
                     let mut banner_cmd: Option<TrackerCommand> = None;
@@ -4225,7 +4336,7 @@ impl PoeWealthApp {
                         |ui, btn_w| {
                             if state.oauth_in_flight {
                                 let cancel_btn = egui::Button::new(
-                                    RichText::new("Cancel OAuth Sign-in")
+                                    RichText::new(t(lang, "poe2.settings_cancel_oauth"))
                                         .font(Self::font_semibold(12.0))
                                         .color(ACCENT_RED),
                                 )
@@ -4238,7 +4349,7 @@ impl PoeWealthApp {
                                 }
                             } else if has_oauth_cid {
                                 let cta_btn = egui::Button::new(
-                                    RichText::new("Sign in with Path of Exile")
+                                    RichText::new(t(lang, "settings.sign_in_poe"))
                                         .font(Self::font_semibold(12.0))
                                         .color(Color32::from_rgb(16, 18, 24)),
                                 )
@@ -4251,7 +4362,7 @@ impl PoeWealthApp {
                                 }
                             } else if !has_shared_acct {
                                 let cta_btn = egui::Button::new(
-                                    RichText::new("Sign in with Path of Exile")
+                                    RichText::new(t(lang, "settings.sign_in_poe"))
                                         .font(Self::font_semibold(12.0))
                                         .color(if web_busy {
                                             TEXT_MUTED
@@ -4275,7 +4386,7 @@ impl PoeWealthApp {
                                 }
                             } else {
                                 let refresh_btn = egui::Button::new(
-                                    RichText::new("Refresh PoE 2 Leagues")
+                                    RichText::new(t(lang, "poe2.settings_refresh_poe2_leagues"))
                                         .font(Self::font_semibold(12.0))
                                         .color(POE2_ACCENT),
                                 )
@@ -4356,6 +4467,7 @@ impl PoeWealthApp {
         col_w: f32,
         min_h: f32,
     ) {
+        let lang = state.config.language;
         let has_oauth_cid = !crate::oauth::effective_client_id().is_empty();
         let web_busy = state.busy_message.is_some();
         let show_auth = !vis.settings_account_auth.is_hidden;
@@ -4364,9 +4476,9 @@ impl PoeWealthApp {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(if show_auth {
-                        "ACCOUNT & AUTHENTICATION"
+                        t(lang, "settings.account_auth")
                     } else {
-                        "LEAGUE & ENVIRONMENT"
+                        t(lang, "poe2.settings_league_env")
                     })
                     .font(Self::font_semibold(10.5))
                     .color(TEXT_MUTED),
@@ -4374,13 +4486,13 @@ impl PoeWealthApp {
                 if show_auth {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (badge_txt, badge_col) = if state.oauth_connected {
-                            ("OAUTH 2.1 CONNECTED", ACCENT_GREEN)
+                            (t(lang, "poe2.settings_badge_oauth_conn"), ACCENT_GREEN)
                         } else if state.oauth_in_flight {
-                            ("WAITING FOR BROWSER", POE2_ACCENT)
+                            (t(lang, "poe2.settings_badge_waiting_browser"), POE2_ACCENT)
                         } else if state.is_account_bound() {
-                            ("ACCOUNT LINKED", POE2_ACCENT)
+                            (t(lang, "poe2.settings_badge_acct_linked"), POE2_ACCENT)
                         } else {
-                            ("NOT SIGNED IN", ACCENT_AMBER)
+                            (t(lang, "common.not_signed_in"), ACCENT_AMBER)
                         };
                         ui.label(
                             RichText::new(badge_txt)
@@ -4395,7 +4507,7 @@ impl PoeWealthApp {
             if show_auth {
                 if state.oauth_in_flight {
                     let cancel_btn = egui::Button::new(
-                        RichText::new("Cancel OAuth 2.1 Sign-in")
+                        RichText::new(t(lang, "poe2.settings_cancel_oauth_full"))
                             .font(Self::font_semibold(12.5))
                             .color(ACCENT_RED),
                     )
@@ -4408,9 +4520,9 @@ impl PoeWealthApp {
                     }
                 } else if has_oauth_cid {
                     let lbl = if state.oauth_connected {
-                        "Re-authenticate with Path of Exile"
+                        t(lang, "settings.reauth_poe")
                     } else {
-                        "Sign in with Path of Exile"
+                        t(lang, "settings.sign_in_poe")
                     };
                     let login_btn = egui::Button::new(
                         RichText::new(lbl)
@@ -4426,9 +4538,9 @@ impl PoeWealthApp {
                     }
                 } else {
                     let lbl = if state.is_account_bound() {
-                        "Re-authenticate Path of Exile Account"
+                        t(lang, "poe2.settings_reauth_acct")
                     } else {
-                        "Sign in with Path of Exile"
+                        t(lang, "settings.sign_in_poe")
                     };
                     let login_btn = egui::Button::new(
                         RichText::new(lbl)
@@ -4452,9 +4564,9 @@ impl PoeWealthApp {
                 }
                 ui.add_space(4.0);
                 let auth_hint = if has_oauth_cid {
-                    "Opens pathofexile.com in your browser using official GGG OAuth 2.1 PKCE. Tokens are saved locally with owner-only permissions."
+                    t(lang, "poe2.settings_auth_hint_oauth")
                 } else {
-                    "Path of Exile 1 and Path of Exile 2 share the same GGG account tag. Live PoE 2 character sync activates automatically once official GGG OAuth 2.1 is enabled."
+                    t(lang, "poe2.settings_auth_hint_shared")
                 };
                 ui.add(
                     egui::Label::new(
@@ -4482,7 +4594,7 @@ impl PoeWealthApp {
                 ui.add_space(10.0);
 
                 ui.label(
-                    RichText::new("Account Name")
+                    RichText::new(t(lang, "settings.account_name"))
                         .font(Self::font_semibold(12.0))
                         .color(TEXT_PRIMARY),
                 );
@@ -4495,7 +4607,7 @@ impl PoeWealthApp {
                     ui,
                     &acct_resp,
                     self.draft_cfg.account_name.is_empty(),
-                    "Name#1234 (shared across PoE 1 and PoE 2)",
+                    t(lang, "poe2.settings_acct_placeholder"),
                     12.5,
                     6.0,
                 );
@@ -4505,11 +4617,9 @@ impl PoeWealthApp {
             } else {
                 ui.add(
                     egui::Label::new(
-                        RichText::new(
-                            "Select the active Path of Exile 2 league used for live poe.ninja economy pricing, goals, and offline screenshot stash valuation.",
-                        )
-                        .font(FontId::proportional(11.5))
-                        .color(TEXT_SECONDARY),
+                        RichText::new(t(lang, "poe2.settings_league_desc"))
+                            .font(FontId::proportional(11.5))
+                            .color(TEXT_SECONDARY),
                     )
                     .wrap(),
                 );
@@ -4519,7 +4629,7 @@ impl PoeWealthApp {
                 || !vis.settings_character_selector.is_hidden
             {
                 let selected_league = if self.draft_cfg.poe2_league.trim().is_empty() {
-                    "Select league".to_string()
+                    t(lang, "settings.select_league").to_string()
                 } else {
                     self.draft_cfg.poe2_league.clone()
                 };
@@ -4529,17 +4639,24 @@ impl PoeWealthApp {
                     .iter()
                     .any(|c| c.league.eq_ignore_ascii_case(&self.draft_cfg.poe2_league));
                 let (selected_char, char_placeholder) = if state.poe2_characters_loading {
-                    ("Loading characters...".to_string(), true)
+                    (t(lang, "poe2.settings_loading_chars").to_string(), true)
                 } else if !self.draft_cfg.poe2_character_name.trim().is_empty() {
                     (self.draft_cfg.poe2_character_name.clone(), false)
                 } else if !state.oauth_connected && state.poe2_characters.is_empty() {
-                    ("Connect OAuth 2.1".to_string(), true)
+                    (t(lang, "poe2.settings_connect_oauth").to_string(), true)
                 } else if state.poe2_characters.is_empty() {
-                    ("Load characters...".to_string(), true)
+                    (t(lang, "settings.load_characters_ell").to_string(), true)
                 } else if !has_league_chars {
-                    (format!("No {} characters", self.draft_cfg.poe2_league), true)
+                    (
+                        tf(
+                            lang,
+                            "settings.no_league_chars",
+                            &[("league", &self.draft_cfg.poe2_league)],
+                        ),
+                        true,
+                    )
                 } else {
-                    ("Select character".to_string(), true)
+                    (t(lang, "settings.select_character").to_string(), true)
                 };
                 self.render_settings_league_char_row(
                     ui,
@@ -4555,9 +4672,10 @@ impl PoeWealthApp {
             if !vis.settings_client_log_path.is_hidden {
                 Self::render_settings_client_log_row(
                     ui,
-                    "PoE 2 Client.txt Path",
+                    lang,
+                    t(lang, "poe2.settings_log_path"),
                     &mut self.draft_cfg.poe2_client_log_path,
-                    Some("Auto-detect Path of Exile 2/logs/Client.txt"),
+                    Some(t(lang, "poe2.settings_autodetect_log_tip")),
                     &mut self.settings_dirty,
                     crate::config::guess_poe2_client_log_path,
                 );
@@ -4567,7 +4685,7 @@ impl PoeWealthApp {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
                 let save_btn = egui::Button::new(
-                    RichText::new("Save Settings")
+                    RichText::new(t(lang, "settings.save_settings"))
                         .font(Self::font_semibold(12.0))
                         .color(POE2_ACCENT),
                 )
@@ -4585,7 +4703,10 @@ impl PoeWealthApp {
                 }
 
                 if ui
-                    .add_sized(Vec2::new(112.0, 30.0), egui::Button::new("Refresh Leagues"))
+                    .add(
+                        egui::Button::new(t(lang, "poe2.settings_refresh_leagues"))
+                            .min_size(Vec2::new(112.0, 30.0)),
+                    )
                     .clicked()
                 {
                     self.handle.send(TrackerCommand::FetchPoe2Leagues);
@@ -4595,10 +4716,11 @@ impl PoeWealthApp {
                     let can_load_chars = state.oauth_connected && !state.poe2_characters_loading;
                     let char_btn_resp = ui.add_enabled(
                         can_load_chars,
-                        egui::Button::new("Load Characters").min_size(Vec2::new(112.0, 30.0)),
+                        egui::Button::new(t(lang, "settings.load_characters"))
+                            .min_size(Vec2::new(112.0, 30.0)),
                     );
                     if char_btn_resp
-                        .on_disabled_hover_text("Requires GGG OAuth 2.1 sign-in")
+                        .on_disabled_hover_text(t(lang, "poe2.settings_requires_oauth_tip"))
                         .clicked()
                     {
                         self.handle.send(TrackerCommand::FetchPoe2Characters);
@@ -4613,8 +4735,8 @@ impl PoeWealthApp {
             {
                 self.render_settings_disconnect_section(
                     ui,
-                    "Disconnect Path of Exile account, clear saved OAuth and session credentials, and reset local data to default",
-                    "Clear OAuth, session, config & DB?",
+                    t(lang, "poe2.settings_disconnect_tip"),
+                    t(lang, "poe2.settings_disconnect_confirm"),
                 );
             }
         });
@@ -4629,25 +4751,32 @@ impl PoeWealthApp {
         min_h: f32,
         go_stash: &mut bool,
     ) {
+        let lang = state.config.language;
         let (mut rate_pairs, cur_names) = Self::collect_poe2_rate_pairs_and_names(state);
         let mut rates_changed = false;
         let mut revoke_consent = false;
         let mut revoke_capture_only = false;
         let inc_tabs = state.poe2_tabs.iter().filter(|t| t.included).count();
         let tot_tabs = state.poe2_tabs.len();
-        let p2 = &mut self.poe2_ui;
         column_card(ui, col_w, min_h, |ui| {
             ui.label(
-                RichText::new("TRACKING & PRICING")
+                RichText::new(t(lang, "poe2.settings_tracking_pricing"))
                     .font(Self::font_semibold(10.0))
                     .color(TEXT_MUTED),
             );
             ui.add_space(12.0);
 
+            self.render_settings_language_row(ui, state, POE2_ACCENT, POE2_ACCENT_DIM);
+            ui.add_space(10.0);
+
+            let inc_s = inc_tabs.to_string();
+            let tot_s = tot_tabs.to_string();
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(format!(
-                        "Virtual stash tabs ({inc_tabs} / {tot_tabs} included)"
+                    RichText::new(tf(
+                        lang,
+                        "poe2.settings_virtual_tabs",
+                        &[("inc", &inc_s), ("tot", &tot_s)],
                     ))
                     .font(FontId::proportional(12.0))
                     .color(TEXT_SECONDARY),
@@ -4655,7 +4784,7 @@ impl PoeWealthApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .button(
-                            RichText::new("Configure")
+                            RichText::new(t(lang, "common.configure"))
                                 .font(FontId::proportional(11.5))
                                 .color(POE2_ACCENT),
                         )
@@ -4669,13 +4798,13 @@ impl PoeWealthApp {
 
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Minimum item value")
+                    RichText::new(t(lang, "settings.min_item_value"))
                         .font(FontId::proportional(12.0))
                         .color(TEXT_SECONDARY),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add(
-                        egui::DragValue::new(&mut p2.draft_min_exalted)
+                        egui::DragValue::new(&mut self.poe2_ui.draft_min_exalted)
                             .range(0.0..=500.0)
                             .speed(0.5)
                             .suffix(" ex"),
@@ -4685,13 +4814,13 @@ impl PoeWealthApp {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Auto economy snapshot interval (0 = manual)")
+                    RichText::new(t(lang, "settings.auto_snapshot_interval"))
                         .font(FontId::proportional(12.0))
                         .color(TEXT_SECONDARY),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add(
-                        egui::DragValue::new(&mut p2.draft_auto_snapshot_mins)
+                        egui::DragValue::new(&mut self.poe2_ui.draft_auto_snapshot_mins)
                             .range(0..=180)
                             .suffix(" min"),
                     );
@@ -4700,13 +4829,13 @@ impl PoeWealthApp {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Auto price refresh interval (0 = manual)")
+                    RichText::new(t(lang, "settings.auto_price_interval"))
                         .font(FontId::proportional(12.0))
                         .color(TEXT_SECONDARY),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add(
-                        egui::DragValue::new(&mut p2.draft_auto_price_mins)
+                        egui::DragValue::new(&mut self.poe2_ui.draft_auto_price_mins)
                             .range(0..=60)
                             .suffix(" min"),
                     );
@@ -4715,8 +4844,8 @@ impl PoeWealthApp {
             if !vis.settings_include_gear_toggle.is_hidden {
                 ui.add_space(8.0);
                 ui.checkbox(
-                    &mut p2.draft_include_gear,
-                    RichText::new("Include equipped gear in Net Worth")
+                    &mut self.poe2_ui.draft_include_gear,
+                    RichText::new(t(lang, "poe2.settings_include_gear"))
                         .font(FontId::proportional(12.0))
                         .color(TEXT_SECONDARY),
                 );
@@ -4729,6 +4858,7 @@ impl PoeWealthApp {
 
                 if Self::render_settings_rates_section(
                     ui,
+                    lang,
                     &mut rate_pairs,
                     &cur_names,
                     "poe2_set_rate",
@@ -4748,15 +4878,15 @@ impl PoeWealthApp {
 
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("OFFLINE SCREENSHOT IMPORT CONSENT")
+                    RichText::new(t(lang, "poe2.settings_consent_title"))
                         .font(Self::font_semibold(10.0))
                         .color(TEXT_MUTED),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (b_txt, b_col) = if state.screenshot_consent.is_some() {
-                        ("ENABLED", ACCENT_GREEN)
+                        (t(lang, "common.enabled"), ACCENT_GREEN)
                     } else {
-                        ("NOT ENABLED", TEXT_MUTED)
+                        (t(lang, "poe2.settings_not_enabled"), TEXT_MUTED)
                     };
                     ui.label(
                         RichText::new(b_txt)
@@ -4767,24 +4897,26 @@ impl PoeWealthApp {
             });
             ui.add_space(6.0);
             if let Some(ref consent) = state.screenshot_consent {
+                let path_s = crate::config::screenshot_consent_path().display().to_string();
                 ui.label(
-                    RichText::new(format!(
-                        "Artifact: {}",
-                        crate::config::screenshot_consent_path().display()
-                    ))
-                    .font(Self::font_mono(10.0))
-                    .color(TEXT_MUTED),
+                    RichText::new(tf(lang, "poe2.settings_artifact", &[("path", &path_s)]))
+                        .font(Self::font_mono(10.0))
+                        .color(TEXT_MUTED),
                 );
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("Accepted: {}", consent.accepted_at))
-                            .font(FontId::proportional(10.5))
-                            .color(TEXT_SECONDARY),
+                        RichText::new(tf(
+                            lang,
+                            "poe2.settings_accepted",
+                            &[("ts", &consent.accepted_at)],
+                        ))
+                        .font(FontId::proportional(10.5))
+                        .color(TEXT_SECONDARY),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let rev_btn = egui::Button::new(
-                            RichText::new("Revoke & Delete Consent")
+                            RichText::new(t(lang, "poe2.settings_revoke_consent"))
                                 .font(Self::font_semibold(11.0))
                                 .color(ACCENT_RED),
                         )
@@ -4799,7 +4931,7 @@ impl PoeWealthApp {
                         }
                         if consent.screen_capture_allowed {
                             let cap_btn = egui::Button::new(
-                                RichText::new("Revoke Capture")
+                                RichText::new(t(lang, "poe2.settings_revoke_capture"))
                                     .font(FontId::proportional(11.0))
                                     .color(TEXT_SECONDARY),
                             )
@@ -4808,9 +4940,7 @@ impl PoeWealthApp {
                             .min_size(Vec2::new(102.0, 24.0));
                             if ui
                                 .add(cap_btn)
-                                .on_hover_text(
-                                    "Disable Capture Area permission while keeping manual screenshot import enabled",
-                                )
+                                .on_hover_text(t(lang, "poe2.settings_revoke_capture_tip"))
                                 .clicked()
                             {
                                 revoke_capture_only = true;
@@ -4821,9 +4951,9 @@ impl PoeWealthApp {
                 ui.add_space(2.0);
                 ui.label(
                     RichText::new(if consent.screen_capture_allowed {
-                        "Interactive screen-area capture: Allowed"
+                        t(lang, "poe2.settings_capture_allowed")
                     } else {
-                        "Interactive screen-area capture: Prompt before first capture"
+                        t(lang, "poe2.settings_capture_prompt")
                     })
                     .font(FontId::proportional(10.5))
                     .color(if consent.screen_capture_allowed {
@@ -4835,16 +4965,14 @@ impl PoeWealthApp {
             } else {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(
-                            "Disabled until you type the agreement line in the PoE 2 Stash tab.",
-                        )
-                        .font(FontId::proportional(11.0))
-                        .color(TEXT_MUTED),
+                        RichText::new(t(lang, "poe2.settings_consent_disabled"))
+                            .font(FontId::proportional(11.0))
+                            .color(TEXT_MUTED),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .button(
-                                RichText::new("Open Stash")
+                                RichText::new(t(lang, "poe2.settings_open_stash"))
                                     .font(FontId::proportional(11.0))
                                     .color(POE2_ACCENT),
                             )
@@ -5015,7 +5143,7 @@ mod tests {
                             NavTab::Inventory => app.render_poe2_inventory(ui, &state),
                             NavTab::Goals => app.render_goals(ui, &state),
                             NavTab::Snapshots => app.render_poe2_snapshots(ui, &state),
-                            NavTab::Character => app.render_poe2_character(ui),
+                            NavTab::Character => app.render_poe2_character(ui, state.config.language),
                             NavTab::Settings => app.render_poe2_settings(ui, &state),
                         },
                     });

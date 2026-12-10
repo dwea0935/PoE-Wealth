@@ -32,6 +32,7 @@ use crate::config::{
     CurrencyRatePair, GameMode, WindowGeometry,
 };
 use crate::goals::{estimate_goal_eta, format_eta_hours, GoalHistoryPoint, TrackedGoal};
+use crate::i18n::{t, t_category, tf, AppLanguage};
 use crate::icons::{
     official_stash_tab_icon_url, IconCache, POE_DIV_CARD_FRAME_URL, POE_DIV_CARD_SEP_URL,
 };
@@ -76,14 +77,14 @@ impl NavTab {
         }
     }
 
-    fn label(self) -> &'static str {
+    fn label(self, lang: AppLanguage) -> &'static str {
         match self {
-            Self::Overview => "Overview",
-            Self::Inventory => "Stash",
-            Self::Goals => "Goals",
-            Self::Snapshots => "Snapshots",
-            Self::Character => "Character",
-            Self::Settings => "Settings",
+            Self::Overview => t(lang, "nav.overview"),
+            Self::Inventory => t(lang, "nav.stash"),
+            Self::Goals => t(lang, "nav.goals"),
+            Self::Snapshots => t(lang, "nav.snapshots"),
+            Self::Character => t(lang, "nav.character"),
+            Self::Settings => t(lang, "nav.settings"),
         }
     }
 
@@ -138,10 +139,10 @@ enum ChangelogTab {
 }
 
 impl ChangelogTab {
-    fn label(self) -> &'static str {
+    fn label(self, lang: AppLanguage) -> &'static str {
         match self {
-            Self::Changelog => "Changelog",
-            Self::TechnicalReview => "Technical Review",
+            Self::Changelog => t(lang, "modals.changelog_tab"),
+            Self::TechnicalReview => t(lang, "modals.tech_review_tab"),
         }
     }
 }
@@ -153,10 +154,10 @@ enum PolicyTab {
 }
 
 impl PolicyTab {
-    fn label(self) -> &'static str {
+    fn label(self, lang: AppLanguage) -> &'static str {
         match self {
-            Self::Privacy => "Privacy Policy",
-            Self::CodeSigning => "Code Signing",
+            Self::Privacy => t(lang, "modals.privacy_tab"),
+            Self::CodeSigning => t(lang, "modals.code_signing_tab"),
         }
     }
 }
@@ -719,7 +720,7 @@ impl eframe::App for PoeWealthApp {
                     NavTab::Inventory => self.render_poe2_inventory(ui, &state),
                     NavTab::Goals => self.render_goals(ui, &state),
                     NavTab::Character if !self.is_tab_hidden(NavTab::Character) => {
-                        self.render_poe2_character(ui)
+                        self.render_poe2_character(ui, state.config.language)
                     }
                     NavTab::Character => self.render_poe2_overview(ui, &state),
                     NavTab::Settings => self.render_poe2_settings(ui, &state),

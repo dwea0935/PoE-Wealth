@@ -750,7 +750,8 @@ impl TrackerRuntime {
             }
             TrackerCommand::CheckForUpdates
             | TrackerCommand::UpdateCheckFinished(..)
-            | TrackerCommand::SetAutoCheckUpdates(..) => {
+            | TrackerCommand::SetAutoCheckUpdates(..)
+            | TrackerCommand::SetLanguage(..) => {
                 self.handle_update_command(cmd);
             }
             #[cfg(target_os = "linux")]
@@ -769,6 +770,18 @@ impl TrackerRuntime {
                 let cfg_clone = g.config.clone();
                 if let Err(err) = save_config(&cfg_clone) {
                     g.last_error = Some(format!("Failed saving update preference: {err}"));
+                }
+                drop(g);
+                self.handle.request_repaint();
+            }
+            TrackerCommand::SetLanguage(lang) => {
+                let mut g = self.handle.state.lock();
+                if g.config.language != lang {
+                    g.config.language = lang;
+                    let cfg_clone = g.config.clone();
+                    if let Err(err) = save_config(&cfg_clone) {
+                        g.last_error = Some(format!("Failed saving language preference: {err}"));
+                    }
                 }
                 drop(g);
                 self.handle.request_repaint();

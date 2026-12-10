@@ -679,6 +679,7 @@ fn format_socket_summary(sockets: &[ItemSocket], links: u8) -> String {
 
 impl PoeWealthApp {
     pub(super) fn render_character(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
+        let lang = state.config.language;
         let tab_bounds = ui.max_rect();
         let avail_w = ui.available_width().floor().max(320.0);
 
@@ -709,10 +710,11 @@ impl PoeWealthApp {
         if !state.is_account_bound() || state.config.character_name.trim().is_empty() {
             self.render_character_empty_card(
                 ui,
+                lang,
                 avail_w,
                 body_h,
-                "Sign In & Select a Character",
-                "Connect your Path of Exile account and pick an active character in Settings to view your character equipment.",
+                t(lang, "character.sign_in_title"),
+                t(lang, "character.sign_in_body"),
                 true,
             );
             return;
@@ -720,27 +722,31 @@ impl PoeWealthApp {
 
         let Some(snap_arc) = state.character_gear.clone() else {
             if state.character_gear_loading {
+                let loading_body = tf(
+                    lang,
+                    "character.loading_body",
+                    &[("name", &state.config.character_name)],
+                );
                 self.render_character_empty_card(
                     ui,
+                    lang,
                     avail_w,
                     body_h,
-                    "Loading Character Equipment...",
-                    &format!(
-                        "Fetching equipped gear, flasks, and passive jewels for {} from pathofexile.com.",
-                        state.config.character_name
-                    ),
+                    t(lang, "character.loading_title"),
+                    &loading_body,
                     false,
                 );
             } else {
                 let err_msg = state
                     .character_gear_error
                     .as_deref()
-                    .unwrap_or("Click Sync Char in the top bar to load equipped gear, flasks, and jewels.");
+                    .unwrap_or_else(|| t(lang, "character.not_loaded_body"));
                 self.render_character_empty_card(
                     ui,
+                    lang,
                     avail_w,
                     body_h,
-                    "Character Gear Not Loaded",
+                    t(lang, "character.not_loaded_title"),
                     err_msg,
                     false,
                 );
@@ -913,7 +919,7 @@ impl PoeWealthApp {
                                 tp.text(
                                     plaque.center(),
                                     egui::Align2::CENTER_CENTER,
-                                    "INVENTORY",
+                                    t(lang, "character.inventory"),
                                     Self::font_poe_smallcaps((14.0 * scale_k).clamp(14.0, 18.0)),
                                     ACCENT_GOLD,
                                 );
@@ -1056,6 +1062,7 @@ impl PoeWealthApp {
                                     };
                                     if let Some(hit) = self.paint_poe_gear_slot(
                                         ui,
+                                        lang,
                                         rect,
                                         slot_id,
                                         item,
@@ -1069,6 +1076,7 @@ impl PoeWealthApp {
                                 if let Some(r3_rect) = layout.ring3_rect {
                                     if let Some(hit) = self.paint_poe_gear_slot(
                                         ui,
+                                        lang,
                                         r3_rect,
                                         "Ring3",
                                         snap.item_in_slot("Ring3"),
@@ -1082,6 +1090,7 @@ impl PoeWealthApp {
                                 if let Some(tr_rect) = layout.trinket_rect {
                                     if let Some(hit) = self.paint_poe_gear_slot(
                                         ui,
+                                        lang,
                                         tr_rect,
                                         "Trinket",
                                         snap.item_in_slot("Trinket"),
@@ -1209,7 +1218,7 @@ impl PoeWealthApp {
                                 for (idx, jrect) in layout.jewel_rects.iter().enumerate() {
                                     let jewel = snap.passive_jewels.get(idx);
                                     if let Some(hit) =
-                                        self.paint_poe_jewel_slot(ui, *jrect, idx, jewel)
+                                        self.paint_poe_jewel_slot(ui, lang, *jrect, idx, jewel)
                                     {
                                         hovered_tooltip = Some(hit);
                                     }
@@ -1266,6 +1275,7 @@ impl PoeWealthApp {
                 };
                 self.render_character_floating_tooltip(
                     ui.ctx(),
+                    lang,
                     item,
                     gem_bonuses.as_ref(),
                     &item_ref,
@@ -1292,6 +1302,7 @@ impl PoeWealthApp {
         target_inner_h: f32,
         hovered_tooltip: &mut Option<(CharItemRef, egui::Rect)>,
     ) {
+        let lang = state.config.language;
         let div_rate = state.divine_chaos();
         let gear_estimates = state.character_unique_estimates.as_ref();
         let gem_estimates = state.character_gem_estimates.as_ref();
@@ -1337,7 +1348,38 @@ impl PoeWealthApp {
                 let (hdr_rect, _) =
                     ui.allocate_exact_size(Vec2::new(inner_w, header_h), egui::Sense::hover());
 
-                let btn_w = 132.0_f32.min(inner_w * 0.42);
+                let is_running = state.character_unique_estimating;
+                let btn_label = if is_running {
+                    if let Some((done, tot)) = state.character_unique_progress {
+                        let done_s = done.to_string();
+                        let tot_s = tot.to_string();
+                        tf(
+                            lang,
+                            "character.cancel_progress",
+                            &[("done", &done_s), ("total", &tot_s)],
+                        )
+                    } else {
+                        t(lang, "common.cancel").to_string()
+                    }
+                } else {
+                    match active_tab {
+                        CharacterEstimatesTab::Gear => t(lang, "character.estimate_gear").to_string(),
+                        CharacterEstimatesTab::Gems => t(lang, "character.estimate_gems").to_string(),
+                        CharacterEstimatesTab::Viscera => {
+                            let _ = LEAGUE_MECHANIC_ESTIMATE_BTN;
+                            t(lang, "character.estimate_viscera").to_string()
+                        }
+                    }
+                };
+                let btn_text_w = ui
+                    .painter()
+                    .layout_no_wrap(btn_label.clone(), FontId::proportional(11.5), ACCENT_GOLD)
+                    .rect
+                    .width();
+                let btn_w = (btn_text_w + 18.0)
+                    .max(132.0_f32)
+                    .min((inner_w * 0.48).max(132.0))
+                    .ceil();
                 let btn_h = 26.0_f32;
                 let btn_rect = egui::Rect::from_min_size(
                     egui::pos2(hdr_rect.right() - btn_w, hdr_rect.center().y - btn_h * 0.5),
@@ -1348,7 +1390,6 @@ impl PoeWealthApp {
                     ui.id().with("char_estimate_uniques_btn"),
                     egui::Sense::click(),
                 );
-                let is_running = state.character_unique_estimating;
                 let has_items = match active_tab {
                     CharacterEstimatesTab::Gear => !gear_estimates.is_empty(),
                     CharacterEstimatesTab::Gems => !gem_estimates.is_empty(),
@@ -1362,9 +1403,12 @@ impl PoeWealthApp {
                     egui::pos2((btn_rect.left() - 8.0).max(hdr_rect.left() + 40.0), hdr_rect.max.y),
                 );
                 let header_title = match active_tab {
-                    CharacterEstimatesTab::Gear => "GEAR ESTIMATES",
-                    CharacterEstimatesTab::Gems => "GEM ESTIMATES",
-                    CharacterEstimatesTab::Viscera => LEAGUE_MECHANIC_HEADER_TITLE,
+                    CharacterEstimatesTab::Gear => t(lang, "character.gear_estimates"),
+                    CharacterEstimatesTab::Gems => t(lang, "character.gem_estimates"),
+                    CharacterEstimatesTab::Viscera => {
+                        let _ = LEAGUE_MECHANIC_HEADER_TITLE;
+                        t(lang, "character.viscera_estimates")
+                    }
                 };
                 p.with_clip_rect(left_clip).text(
                     egui::pos2(hdr_rect.left(), hdr_rect.top() + 2.0),
@@ -1376,60 +1420,87 @@ impl PoeWealthApp {
                 let summary_str = match active_tab {
                     CharacterEstimatesTab::Gems => {
                         if gem_estimates.is_empty() {
-                            "No socketed skill gems loaded".to_string()
-                        } else if gem_total_chaos > 0.0 {
-                            format!(
-                                "{} gems ({} active · {} support) · Est. {}",
-                                gem_estimates.len(),
-                                active_gem_count,
-                                support_gem_count,
-                                format_chaos_or_div(gem_total_chaos, div_rate)
-                            )
+                            t(lang, "character.no_gems").to_string()
                         } else {
-                            format!(
-                                "{} gems ({} active · {} support) · Click gem to inspect",
-                                gem_estimates.len(),
-                                active_gem_count,
-                                support_gem_count
-                            )
+                            let tot_s = gem_estimates.len().to_string();
+                            let act_s = active_gem_count.to_string();
+                            let sup_s = support_gem_count.to_string();
+                            if gem_total_chaos > 0.0 {
+                                let val_s = format_chaos_or_div(gem_total_chaos, div_rate);
+                                tf(
+                                    lang,
+                                    "character.summary_gems_est",
+                                    &[
+                                        ("total", &tot_s),
+                                        ("active", &act_s),
+                                        ("support", &sup_s),
+                                        ("val", &val_s),
+                                    ],
+                                )
+                            } else {
+                                tf(
+                                    lang,
+                                    "character.summary_gems_click",
+                                    &[
+                                        ("total", &tot_s),
+                                        ("active", &act_s),
+                                        ("support", &sup_s),
+                                    ],
+                                )
+                            }
                         }
                     }
                     CharacterEstimatesTab::Viscera => {
                         let count = viscera_estimates.len();
+                        let count_s = count.to_string();
                         let count_lbl = if count <= 4 {
-                            format!("{count}/4 equipped")
+                            tf(lang, "character.summary_viscera_capped", &[("count", &count_s)])
                         } else {
-                            format!("{count} equipped")
+                            tf(lang, "character.summary_viscera_many", &[("count", &count_s)])
                         };
                         if count == 0 {
-                            "No equipped Viscera loaded".to_string()
+                            t(lang, "character.no_viscera").to_string()
                         } else if viscera_total_chaos > 0.0 {
-                            format!(
-                                "{count_lbl} · Est. {}",
-                                format_chaos_or_div(viscera_total_chaos, div_rate)
+                            let val_s = format_chaos_or_div(viscera_total_chaos, div_rate);
+                            tf(
+                                lang,
+                                "character.summary_est_sfx",
+                                &[("count_lbl", &count_lbl), ("val", &val_s)],
                             )
                         } else {
-                            format!("{count_lbl} · Click item to check mods")
+                            tf(
+                                lang,
+                                "character.summary_mods_sfx",
+                                &[("count_lbl", &count_lbl)],
+                            )
                         }
                     }
                     CharacterEstimatesTab::Gear => {
                         if gear_estimates.is_empty() {
-                            "No equipped gear loaded".to_string()
-                        } else if gear_total_chaos > 0.0 {
-                            format!(
-                                "{} items ({} unique{}) · Est. {}",
-                                gear_estimates.len(),
-                                unique_count,
-                                if unique_count == 1 { "" } else { "s" },
-                                format_chaos_or_div(gear_total_chaos, div_rate)
-                            )
+                            t(lang, "character.no_gear").to_string()
                         } else {
-                            format!(
-                                "{} items ({} unique{}) · Click item to check mods",
-                                gear_estimates.len(),
-                                unique_count,
-                                if unique_count == 1 { "" } else { "s" }
-                            )
+                            let tot_s = gear_estimates.len().to_string();
+                            let uniq_s = unique_count.to_string();
+                            if gear_total_chaos > 0.0 {
+                                let val_s = format_chaos_or_div(gear_total_chaos, div_rate);
+                                let key = if unique_count == 1 {
+                                    "character.summary_gear_est_one"
+                                } else {
+                                    "character.summary_gear_est_many"
+                                };
+                                tf(
+                                    lang,
+                                    key,
+                                    &[("total", &tot_s), ("uniques", &uniq_s), ("val", &val_s)],
+                                )
+                            } else {
+                                let key = if unique_count == 1 {
+                                    "character.summary_gear_click_one"
+                                } else {
+                                    "character.summary_gear_click_many"
+                                };
+                                tf(lang, key, &[("total", &tot_s), ("uniques", &uniq_s)])
+                            }
                         }
                     }
                 };
@@ -1476,19 +1547,6 @@ impl PoeWealthApp {
                     Stroke::new(1.0_f32, btn_stroke),
                     egui::StrokeKind::Inside,
                 );
-                let btn_label = if is_running {
-                    if let Some((done, tot)) = state.character_unique_progress {
-                        format!("Cancel ({done}/{tot})")
-                    } else {
-                        "Cancel".to_string()
-                    }
-                } else {
-                    match active_tab {
-                        CharacterEstimatesTab::Gear => "Estimate Gear".to_string(),
-                        CharacterEstimatesTab::Gems => "Estimate Gems".to_string(),
-                        CharacterEstimatesTab::Viscera => LEAGUE_MECHANIC_ESTIMATE_BTN.to_string(),
-                    }
-                };
                 p.with_clip_rect(btn_rect.shrink(3.0)).text(
                     btn_rect.center(),
                     egui::Align2::CENTER_CENTER,
@@ -1527,10 +1585,14 @@ impl PoeWealthApp {
                 let subbar_h = 24.0_f32;
                 let (sub_r, _) =
                     ui.allocate_exact_size(Vec2::new(inner_w, subbar_h), egui::Sense::hover());
-                let gear_tab_lbl = format!("Gear ({})", gear_estimates.len());
-                let gems_tab_lbl = format!("Gems ({})", gem_estimates.len());
+                let gear_cnt_s = gear_estimates.len().to_string();
+                let gems_cnt_s = gem_estimates.len().to_string();
+                let visc_cnt_s = viscera_estimates.len().to_string();
+                let _ = LEAGUE_MECHANIC_TAB_NAME;
+                let gear_tab_lbl = tf(lang, "character.subtab_gear", &[("count", &gear_cnt_s)]);
+                let gems_tab_lbl = tf(lang, "character.subtab_gems", &[("count", &gems_cnt_s)]);
                 let viscera_tab_lbl =
-                    format!("{LEAGUE_MECHANIC_TAB_NAME} ({})", viscera_estimates.len());
+                    tf(lang, "character.subtab_viscera", &[("count", &visc_cnt_s)]);
                 let tab_font = FontId::proportional(11.0);
                 let tab_gap = 5.0_f32;
                 let mut tab_specs: Vec<(CharacterEstimatesTab, &str, String)> = vec![
@@ -1552,7 +1614,7 @@ impl PoeWealthApp {
                             .layout_no_wrap(lbl.clone(), tab_font.clone(), TEXT_PRIMARY)
                             .rect
                             .width();
-                        (tw + 14.0).clamp(58.0, 96.0).ceil()
+                        (tw + 14.0).clamp(58.0, 124.0).ceil()
                     })
                     .collect();
                 let max_tabs_total = (inner_w - 6.0).max(160.0);
@@ -1636,12 +1698,10 @@ impl PoeWealthApp {
                     );
                     if state.char_snapshot_queued {
                         let q_txt = if state.queued_gear_snapshot_events > 0 {
-                            format!(
-                                "Queued ({}) -> next snapshot",
-                                state.queued_gear_snapshot_events
-                            )
+                            let q_cnt = state.queued_gear_snapshot_events.to_string();
+                            tf(lang, "character.queued_events_short", &[("count", &q_cnt)])
                         } else {
-                            "Queued -> next snapshot".to_string()
+                            t(lang, "character.queued_short").to_string()
                         };
                         sp.with_clip_rect(right_clip).text(
                             egui::pos2(sub_r.right(), sub_r.center().y),
@@ -1655,16 +1715,15 @@ impl PoeWealthApp {
                             ui.id().with("char_snap_queued_tip"),
                             egui::Sense::hover(),
                         );
-                        q_resp.on_hover_text(
-                            "Character sync snapshot and detected gear/gem/viscera upgrades are queued and will commit automatically on the next global snapshot.",
-                        );
+                        q_resp.on_hover_text(t(lang, "character.queued_banner"));
                     } else {
                         let combined = gear_total_chaos + gem_total_chaos + viscera_total_chaos;
                         if combined > 0.0 {
+                            let val_s = format_chaos_or_div(combined, div_rate);
                             sp.with_clip_rect(right_clip).text(
                                 egui::pos2(sub_r.right(), sub_r.center().y),
                                 egui::Align2::RIGHT_CENTER,
-                                format!("Build ~{}", format_chaos_or_div(combined, div_rate)),
+                                tf(lang, "snapshots.build_tilde", &[("val", &val_s)]),
                                 Self::font_mono(10.0),
                                 TEXT_MUTED,
                             );
@@ -1707,7 +1766,23 @@ impl PoeWealthApp {
                     let bar_h = 26.0_f32;
                     let (bar_r, _) =
                         ui.allocate_exact_size(Vec2::new(inner_w, bar_h), egui::Sense::hover());
-                    let import_w = 64.0_f32;
+                    let import_lbl = if state.viscera_import_busy {
+                        "..."
+                    } else {
+                        t(lang, "common.import")
+                    };
+                    let import_w = (ui
+                        .painter()
+                        .layout_no_wrap(
+                            import_lbl.to_string(),
+                            FontId::proportional(11.0),
+                            ACCENT_GOLD,
+                        )
+                        .rect
+                        .width()
+                        + 18.0)
+                        .max(64.0_f32)
+                        .ceil();
                     let inp_w = (bar_r.width() - import_w - 6.0).max(120.0);
                     let inp_r = egui::Rect::from_min_size(bar_r.min, Vec2::new(inp_w, bar_h));
                     let import_r = egui::Rect::from_min_size(
@@ -1755,7 +1830,7 @@ impl PoeWealthApp {
                         ui,
                         &te_resp,
                         self.char_ui.viscera_input.is_empty(),
-                        "Search Viscera, Ctrl+V item, or pobb.in link...",
+                        t(lang, "character.viscera_search_hint"),
                         11.0,
                         8.0,
                     );
@@ -1868,11 +1943,7 @@ impl PoeWealthApp {
                     bp.with_clip_rect(import_r.shrink(2.0)).text(
                         import_r.center(),
                         egui::Align2::CENTER_CENTER,
-                        if state.viscera_import_busy {
-                            "..."
-                        } else {
-                            "Import"
-                        },
+                        import_lbl,
                         FontId::proportional(11.0),
                         if can_import { ACCENT_GOLD } else { TEXT_MUTED },
                     );
@@ -2168,7 +2239,19 @@ impl PoeWealthApp {
 
                     // Row 1: Header + Skip button
                     let r1_top = br.top() + 5.0;
-                    let skip_w = 40.0_f32;
+                    let skip_lbl = t(lang, "common.skip");
+                    let skip_w = (ui
+                        .painter()
+                        .layout_no_wrap(
+                            skip_lbl.to_string(),
+                            FontId::proportional(10.0),
+                            TEXT_MUTED,
+                        )
+                        .rect
+                        .width()
+                        + 14.0)
+                        .max(40.0_f32)
+                        .ceil();
                     let skip_r = egui::Rect::from_min_size(
                         egui::pos2(br.right() - skip_w - 8.0, r1_top),
                         Vec2::new(skip_w, 18.0),
@@ -2180,9 +2263,9 @@ impl PoeWealthApp {
                     );
                     let bp = ui.painter();
                     let upg_kind_title = match upg.item_kind.as_str() {
-                        "gem" => "GEM UPGRADE DETECTED",
-                        "viscera" => "VISCERA UPGRADE DETECTED",
-                        _ => "GEAR UPGRADE DETECTED",
+                        "gem" => t(lang, "character.upgrade_gem"),
+                        "viscera" => t(lang, "character.upgrade_viscera"),
+                        _ => t(lang, "character.upgrade_gear"),
                     };
                     let hdr_txt = if state.pending_gear_upgrades.len() > 1 {
                         format!(
@@ -2221,7 +2304,7 @@ impl PoeWealthApp {
                     bp.with_clip_rect(skip_r).text(
                         skip_r.center(),
                         egui::Align2::CENTER_CENTER,
-                        "Skip",
+                        skip_lbl,
                         FontId::proportional(10.0),
                         if skip_resp.hovered() {
                             TEXT_PRIMARY
@@ -2278,10 +2361,20 @@ impl PoeWealthApp {
                     }
                     let item_desc = match upg.replaced_name.as_deref() {
                         Some(prev) if prev.eq_ignore_ascii_case(&upg.name) => {
-                            format!("{} · {} · Upgraded roll", upg.name, upg.slot_label)
+                            format!(
+                                "{} · {} · {}",
+                                upg.name,
+                                upg.slot_label,
+                                t(lang, "snapshots.event_upgraded_roll")
+                            )
                         }
                         Some(prev) => {
-                            format!("{} · {} · Replaced {prev}", upg.name, upg.slot_label)
+                            format!(
+                                "{} · {} · {}",
+                                upg.name,
+                                upg.slot_label,
+                                tf(lang, "snapshots.event_replaced", &[("name", prev)])
+                            )
                         }
                         None => format!("{} · {}", upg.name, upg.slot_label),
                     };
@@ -2300,21 +2393,33 @@ impl PoeWealthApp {
                     // Row 3: `Paid:` [input] [div|c] [Save] [Self-Found]
                     let r3_top = br.top() + 56.0;
                     let r3_h = 22.0_f32;
+                    let paid_lbl = t(lang, "character.paid_label");
+                    let paid_lbl_w = (bp
+                        .layout_no_wrap(
+                            paid_lbl.to_string(),
+                            FontId::proportional(11.0),
+                            TEXT_SECONDARY,
+                        )
+                        .rect
+                        .width()
+                        + 4.0)
+                        .max(36.0_f32)
+                        .ceil();
                     let lbl_r = egui::Rect::from_min_size(
                         egui::pos2(br.left() + 10.0, r3_top),
-                        Vec2::new(36.0, r3_h),
+                        Vec2::new(paid_lbl_w, r3_h),
                     );
                     bp.with_clip_rect(lbl_r).text(
                         egui::pos2(lbl_r.left(), lbl_r.center().y),
                         egui::Align2::LEFT_CENTER,
-                        "Paid:",
+                        paid_lbl,
                         FontId::proportional(11.0),
                         TEXT_SECONDARY,
                     );
 
                     let inp_r = egui::Rect::from_min_size(
                         egui::pos2(lbl_r.right() + 4.0, r3_top),
-                        Vec2::new(72.0, r3_h),
+                        Vec2::new(68.0, r3_h),
                     );
                     let te_resp = ui.put(
                         inp_r,
@@ -2340,6 +2445,33 @@ impl PoeWealthApp {
                         .ok()
                         .filter(|v| v.is_finite() && *v > 0.0);
 
+                    let save_lbl = t(lang, "common.save");
+                    let sf_lbl = t(lang, "character.self_found");
+                    let save_w = (ui
+                        .painter()
+                        .layout_no_wrap(
+                            save_lbl.to_string(),
+                            FontId::proportional(10.5),
+                            ACCENT_GOLD,
+                        )
+                        .rect
+                        .width()
+                        + 14.0)
+                        .max(52.0_f32)
+                        .ceil();
+                    let sf_w = (ui
+                        .painter()
+                        .layout_no_wrap(
+                            sf_lbl.to_string(),
+                            FontId::proportional(10.0),
+                            TEXT_SECONDARY,
+                        )
+                        .rect
+                        .width()
+                        + 14.0)
+                        .max(74.0_f32)
+                        .ceil();
+
                     let cur_r = egui::Rect::from_min_size(
                         egui::pos2(inp_r.right() + 6.0, r3_top),
                         Vec2::new(40.0, r3_h),
@@ -2351,7 +2483,7 @@ impl PoeWealthApp {
                     );
                     let save_r = egui::Rect::from_min_size(
                         egui::pos2(cur_r.right() + 6.0, r3_top),
-                        Vec2::new(52.0, r3_h),
+                        Vec2::new(save_w, r3_h),
                     );
                     let save_resp = ui.interact(
                         save_r,
@@ -2360,7 +2492,7 @@ impl PoeWealthApp {
                     );
                     let sf_r = egui::Rect::from_min_size(
                         egui::pos2(save_r.right() + 6.0, r3_top),
-                        Vec2::new(74.0, r3_h),
+                        Vec2::new(sf_w.min((br.right() - 8.0 - (save_r.right() + 6.0)).max(54.0)), r3_h),
                     );
                     let sf_resp = ui.interact(
                         sf_r,
@@ -2431,7 +2563,7 @@ impl PoeWealthApp {
                     bp.with_clip_rect(save_r).text(
                         save_r.center(),
                         egui::Align2::CENTER_CENTER,
-                        "Save",
+                        save_lbl,
                         FontId::proportional(10.5),
                         if can_save { ACCENT_GOLD } else { TEXT_MUTED },
                     );
@@ -2454,7 +2586,7 @@ impl PoeWealthApp {
                     bp.with_clip_rect(sf_r).text(
                         sf_r.center(),
                         egui::Align2::CENTER_CENTER,
-                        "Self-Found",
+                        sf_lbl,
                         FontId::proportional(10.0),
                         if sf_resp.hovered() {
                             TEXT_PRIMARY
@@ -2515,8 +2647,8 @@ impl PoeWealthApp {
                     );
                     if active_tab == CharacterEstimatesTab::Viscera {
                         let p = ui.painter().with_clip_rect(empty_r);
-                        let line1 = "Search above, press Ctrl+C in-game then Ctrl+V here, or paste a pobb.in link.";
-                        let line2 = "Live auto-sync is planned once official GGG OAuth 2.1 access is enabled.";
+                        let line1 = t(lang, "character.viscera_empty_hint");
+                        let line2 = t(lang, "character.viscera_oauth_note");
                         let g1 = p.layout(
                             line1.to_string(),
                             FontId::proportional(11.5),
@@ -2546,11 +2678,9 @@ impl PoeWealthApp {
                         );
                     } else {
                         let empty_msg = match active_tab {
-                            CharacterEstimatesTab::Gems => {
-                                "Sync your character to inspect socketed skill gems and run Trade price checks."
-                            }
+                            CharacterEstimatesTab::Gems => t(lang, "character.gems_empty_hint"),
                             CharacterEstimatesTab::Gear | CharacterEstimatesTab::Viscera => {
-                                "Sync your character to inspect gear modifiers and run Trade price checks."
+                                t(lang, "character.gear_empty_hint")
                             }
                         };
                         ui.painter().with_clip_rect(empty_r).text(
@@ -2639,10 +2769,15 @@ impl PoeWealthApp {
                                     };
 
                                 if !active_gems.is_empty() {
-                                    paint_gem_section_hdr(ui, "ACTIVE GEMS", &active_gems);
+                                    paint_gem_section_hdr(
+                                        ui,
+                                        t(lang, "character.active_gems"),
+                                        &active_gems,
+                                    );
                                     for (idx, est) in active_gems.iter().enumerate() {
                                         self.render_estimate_item_row(
                                             ui,
+                                            lang,
                                             est,
                                             idx,
                                             row_w,
@@ -2656,10 +2791,15 @@ impl PoeWealthApp {
                                     if !active_gems.is_empty() {
                                         ui.add_space(6.0);
                                     }
-                                    paint_gem_section_hdr(ui, "SUPPORT GEMS", &support_gems);
+                                    paint_gem_section_hdr(
+                                        ui,
+                                        t(lang, "character.support_gems"),
+                                        &support_gems,
+                                    );
                                     for (idx, est) in support_gems.iter().enumerate() {
                                         self.render_estimate_item_row(
                                             ui,
+                                            lang,
                                             est,
                                             idx,
                                             row_w,
@@ -2674,6 +2814,7 @@ impl PoeWealthApp {
                                 for (idx, est) in viscera_estimates.iter().enumerate() {
                                     self.render_estimate_item_row(
                                         ui,
+                                        lang,
                                         est,
                                         idx,
                                         row_w,
@@ -2687,6 +2828,7 @@ impl PoeWealthApp {
                                 for (idx, est) in gear_estimates.iter().enumerate() {
                                     self.render_estimate_item_row(
                                         ui,
+                                        lang,
                                         est,
                                         idx,
                                         row_w,
@@ -2713,7 +2855,7 @@ impl PoeWealthApp {
                         Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(54, 62, 78, 85)),
                     );
                     let note_galley = fp.layout(
-                        "Ctrl+C in-game -> Ctrl+V here, search above, or paste pobb.in. Live auto-sync planned with GGG OAuth 2.1.".to_string(),
+                        t(lang, "character.viscera_footer_note").to_string(),
                         FontId::proportional(9.8),
                         TEXT_MUTED,
                         inner_w,
@@ -2731,6 +2873,7 @@ impl PoeWealthApp {
     fn render_estimate_item_row(
         &mut self,
         ui: &mut egui::Ui,
+        lang: AppLanguage,
         est: &crate::trade_pricing::CharacterItemEstimate,
         idx: usize,
         row_w: f32,
@@ -2918,13 +3061,13 @@ impl PoeWealthApp {
             format!("{} · {} · {}", est.name, est.base_type, est.slot_label)
         };
         if est.gem_imbued {
-            title_line.push_str(" · Imbued");
+            title_line.push_str(&format!(" · {}", t(lang, "character.imbued")));
         }
         if est.links >= 5 {
             title_line.push_str(&format!(" · {}L", est.links));
         }
         if est.corrupted {
-            title_line.push_str(" · Corrupted");
+            title_line.push_str(&format!(" · {}", t(lang, "tooltip.corrupted")));
         }
         rp.with_clip_rect(mid_top_clip).text(
             egui::pos2(text_left, row_r.top() + 15.0),
@@ -2956,7 +3099,7 @@ impl PoeWealthApp {
 
         // Price value (top-right)
         let (price_txt, price_col) = if est.checking {
-            ("Checking...".to_string(), ACCENT_GOLD_DIM)
+            (t(lang, "common.checking").to_string(), ACCENT_GOLD_DIM)
         } else if let Some(tc) = est.trade_chaos {
             (format_chaos_or_div(tc, div_rate), ACCENT_GOLD)
         } else if let Some(nc) = est.ninja_chaos {
@@ -2980,28 +3123,39 @@ impl PoeWealthApp {
         // Source / count line (bottom-right)
         let checked_n = checked_summaries.len();
         let (src_txt, src_col) = if est.checking {
-            ("Trade API...".to_string(), TEXT_MUTED)
+            (t(lang, "character.trade_api_ell").to_string(), TEXT_MUTED)
         } else if est.trade_query_url.is_some() {
             let col = if est.trade_listing_count > 0 {
                 Color32::from_rgb(168, 148, 102)
             } else {
                 Color32::from_rgb(196, 132, 102)
             };
-            (format!("Trade ({})", est.trade_listing_count), col)
+            let cnt_s = est.trade_listing_count.to_string();
+            (tf(lang, "character.trade_count", &[("count", &cnt_s)]), col)
         } else if est.is_ninja_nobrainer {
             ("poe.ninja".to_string(), Color32::from_rgb(122, 184, 152))
         } else if est.error.is_some() {
-            ("Trade error".to_string(), Color32::from_rgb(220, 114, 114))
+            (
+                t(lang, "character.trade_error").to_string(),
+                Color32::from_rgb(220, 114, 114),
+            )
         } else if est.ninja_chaos.is_some() {
-            ("poe.ninja base".to_string(), TEXT_MUTED)
+            (t(lang, "character.ninja_base").to_string(), TEXT_MUTED)
         } else if est.paid_chaos.is_some() {
-            ("Paid cost".to_string(), Color32::from_rgb(122, 184, 152))
+            (
+                t(lang, "character.paid_cost").to_string(),
+                Color32::from_rgb(122, 184, 152),
+            )
         } else if est.paid_currency.as_deref() == Some("self_found") {
-            ("Self-Found".to_string(), TEXT_MUTED)
+            (t(lang, "character.self_found").to_string(), TEXT_MUTED)
         } else if checked_n > 0 {
-            (format!("{checked_n} mods ready"), TEXT_MUTED)
+            let cnt_s = checked_n.to_string();
+            (
+                tf(lang, "character.mods_ready", &[("count", &cnt_s)]),
+                TEXT_MUTED,
+            )
         } else {
-            ("Manual check".to_string(), TEXT_MUTED)
+            (t(lang, "character.manual_check").to_string(), TEXT_MUTED)
         };
         rp.with_clip_rect(price_clip).text(
             egui::pos2(price_right - 6.0, row_r.top() + 38.0),
@@ -3078,19 +3232,25 @@ impl PoeWealthApp {
                                     est.error
                                 {
                                     Some((
-                                        format!("Trade error: {err}"),
+                                        tf(lang, "character.trade_error_fmt", &[("err", err)]),
                                         Color32::from_rgb(228, 122, 122),
                                     ))
                                 } else if let (Some(tc), Some(nc)) =
                                     (est.trade_chaos, est.ninja_chaos)
                                 {
+                                    let tc_s = format_chaos_or_div(tc, div_rate);
+                                    let nc_s = format_chaos_or_div(nc, div_rate);
+                                    let lst_s = est.trade_listing_count.to_string();
                                     Some((
-                                        format!(
-                                            "Trade: {} ({} listed) · poe.ninja base: {} · {}",
-                                            format_chaos_or_div(tc, div_rate),
-                                            est.trade_listing_count,
-                                            format_chaos_or_div(nc, div_rate),
-                                            est.note
+                                        tf(
+                                            lang,
+                                            "character.trade_vs_ninja_footer",
+                                            &[
+                                                ("trade", &tc_s),
+                                                ("listed", &lst_s),
+                                                ("ninja", &nc_s),
+                                                ("note", &est.note),
+                                            ],
                                         ),
                                         Color32::from_rgb(174, 162, 126),
                                     ))
@@ -3155,7 +3315,23 @@ impl PoeWealthApp {
                                     egui::pos2(drawer_r.left() + 10.0, drawer_r.top() + 4.0),
                                     Vec2::new((drawer_r.width() - 18.0).max(120.0), toolbar_h - 4.0),
                                 );
-                                let check_w = 84.0_f32;
+                                let check_lbl = if est.checking {
+                                    t(lang, "common.checking")
+                                } else {
+                                    t(lang, "character.check_trade")
+                                };
+                                let check_w = (ui
+                                    .painter()
+                                    .layout_no_wrap(
+                                        check_lbl.to_string(),
+                                        FontId::proportional(10.5),
+                                        ACCENT_GOLD,
+                                    )
+                                    .rect
+                                    .width()
+                                    + 16.0)
+                                    .max(84.0_f32)
+                                    .ceil();
                                 let check_r = egui::Rect::from_min_size(
                                     egui::pos2(tb_r.right() - check_w, tb_r.center().y - 11.0),
                                     Vec2::new(check_w, 22.0),
@@ -3188,11 +3364,7 @@ impl PoeWealthApp {
                                 dp.with_clip_rect(check_r.shrink(2.0)).text(
                                     check_r.center(),
                                     egui::Align2::CENTER_CENTER,
-                                    if est.checking {
-                                        "Checking..."
-                                    } else {
-                                        "Check Trade"
-                                    },
+                                    check_lbl,
                                     FontId::proportional(10.5),
                                     if est.checking {
                                         TEXT_MUTED
@@ -3213,7 +3385,19 @@ impl PoeWealthApp {
 
                                 let mut right_btns_left = check_r.left();
                                 if let Some(ref url) = est.trade_query_url {
-                                    let open_w = 72.0_f32;
+                                    let open_lbl = t(lang, "character.open_trade");
+                                    let open_w = (ui
+                                        .painter()
+                                        .layout_no_wrap(
+                                            open_lbl.to_string(),
+                                            FontId::proportional(10.5),
+                                            ACCENT_GOLD,
+                                        )
+                                        .rect
+                                        .width()
+                                        + 14.0)
+                                        .max(72.0_f32)
+                                        .ceil();
                                     let open_r = egui::Rect::from_min_size(
                                         egui::pos2(
                                             check_r.left() - 6.0 - open_w,
@@ -3252,7 +3436,7 @@ impl PoeWealthApp {
                                     dp.with_clip_rect(open_r.shrink(2.0)).text(
                                         open_r.center(),
                                         egui::Align2::CENTER_CENTER,
-                                        "Open Trade",
+                                        open_lbl,
                                         FontId::proportional(10.5),
                                         if open_resp.hovered() {
                                             ACCENT_GOLD
@@ -3319,12 +3503,12 @@ impl PoeWealthApp {
 
                                 if !est.is_viscera
                                     && draw_opt_checkbox(
-                                        100.0,
+                                        106.0,
                                         "est_opt_noncorr",
                                         est.include_non_corrupted,
                                         TEXT_PRIMARY,
-                                        "Non-corrupted",
-                                        Some("Non-corr"),
+                                        t(lang, "character.non_corrupted"),
+                                        Some(t(lang, "character.non_corrupted_short")),
                                     )
                                 {
                                     self.handle.send(
@@ -3339,11 +3523,11 @@ impl PoeWealthApp {
                                 if !est.is_unique()
                                     && !est.is_gem
                                     && draw_opt_checkbox(
-                                        82.0,
+                                        88.0,
                                         "est_opt_base",
                                         est.match_base_type,
                                         TEXT_PRIMARY,
-                                        "Exact base",
+                                        t(lang, "character.exact_base"),
                                         None,
                                     )
                                 {
@@ -3359,11 +3543,11 @@ impl PoeWealthApp {
                                 if est.has_any_exact_toggle() {
                                     let all_exact = est.all_exact_rolls();
                                     if draw_opt_checkbox(
-                                        84.0,
+                                        90.0,
                                         "est_opt_exact_all",
                                         all_exact,
                                         ACCENT_GOLD,
-                                        "Exact rolls",
+                                        t(lang, "character.exact_rolls"),
                                         None,
                                     ) {
                                         self.handle.send(
@@ -3398,7 +3582,7 @@ impl PoeWealthApp {
                                     ui.painter().with_clip_rect(empty_mod_r).text(
                                         egui::pos2(empty_mod_r.left(), empty_mod_r.center().y),
                                         egui::Align2::LEFT_CENTER,
-                                        "No checkable modifiers. Check Trade queries base item.",
+                                        t(lang, "character.no_checkable_mods"),
                                         FontId::proportional(10.5),
                                         TEXT_MUTED,
                                     );
@@ -3658,7 +3842,7 @@ impl PoeWealthApp {
                                             dp.with_clip_rect(ex_lbl_clip).text(
                                                 egui::pos2(ex_box.right() + 4.0, mr.center().y),
                                                 egui::Align2::LEFT_CENTER,
-                                                "Exact",
+                                                t(lang, "character.exact_short"),
                                                 FontId::proportional(9.5),
                                                 if m.exact_roll {
                                                     if m.selected {
@@ -3745,20 +3929,33 @@ impl PoeWealthApp {
                                     .as_deref()
                                     == Some(est.item_id.as_str());
                                 if editing_this {
+                                    let paid_lbl = t(lang, "character.paid_label");
+                                    let lbl_w = (ui
+                                        .painter()
+                                        .layout_no_wrap(
+                                            paid_lbl.to_string(),
+                                            FontId::proportional(10.5),
+                                            TEXT_SECONDARY,
+                                        )
+                                        .rect
+                                        .width()
+                                        + 4.0)
+                                        .max(34.0_f32)
+                                        .ceil();
                                     let lbl_r = egui::Rect::from_min_size(
                                         cost_r.min,
-                                        Vec2::new(34.0, cost_r.height()),
+                                        Vec2::new(lbl_w, cost_r.height()),
                                     );
                                     ui.painter().with_clip_rect(lbl_r).text(
                                         egui::pos2(lbl_r.left(), lbl_r.center().y),
                                         egui::Align2::LEFT_CENTER,
-                                        "Paid:",
+                                        paid_lbl,
                                         FontId::proportional(10.5),
                                         TEXT_SECONDARY,
                                     );
                                     let inp_r = egui::Rect::from_min_size(
                                         egui::pos2(lbl_r.right() + 4.0, cost_r.top() + 1.0),
-                                        Vec2::new(66.0, cost_r.height() - 2.0),
+                                        Vec2::new(62.0, cost_r.height() - 2.0),
                                     );
                                     let te_resp = ui.put(
                                         inp_r,
@@ -3786,6 +3983,46 @@ impl PoeWealthApp {
                                         .ok()
                                         .filter(|v| v.is_finite() && *v > 0.0);
 
+                                    let save_lbl = t(lang, "common.save");
+                                    let sf_lbl = t(lang, "character.sf_short");
+                                    let cx_lbl = t(lang, "common.cancel");
+                                    let sv_w = (ui
+                                        .painter()
+                                        .layout_no_wrap(
+                                            save_lbl.to_string(),
+                                            FontId::proportional(10.0),
+                                            ACCENT_GOLD,
+                                        )
+                                        .rect
+                                        .width()
+                                        + 12.0)
+                                        .max(46.0_f32)
+                                        .ceil();
+                                    let sf_w = (ui
+                                        .painter()
+                                        .layout_no_wrap(
+                                            sf_lbl.to_string(),
+                                            FontId::proportional(10.0),
+                                            TEXT_SECONDARY,
+                                        )
+                                        .rect
+                                        .width()
+                                        + 10.0)
+                                        .max(32.0_f32)
+                                        .ceil();
+                                    let cx_w = (ui
+                                        .painter()
+                                        .layout_no_wrap(
+                                            cx_lbl.to_string(),
+                                            FontId::proportional(10.0),
+                                            TEXT_MUTED,
+                                        )
+                                        .rect
+                                        .width()
+                                        + 12.0)
+                                        .max(48.0_f32)
+                                        .ceil();
+
                                     let cur_r = egui::Rect::from_min_size(
                                         egui::pos2(inp_r.right() + 5.0, cost_r.top() + 1.0),
                                         Vec2::new(36.0, cost_r.height() - 2.0),
@@ -3797,7 +4034,7 @@ impl PoeWealthApp {
                                     );
                                     let sv_r = egui::Rect::from_min_size(
                                         egui::pos2(cur_r.right() + 5.0, cost_r.top() + 1.0),
-                                        Vec2::new(46.0, cost_r.height() - 2.0),
+                                        Vec2::new(sv_w, cost_r.height() - 2.0),
                                     );
                                     let sv_resp = ui.interact(
                                         sv_r,
@@ -3806,7 +4043,7 @@ impl PoeWealthApp {
                                     );
                                     let sf_r = egui::Rect::from_min_size(
                                         egui::pos2(sv_r.right() + 5.0, cost_r.top() + 1.0),
-                                        Vec2::new(32.0, cost_r.height() - 2.0),
+                                        Vec2::new(sf_w, cost_r.height() - 2.0),
                                     );
                                     let sf_resp = ui.interact(
                                         sf_r,
@@ -3815,7 +4052,10 @@ impl PoeWealthApp {
                                     );
                                     let cx_r = egui::Rect::from_min_size(
                                         egui::pos2(sf_r.right() + 5.0, cost_r.top() + 1.0),
-                                        Vec2::new(48.0, cost_r.height() - 2.0),
+                                        Vec2::new(
+                                            cx_w.min((cost_r.right() - (sf_r.right() + 5.0)).max(36.0)),
+                                            cost_r.height() - 2.0,
+                                        ),
                                     );
                                     let cx_resp = ui.interact(
                                         cx_r,
@@ -3871,7 +4111,7 @@ impl PoeWealthApp {
                                     );
                                     paint_mini_btn(
                                         sv_r,
-                                        "Save",
+                                        save_lbl,
                                         if parsed_edit.is_some() {
                                             ACCENT_GOLD
                                         } else {
@@ -3879,8 +4119,8 @@ impl PoeWealthApp {
                                         },
                                         parsed_edit.is_some(),
                                     );
-                                    paint_mini_btn(sf_r, "SF", TEXT_SECONDARY, false);
-                                    paint_mini_btn(cx_r, "Cancel", TEXT_MUTED, false);
+                                    paint_mini_btn(sf_r, sf_lbl, TEXT_SECONDARY, false);
+                                    paint_mini_btn(cx_r, cx_lbl, TEXT_MUTED, false);
 
                                     if cur_resp.hovered()
                                         || (parsed_edit.is_some() && sv_resp.hovered())
@@ -3921,7 +4161,23 @@ impl PoeWealthApp {
                                         self.char_ui.editing_cost_item_id = None;
                                     }
                                 } else {
-                                    let edit_w = 64.0_f32;
+                                    let edit_lbl = if est.formatted_paid().is_some() {
+                                        t(lang, "character.edit_cost")
+                                    } else {
+                                        t(lang, "character.set_cost")
+                                    };
+                                    let edit_w = (ui
+                                        .painter()
+                                        .layout_no_wrap(
+                                            edit_lbl.to_string(),
+                                            FontId::proportional(10.0),
+                                            ACCENT_GOLD,
+                                        )
+                                        .rect
+                                        .width()
+                                        + 14.0)
+                                        .max(64.0_f32)
+                                        .ceil();
                                     let edit_r = egui::Rect::from_min_size(
                                         egui::pos2(cost_r.right() - edit_w, cost_r.top() + 1.0),
                                         Vec2::new(edit_w, cost_r.height() - 2.0),
@@ -3939,10 +4195,16 @@ impl PoeWealthApp {
                                         {
                                             let diff = mkt_c - paid_c;
                                             let sign = if diff >= 0.0 { "+" } else { "-" };
+                                            let diff_s = format_chaos_or_div(diff.abs(), div_rate);
                                             (
-                                                format!(
-                                                    "Paid: {paid_lbl}  ·  vs Est: {sign}{}",
-                                                    format_chaos_or_div(diff.abs(), div_rate)
+                                                tf(
+                                                    lang,
+                                                    "character.paid_vs_est",
+                                                    &[
+                                                        ("paid", &paid_lbl),
+                                                        ("sign", sign),
+                                                        ("diff", &diff_s),
+                                                    ],
                                                 ),
                                                 if diff >= 0.0 {
                                                     Color32::from_rgb(122, 196, 152)
@@ -3952,12 +4214,19 @@ impl PoeWealthApp {
                                             )
                                         } else {
                                             (
-                                                format!("Cost basis: {paid_lbl}"),
+                                                tf(
+                                                    lang,
+                                                    "character.cost_basis_val",
+                                                    &[("paid", &paid_lbl)],
+                                                ),
                                                 Color32::from_rgb(138, 200, 178),
                                             )
                                         }
                                     } else {
-                                        ("Cost basis: Not recorded".to_string(), TEXT_MUTED)
+                                        (
+                                            t(lang, "character.cost_not_recorded").to_string(),
+                                            TEXT_MUTED,
+                                        )
                                     };
                                     let cost_clip = egui::Rect::from_min_max(
                                         cost_r.min,
@@ -3999,11 +4268,7 @@ impl PoeWealthApp {
                                     dp.with_clip_rect(edit_r).text(
                                         edit_r.center(),
                                         egui::Align2::CENTER_CENTER,
-                                        if est.formatted_paid().is_some() {
-                                            "Edit Cost"
-                                        } else {
-                                            "Set Cost"
-                                        },
+                                        edit_lbl,
                                         FontId::proportional(10.0),
                                         if edit_resp.hovered() {
                                             ACCENT_GOLD
@@ -4062,6 +4327,7 @@ impl PoeWealthApp {
     fn paint_poe_gear_slot(
         &mut self,
         ui: &mut egui::Ui,
+        lang: AppLanguage,
         rect: egui::Rect,
         slot_id: &str,
         item: Option<&CharacterItem>,
@@ -4273,11 +4539,16 @@ impl PoeWealthApp {
                 }
             } else {
                 let short = match slot_id {
-                    "Weapon" | "Weapon2" => "Weapon",
-                    "Offhand" | "Offhand2" => "Offhand",
-                    "BodyArmour" => "Body",
-                    "Ring" | "Ring2" | "Ring3" => "Ring",
-                    "Trinket" => "Trinket",
+                    "Weapon" | "Weapon2" => t(lang, "character.slot.weapon"),
+                    "Offhand" | "Offhand2" => t(lang, "character.slot.offhand"),
+                    "BodyArmour" => t(lang, "character.slot.body"),
+                    "Helm" => t(lang, "character.slot.helm"),
+                    "Gloves" => t(lang, "character.slot.gloves"),
+                    "Boots" => t(lang, "character.slot.boots"),
+                    "Belt" => t(lang, "character.slot.belt"),
+                    "Amulet" => t(lang, "character.slot.amulet"),
+                    "Ring" | "Ring2" | "Ring3" => t(lang, "character.slot.ring"),
+                    "Trinket" => t(lang, "character.slot.trinket"),
                     other => other,
                 };
                 p.text(
@@ -4297,6 +4568,7 @@ impl PoeWealthApp {
     fn paint_poe_jewel_slot(
         &mut self,
         ui: &mut egui::Ui,
+        lang: AppLanguage,
         rect: egui::Rect,
         idx: usize,
         jewel: Option<&CharacterItem>,
@@ -4381,7 +4653,7 @@ impl PoeWealthApp {
             p.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Jewel",
+                t(lang, "character.slot.jewel"),
                 Self::font_mono(9.0),
                 Color32::from_rgba_unmultiplied(96, 107, 128, 95),
             );
@@ -4390,9 +4662,11 @@ impl PoeWealthApp {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_character_floating_tooltip(
         &mut self,
         ctx: &egui::Context,
+        lang: AppLanguage,
         item: &CharacterItem,
         gem_bonuses: Option<&crate::poe_api::GemBonusBreakdown>,
         item_ref: &CharItemRef,
@@ -4468,6 +4742,7 @@ impl PoeWealthApp {
                 ui.set_max_width(plate_w);
                 self.render_character_item_tooltip_plate(
                     ui,
+                    lang,
                     item,
                     gem_bonuses,
                     plate_w,
@@ -4494,9 +4769,11 @@ impl PoeWealthApp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_character_empty_card(
         &mut self,
         ui: &mut egui::Ui,
+        lang: AppLanguage,
         avail_w: f32,
         body_h: f32,
         heading: &str,
@@ -4538,7 +4815,7 @@ impl PoeWealthApp {
                             ui.add_space(16.0);
                             let btn = ui.add(
                                 egui::Button::new(
-                                    RichText::new("Open Settings")
+                                    RichText::new(t(lang, "character.open_settings"))
                                         .font(FontId::proportional(12.0))
                                         .color(Color32::from_rgb(16, 18, 24)),
                                 )
@@ -4560,6 +4837,7 @@ impl PoeWealthApp {
     fn render_character_item_tooltip_plate(
         &mut self,
         ui: &mut egui::Ui,
+        lang: AppLanguage,
         item: &CharacterItem,
         gem_bonuses: Option<&crate::poe_api::GemBonusBreakdown>,
         plate_w: f32,
@@ -4587,9 +4865,11 @@ impl PoeWealthApp {
 
         let ilvl_line: Option<crate::poe_api::StyledTooltipLine> =
             if item.ilvl > 0 && !matches!(item_class, 4..=6) {
-                Some(crate::poe_api::style_plain_property_line(&format!(
-                    "Item Level: {}",
-                    item.ilvl
+                let ilvl_s = item.ilvl.to_string();
+                Some(crate::poe_api::style_plain_property_line(&tf(
+                    lang,
+                    "tooltip.item_level",
+                    &[("ilvl", &ilvl_s)],
                 )))
             } else {
                 legacy_ilvl
@@ -4607,21 +4887,27 @@ impl PoeWealthApp {
 
         let mut flag_lines: Vec<(String, Color32)> = Vec::new();
         if !item.identified {
-            flag_lines.push(("Unidentified".to_string(), POE_CORRUPT_COL));
+            flag_lines.push((t(lang, "tooltip.unidentified").to_string(), POE_CORRUPT_COL));
         }
         if item.twice_corrupted {
-            flag_lines.push(("Twice Corrupted".to_string(), POE_CORRUPT_COL));
+            flag_lines.push((
+                t(lang, "tooltip.twice_corrupted").to_string(),
+                POE_CORRUPT_COL,
+            ));
         } else if item.corrupted {
-            flag_lines.push(("Corrupted".to_string(), POE_CORRUPT_COL));
+            flag_lines.push((t(lang, "tooltip.corrupted").to_string(), POE_CORRUPT_COL));
         }
         if item.mirrored {
-            flag_lines.push(("Mirrored".to_string(), POE_MIRROR_COL));
+            flag_lines.push((t(lang, "tooltip.mirrored").to_string(), POE_MIRROR_COL));
         }
         if item.split {
-            flag_lines.push(("Split".to_string(), POE_MIRROR_COL));
+            flag_lines.push((t(lang, "tooltip.split").to_string(), POE_MIRROR_COL));
         }
         if item.synthesised {
-            flag_lines.push(("Synthesised Item".to_string(), POE_CRAFTED_COL));
+            flag_lines.push((
+                t(lang, "tooltip.synthesised_item").to_string(),
+                POE_CRAFTED_COL,
+            ));
         }
         if item.searing || item.tangled {
             let mut eld = Vec::new();
@@ -4631,7 +4917,11 @@ impl PoeWealthApp {
             if item.tangled {
                 eld.push("Eater of Worlds");
             }
-            flag_lines.push((format!("{} Item", eld.join(" · ")), ACCENT_GOLD));
+            let joined = eld.join(" · ");
+            flag_lines.push((
+                tf(lang, "tooltip.influence_item", &[("names", &joined)]),
+                ACCENT_GOLD,
+            ));
         }
         if !item.influences.is_empty() {
             let names: Vec<&str> = item
@@ -4639,7 +4929,11 @@ impl PoeWealthApp {
                 .iter()
                 .map(|i| influence_display_name(i))
                 .collect();
-            flag_lines.push((format!("{} Item", names.join(" · ")), ACCENT_GOLD));
+            let joined = names.join(" · ");
+            flag_lines.push((
+                tf(lang, "tooltip.influence_item", &[("names", &joined)]),
+                ACCENT_GOLD,
+            ));
         }
 
         let header_title = if !tt.display_title_override.is_empty() {

@@ -4,6 +4,7 @@ use super::*;
 
 impl PoeWealthApp {
     pub(super) fn render_inventory(&mut self, ui: &mut egui::Ui, state: &TrackerState) {
+        let lang = state.config.language;
         let div_rate = state.divine_chaos();
         let avail_w = (ui.available_width() - 2.0).max(320.0);
         let avail_h = ui.available_height().max(320.0);
@@ -53,12 +54,14 @@ impl PoeWealthApp {
                 .count();
             let has_any_cached_items = state.tab_item_counts.values().any(|&c| c > 0);
             column_card(ui, left_w, avail_h, |ui| {
+                let chk_s = checked_count.to_string();
+                let tot_s = playable_tabs.len().to_string();
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!(
-                            "Queried tabs ({}/{})",
-                            checked_count,
-                            playable_tabs.len()
+                        RichText::new(tf(
+                            lang,
+                            "stash.queried_tabs",
+                            &[("checked", &chk_s), ("total", &tot_s)],
                         ))
                         .font(Self::font_semibold(11.5))
                         .color(TEXT_PRIMARY),
@@ -68,8 +71,8 @@ impl PoeWealthApp {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     if ui
-                        .small_button("All")
-                        .on_hover_text("Check all stash tabs for syncing")
+                        .small_button(t(lang, "common.all"))
+                        .on_hover_text(t(lang, "stash.tip_check_all"))
                         .clicked()
                     {
                         let all_ids: Vec<String> =
@@ -80,10 +83,8 @@ impl PoeWealthApp {
                     }
                     if has_any_cached_items
                         && ui
-                            .small_button("Non-empty")
-                            .on_hover_text(
-                                "Check only tabs with cached items (skips empty tabs to save GGG API quota)",
-                            )
+                            .small_button(t(lang, "stash.non_empty"))
+                            .on_hover_text(t(lang, "stash.tip_non_empty"))
                             .clicked()
                     {
                         let non_empty: Vec<String> = playable_tabs
@@ -99,8 +100,8 @@ impl PoeWealthApp {
                         self.filter_tab_id = None;
                     }
                     if ui
-                        .small_button("None")
-                        .on_hover_text("Uncheck all stash tabs")
+                        .small_button(t(lang, "common.none"))
+                        .on_hover_text(t(lang, "stash.tip_uncheck_all"))
                         .clicked()
                     {
                         self.draft_cfg.tracked_tab_ids.clear();
@@ -113,11 +114,11 @@ impl PoeWealthApp {
 
                 if playable_tabs.is_empty() {
                     let msg = if state.busy_message.is_some() && state.is_account_bound() {
-                        "Loading stash tabs from Path of Exile..."
+                        t(lang, "stash.loading_tabs")
                     } else if !state.is_account_bound() {
-                        "Sign in with Path of Exile in Settings to load your stash tabs."
+                        t(lang, "stash.sign_in_hint")
                     } else {
-                        "No stash tabs loaded yet. Click Load Stash Tabs in Settings."
+                        t(lang, "stash.no_tabs_loaded")
                     };
                     ui.add(
                         egui::Label::new(
@@ -306,9 +307,7 @@ impl PoeWealthApp {
                                     );
                                 }
                                 if is_substash_tab {
-                                    bar_resp.on_hover_text(
-                                        "GGG's cookie endpoint returns empty for MapStash / UniqueStash sub-tabs. Uncheck to save quota unless using an OAuth client_id.",
-                                    );
+                                    bar_resp.on_hover_text(t(lang, "stash.substash_tip"));
                                 }
 
                                 // Right-hand checkbox directly controls which tabs are queried from GGG & valued
@@ -439,25 +438,30 @@ impl PoeWealthApp {
                                     ui,
                                     "stash_search_input",
                                     &mut self.search_query,
-                                    "Filter item, gem Q, or Viscera mod...",
+                                    t(lang, "stash.filter_placeholder"),
                                     search_w,
                                     bar_h,
                                 );
 
+                                let active_cat_disp = t_category(lang, &self.filter_category);
                                 egui::ComboBox::from_id_salt("filter_cat_cb")
-                                    .selected_text(format!("Category: {}", self.filter_category))
+                                    .selected_text(tf(
+                                        lang,
+                                        "stash.category_filter",
+                                        &[("cat", &active_cat_disp)],
+                                    ))
                                     .width(136.0)
                                     .show_ui(ui, |ui| {
                                         ui.selectable_value(
                                             &mut self.filter_category,
                                             "All".to_string(),
-                                            "All",
+                                            t(lang, "common.all"),
                                         );
                                         for c in &self.stash_cat_names {
                                             ui.selectable_value(
                                                 &mut self.filter_category,
                                                 c.clone(),
-                                                c,
+                                                t_category(lang, c),
                                             );
                                         }
                                     });
@@ -469,7 +473,8 @@ impl PoeWealthApp {
                                         .find(|t| t.id == tid)
                                         .map(|t| t.name.as_str())
                                         .unwrap_or(tid.as_str());
-                                    let clear_lbl = format!("Tab: {tab_lbl}  x");
+                                    let clear_lbl =
+                                        tf(lang, "stash.tab_clear_chip", &[("tab", tab_lbl)]);
                                     if ui
                                         .add(
                                             egui::Button::new(
@@ -487,21 +492,26 @@ impl PoeWealthApp {
                                 }
 
                                 // Right side of the filter card: `# Items Selected` + Divine / Chaos toggle
+                                let sel_cnt_s = selected_count.to_string();
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
                                         ui.label(
-                                            RichText::new(format!("{selected_count} Items Selected"))
-                                                .font(Self::font_mono(11.0))
-                                                .color(TEXT_SECONDARY),
+                                            RichText::new(tf(
+                                                lang,
+                                                "stash.items_selected",
+                                                &[("count", &sel_cnt_s)],
+                                            ))
+                                            .font(Self::font_mono(11.0))
+                                            .color(TEXT_SECONDARY),
                                         );
                                         if wide_bar {
                                             ui.add_space(6.0);
                                             if ui
                                                 .selectable_label(
                                                     self.table_unit == CurrencyUnit::Chaos,
-                                                    RichText::new("Chaos")
+                                                    RichText::new(t(lang, "common.chaos"))
                                                         .font(Self::font_mono(11.5)),
                                                 )
                                                 .clicked()
@@ -511,7 +521,7 @@ impl PoeWealthApp {
                                             if ui
                                                 .selectable_label(
                                                     self.table_unit == CurrencyUnit::Divine,
-                                                    RichText::new("Divine")
+                                                    RichText::new(t(lang, "common.divine"))
                                                         .font(Self::font_mono(11.5)),
                                                 )
                                                 .clicked()
@@ -539,7 +549,7 @@ impl PoeWealthApp {
                     column_card(ui, right_w, table_card_h, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("STASH VALUATION")
+                                RichText::new(t(lang, "stash.valuation_header"))
                                     .font(Self::font_semibold(10.0))
                                     .color(TEXT_MUTED),
                             );
@@ -548,11 +558,13 @@ impl PoeWealthApp {
                                 |ui| {
                                     let tot_s = next_shape_idx(ui.ctx(), ui.layer_id());
                                     let tot_c = ui.clip_rect();
+                                    let div_fmt = format_chaos_or_div(filtered_sum, div_rate);
+                                    let ch_fmt = format!("{filtered_sum:.0}");
                                     ui.label(
-                                        RichText::new(format!(
-                                            "Filtered Total: {} ({:.0} c)",
-                                            format_chaos_or_div(filtered_sum, div_rate),
-                                            filtered_sum
+                                        RichText::new(tf(
+                                            lang,
+                                            "stash.filtered_total",
+                                            &[("div", &div_fmt), ("chaos", &ch_fmt)],
                                         ))
                                         .font(Self::font_mono(11.5))
                                         .color(ACCENT_GOLD),
@@ -600,18 +612,22 @@ impl PoeWealthApp {
                                                 if no_tabs_checked {
                                                     ui.add(
                                                         egui::Label::new(
-                                                            RichText::new("Select Stash Tabs to Query")
-                                                                .font(Self::font_semibold(18.0))
-                                                                .color(ACCENT_GOLD),
+                                                            RichText::new(t(
+                                                                lang,
+                                                                "stash.select_tabs_title",
+                                                            ))
+                                                            .font(Self::font_semibold(18.0))
+                                                            .color(ACCENT_GOLD),
                                                         )
                                                         .wrap(),
                                                     );
                                                     ui.add_space(8.0);
                                                     ui.add(
                                                         egui::Label::new(
-                                                            RichText::new(
-                                                                "Please select the stash tabs you want to query and gather valuation information about from the Queried tabs list on the left.",
-                                                            )
+                                                            RichText::new(t(
+                                                                lang,
+                                                                "stash.select_tabs_body",
+                                                            ))
                                                             .font(FontId::proportional(14.0))
                                                             .color(TEXT_PRIMARY),
                                                         )
@@ -637,16 +653,20 @@ impl PoeWealthApp {
                                                         .show(ui, |ui| {
                                                             ui.set_width((panel_w - 34.0).max(180.0));
                                                             ui.label(
-                                                                RichText::new("GGG API QUOTA ADVISORY")
-                                                                    .font(Self::font_semibold(11.0))
-                                                                    .color(ACCENT_GOLD),
+                                                                RichText::new(t(
+                                                                    lang,
+                                                                    "stash.quota_advisory",
+                                                                ))
+                                                                .font(Self::font_semibold(11.0))
+                                                                .color(ACCENT_GOLD),
                                                             );
                                                             ui.add_space(6.0);
                                                             ui.add(
                                                                 egui::Label::new(
-                                                                    RichText::new(
-                                                                        "Be advised that every checked tab consumes a separate request from your Path of Exile API rate-limit quota on every sync. Selecting empty tabs, unsupported sub-tabs (sub), or tabs holding virtually no priced value drains your querying quota drastically while adding little or nothing to data collection. Please refrain from enabling tabs that do not hold tradeable wealth.",
-                                                                    )
+                                                                    RichText::new(t(
+                                                                        lang,
+                                                                        "stash.quota_advisory_body",
+                                                                    ))
                                                                     .font(FontId::proportional(13.5))
                                                                     .color(Color32::from_rgb(
                                                                         216, 220, 232,
@@ -671,9 +691,9 @@ impl PoeWealthApp {
 
                                                     ui.add_space(12.0);
                                                     let tip_msg = if has_any_cached_items {
-                                                        "Tip: Enable only active wealth tabs (Currency, Fragments, Divination Cards, Essences, Gems, Delve, Blight, Viscera), or click Non-empty above the tab list."
+                                                        t(lang, "stash.quota_tip_non_empty")
                                                     } else {
-                                                        "Tip: Enable only active wealth tabs (Currency, Fragments, Divination Cards, Essences, Gems, Delve, Blight, Viscera), then click Sync Stash in the top-right corner."
+                                                        t(lang, "stash.quota_tip_sync")
                                                     };
                                                     ui.add(
                                                         egui::Label::new(
@@ -686,18 +706,22 @@ impl PoeWealthApp {
                                                 } else if has_active_filter {
                                                     ui.add(
                                                         egui::Label::new(
-                                                            RichText::new("No Matching Items")
-                                                                .font(Self::font_semibold(16.0))
-                                                                .color(TEXT_PRIMARY),
+                                                            RichText::new(t(
+                                                                lang,
+                                                                "stash.no_matching_title",
+                                                            ))
+                                                            .font(Self::font_semibold(16.0))
+                                                            .color(TEXT_PRIMARY),
                                                         )
                                                         .wrap(),
                                                     );
                                                     ui.add_space(6.0);
                                                     ui.add(
                                                         egui::Label::new(
-                                                            RichText::new(
-                                                                "No priced items match your current search query, category, or focused tab filter.",
-                                                            )
+                                                            RichText::new(t(
+                                                                lang,
+                                                                "stash.no_matching_body",
+                                                            ))
                                                             .font(FontId::proportional(13.5))
                                                             .color(TEXT_SECONDARY),
                                                         )
@@ -706,18 +730,22 @@ impl PoeWealthApp {
                                                 } else {
                                                     ui.add(
                                                         egui::Label::new(
-                                                            RichText::new("Ready to Sync Checked Tabs")
-                                                                .font(Self::font_semibold(16.0))
-                                                                .color(ACCENT_GOLD),
+                                                            RichText::new(t(
+                                                                lang,
+                                                                "stash.ready_sync_title",
+                                                            ))
+                                                            .font(Self::font_semibold(16.0))
+                                                            .color(ACCENT_GOLD),
                                                         )
                                                         .wrap(),
                                                     );
                                                     ui.add_space(6.0);
                                                     ui.add(
                                                         egui::Label::new(
-                                                            RichText::new(
-                                                                "Click Sync Stash in the top bar to query your checked tabs and gather valuation data. Be advised to keep empty or low-value tabs unchecked to preserve your GGG API querying quota.",
-                                                            )
+                                                            RichText::new(t(
+                                                                lang,
+                                                                "stash.ready_sync_body",
+                                                            ))
                                                             .font(FontId::proportional(13.5))
                                                             .color(TEXT_SECONDARY),
                                                         )
@@ -745,13 +773,13 @@ impl PoeWealthApp {
                         };
 
                         let cols = [
-                            (SortColumn::Name, "ITEM"),
-                            (SortColumn::Category, "CATEGORY"),
-                            (SortColumn::Source, "SOURCE"),
-                            (SortColumn::Quantity, "QTY"),
-                            (SortColumn::Unit, "UNIT"),
-                            (SortColumn::Total, "TOTAL"),
-                            (SortColumn::Change7d, "LAST 7 DAYS"),
+                            (SortColumn::Name, t(lang, "overview.col_item")),
+                            (SortColumn::Category, t(lang, "overview.col_category")),
+                            (SortColumn::Source, t(lang, "overview.col_source")),
+                            (SortColumn::Quantity, t(lang, "overview.col_qty")),
+                            (SortColumn::Unit, t(lang, "overview.col_unit")),
+                            (SortColumn::Total, t(lang, "overview.col_total")),
+                            (SortColumn::Change7d, t(lang, "overview.col_last_7d")),
                         ];
 
                         let inv_offset = self
@@ -851,7 +879,7 @@ impl PoeWealthApp {
                                                 let spike_badge_spec = spike_badge.map(|b| {
                                                     let (lbl, fg, bg, stroke) = if b.is_pending {
                                                         (
-                                                            "SPIKE ?",
+                                                            t(lang, "stash.spike_badge"),
                                                             ACCENT_GOLD,
                                                             Color32::from_rgba_unmultiplied(
                                                                 214, 166, 72, 34,
@@ -862,7 +890,7 @@ impl PoeWealthApp {
                                                         )
                                                     } else {
                                                         (
-                                                            "CLAMPED",
+                                                            t(lang, "stash.clamped_badge"),
                                                             TEXT_MUTED,
                                                             Color32::from_rgba_unmultiplied(
                                                                 40, 46, 60, 120,
@@ -1119,8 +1147,14 @@ impl PoeWealthApp {
                                                                 },
                                                             );
                                                         }
-                                                        bresp.on_hover_text(format!(
-                                                            "Quarantined price spike: {hist_s} -> {spk_s} (+{jmp_s} held out of Net Worth, div/hr & Snapshots).\nLeft-click to Confirm Organic  •  Right-click to Keep Historic."
+                                                        bresp.on_hover_text(tf(
+                                                            lang,
+                                                            "stash.spike_pending_tip",
+                                                            &[
+                                                                ("hist", &hist_s),
+                                                                ("spiked", &spk_s),
+                                                                ("jump", &jmp_s),
+                                                            ],
                                                         ));
                                                     } else {
                                                         if bresp.clicked() {
@@ -1131,8 +1165,14 @@ impl PoeWealthApp {
                                                                 },
                                                             );
                                                         }
-                                                        bresp.on_hover_text(format!(
-                                                            "Spike rejected: poe.ninja reports {spk_s}, clamped to historic {hist_s} (+{jmp_s} excluded).\nClick if you want to unlock the live poe.ninja price instead."
+                                                        bresp.on_hover_text(tf(
+                                                            lang,
+                                                            "stash.spike_clamped_tip",
+                                                            &[
+                                                                ("spiked", &spk_s),
+                                                                ("hist", &hist_s),
+                                                                ("jump", &jmp_s),
+                                                            ],
                                                         ));
                                                     }
                                                 }
@@ -1156,9 +1196,12 @@ impl PoeWealthApp {
                                             row_ui.col(|ui| {
                                                 ui.add(
                                                     egui::Label::new(
-                                                        RichText::new(&row.category)
-                                                            .font(FontId::proportional(11.5))
-                                                            .color(TEXT_SECONDARY),
+                                                        RichText::new(t_category(
+                                                            lang,
+                                                            &row.category,
+                                                        ))
+                                                        .font(FontId::proportional(11.5))
+                                                        .color(TEXT_SECONDARY),
                                                     )
                                                     .truncate(),
                                                 );
