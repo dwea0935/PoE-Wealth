@@ -1,6 +1,6 @@
 # PoE Wealth
 
-**Version 1.3.0 — Developed by Dwea — Contact: [dwea@poewealth.cc](mailto:dwea@poewealth.cc)**  
+**Version 1.3.2 — Developed by Dwea — Contact: [dwea@poewealth.cc](mailto:dwea@poewealth.cc)**  
 **Website:** [poewealth.cc](https://poewealth.cc) · [Path of Exile 2](https://poewealth.cc/poe2) · [Changelog](https://poewealth.cc/changelog) · [Privacy Policy](https://poewealth.cc/privacy) · [Code Signing](https://poewealth.cc/code-signing)
 
 Standalone native Rust (`eframe`/`egui`) net-worth, stash valuation, economy snapshot, and goal tracker for **Path of Exile 1 & 2** on **Linux (Wayland/X11)** and **Windows (x86_64)**.
@@ -31,15 +31,15 @@ Standalone native Rust (`eframe`/`egui`) net-worth, stash valuation, economy sna
 - **Single Self-Contained Native Binary:** Zero Electron, zero helper executables, and bundled SQLite 3 (WAL) on both platforms: `poe-wealth.exe` on Windows (DirectX 12 / Vulkan / WARP, static CRT, embedded WebView2) and a `libc`-only `poe-wealth` ELF on Linux (native Wayland/X11, runtime `dlopen` discovery across `WebKitGTK 6.0`/`5.0`/`4.1`/`4.0` with automatic isolated browser fallback).
 
 ## Download
-Download the latest `v1.3.0` build for **Windows** or **Linux** from **[poewealth.cc](https://poewealth.cc)** or [GitHub Releases](https://github.com/dwea0935/PoE-Wealth/releases/latest), extract, and run. Every release includes `SHA256SUMS.txt` and `release-manifest.json` for both archives and extracted binaries (`poe-wealth.exe` and `poe-wealth`).
+Download the latest `v1.3.2` build for **Windows** or **Linux** from **[poewealth.cc](https://poewealth.cc)** or [GitHub Releases](https://github.com/dwea0935/PoE-Wealth/releases/latest), extract, and run. Every release includes `SHA256SUMS.txt` and `release-manifest.json` for both archives and extracted binaries (`poe-wealth.exe` and `poe-wealth`).
 
 *(Self-developed independent app. This product isn't affiliated with or endorsed by Grinding Gear Games in any way.)*
 
 <!-- VIRUSTOTAL_START -->
-### Integrity & VirusTotal (`v1.3.0`)
-CI build [`3f46a48`](https://github.com/dwea0935/PoE-Wealth/actions/runs/48620574458) (`SHA256SUMS.txt` on [GitHub Releases](https://github.com/dwea0935/PoE-Wealth/releases/tag/v1.3.0)):
-- **Windows (`poe-wealth.exe`):** `9693cceeee5f14029c4820373c1d4c27133c28c0f8bfa74b1008937b4864b8be` ([VirusTotal Lookup](https://www.virustotal.com/gui/file/9693cceeee5f14029c4820373c1d4c27133c28c0f8bfa74b1008937b4864b8be))
-- **Linux (`poe-wealth`):** `20c4ffb2dc33e667b30926ad648099f0e9897df8846b1e4f8db4fa4834b00cc0` ([VirusTotal Lookup](https://www.virustotal.com/gui/file/20c4ffb2dc33e667b30926ad648099f0e9897df8846b1e4f8db4fa4834b00cc0))
+### Integrity & VirusTotal (`v1.3.2`)
+CI build [`9156b5a`](https://github.com/dwea0935/PoE-Wealth/actions/runs/48639170999) (`SHA256SUMS.txt` on [GitHub Releases](https://github.com/dwea0935/PoE-Wealth/releases/tag/v1.3.2)):
+- **Windows (`poe-wealth.exe`):** `e1504d2d80d9de994ffe5312c7ea4bdb006440f64521dde56217bbbb1f6f0784` ([VirusTotal Lookup](https://www.virustotal.com/gui/file/e1504d2d80d9de994ffe5312c7ea4bdb006440f64521dde56217bbbb1f6f0784))
+- **Linux (`poe-wealth`):** `32ada0c27ab89f2dc2b5561e8221dd1c6a09a1b3d49f040e6d75c5508acdd5d0` ([VirusTotal Lookup](https://www.virustotal.com/gui/file/32ada0c27ab89f2dc2b5561e8221dd1c6a09a1b3d49f040e6d75c5508acdd5d0))
 - **Prior `v1.2.3` Baseline (0 detections):** [Windows `poe-wealth.exe` (0/68)](https://www.virustotal.com/gui/file/6258e59af36610eec200572014639bf7d6903c97cf4ad948e1c9cba9dcc95ac3) · [Linux `poe-wealth` (0/58)](https://www.virustotal.com/gui/file/a736279b68ef0ae36008f5b8684632fc070e9f37c14efda3cfd6c906db11a0bb)
 <!-- VIRUSTOTAL_END -->
 
