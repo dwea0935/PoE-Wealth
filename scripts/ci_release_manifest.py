@@ -194,7 +194,7 @@ def render_release_notes(manifest: dict[str, Any]) -> str:
     lines: list[str] = [
         heading,
         "",
-        "Standalone native Path of Exile net-worth, stash valuation, economy snapshot, and goal tracker for **Windows (x86_64)** and **Linux (x86_64 Wayland/X11)**.",
+        "Standalone native Path of Exile 1 & 2 net-worth, stash valuation, economy snapshot, and goal tracker for **Windows (x86_64)** and **Linux (x86_64 Wayland/X11)**.",
         "",
     ]
 

@@ -76,7 +76,7 @@ pub(crate) fn emit_login_result(payload: &WebLoginResult) {
 
 pub(crate) enum CaptureStep {
     Wait,
-    NavigateAccount(&'static str),
+    NavigateAccount(#[cfg_attr(not(target_os = "linux"), allow(dead_code))] &'static str),
     Complete(WebLoginResult),
 }
 

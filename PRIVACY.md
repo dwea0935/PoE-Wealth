@@ -1,6 +1,6 @@
 # Privacy Policy
 
-**Effective Date:** December 6, 2026  
+**Effective Date:** December 10, 2026  
 **Application:** PoE Wealth ([github.com/dwea0935/PoE-Wealth](https://github.com/dwea0935/PoE-Wealth))  
 **Website:** [poewealth.cc/privacy](https://poewealth.cc/privacy)  
 **Maintainer:** Dwea (`dwea0935`) · [dwea@poewealth.cc](mailto:dwea@poewealth.cc)
@@ -18,10 +18,11 @@ All application state and cached economy data remain strictly on your local comp
 
 Files stored in this directory:
 
-- **`poe-wealth.db` & `poe-wealth-{7d,30d,180d}.db`** — Local SQLite 3 database and companion age-tiered compressed snapshot archives storing your synced stash snapshots, item valuations, equipped character gear/gem price estimates and upgrade history, economy deltas, goals, and cached market prices.
-- **`config.json` & `config.ini`** — Selected league, character, tracked stash tabs, user preferences, tab order, and window geometry.
-- **`session.key`** — Your Path of Exile session token (`POESESSID`), isolated from `config.json`, written atomically via an owner-only (`0600`) temporary file on Linux and inside your private Windows user profile directory on Windows. It is never written to logs and is only sent over HTTPS to official `www.pathofexile.com` endpoints.
-- **`icons/`** — Locally cached item, currency, and UI icon assets to minimize repeat downloads.
+- **`poe-wealth.db` & `poe-wealth-{7d,30d,180d}.db`**: Local SQLite 3 database and companion age-tiered compressed snapshot archives storing your synced PoE 1 stash snapshots, PoE 2 virtual tabs and snapshots, item valuations, equipped character gear/gem price estimates and upgrade history, economy deltas, goals, and cached market prices.
+- **`config.json` & `config.ini`**: Selected league, character, tracked stash tabs, user preferences, tab order, and window geometry.
+- **`session.key`**: Your Path of Exile 1 session token (`POESESSID`), isolated from `config.json`, written atomically via an owner-only (`0600`) temporary file on Linux and inside your private Windows user profile directory on Windows. It is never written to logs and is only sent over HTTPS to official `www.pathofexile.com` endpoints.
+- **`screenshot-consent.json`**: Local opt-in consent record created only when you explicitly type the required agreement phrase to unlock the PoE 2 Offline Stash Scanner. Screenshots you pick, paste, or drag into the scanner are processed strictly in local memory and are never uploaded or transmitted anywhere.
+- **`icons/`**: Locally cached item, currency, and UI icon assets to minimize repeat downloads.
 
 ### Ephemeral Sign-In Window
 
@@ -31,24 +32,25 @@ When you use **Sign in with Path of Exile**, PoE Wealth opens an isolated, ephem
 
 PoE Wealth connects only to the following public or official services when you sign in, sync your stash or character, run gear/gem price estimates, refresh market prices, or view item tooltips:
 
-- **Grinding Gear Games** (`https://www.pathofexile.com`, `https://pathofexile.com`, `https://api.pathofexile.com`) — Official Path of Exile login, league list, character list, equipped gear/gems/passive jewels, your own stash tabs, and public Trade API price checks (`/api/trade/*`). Your `POESESSID` cookie is sent **exclusively** to `pathofexile.com` endpoints, and PoE Wealth respects `X-Rate-Limit-*` response headers. See [Grinding Gear Games Terms of Use & Privacy Policy](https://www.pathofexile.com/legal/terms-of-use-and-privacy-policy).
-- **poe.ninja** (`https://poe.ninja`) — Public, unauthenticated league economy pricing, currency rates, and historical item prices. No account credentials, account names, or character names are sent. See [poe.ninja Privacy Policy](https://poe.ninja/privacy).
-- **PoEDB** (`https://poedb.tw`, `https://cdn.poedb.tw`) — Public, unauthenticated item tooltip details and stash-tab UI icons. See [PoEDB Privacy Policy](https://poedb.tw/us/privacy).
-- **Path of Exile CDN & Community Wiki** (`https://web.poecdn.com`, `https://www.poewiki.net`) — Public, unauthenticated item icons and Divination Card artwork/frames, cached locally after download.
+- **Grinding Gear Games** (`https://www.pathofexile.com`, `https://pathofexile.com`, `https://api.pathofexile.com`): Official Path of Exile 1 login, league list, character list, equipped gear/gems/passive jewels, your own stash tabs, and public Trade API price checks (`/api/trade/*` and `/api/trade2/*`). Your `POESESSID` cookie is sent **exclusively** to `pathofexile.com` endpoints, and PoE Wealth respects `X-Rate-Limit-*` response headers. See [Grinding Gear Games Terms of Use & Privacy Policy](https://www.pathofexile.com/legal/terms-of-use-and-privacy-policy).
+- **poe.ninja** (`https://poe.ninja`): Public, unauthenticated Path of Exile 1 & 2 league economy pricing, currency rates, and historical item prices. No account credentials, account names, or character names are sent. See [poe.ninja Privacy Policy](https://poe.ninja/privacy).
+- **poe2scout** (`https://poe2scout.com`): Public, unauthenticated Path of Exile 2 league discovery, live market pricing, and historical price graphs. No account credentials, account names, or character names are sent.
+- **PoEDB & PoE2DB** (`https://poedb.tw`, `https://poe2db.tw`, `https://cdn.poedb.tw`): Public, unauthenticated Path of Exile 1 & 2 item tooltip details and stash-tab UI icons. See [PoEDB Privacy Policy](https://poedb.tw/us/privacy).
+- **Path of Exile CDN & Community Wiki** (`https://web.poecdn.com`, `https://www.poewiki.net`): Public, unauthenticated HD item icons and Divination Card artwork/frames, cached locally after download.
 
 External documentation or repository links (such as GitHub, Credits links, or this Privacy Policy) open in your default web browser only when you explicitly click them.
 
 ## 3. No Telemetry, Ads, or Third-Party Sharing
 
 - No analytics SDKs, telemetry pings, advertising frameworks, or automatic crash uploaders exist anywhere in the codebase.
-- No account data, stash contents, or session tokens are ever transmitted to the developer or any third-party relay server.
-- Because the entire application is open source under the MIT License, every network request and file operation can be audited directly in [`src/`](src/).
+- No account data, stash contents, screenshots, or session tokens are ever transmitted to the developer or any third-party relay server.
+- Because the entire application is open source under the MIT License, every network request and file operation can be audited directly in [`crates/`](crates/) and [`src/`](src/).
 
 ## 4. Deleting Your Data
 
 You have complete control over your local data at all times:
 
-- **In-App Reset:** Click **Disconnect Account** in the **Settings** tab (with confirmation) to immediately delete `session.key`, wipe and vacuum all tables in `poe-wealth.db`, remove companion compressed archive databases (`poe-wealth-7d.db`, `poe-wealth-30d.db`, `poe-wealth-180d.db`) and local history files, and reset configuration back to defaults.
+- **In-App Reset:** Click **Disconnect Account** in PoE 1 **Settings** (with confirmation) to immediately delete `session.key`, wipe and vacuum all tables in `poe-wealth.db`, remove companion compressed archive databases (`poe-wealth-7d.db`, `poe-wealth-30d.db`, `poe-wealth-180d.db`) and local history files, and reset configuration back to defaults. Click **Revoke & Delete Consent** in PoE 2 **Settings** at any time to delete `screenshot-consent.json` and disable offline screenshot scanning.
 - **Full Manual Removal:** Delete the local data directory (`~/.config/poe-wealth/` on Linux or `%APPDATA%\poe-wealth\` on Windows) to remove all stored data, cached icons, and settings.
 
 ## 5. Changes, Related Policies & Contact

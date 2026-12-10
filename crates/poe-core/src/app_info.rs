@@ -14,7 +14,7 @@ pub const APP_REPO_URL: &str = env!("CARGO_PKG_REPOSITORY");
 pub const APP_PRIVACY_URL: &str = "https://github.com/dwea0935/PoE-Wealth/blob/main/PRIVACY.md";
 pub const APP_CODE_SIGNING_URL: &str =
     "https://github.com/dwea0935/PoE-Wealth/blob/main/CODE_SIGNING.md";
-pub const PRIVACY_EFFECTIVE_DATE: &str = "2026-12-06";
+pub const PRIVACY_EFFECTIVE_DATE: &str = "2026-12-10";
 
 /// Build-time git and target metadata injected solely by the thin root binary crate (`poe-wealth`)
 /// so git commits never invalidate compilation of workspace library crates.
@@ -46,6 +46,26 @@ pub struct ChangelogEntry {
 }
 
 pub const CHANGELOG: &[ChangelogEntry] = &[
+    ChangelogEntry {
+        version: "1.3.0",
+        date: "2026-12-10",
+        title: "Path of Exile 2 Support, Local Offline Stash Scanner & Crisp HD Icons",
+        changes: &[
+            "Added full Path of Exile 2 support inside the same binary via a top-right PoE 1 / PoE 2 switcher with an obsidian-ember theme and zero account login required.",
+            "Added live PoE 2 economy pricing and league discovery powered by poe.ninja/poe2, poe2scout, and PoE2DB across Challenge, Standard, Hardcore, SSF, and Private Leagues.",
+            "Added PoE 2 Goal Tracking with league-accurate price history curves, PoE2DB tooltips, desktop arrival alerts, and a 4-slot variable-affix Trade 2 price selector for PoE 2 Mageblood.",
+            "Added an experimental 100% local opt-in PoE 2 Offline Stash Scanner (gated by explicit consent saved in screenshot-consent.json): create virtual tabs, paste (Ctrl+V), drag and drop, or pick full-screen or cutout screenshots, verify detected items with bounding boxes, and catch misaligned or wrong-tab imports automatically.",
+            "Added manual PoE 2 SQLite snapshots with Item Flow breakdown and Divine/hr tracking across virtual tabs, plus one-click All virtual tab selection and unified toolbar alignment.",
+            "Upgraded item and currency icon rendering across both games with native HD CDN icons and Lanczos3 linear-light downsampling for in-game crispness, and flipped currency rate pairs to intuitive left-to-right direction (Chaos -> Divine, Divine -> Mirror, Divine -> Hinekora's Lock).",
+            "Modularized the application into a 5-crate Rust workspace with deduplicated UI/backend pipelines, fixed card-fill and tabular column alignment, and faster incremental builds.",
+        ],
+        technical_review: &[
+            "Workspace modularization & deduplication: Split the monolith into poe-core, poe-storage, poe-backend, poe-ui, and a thin root poe-wealth binary while unifying KPI cards, sub-tabs, toolbar_row alignment, and shared SQLite/tracker helpers.",
+            "Offline PoE 2 screenshot vision pipeline: Implemented full-screen, stash-frame, and tight cutout auto-cropping, 2D integral-image deep-navy slot detection, sub-pixel 51-slot Currency grid alignment with structural contrast + icon correlation quality gates, SoA opponent-color/Sobel template matching, and Fontin stack-count OCR strictly offline.",
+            "Linear-light HD icon pipeline: Derived native HD GGG CDN icon URLs and downsampled through sRGB-to-linear Lanczos3 mip levels with an LRU GPU texture cache so small currency icons and inventory art stay sharp without resampling blur.",
+            "Build-configurable PoE 2 API visibility: Added Cargo feature flags (poe2-account-auth, poe2-character-tab, poe2-header-sync, poe2-full-api, disabled by default) so PoE 2 account/character API surfaces stay cleanly hidden until GGG opens public PoE 2 OAuth/Stash APIs.",
+        ],
+    },
     ChangelogEntry {
         version: "1.2.16",
         date: "2026-12-08",
@@ -348,19 +368,25 @@ pub const CREDITS: &[CreditEntry] = &[
         project: "Path of Exile",
         author: "Grinding Gear Games",
         url: "https://www.pathofexile.com",
-        role: "Official account stash & character APIs, item icons, and Divination Card artwork (web.poecdn.com).",
+        role: "Official Path of Exile account stash & character APIs, Trade APIs, item icons, and Divination Card artwork (web.poecdn.com).",
     },
     CreditEntry {
         project: "poe.ninja",
         author: "Rasmus Kromann-Larsen (rasmuskl)",
         url: "https://poe.ninja",
-        role: "Live league economy pricing, currency exchange rates, and historical price graphs.",
+        role: "Live Path of Exile 1 & 2 league economy pricing, currency exchange rates, and historical price graphs.",
     },
     CreditEntry {
-        project: "PoEDB",
+        project: "poe2scout",
+        author: "poe2scout contributors",
+        url: "https://poe2scout.com",
+        role: "Path of Exile 2 league discovery, live item valuations, and historical price curves.",
+    },
+    CreditEntry {
+        project: "PoEDB & PoE2DB",
         author: "chuanhsing",
         url: "https://poedb.tw",
-        role: "Item tooltip metadata and stash-tab UI icons (cdn.poedb.tw).",
+        role: "Path of Exile 1 & 2 item tooltip metadata and stash-tab UI icons (poedb.tw, poe2db.tw, cdn.poedb.tw).",
     },
     CreditEntry {
         project: "Awakened PoE Trade",
@@ -378,7 +404,7 @@ pub const CREDITS: &[CreditEntry] = &[
 
 pub const AUTHOR_ATTRIBUTION_NOTE: &str = "PoE Wealth does not aim to replace any of the credited tools above. I have great respect for the original developers and the effort they have put into building and maintaining their applications into what they are today. Where PoE Wealth borrows from their work, the goal is simply to be inspired by and apply proven solutions already shared openly under public licenses.";
 
-pub const FAIR_USE_DISCLAIMER: &str = "PoE Wealth is a free, open-source, non-commercial community tool and is not affiliated with or endorsed by Grinding Gear Games, poe.ninja, PoEDB, or Awakened PoE Trade. All game assets, icons, trademarks, and API data remain the property of their respective owners and are used fairly with local caching and rate-limit compliance; adapted Awakened PoE Trade filter logic is used under the MIT License (Copyright (c) 2020 Alexander Drozdov).";
+pub const FAIR_USE_DISCLAIMER: &str = "PoE Wealth is a free, open-source, non-commercial community tool and is not affiliated with or endorsed by Grinding Gear Games, poe.ninja, poe2scout, PoEDB, PoE2DB, or Awakened PoE Trade. All game assets, icons, trademarks, and API data remain the property of their respective owners and are used fairly with local caching and rate-limit compliance; adapted Awakened PoE Trade filter logic is used under the MIT License (Copyright (c) 2020 Alexander Drozdov).";
 
 pub struct PolicySection {
     pub heading: &'static str,
@@ -391,33 +417,32 @@ pub const PRIVACY_POLICY_SECTIONS: &[PolicySection] = &[
     PolicySection {
         heading: "1. Local-Only Storage & Session Isolation",
         bullets: &[
-            "All data stays strictly on your device in ~/.config/poe-wealth/ (Linux) or %APPDATA%\\poe-wealth\\ (Windows): SQLite snapshots & compressed archives (poe-wealth*.db), preferences (config.json / config.ini), cached icons (icons/), and your isolated session token (session.key).",
-            "session.key is written atomically via an owner-only (0600) file on Linux and inside your private Windows user profile directory, separate from config.json. It is never written to logs and is only sent over HTTPS to official pathofexile.com endpoints.",
-            "The built-in Sign in with Path of Exile window runs an isolated, ephemeral WebView2 session on Windows, or dynamically loads an installed WebKitGTK runtime (6.0 / 5.0 / 4.1 / 4.0) or isolated ephemeral Chromium-family --app profile on Linux, pointing directly to pathofexile.com/login. Your password and third-party login credentials (Steam/Epic/email) are never accessed or stored.",
+            "All data stays on your device in ~/.config/poe-wealth/ (Linux) or %APPDATA%\\poe-wealth\\ (Windows): SQLite databases (poe-wealth*.db), settings (config.json / config.ini), icons (icons/), optional PoE 2 scanner opt-in (screenshot-consent.json), and your PoE 1 token (session.key).",
+            "session.key is written atomically (0600 on Linux) and sent only over HTTPS to pathofexile.com. Screenshots pasted or picked in PoE 2 are processed strictly in local memory and never uploaded.",
+            "Sign in with Path of Exile uses an isolated ephemeral WebView2 (Windows) or runtime WebKitGTK / temporary browser profile (Linux) straight to pathofexile.com/login. Passwords and Steam/Epic logins are never read or stored.",
         ],
     },
     PolicySection {
         heading: "2. Outbound Network Requests",
         bullets: &[
-            "Grinding Gear Games (pathofexile.com, api.pathofexile.com): official login, league/character lists, and your own stash tabs using your POESESSID cookie while respecting X-Rate-Limit headers.",
-            "poe.ninja: public, unauthenticated league economy pricing, currency exchange rates, and historical price graphs. No credentials, account names, or character names are ever sent.",
-            "PoEDB (poedb.tw, cdn.poedb.tw), web.poecdn.com, and poewiki.net: public, unauthenticated item tooltip details, stash-tab icons, and Divination Card artwork cached locally on disk.",
-            "External links (GitHub, Credits, Privacy Policy, Code Signing) only open in your default system browser when you explicitly click them.",
+            "Grinding Gear Games (pathofexile.com, api.pathofexile.com): PoE 1 login, leagues, characters, stash tabs, and Trade API queries (/api/trade*, /api/trade2*) using POESESSID strictly for pathofexile.com while obeying X-Rate-Limit headers.",
+            "poe.ninja & poe2scout (poe.ninja, poe2scout.com): public, unauthenticated PoE 1 & 2 league pricing, currency rates, and price history. Zero credentials or account names are sent.",
+            "PoEDB, PoE2DB, PoE CDN & Wiki (poedb.tw, poe2db.tw, cdn.poedb.tw, web.poecdn.com, poewiki.net): public item tooltips, stash icons, HD art, and Divination Card frames cached locally.",
+            "External links (GitHub, Credits, Privacy Policy, Code Signing) open in your default browser only when clicked.",
         ],
     },
     PolicySection {
         heading: "3. Zero Telemetry & Open-Source Auditability",
         bullets: &[
-            "No analytics SDKs, telemetry pings, advertising frameworks, or automatic crash uploaders exist anywhere in PoE Wealth.",
-            "No account data, stash contents, or session tokens are ever sent to the developer or any third-party relay server.",
-            "The full source code is published under the MIT License so every network call and file write can be independently audited.",
+            "No analytics SDKs, telemetry pings, ads, or crash uploaders exist anywhere in PoE Wealth, and no stash contents, screenshots, or tokens ever reach the developer or any relay server.",
+            "Published under the MIT License so every network request and file write can be audited directly in GitHub.",
         ],
     },
     PolicySection {
         heading: "4. Deleting Your Data",
         bullets: &[
-            "Click Disconnect Account in Settings (with confirmation) to immediately delete session.key, wipe and vacuum all SQLite tables, remove local history files, and reset configuration to defaults.",
-            "You can also delete the entire local data folder (~/.config/poe-wealth/ or %APPDATA%\\poe-wealth\\) at any time to remove all stored data and cached icons.",
+            "Use Disconnect Account in PoE 1 Settings to wipe session.key, SQLite tables, and settings, or Revoke & Delete Consent in PoE 2 Settings to delete screenshot-consent.json.",
+            "Or delete ~/.config/poe-wealth/ (Linux) / %APPDATA%\\poe-wealth\\ (Windows) at any time to remove all local data and cached icons.",
         ],
     },
 ];
@@ -526,12 +551,13 @@ mod tests {
         assert_eq!(APP_NAME, "PoE Wealth");
         assert_eq!(APP_DEVELOPER, "Dwea");
         assert_eq!(APP_ID, "local.poe.wealth");
-        assert_eq!(APP_VERSION, "1.2.16");
+        assert_eq!(APP_VERSION, "1.3.0");
         assert!(APP_REPO_URL.contains("PoE-Wealth"));
         assert!(APP_PRIVACY_URL.ends_with("/PRIVACY.md"));
         assert!(APP_CODE_SIGNING_URL.ends_with("/CODE_SIGNING.md"));
         assert!(!CHANGELOG.is_empty());
         assert_eq!(CHANGELOG[0].version, APP_VERSION);
+        assert!(CHANGELOG.iter().any(|c| c.version == "1.2.16"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.15"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.14"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.13"));

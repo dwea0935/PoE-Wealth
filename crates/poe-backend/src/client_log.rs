@@ -178,6 +178,7 @@ pub fn spawn_client_log_watcher(
                 continue;
             };
 
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut need_reopen = file_opt.is_none() || path_meta.len() < offset;
             #[cfg(unix)]
             if Some(metadata_file_id(&path_meta)) != file_id {
