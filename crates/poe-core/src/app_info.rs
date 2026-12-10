@@ -47,6 +47,22 @@ pub struct ChangelogEntry {
 
 pub const CHANGELOG: &[ChangelogEntry] = &[
     ChangelogEntry {
+        version: "1.3.2",
+        date: "2026-12-10",
+        title: "AV-Safe In-App Updates, Linux Atomic Self-Update & PoE 2 Capture Area",
+        changes: &[
+            "Added opt-in in-app release update checking via poewealth.cc/api/latest.json (with GitHub Releases fallback): click Check for Updates in Settings or enable Auto-check on startup (off by default) to see release notes, SHA-256 checksums, and a header update pill whenever a newer version ships.",
+            "Added one-click Linux atomic self-updates (HTTPS download, double SHA-256 verification of both archive and extracted ELF binary, chmod 0755, atomic rename, and Restart Now) alongside an AV-safe Windows update modal featuring WinGet (winget upgrade Dwea.PoEWealth), browser download, Open App Folder, and Close App.",
+            "Added an optional opt-in Capture Area button in the PoE 2 Offline Stash Scanner: after granting a separate screen-capture permission (revocable anytime in PoE 2 Settings), PoE Wealth minimizes out of the way, lets you drag a region over your stash, saves the PNG to your local Screenshots folder, and parses it offline.",
+            "Updated the Release Verification & Code Signing policy and docs to reflect unsigned SHA-256 verified GitHub Actions builds and added ready-to-submit WinGet packaging manifests (Dwea.PoEWealth).",
+        ],
+        technical_review: &[
+            "AV-safe platform-split updater: Compiled Linux self-update and archive extraction paths strictly under #[cfg(target_os = \"linux\")] so the Windows portable binary contains zero in-process executable downloading or self-overwrite heuristics, while Linux performs bounded pure-Rust POSIX USTAR .tar.gz extraction and verifies both archive and extracted ELF SHA-256 checksums before atomic rename.",
+            "Zero-dependency screen-region capture: Implemented Capture Area on Linux via runtime dlopen(\"libdbus-1.so.3\") calling org.freedesktop.portal.Screenshot (preserving the pure libc-only ELF with CLI fallbacks) and on Windows via a PerMonitorV2 DPI-aware PowerShell WinForms region overlay.",
+            "WinGet packaging generator: Added scripts/generate_winget_manifests.py to emit schema-1.6.0 portable-zip manifests (Dwea.PoEWealth) directly from GitHub Release checksums.",
+        ],
+    },
+    ChangelogEntry {
         version: "1.3.0",
         date: "2026-12-10",
         title: "Path of Exile 2 Support, Local Offline Stash Scanner & Crisp HD Icons",
@@ -551,12 +567,13 @@ mod tests {
         assert_eq!(APP_NAME, "PoE Wealth");
         assert_eq!(APP_DEVELOPER, "Dwea");
         assert_eq!(APP_ID, "local.poe.wealth");
-        assert_eq!(APP_VERSION, "1.3.0");
+        assert_eq!(APP_VERSION, "1.3.2");
         assert!(APP_REPO_URL.contains("PoE-Wealth"));
         assert!(APP_PRIVACY_URL.ends_with("/PRIVACY.md"));
         assert!(APP_CODE_SIGNING_URL.ends_with("/CODE_SIGNING.md"));
         assert!(!CHANGELOG.is_empty());
         assert_eq!(CHANGELOG[0].version, APP_VERSION);
+        assert!(CHANGELOG.iter().any(|c| c.version == "1.3.0"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.16"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.15"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.14"));
