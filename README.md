@@ -36,10 +36,10 @@ Download the latest `v1.3.0` build for **Windows** or **Linux** from **[poewealt
 *(Self-developed independent app. This product isn't affiliated with or endorsed by Grinding Gear Games in any way.)*
 
 <!-- VIRUSTOTAL_START -->
-### Integrity & VirusTotal (`v1.2.16`)
-CI build [`523da89`](https://github.com/dwea0935/PoE-Wealth/actions/runs/48091499915) (`SHA256SUMS.txt` on [GitHub Releases](https://github.com/dwea0935/PoE-Wealth/releases/tag/v1.2.16)):
-- **Windows (`poe-wealth.exe`):** `d75c1c352734f2c26962b28f3731c6df9073add2e8451b2896214d5383449e11` ([VirusTotal Lookup](https://www.virustotal.com/gui/file/d75c1c352734f2c26962b28f3731c6df9073add2e8451b2896214d5383449e11))
-- **Linux (`poe-wealth`):** `88a38eb28079df26247f46cba2076cd6d7959a9580e1b4305aa9d23977e56085` ([VirusTotal Lookup](https://www.virustotal.com/gui/file/88a38eb28079df26247f46cba2076cd6d7959a9580e1b4305aa9d23977e56085))
+### Integrity & VirusTotal (`v1.3.0`)
+CI build [`3f46a48`](https://github.com/dwea0935/PoE-Wealth/actions/runs/48620574458) (`SHA256SUMS.txt` on [GitHub Releases](https://github.com/dwea0935/PoE-Wealth/releases/tag/v1.3.0)):
+- **Windows (`poe-wealth.exe`):** `9693cceeee5f14029c4820373c1d4c27133c28c0f8bfa74b1008937b4864b8be` ([VirusTotal Lookup](https://www.virustotal.com/gui/file/9693cceeee5f14029c4820373c1d4c27133c28c0f8bfa74b1008937b4864b8be))
+- **Linux (`poe-wealth`):** `20c4ffb2dc33e667b30926ad648099f0e9897df8846b1e4f8db4fa4834b00cc0` ([VirusTotal Lookup](https://www.virustotal.com/gui/file/20c4ffb2dc33e667b30926ad648099f0e9897df8846b1e4f8db4fa4834b00cc0))
 - **Prior `v1.2.3` Baseline (0 detections):** [Windows `poe-wealth.exe` (0/68)](https://www.virustotal.com/gui/file/6258e59af36610eec200572014639bf7d6903c97cf4ad948e1c9cba9dcc95ac3) · [Linux `poe-wealth` (0/58)](https://www.virustotal.com/gui/file/a736279b68ef0ae36008f5b8684632fc070e9f37c14efda3cfd6c906db11a0bb)
 <!-- VIRUSTOTAL_END -->
 
