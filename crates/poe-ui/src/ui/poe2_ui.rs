@@ -918,12 +918,13 @@ impl PoeWealthApp {
     fn spawn_poe2_area_capture_for_tab(
         &self,
         ctx: &egui::Context,
+        lang: AppLanguage,
         tab_id: String,
         tab_kind: String,
     ) {
         #[cfg(test)]
         {
-            let _ = (ctx, tab_id, tab_kind);
+            let _ = (ctx, lang, tab_id, tab_kind);
         }
         #[cfg(not(test))]
         {
@@ -949,12 +950,12 @@ impl PoeWealthApp {
                 let _reset = FlagReset(in_flight);
 
                 // Minimize PoE Wealth briefly so the Path of Exile 2 game window underneath is
-                // unobstructed while the user selects their stash area.
+                // unobstructed while the user selects their stash area on any monitor.
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 ctx.request_repaint();
-                std::thread::sleep(std::time::Duration::from_millis(240));
+                std::thread::sleep(std::time::Duration::from_millis(300));
 
-                let result = crate::poe2_screenshot::capture_screen_area_screenshot();
+                let result = crate::poe2_screenshot::capture_screen_area_screenshot(lang);
 
                 // Restore and focus PoE Wealth immediately once capture finishes or is cancelled.
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -1404,9 +1405,9 @@ impl PoeWealthApp {
                 if !has_tabs {
                     self.poe2_ui.new_tab_open = false;
                 }
-                toolbar_row(ui, 24.0, |ui| {
-                    let inc_s = included_cnt.to_string();
-                    let tot_s = total_tabs.to_string();
+                let inc_s = included_cnt.to_string();
+                let tot_s = total_tabs.to_string();
+                ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(tf(
                             lang,
@@ -1416,9 +1417,50 @@ impl PoeWealthApp {
                         .font(Self::font_semibold(11.5))
                         .color(TEXT_PRIMARY),
                     );
-                    if has_tabs {
+                });
+                if has_tabs {
+                    ui.add_space(6.0);
+                    toolbar_row(ui, 24.0, |ui| {
+                        let all_active = !self.poe2_ui.filter_to_selected_tab
+                            && included_cnt == total_tabs;
+                        let all_btn = egui::Button::new(
+                            RichText::new(t(lang, "common.all"))
+                                .font(Self::font_semibold(10.5))
+                                .color(if all_active {
+                                    TEXT_PRIMARY
+                                } else {
+                                    TEXT_SECONDARY
+                                }),
+                        )
+                        .fill(if all_active {
+                            ModeTheme::poe2().selection_bg
+                        } else {
+                            BG_CARD_ALT
+                        })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if all_active {
+                                POE2_ACCENT
+                            } else {
+                                BORDER_SUBTLE
+                            },
+                        ))
+                        .min_size(Vec2::new(40.0, 24.0));
+                        if ui
+                            .add(all_btn)
+                            .on_hover_text(t(lang, "poe2.all_tabs_tip"))
+                            .clicked()
+                        {
+                            for t in state.poe2_tabs.iter().filter(|t| !t.included) {
+                                self.handle.send(TrackerCommand::TogglePoe2TabIncluded {
+                                    tab_id: t.id.clone(),
+                                    included: true,
+                                });
+                            }
+                            self.poe2_ui.filter_to_selected_tab = false;
+                        }
+
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
                             let new_btn = egui::Button::new(
                                 RichText::new(if self.poe2_ui.new_tab_open {
                                     t(lang, "common.close")
@@ -1430,52 +1472,13 @@ impl PoeWealthApp {
                             )
                             .fill(BG_CARD_ALT)
                             .stroke(Stroke::new(1.0_f32, POE2_ACCENT_DIM))
-                            .min_size(Vec2::new(54.0, 24.0));
+                            .min_size(Vec2::new(58.0, 24.0));
                             if ui.add(new_btn).clicked() {
                                 self.poe2_ui.new_tab_open = !self.poe2_ui.new_tab_open;
                             }
-
-                            let all_active = !self.poe2_ui.filter_to_selected_tab
-                                && included_cnt == total_tabs;
-                            let all_btn = egui::Button::new(
-                                RichText::new(t(lang, "common.all"))
-                                    .font(Self::font_semibold(10.5))
-                                    .color(if all_active {
-                                        TEXT_PRIMARY
-                                    } else {
-                                        TEXT_SECONDARY
-                                    }),
-                            )
-                            .fill(if all_active {
-                                ModeTheme::poe2().selection_bg
-                            } else {
-                                BG_CARD_ALT
-                            })
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                if all_active {
-                                    POE2_ACCENT
-                                } else {
-                                    BORDER_SUBTLE
-                                },
-                            ))
-                            .min_size(Vec2::new(34.0, 24.0));
-                            if ui
-                                .add(all_btn)
-                                .on_hover_text(t(lang, "poe2.all_tabs_tip"))
-                                .clicked()
-                            {
-                                for t in state.poe2_tabs.iter().filter(|t| !t.included) {
-                                    self.handle.send(TrackerCommand::TogglePoe2TabIncluded {
-                                        tab_id: t.id.clone(),
-                                        included: true,
-                                    });
-                                }
-                                self.poe2_ui.filter_to_selected_tab = false;
-                            }
                         });
-                    }
-                });
+                    });
+                }
 
                 // Inline virtual tab creator: always shown when 0 tabs exist, toggleable via `+ New` / `Close` once >= 1 tab exists.
                 if self.poe2_ui.new_tab_open || !has_tabs {
@@ -1815,7 +1818,12 @@ impl PoeWealthApp {
                             .is_some_and(|c| c.screen_capture_allowed);
                         let busy = state.poe2_parsing_screenshot || capturing;
                         let bar_h = TOOLBAR_ROW_H;
-                        let wide_row1 = ui.available_width() >= 820.0;
+                        let wide_row1 = ui.available_width()
+                            >= if lang == AppLanguage::English {
+                                820.0
+                            } else {
+                                940.0
+                            };
                         toolbar_row(ui, bar_h, |ui| {
                             if let Some(ref tgt) = active_target {
                                 ui.label(
@@ -1888,6 +1896,7 @@ impl PoeWealthApp {
                                     if let Some(ref tgt) = active_target {
                                         self.spawn_poe2_area_capture_for_tab(
                                             ui.ctx(),
+                                            lang,
                                             tgt.id.clone(),
                                             tgt.tab_kind.clone(),
                                         );
@@ -2046,6 +2055,7 @@ impl PoeWealthApp {
                                                     if let Some(ref tgt) = active_target {
                                                         self.spawn_poe2_area_capture_for_tab(
                                                             ui.ctx(),
+                                                            lang,
                                                             tgt.id.clone(),
                                                             tgt.tab_kind.clone(),
                                                         );
@@ -2178,7 +2188,8 @@ impl PoeWealthApp {
                         // Filter & unit strip (unified fixed-height vertically centered toolbar)
                         let inner_w = ui.available_width();
                         let cat_cb_w = if lang == AppLanguage::English { 134.0 } else { 150.0 };
-                        let search_w = (inner_w - 490.0).clamp(140.0, 290.0);
+                        let non_search_w = if lang == AppLanguage::English { 490.0 } else { 545.0 };
+                        let search_w = (inner_w - non_search_w).clamp(115.0, 290.0);
                         toolbar_row(ui, bar_h, |ui| {
                             render_search_input_with_actions(
                                 ui,

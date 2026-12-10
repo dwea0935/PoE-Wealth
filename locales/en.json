@@ -817,5 +817,8 @@
   "poe2.settings_disconnect_confirm": "Clear OAuth, session, config & DB?",
   "poe2.settings_not_enabled": "NOT ENABLED",
   "poe2.settings_capture_allowed": "Interactive screen-area capture: Allowed",
-  "poe2.settings_capture_prompt": "Interactive screen-area capture: Prompt before first capture"
+  "poe2.settings_capture_prompt": "Interactive screen-area capture: Prompt before first capture",
+  "poe2.overlay_hint": "Drag over your PoE 2 stash tab on any monitor, then press Enter or Confirm & Scan (Esc to cancel)",
+  "poe2.overlay_confirm": "Confirm & Scan (Enter)",
+  "poe2.overlay_cancel": "Cancel (Esc)"
 }

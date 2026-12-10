@@ -817,5 +817,8 @@
   "poe2.settings_disconnect_confirm": "Очистить OAuth, сессию, конфиг и БД?",
   "poe2.settings_not_enabled": "ОТКЛЮЧЕНО",
   "poe2.settings_capture_allowed": "Интерактивный захват области экрана: Разрешен",
-  "poe2.settings_capture_prompt": "Интерактивный захват области экрана: Запрашивать перед первым захватом"
+  "poe2.settings_capture_prompt": "Интерактивный захват области экрана: Запрашивать перед первым захватом",
+  "poe2.overlay_hint": "Выделите вкладку тайника PoE 2 на любом экране, затем нажмите Enter или Подтвердить (Esc для отмены)",
+  "poe2.overlay_confirm": "Подтвердить и скан (Enter)",
+  "poe2.overlay_cancel": "Отмена (Esc)"
 }

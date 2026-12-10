@@ -6239,3 +6239,124 @@ fn localization_renders_all_tabs_and_modals_in_en_uk_ru_and_switches_live() {
         "Clicking Русский in PoE 2 Settings must emit TrackerCommand::SetLanguage(Russian)"
     );
 }
+
+#[test]
+fn poe2_virtual_tabs_header_never_overlaps_in_en_uk_ru() {
+    let ctx = egui::Context::default();
+    install_crisp_fonts(&ctx);
+    apply_obsidian_theme(&ctx);
+    let mut app = make_test_app();
+    app.game_mode = GameMode::Poe2;
+    app.active_tab = NavTab::Inventory;
+
+    {
+        let mut st = app.handle.state.lock();
+        st.screenshot_consent = Some(crate::config::ScreenshotConsent {
+            schema_version: 1,
+            accepted: true,
+            statement: crate::config::SCREENSHOT_CONSENT_PHRASE.to_string(),
+            accepted_at: "2026-12-10T22:00:00Z".to_string(),
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            scope: "local_user_provided_screenshots_only".to_string(),
+            screen_capture_allowed: true,
+        });
+        st.poe2_tabs = std::sync::Arc::new(vec![
+            crate::db::Poe2VirtualTab {
+                id: "t1".to_string(),
+                league: "Standard".to_string(),
+                name: "Currency".to_string(),
+                tab_kind: "Currency".to_string(),
+                included: true,
+                sort_order: 0,
+                last_scanned_at: None,
+            },
+            crate::db::Poe2VirtualTab {
+                id: "t2".to_string(),
+                league: "Standard".to_string(),
+                name: "Socketables".to_string(),
+                tab_kind: "Socketables".to_string(),
+                included: true,
+                sort_order: 1,
+                last_scanned_at: None,
+            },
+            crate::db::Poe2VirtualTab {
+                id: "t3".to_string(),
+                league: "Standard".to_string(),
+                name: "Delirium".to_string(),
+                tab_kind: "Delirium".to_string(),
+                included: true,
+                sort_order: 2,
+                last_scanned_at: None,
+            },
+        ]);
+    }
+
+    fn walk_texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::Shape::Text(t) => {
+                out.push((t.galley.text().trim().to_string(), shape.visual_bounding_rect()));
+            }
+            egui::Shape::Vec(v) => {
+                for ch in v {
+                    walk_texts(ch, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let min_sz = Vec2::new(1024.0, 680.0);
+    for (idx, lang) in AppLanguage::ALL.iter().copied().enumerate() {
+        app.handle.state.lock().config.language = lang;
+        app.draft_cfg.language = lang;
+        let out = ctx.run(
+            egui::RawInput {
+                time: Some(2.0 + idx as f64 * 0.1),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, min_sz)),
+                ..Default::default()
+            },
+            |ctx| {
+                let state = app.handle.state.lock().clone();
+                app.render_top_panels(ctx, &state);
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| app.render_poe2_inventory(ui, &state));
+            },
+        );
+        let mut texts = Vec::new();
+        for cs in &out.shapes {
+            walk_texts(&cs.shape, &mut texts);
+        }
+        let expected_title = tf(lang, "poe2.virtual_tabs", &[("inc", "3"), ("tot", "3")]);
+        let expected_all = t(lang, "common.all");
+        let expected_new = t(lang, "poe2.new_tab_btn");
+
+        let title_r = texts
+            .iter()
+            .find(|(s, _)| s == &expected_title)
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| panic!("Missing virtual tabs title {expected_title:?} in {lang:?}"));
+        let all_r = texts
+            .iter()
+            .find(|(s, r)| s == expected_all && r.left() < 260.0)
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| panic!("Missing All button {expected_all:?} in {lang:?}"));
+        let new_r = texts
+            .iter()
+            .find(|(s, r)| s == expected_new && r.left() < 260.0)
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| panic!("Missing + New button {expected_new:?} in {lang:?}"));
+
+        assert!(
+            !title_r.intersects(all_r),
+            "Virtual tabs header {title_r:?} must not overlap All button {all_r:?} in {lang:?}"
+        );
+        assert!(
+            !title_r.intersects(new_r),
+            "Virtual tabs header {title_r:?} must not overlap + New button {new_r:?} in {lang:?}"
+        );
+        assert!(
+            !all_r.intersects(new_r),
+            "All button {all_r:?} must not overlap + New button {new_r:?} in {lang:?}"
+        );
+    }
+}

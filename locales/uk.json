@@ -817,5 +817,8 @@
   "poe2.settings_disconnect_confirm": "Очистити OAuth, сесію, конфіг і БД?",
   "poe2.settings_not_enabled": "ВИМКНЕНО",
   "poe2.settings_capture_allowed": "Інтерактивне захоплення області екрана: Дозволено",
-  "poe2.settings_capture_prompt": "Інтерактивне захоплення області екрана: Запитувати перед першим захопленням"
+  "poe2.settings_capture_prompt": "Інтерактивне захоплення області екрана: Запитувати перед першим захопленням",
+  "poe2.overlay_hint": "Виділіть вкладку сховища PoE 2 на будь-якому екрані, потім натисніть Enter або Підтвердити (Esc для скасування)",
+  "poe2.overlay_confirm": "Підтвердити і скан (Enter)",
+  "poe2.overlay_cancel": "Скасувати (Esc)"
 }
