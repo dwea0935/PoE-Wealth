@@ -15,31 +15,67 @@ pub(super) const FONTIN_8X12_TEMPLATES: [(f32, [u8; 96]); 10] = [
     (0.624_f32, [0, 0, 4, 76, 73, 0, 0, 0, 0, 187, 165, 150, 192, 195, 91, 0, 139, 187, 76, 23, 81, 180, 192, 0, 232, 153, 42, 0, 12, 99, 223, 85, 255, 161, 44, 0, 0, 80, 236, 154, 255, 208, 62, 0, 0, 80, 250, 228, 143, 222, 169, 103, 84, 143, 242, 187, 35, 82, 127, 102, 57, 108, 231, 125, 6, 26, 50, 42, 43, 122, 216, 47, 0, 0, 15, 14, 78, 187, 192, 17, 125, 101, 80, 116, 178, 177, 79, 0, 29, 58, 92, 99, 99, 89, 44, 0]),
 ];
 
+/// Calibrated 8x12 PoE 2 Fontin `'K'` suffix template for abbreviated stack counts (`49.5K`, `12K`).
+pub(super) const FONTIN_8X12_K: (f32, [u8; 96]) = (
+    0.636_f32,
+    [
+        249, 64, 7, 0, 0, 61, 199, 214,
+        254, 165, 45, 0, 0, 78, 215, 71,
+        255, 185, 52, 0, 89, 178, 104, 11,
+        255, 132, 32, 101, 160, 100, 22, 0,
+        255, 90, 124, 156, 101, 21, 0, 0,
+        255, 174, 223, 136, 25, 0, 0, 0,
+        255, 198, 233, 178, 66, 0, 0, 0,
+        255, 100, 147, 224, 173, 48, 0, 0,
+        255, 50, 33, 151, 219, 146, 12, 0,
+        255, 61, 5, 76, 188, 204, 76, 0,
+        255, 93, 17, 0, 99, 234, 213, 32,
+        255, 167, 46, 0, 6, 89, 255, 255,
+    ],
+);
+
+fn normalize_8x12(tmpl: &[u8; 96]) -> [f32; 96] {
+    let mut t_sum = 0.0_f32;
+    for &b in tmpl {
+        t_sum += b as f32 * (1.0 / 255.0);
+    }
+    let t_mean = t_sum * (1.0 / 96.0);
+    let mut unit = [0.0_f32; 96];
+    let mut t_sq = 0.0_f32;
+    for i in 0..96 {
+        let tv = tmpl[i] as f32 * (1.0 / 255.0) - t_mean;
+        unit[i] = tv;
+        t_sq += tv * tv;
+    }
+    let inv_t_norm = 1.0 / t_sq.sqrt().max(1e-5);
+    for v in &mut unit {
+        *v *= inv_t_norm;
+    }
+    unit
+}
+
 fn normalized_fontin_templates() -> &'static [(f32, [f32; 96]); 10] {
     static NORM: OnceLock<[(f32, [f32; 96]); 10]> = OnceLock::new();
     NORM.get_or_init(|| {
         let mut out = [(0.0_f32, [0.0_f32; 96]); 10];
         for (idx, &(t_asp, ref tmpl)) in FONTIN_8X12_TEMPLATES.iter().enumerate() {
-            let mut t_sum = 0.0_f32;
-            for &b in tmpl {
-                t_sum += b as f32 * (1.0 / 255.0);
-            }
-            let t_mean = t_sum * (1.0 / 96.0);
-            let mut unit = [0.0_f32; 96];
-            let mut t_sq = 0.0_f32;
-            for i in 0..96 {
-                let tv = tmpl[i] as f32 * (1.0 / 255.0) - t_mean;
-                unit[i] = tv;
-                t_sq += tv * tv;
-            }
-            let inv_t_norm = 1.0 / t_sq.sqrt().max(1e-5);
-            for v in &mut unit {
-                *v *= inv_t_norm;
-            }
-            out[idx] = (t_asp, unit);
+            out[idx] = (t_asp, normalize_8x12(tmpl));
         }
         out
     })
+}
+
+fn normalized_fontin_k() -> &'static (f32, [f32; 96]) {
+    static NORM_K: OnceLock<(f32, [f32; 96])> = OnceLock::new();
+    NORM_K.get_or_init(|| (FONTIN_8X12_K.0, normalize_8x12(&FONTIN_8X12_K.1)))
+}
+
+struct GlyphMatch {
+    digit: u32,
+    score: f32,
+    k_score: f32,
+    y0: usize,
+    y1: usize,
 }
 
 fn match_fontin_glyph_crop(
@@ -48,7 +84,7 @@ fn match_fontin_glyph_crop(
     bh: usize,
     xa: usize,
     xb: usize,
-) -> Option<(u32, f32)> {
+) -> Option<GlyphMatch> {
     if xb <= xa + 1 || xb > bw {
         return None;
     }
@@ -98,9 +134,12 @@ fn match_fontin_glyph_crop(
     }
 
     let templates = normalized_fontin_templates();
-    let score_grid = |grid: &[f32; 96]| -> (u32, f32) {
+    let &(k_asp, ref k_unit) = normalized_fontin_k();
+
+    let score_grid = |grid: &[f32; 96]| -> (u32, f32, f32) {
         let mut best_sc = f32::NEG_INFINITY;
         let mut best_d = 0u32;
+        let mut best_k = f32::NEG_INFINITY;
         for dy in -1i32..=1 {
             let mut gs = [0.0_f32; 96];
             let mut g_sum = 0.0_f32;
@@ -140,11 +179,20 @@ fn match_fontin_glyph_crop(
                     best_d = digit_idx as u32;
                 }
             }
+
+            let mut k_ncc = 0.0_f32;
+            for i in 0..96 {
+                k_ncc += gs[i] * k_unit[i];
+            }
+            let k_sc = k_ncc - (asp - k_asp).abs() * 0.25 - dy_pen;
+            if k_sc > best_k {
+                best_k = k_sc;
+            }
         }
-        (best_d, best_sc)
+        (best_d, best_sc, best_k)
     };
 
-    let (mut best_d, mut best_sc) = score_grid(&g);
+    let (mut best_d, mut best_sc, mut best_k) = score_grid(&g);
 
     // Thin 1px Fontin strokes (e.g. 1440p/4K captures downscaled to ~1024px) have lower fill density
     // than native 1080p bold strokes; gently thicken thin glyphs horizontally and take the cleaner match.
@@ -164,43 +212,108 @@ fn match_fontin_glyph_crop(
                 g_thick[row + tx] = v;
             }
         }
-        let (td, tsc) = score_grid(&g_thick);
+        let (td, tsc, tk) = score_grid(&g_thick);
         if tsc - 0.03 > best_sc {
             best_d = td;
             best_sc = tsc - 0.03;
         }
+        if tk - 0.03 > best_k {
+            best_k = tk - 0.03;
+        }
     }
-    Some((best_d, best_sc))
+    Some(GlyphMatch {
+        digit: best_d,
+        score: best_sc,
+        k_score: best_k,
+        y0,
+        y1,
+    })
 }
 
-/// Reads the top-left white Fontin stack count inside one slot patch using local-contrast white-ink
-/// extraction and calibrated 8x12 Fontin digit templates (`0..=9`).
-/// Returns `(quantity, uncertain)`. Defaults to `(1, false)` when no clear multi-digit badge exists.
-pub fn read_slot_stack_count(slot_patch: &RgbaImage) -> (u32, bool) {
+/// Checks whether a trailing glyph's vertical bounds `(y0, y1)` sit consistently on the text
+/// band's baseline rather than being bright upper-half item artwork (Chaos Orb forehead,
+/// Crest shield rim, Gemcutter's Prism tip). Anchored to the band height `bh` and `exp_h` so a
+/// bright highlight touching the bottom of digit 1 can never cause valid trailing digits to drop.
+#[inline]
+fn glyph_aligns_with_ref(y0: usize, y1: usize, ref_y0: usize, ref_y1: usize, exp_h: usize) -> bool {
+    let ref_h = ref_y1.saturating_sub(ref_y0).clamp(5, exp_h.max(5));
+    let gh = y1.saturating_sub(y0);
+    let expected_bot = (ref_y0 + ref_h).min(ref_y1);
+    gh * 100 >= ref_h * 65 && y0.abs_diff(ref_y0) <= 3 && y1 + 3 >= expected_bot
+}
+
+/// Detects a small Fontin decimal dot `.` sitting on the bottom baseline of the text band
+/// (e.g. `49.5K` on PoE 2 Verisium / high-stack currency slots).
+fn is_baseline_decimal_dot(
+    band: &[f32],
+    bw: usize,
+    bh: usize,
+    xa: usize,
+    xb: usize,
+    ref_y0: usize,
+    ref_y1: usize,
+) -> bool {
+    let gw = xb.saturating_sub(xa);
+    if gw == 0 || gw > 4 {
+        return false;
+    }
+    let mut y0 = bh;
+    let mut y1 = 0usize;
+    let mut peak = 0.0_f32;
+    for y in 0..bh {
+        for x in xa..xb {
+            let v = band[y * bw + x];
+            if v > 0.22 {
+                y0 = y0.min(y);
+                y1 = y1.max(y + 1);
+                peak = peak.max(v);
+            }
+        }
+    }
+    if y1 <= y0 || peak < 0.45 {
+        return false;
+    }
+    let gh = y1 - y0;
+    let ref_h = ref_y1.saturating_sub(ref_y0).max(5);
+    let min_dot_y = ref_y0 + (ref_h * 55) / 100;
+    gh <= 4 && y0 >= min_dot_y && y1 <= ref_y1 + 2
+}
+
+/// Reads the top-left white Fontin stack count inside one slot patch, returning
+/// `(quantity, uncertain, has_badge)`.
+///
+/// Supports integers (`1`..`99999`), abbreviated `K` stacks (`12K`, `49.5K`), and distinguishes
+/// genuine `x1` stackable items (`has_badge = true`) from unstacked non-currency items such as
+/// Waystones, gear, and Inscribed Ultimatums (`has_badge = false`).
+pub(super) fn read_slot_stack_count_ex(slot_patch: &RgbaImage) -> (u32, bool, bool) {
     let sw = slot_patch.width() as usize;
     let sh = slot_patch.height() as usize;
     if sw < 14 || sh < 14 {
-        return (1, true);
+        return (1, true, false);
     }
 
     let y_lo = ((sh as f32 * 0.06).round() as usize).max(2).min(sh - 1);
-    let y_hi = ((sh as f32 * 0.38).round() as usize).min(sh);
+    let y_hi = ((sh as f32 * 0.44).round() as usize).min(sh);
     let x_lo = ((sw as f32 * 0.04).round() as usize).max(2).min(sw - 1);
-    let x_hi = ((sw as f32 * 0.84).round() as usize).min(sw);
+    let x_hi = ((sw as f32 * 0.95).round() as usize).min(sw);
     if y_hi <= y_lo + 4 || x_hi <= x_lo + 4 {
-        return (1, true);
+        return (1, true, false);
     }
     let rw = x_hi - x_lo;
     let rh = y_hi - y_lo;
 
     let mut lum = vec![0.0_f32; rw * rh];
     let mut vmin_arr = vec![0.0_f32; rw * rh];
+    let mut chroma_arr = vec![0.0_f32; rw * rh];
     for y in 0..rh {
         for x in 0..rw {
             let p = slot_patch.get_pixel((x_lo + x) as u32, (y_lo + y) as u32);
             let idx = y * rw + x;
+            let vmax = p[0].max(p[1]).max(p[2]);
+            let vmin = p[0].min(p[1]).min(p[2]);
             lum[idx] = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
-            vmin_arr[idx] = p[0].min(p[1]).min(p[2]) as f32;
+            vmin_arr[idx] = vmin as f32;
+            chroma_arr[idx] = (vmax - vmin) as f32;
         }
     }
 
@@ -229,22 +342,28 @@ pub fn read_slot_stack_count(slot_patch: &RgbaImage) -> (u32, bool) {
                 lmin = lmin.min(tmp_min[ny * rw + x]);
             }
             let idx = y * rw + x;
-            if (lum[idx] - lmin) >= 62.0 && lmin < 105.0 {
-                let v = ((vmin_arr[idx] - 136.0) / 95.0).clamp(0.0, 1.0);
+            let chroma = chroma_arr[idx];
+            if (lum[idx] - lmin) >= 62.0 && lmin < 105.0 && chroma <= 72.0 {
+                let chroma_scale = if chroma <= 52.0 {
+                    1.0_f32
+                } else {
+                    ((72.0 - chroma) * 0.05).clamp(0.0, 1.0)
+                };
+                let v = ((vmin_arr[idx] - 136.0) / 95.0).clamp(0.0, 1.0) * chroma_scale;
                 ink[idx] = v;
-                if vmin_arr[idx] >= 182.0 {
+                if vmin_arr[idx] >= 182.0 && chroma <= 58.0 {
                     core[idx] = true;
                 }
             }
         }
     }
 
-    // Lock vertical text baseline window onto the top-left 38% of the slot (staying near the top edge
-    // so bright artwork in the middle of the icon cannot pull the band downward off the stack digits)
-    let exp_h = ((sh as f32 * 0.185).round() as usize).clamp(5, rh);
+    // Lock vertical text baseline window onto the top-left stack digits without chopping off the
+    // bottom horizontal bar of `2` (full Fontin digit height is ~20-21% of slot height).
+    let exp_h = ((sh as f32 * 0.205).round() as usize).clamp(6, rh);
     let left_w = ((rw as f32 * 0.38).round() as usize).clamp(6, rw);
-    let max_yy = ((sh as f32 * 0.075).round() as usize)
-        .max(2)
+    let max_yy = ((sh as f32 * 0.14).round() as usize)
+        .max(3)
         .min(rh.saturating_sub(exp_h));
     let mut best_y = 0usize;
     let mut best_s = -1.0_f32;
@@ -255,27 +374,28 @@ pub fn read_slot_stack_count(slot_patch: &RgbaImage) -> (u32, bool) {
                 s += ink[r * rw + x];
             }
         }
-        if s > best_s {
-            best_s = s;
+        let biased = s - yy as f32 * 0.05;
+        if biased > best_s {
+            best_s = biased;
             best_y = yy;
         }
     }
     if best_s < 1.2 {
-        return (1, false);
+        return (1, false, false);
     }
 
     let mut ty0 = best_y;
     let mut ty1 = (best_y + exp_h - 1).min(rh - 1);
-    if ty0 > 0 && (0..left_w).any(|x| ink[(ty0 - 1) * rw + x] >= 0.40) {
+    if ty0 > 0 && (0..left_w).any(|x| ink[(ty0 - 1) * rw + x] >= 0.42) {
         ty0 -= 1;
     }
-    if ty1 + 1 < rh && (0..left_w).any(|x| ink[(ty1 + 1) * rw + x] >= 0.40) {
+    if ty1 + 1 < rh && (0..left_w).any(|x| ink[(ty1 + 1) * rw + x] >= 0.42) {
         ty1 += 1;
     }
     let bh = ty1 - ty0 + 1;
     let bw = rw;
     if bh < 4 {
-        return (1, false);
+        return (1, false, false);
     }
 
     // Slice `ink` and `core` directly without copying band buffers
@@ -343,7 +463,7 @@ pub fn read_slot_stack_count(slot_patch: &RgbaImage) -> (u32, bool) {
             }
         }
         if b.saturating_sub(a) < 2
-            || rows_active < ((bh as f32 * 0.50) as usize).max(4)
+            || rows_active < ((bh as f32 * 0.45) as usize).max(4)
             || count_core(a, b) < min_core
         {
             runs.remove(0);
@@ -352,22 +472,38 @@ pub fn read_slot_stack_count(slot_patch: &RgbaImage) -> (u32, bool) {
         }
     }
     if runs.is_empty() {
-        return (1, false);
+        return (1, false, false);
     }
 
     let single_max_w = ((bh as f32 * 0.74).round() as usize).max(8);
     let split_max_w = ((bh as f32 * 0.78).round() as usize).max(7);
-    let mut digits: Vec<u32> = Vec::with_capacity(5);
+    let mut digits: Vec<u32> = Vec::with_capacity(6);
     let mut min_sc = 1.0_f32;
+    let mut ref_bounds: Option<(usize, usize)> = None;
+    let mut dot_digit_idx: Option<usize> = None;
+    let mut saw_k = false;
 
     for (a, b) in runs {
-        if digits.len() >= 5 {
+        if digits.len() >= 6 || saw_k {
             break;
         }
         let w_run = b.saturating_sub(a);
+        if w_run == 0 {
+            continue;
+        }
+
+        // Check for a low-baseline decimal point `.` (e.g. `49.5K`) once at least one digit is matched
+        if let Some((ry0, ry1)) = ref_bounds {
+            if dot_digit_idx.is_none() && is_baseline_decimal_dot(band, bw, bh, a, b, ry0, ry1) {
+                dot_digit_idx = Some(digits.len());
+                continue;
+            }
+        }
+
         if w_run < 2 {
             continue;
         }
+
         let mut try_split = w_run > single_max_w;
         if !try_split {
             if count_core(a, b) < min_core {
@@ -376,16 +512,32 @@ pub fn read_slot_stack_count(slot_patch: &RgbaImage) -> (u32, bool) {
                 }
                 continue;
             }
-            if let Some((d, sc)) = match_fontin_glyph_crop(band, bw, bh, a, b) {
-                let thr = if digits.is_empty() { 0.30 } else { 0.50 };
-                if sc >= thr {
-                    digits.push(d);
-                    min_sc = min_sc.min(sc);
+            if let Some(m) = match_fontin_glyph_crop(band, bw, bh, a, b) {
+                if let Some((ry0, ry1)) = ref_bounds {
+                    if !glyph_aligns_with_ref(m.y0, m.y1, ry0, ry1, exp_h) {
+                        if w_run >= 8 {
+                            try_split = true;
+                        } else {
+                            break;
+                        }
+                    } else if m.k_score >= 0.50 && m.k_score > m.score + 0.04 {
+                        saw_k = true;
+                        min_sc = min_sc.min(m.k_score);
+                        break;
+                    } else if m.score >= 0.55 {
+                        digits.push(m.digit);
+                        min_sc = min_sc.min(m.score);
+                    } else if w_run >= 8 {
+                        try_split = true;
+                    } else {
+                        break;
+                    }
+                } else if m.score >= 0.34 {
+                    digits.push(m.digit);
+                    min_sc = min_sc.min(m.score);
+                    ref_bounds = Some((m.y0, m.y1));
                 } else if w_run >= 8 {
-                    // Wide single run whose full span failed likely has adjacent specular noise
                     try_split = true;
-                } else if !digits.is_empty() {
-                    break;
                 }
             } else if w_run >= 8 {
                 try_split = true;
@@ -393,20 +545,42 @@ pub fn read_slot_stack_count(slot_patch: &RgbaImage) -> (u32, bool) {
                 break;
             }
         }
+
         if try_split {
             // Wide run: touching digits or a digit touching faint specular highlight pixels
             let mut cur = a;
-            while cur + 1 < b && digits.len() < 5 {
+            while cur + 1 < b && digits.len() < 6 && !saw_k {
                 let rem = b - cur;
                 if rem <= single_max_w {
+                    if let Some((ry0, ry1)) = ref_bounds {
+                        if dot_digit_idx.is_none()
+                            && is_baseline_decimal_dot(band, bw, bh, cur, b, ry0, ry1)
+                        {
+                            dot_digit_idx = Some(digits.len());
+                            break;
+                        }
+                    }
                     if count_core(cur, b) < min_core {
                         break;
                     }
-                    if let Some((d, sc)) = match_fontin_glyph_crop(band, bw, bh, cur, b) {
-                        let thr = if digits.is_empty() { 0.30 } else { 0.50 };
-                        if sc >= thr {
-                            digits.push(d);
-                            min_sc = min_sc.min(sc);
+                    if let Some(m) = match_fontin_glyph_crop(band, bw, bh, cur, b) {
+                        if let Some((ry0, ry1)) = ref_bounds {
+                            if glyph_aligns_with_ref(m.y0, m.y1, ry0, ry1, exp_h) {
+                                if m.k_score >= 0.50 && m.k_score > m.score + 0.04 {
+                                    saw_k = true;
+                                    min_sc = min_sc.min(m.k_score);
+                                    break;
+                                }
+                                if m.score >= 0.55 {
+                                    digits.push(m.digit);
+                                    min_sc = min_sc.min(m.score);
+                                    break;
+                                }
+                            }
+                        } else if m.score >= 0.34 {
+                            digits.push(m.digit);
+                            min_sc = min_sc.min(m.score);
+                            ref_bounds = Some((m.y0, m.y1));
                             break;
                         }
                     }
@@ -414,7 +588,9 @@ pub fn read_slot_stack_count(slot_patch: &RgbaImage) -> (u32, bool) {
                         break;
                     }
                 }
-                let mut best_next: Option<(f32, f32, u32, usize)> = None;
+
+                // Wide run: touching digits or a digit touching faint specular highlight pixels
+                let mut best_next: Option<(f32, f32, Option<u32>, usize, usize, usize)> = None;
                 let max_sx = if col_sum[cur] < 1.35 && cur + 2 < b {
                     cur + 1
                 } else {
@@ -428,28 +604,56 @@ pub fn read_slot_stack_count(slot_patch: &RgbaImage) -> (u32, bool) {
                         if count_core(sx, ex) < min_core {
                             continue;
                         }
-                        if let Some((d, sc)) = match_fontin_glyph_crop(band, bw, bh, sx, ex) {
+                        if let Some(m) = match_fontin_glyph_crop(band, bw, bh, sx, ex) {
+                            if let Some((ry0, ry1)) = ref_bounds {
+                                if !glyph_aligns_with_ref(m.y0, m.y1, ry0, ry1, exp_h) {
+                                    continue;
+                                }
+                            }
                             let valley = if ex < b {
                                 0.08 * (1.0 - (col_sum[ex] / (bh as f32 * 0.45).max(1.0)).min(1.0))
                             } else {
                                 0.0
                             };
-                            let tot = sc + valley - (sx - cur) as f32 * 0.02;
+                            let is_k = ref_bounds.is_some()
+                                && m.k_score >= 0.50
+                                && m.k_score > m.score + 0.04;
+                            let base_sc = if is_k { m.k_score } else { m.score };
+                            let tot = base_sc + valley - (sx - cur) as f32 * 0.02;
                             if best_next.is_none_or(|bn| tot > bn.0) {
-                                best_next = Some((tot, sc, d, ex));
+                                best_next = Some((
+                                    tot,
+                                    base_sc,
+                                    if is_k { None } else { Some(m.digit) },
+                                    ex,
+                                    m.y0,
+                                    m.y1,
+                                ));
                             }
                         }
                     }
                 }
-                let thr = if digits.is_empty() { 0.34 } else { 0.50 };
-                let Some((_, sc, d, ex)) = best_next else {
+                let thr = if digits.is_empty() { 0.34 } else { 0.54 };
+                let Some((_, sc, d_opt, ex, gy0, gy1)) = best_next else {
                     break;
                 };
                 if sc < thr {
                     break;
                 }
-                digits.push(d);
-                min_sc = min_sc.min(sc);
+                match d_opt {
+                    None => {
+                        saw_k = true;
+                        min_sc = min_sc.min(sc);
+                        break;
+                    }
+                    Some(d) => {
+                        digits.push(d);
+                        min_sc = min_sc.min(sc);
+                        if ref_bounds.is_none() {
+                            ref_bounds = Some((gy0, gy1));
+                        }
+                    }
+                }
                 cur = ex;
                 if cur < b && col_sum[cur] < (bh as f32 * 0.12).max(0.50) {
                     cur += 1;
@@ -458,17 +662,111 @@ pub fn read_slot_stack_count(slot_patch: &RgbaImage) -> (u32, bool) {
         }
     }
 
-    if digits.is_empty() {
-        return (1, true);
+    if digits.is_empty() || (digits.len() == 1 && !saw_k && min_sc < 0.37) {
+        return (1, true, false);
     }
-    let mut value = 0u32;
-    for d in digits {
-        value = value.saturating_mul(10).saturating_add(d);
-    }
-    if value == 0 {
-        (1, true)
+
+    let value: u32 = if saw_k {
+        if let Some(d_idx) = dot_digit_idx {
+            let int_digits = &digits[..d_idx.min(digits.len())];
+            let frac_digits = &digits[d_idx.min(digits.len())..];
+            let mut int_val = 0u64;
+            for &d in int_digits {
+                int_val = int_val.saturating_mul(10).saturating_add(u64::from(d));
+            }
+            let mut scaled = int_val.saturating_mul(1000);
+            let mut mult = 100u64;
+            for &d in frac_digits.iter().take(3) {
+                scaled = scaled.saturating_add(u64::from(d).saturating_mul(mult));
+                mult /= 10;
+            }
+            scaled.min(9_999_999) as u32
+        } else {
+            let mut int_val = 0u64;
+            for &d in &digits {
+                int_val = int_val.saturating_mul(10).saturating_add(u64::from(d));
+            }
+            int_val.saturating_mul(1000).min(9_999_999) as u32
+        }
     } else {
-        (value.min(99_999), min_sc < 0.60)
+        // Without a `K` suffix, any tiny baseline speck between runs was not a decimal point:
+        // keep all valid matched digits intact.
+        let mut int_val = 0u32;
+        for &d in &digits {
+            int_val = int_val.saturating_mul(10).saturating_add(d);
+        }
+        int_val
+    };
+
+    if value == 0 {
+        (1, true, true)
+    } else {
+        (value.min(9_999_999), min_sc < 0.58, true)
     }
 }
 
+/// Reads the top-left white Fontin stack count inside one slot patch using local-contrast white-ink
+/// extraction and calibrated 8x12 Fontin digit templates (`0..=9`, plus decimal + `K` suffix).
+/// Returns `(quantity, uncertain)`. Defaults to `(1, false)` when no clear stack badge exists.
+pub fn read_slot_stack_count(slot_patch: &RgbaImage) -> (u32, bool) {
+    let (qty, uncertain, _) = read_slot_stack_count_ex(slot_patch);
+    (qty, uncertain)
+}
+
+/// Detects the white Roman numeral tier badge (`II` -> `Some(2)`, `III` -> `Some(3)`) in the
+/// bottom-right corner of tiered PoE 2 Currency orbs (`Transmutation`, `Augmentation`, `Regal`,
+/// `Exalted`, `Chaos`) so Normal 12x12 tabs never confuse base orbs with Greater/Perfect tiers.
+pub(super) fn detect_bottom_right_tier_badge(slot_patch: &RgbaImage) -> Option<u8> {
+    let sw = slot_patch.width() as usize;
+    let sh = slot_patch.height() as usize;
+    if sw < 24 || sh < 24 {
+        return None;
+    }
+    let x0 = (sw as f32 * 0.60).round() as usize;
+    let x1 = (sw as f32 * 0.96).round() as usize;
+    let y0 = (sh as f32 * 0.64).round() as usize;
+    let y1 = (sh as f32 * 0.95).round() as usize;
+    if x1 <= x0 + 4 || y1 <= y0 + 5 {
+        return None;
+    }
+    let rw = x1 - x0;
+    let rh = y1 - y0;
+    let mut col_hits = vec![0usize; rw];
+    for y in 0..rh {
+        for (x, hits) in col_hits.iter_mut().enumerate() {
+            let p = slot_patch.get_pixel((x0 + x) as u32, (y0 + y) as u32);
+            let vmax = p[0].max(p[1]).max(p[2]);
+            let vmin = p[0].min(p[1]).min(p[2]);
+            if vmin >= 185 && (vmax - vmin) <= 36 {
+                *hits += 1;
+            }
+        }
+    }
+    let min_bar_h = ((rh as f32 * 0.42).round() as usize).max(4);
+    let mut bars = 0u8;
+    let mut in_bar = false;
+    let mut bar_w = 0usize;
+    for &h in &col_hits {
+        if h >= min_bar_h {
+            if !in_bar {
+                in_bar = true;
+                bar_w = 1;
+            } else {
+                bar_w += 1;
+            }
+        } else if in_bar {
+            if bar_w <= 4 {
+                bars = bars.saturating_add(1);
+            }
+            in_bar = false;
+        }
+    }
+    if in_bar && bar_w <= 4 {
+        bars = bars.saturating_add(1);
+    }
+    match bars {
+        2 => Some(2),
+        3 => Some(3),
+        _ => None,
+    }
+}

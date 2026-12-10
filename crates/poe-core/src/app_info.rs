@@ -47,6 +47,23 @@ pub struct ChangelogEntry {
 
 pub const CHANGELOG: &[ChangelogEntry] = &[
     ChangelogEntry {
+        version: "1.3.5",
+        date: "2026-12-11",
+        title: "PoE 2 Regular Dump-Tab Scanning, 82-Slot Essence Grid, K-Suffix OCR & Auto Layout Detection",
+        changes: &[
+            "Added full PoE 2 Normal (12x12) and Quad (24x24) dump-tab screenshot scanning: detects stacked runes, catalysts, soul cores, omens, Abyss bones, splinters, and unstackable keys/fragments inside unsorted regular stash tabs while cleanly skipping gear, Waystones, Inscribed Ultimatums, and skill gems.",
+            "Added a dedicated 82-slot + 4-generic-slot PoE 2 Essence stash layout aligner covering all standard tiers plus Corrupted Essences (Hysteria, Horror, Delirium, Insanity, Abyss, and Breach).",
+            "Upgraded Auto tab detection to identify Currency, Essence, Normal 12x12, and specialty layouts structurally from the screenshot itself, and guarded square cutouts so tight stash crops are never sub-cropped on internal grid lines.",
+            "Added abbreviated K-suffix stack-count OCR (for example 49.5K -> 49,500) alongside stricter glyph baseline/height filtering to eliminate phantom trailing digits and distinguish Normal, II (Greater), and III (Perfect) currency tiers outside the Currency tab.",
+            "Hardened Currency and Essence slot occupancy checks against mouse-hover item tooltips so empty slots covered by an inspect tooltip no longer trigger false detections.",
+        ],
+        technical_review: &[
+            "Unified fixed & uniform grid aligners: Extracted FixedGridAlignment / align_fixed_slot_grid (with scale_x refinement) to power both the 51-slot Currency and 86-slot Essence layouts, and added UniformGridAlignment using 35th-percentile row/column luminance profiles to sub-pixel snap Normal 12x12 and Quad 24x24 grids.",
+            "Abbreviated Fontin OCR & tier disambiguation: Added a calibrated FONTIN_8X12_K template, baseline decimal-dot detection, cap-height/baseline alignment guards (exp_h = 0.205 * sh, max_yy = 0.14 * sh), and bottom-right Roman numeral badge detection (II / III) for tiered currency orbs.",
+            "Mixed dump-tab candidate filtering: Added STACKABLE_ECONOMY_CATEGORIES and is_unstackable_tradeable_item with bumped icon warmup (720 entries) so regular 12x12/24x24 scans match tradeable stackables (conf >= 0.68) and single-stack keys/fragments (conf >= 0.85, qty = 1) while ignoring non-stackable equipment and level-ambiguous items.",
+        ],
+    },
+    ChangelogEntry {
         version: "1.3.4",
         date: "2026-12-10",
         title: "Ukrainian & Russian Localization, Native Win32 Multi-Monitor Capture & Auto-Update Alerts",
@@ -584,12 +601,14 @@ mod tests {
         assert_eq!(APP_NAME, "PoE Wealth");
         assert_eq!(APP_DEVELOPER, "Dwea");
         assert_eq!(APP_ID, "local.poe.wealth");
-        assert_eq!(APP_VERSION, "1.3.4");
+        assert_eq!(APP_VERSION, "1.3.5");
         assert!(APP_REPO_URL.contains("PoE-Wealth"));
         assert!(APP_PRIVACY_URL.ends_with("/PRIVACY.md"));
         assert!(APP_CODE_SIGNING_URL.ends_with("/CODE_SIGNING.md"));
         assert!(!CHANGELOG.is_empty());
         assert_eq!(CHANGELOG[0].version, APP_VERSION);
+        assert!(CHANGELOG.iter().any(|c| c.version == "1.3.4"));
+        assert!(CHANGELOG.iter().any(|c| c.version == "1.3.2"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.3.0"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.16"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.2.15"));

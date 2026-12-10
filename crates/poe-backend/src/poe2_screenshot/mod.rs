@@ -17,17 +17,21 @@ pub use platform_io::{
 };
 pub use templates::warm_poe2_icons_for_tab_kind;
 
+use ocr::read_slot_stack_count_ex;
 #[cfg(test)]
-use ocr::FONTIN_8X12_TEMPLATES;
+use ocr::{FONTIN_8X12_K, FONTIN_8X12_TEMPLATES};
 #[cfg(test)]
 pub use slots::crop_poe2_stash_canvas;
 use slots::{
-    align_poe2_currency_grid, crop_poe2_stash_canvas_owned, detect_occupied_slot_boxes,
-    is_currency_slot_occupied, POE2_CURRENCY_DEDICATED_SLOTS, POE2_CURRENCY_GENERIC_SLOTS,
-    POE2_CURRENCY_SLOT_SIZE,
+    align_poe2_currency_grid, align_poe2_essence_grid, align_uniform_grid,
+    crop_poe2_stash_canvas_owned, detect_occupied_slot_boxes, is_currency_slot_occupied,
+    FixedGridAlignment, POE2_CURRENCY_DEDICATED_SLOTS, POE2_CURRENCY_GENERIC_SLOTS,
+    POE2_CURRENCY_SLOT_SIZE, POE2_ESSENCE_DEDICATED_SLOTS, POE2_ESSENCE_GENERIC_SLOTS,
+    POE2_ESSENCE_SLOT_SIZE,
 };
 use templates::{
-    load_template_bank, match_best_template, prepare_slot_patch, primary_categories_for_tab_kind,
+    disambiguate_tiered_currency_match, is_unstackable_tradeable_item, load_template_bank,
+    match_best_template, prepare_slot_patch, primary_categories_for_tab_kind,
     score_template_against_prepared, IconTemplate,
 };
 
@@ -100,35 +104,86 @@ pub fn parse_poe2_stash_screenshot_bytes(
     let detected_slot_count: usize;
     let mut quality_warning: Option<String> = None;
 
-    let currency_slot_bounds = |sx: f32, sy: f32, dx: f32, dy: f32| -> Option<(u32, u32, u32, u32)> {
-        let x0 = ((sx + dx) * cw as f32).round().max(0.0) as u32;
-        let y0 = ((sy + dy) * ch as f32).round().max(0.0) as u32;
-        let x1 = ((sx + POE2_CURRENCY_SLOT_SIZE + dx) * cw as f32)
-            .round()
-            .min(cw as f32) as u32;
-        let y1 = ((sy + POE2_CURRENCY_SLOT_SIZE + dy) * ch as f32)
-            .round()
-            .min(ch as f32) as u32;
-        (x1 > x0 + 6 && y1 > y0 + 6).then_some((x0, y0, x1, y1))
+    // Resolve "Auto" layout by testing structural grid signatures (Currency -> Essence -> Normal 12x12)
+    let effective_kind: &str = if tab_kind.eq_ignore_ascii_case("Auto") && cw >= 120 && ch >= 120 {
+        let ca = align_poe2_currency_grid(&canvas);
+        if ca.fit_fraction >= 0.82 && ca.mean_contrast >= 0.50 {
+            "Currency"
+        } else {
+            let ea = align_poe2_essence_grid(&canvas);
+            if ea.fit_fraction >= 0.72 && ea.mean_contrast >= 0.32 {
+                "Essence"
+            } else if align_uniform_grid(&canvas, 12).is_grid {
+                "Normal 12x12"
+            } else {
+                tab_kind
+            }
+        }
+    } else {
+        tab_kind
     };
 
-    if tab_kind.eq_ignore_ascii_case("Currency") && cw >= 120 && ch >= 120 {
-        // Exact 51-slot aligned Currency Tab parser (37 fixed dedicated slots + 14 generic 2x7 slots)
-        let align = align_poe2_currency_grid(&canvas);
-        let (dx, dy) = (align.dx, align.dy);
+    let is_fixed_currency = effective_kind.eq_ignore_ascii_case("Currency") && cw >= 120 && ch >= 120;
+    let is_fixed_essence = effective_kind.eq_ignore_ascii_case("Essence") && cw >= 120 && ch >= 120;
+    let is_uniform_grid =
+        effective_kind.eq_ignore_ascii_case("Normal 12x12") || effective_kind.eq_ignore_ascii_case("Quad 24x24");
 
-        if align.fit_fraction < 0.75 || align.mean_contrast < 0.40 {
+    if is_fixed_currency || is_fixed_essence {
+        struct FixedLayoutSpec<'a> {
+            layout_name: &'a str,
+            dedicated_spec: &'a [(&'static str, f32, f32)],
+            generic_spec: &'a [(f32, f32)],
+            slot_size: f32,
+            align: FixedGridAlignment,
+            min_fit: f32,
+            min_contrast: f32,
+            default_cat: &'a str,
+        }
+        let spec = if is_fixed_currency {
+            FixedLayoutSpec {
+                layout_name: "Currency",
+                dedicated_spec: POE2_CURRENCY_DEDICATED_SLOTS,
+                generic_spec: POE2_CURRENCY_GENERIC_SLOTS,
+                slot_size: POE2_CURRENCY_SLOT_SIZE,
+                align: align_poe2_currency_grid(&canvas),
+                min_fit: 0.75,
+                min_contrast: 0.40,
+                default_cat: "Currency",
+            }
+        } else {
+            FixedLayoutSpec {
+                layout_name: "Essence",
+                dedicated_spec: POE2_ESSENCE_DEDICATED_SLOTS,
+                generic_spec: POE2_ESSENCE_GENERIC_SLOTS,
+                slot_size: POE2_ESSENCE_SLOT_SIZE,
+                align: align_poe2_essence_grid(&canvas),
+                min_fit: 0.65,
+                min_contrast: 0.28,
+                default_cat: "Essence",
+            }
+        };
+        let FixedLayoutSpec {
+            layout_name,
+            dedicated_spec,
+            generic_spec,
+            slot_size,
+            align,
+            min_fit,
+            min_contrast,
+            default_cat,
+        } = spec;
+
+        if align.fit_fraction < min_fit || align.mean_contrast < min_contrast {
             detected_slot_count = 0;
-            quality_warning = Some(
-                "The screenshot was imported, but it does not match the \"Currency\" tab layout (grid misaligned or wrong tab type). Make sure you selected the matching tab layout and imported the correct tab screenshot."
-                    .to_string(),
-            );
+            quality_warning = Some(format!(
+                "The screenshot was imported, but it does not match the \"{layout_name}\" tab layout (grid misaligned or wrong tab type). Make sure you selected the matching tab layout and imported the correct tab screenshot."
+            ));
         } else {
             let mut occupied_count = 0usize;
             let mut dedicated_patches: Vec<(&'static str, image::RgbaImage)> = Vec::new();
 
-            for &(item_name, sx, sy) in POE2_CURRENCY_DEDICATED_SLOTS {
-                let Some((x0, y0, x1, y1)) = currency_slot_bounds(sx, sy, dx, dy) else {
+            for &(item_name, sx, sy) in dedicated_spec {
+                let Some((x0, y0, x1, y1)) = align.slot_bounds(sx, sy, slot_size, cw, ch) else {
                     continue;
                 };
                 let patch =
@@ -136,8 +191,14 @@ pub fn parse_poe2_stash_screenshot_bytes(
                 if !is_currency_slot_occupied(&patch) {
                     continue;
                 }
+                let (qty, qty_uncertain, has_badge) = read_slot_stack_count_ex(&patch);
+                // Every occupied Currency/Essence dedicated slot renders a top-left stack count
+                // (even `1`). Skipping badge-less slots rejects empty blue ghost orbs partially
+                // overlaid by hover tooltips (`ALT INSPECT / USE / CTRL QUICK MOVE`).
+                if !has_badge {
+                    continue;
+                }
                 occupied_count += 1;
-                let (qty, qty_uncertain) = read_slot_stack_count(&patch);
                 dedicated_patches.push((item_name, patch));
                 let key = item_name.to_ascii_lowercase();
                 let price_entry = prices.by_name.get(&key);
@@ -156,7 +217,7 @@ pub fn parse_poe2_stash_screenshot_bytes(
                 let category = price_entry
                     .map(|e| e.category.clone())
                     .filter(|c| !c.is_empty())
-                    .unwrap_or_else(|| "Currency".to_string());
+                    .unwrap_or_else(|| default_cat.to_string());
                 slots.push(ParsedScreenshotSlot {
                     name: item_name.to_string(),
                     category,
@@ -174,10 +235,10 @@ pub fn parse_poe2_stash_screenshot_bytes(
                 });
             }
 
-            // Visually verify occupied dedicated Currency slots against cached Currency icons when available
+            // Visually verify occupied dedicated slots against cached icons when available
             if !dedicated_patches.is_empty() {
                 let templates = templates_opt
-                    .get_or_insert_with(|| load_template_bank(prices, tab_kind, &cache_dir));
+                    .get_or_insert_with(|| load_template_bank(prices, effective_kind, &cache_dir));
                 if !templates.is_empty() {
                     let mut icon_scores: Vec<f32> = Vec::with_capacity(dedicated_patches.len());
                     for (item_name, patch) in &dedicated_patches {
@@ -193,21 +254,20 @@ pub fn parse_poe2_stash_screenshot_bytes(
                         let avg_ic =
                             icon_scores.iter().sum::<f32>() / icon_scores.len() as f32;
                         let strong_ic = icon_scores.iter().filter(|&&s| s >= 0.45).count();
-                        if avg_ic < 0.52 || strong_ic * 2 < icon_scores.len() {
+                        if avg_ic < 0.50 || strong_ic * 2 < icon_scores.len() {
                             slots.clear();
-                            quality_warning = Some(
-                                "The screenshot was imported, but its icons did not match the \"Currency\" tab layout (misaligned grid or wrong tab type). Make sure you selected the matching tab layout and imported the correct tab screenshot."
-                                    .to_string(),
-                            );
+                            quality_warning = Some(format!(
+                                "The screenshot was imported, but its icons did not match the \"{layout_name}\" tab layout (misaligned grid or wrong tab type). Make sure you selected the matching tab layout and imported the correct tab screenshot."
+                            ));
                         }
                     }
                 }
             }
 
-            // Bottom 14 generic 2x7 slots: only scan if Currency layout passed verification
+            // Generic wildcard slots (bottom 2x7 on Currency, center 2x2 on Essence)
             if quality_warning.is_none() {
-                for &(sx, sy) in POE2_CURRENCY_GENERIC_SLOTS {
-                    let Some((x0, y0, x1, y1)) = currency_slot_bounds(sx, sy, dx, dy) else {
+                for &(sx, sy) in generic_spec {
+                    let Some((x0, y0, x1, y1)) = align.slot_bounds(sx, sy, slot_size, cw, ch) else {
                         continue;
                     };
                     let patch =
@@ -216,22 +276,37 @@ pub fn parse_poe2_stash_screenshot_bytes(
                         continue;
                     }
                     occupied_count += 1;
-                    let (qty, qty_uncertain) = read_slot_stack_count(&patch);
-                    let templates = templates_opt
-                        .get_or_insert_with(|| load_template_bank(prices, tab_kind, &cache_dir));
+                    let (qty, qty_uncertain, has_badge) = read_slot_stack_count_ex(&patch);
+                    let templates = templates_opt.get_or_insert_with(|| {
+                        load_template_bank(prices, effective_kind, &cache_dir)
+                    });
                     let prepared = prepare_slot_patch(&patch);
-                    if let Some((tmpl, raw_score)) = match_best_template(templates, &prepared, 0.0)
+                    if let Some((raw_tmpl, raw_score)) =
+                        match_best_template(templates, &prepared, 0.0)
                     {
+                        let tmpl = disambiguate_tiered_currency_match(templates, raw_tmpl, &patch);
                         let conf = raw_score.clamp(0.0, 1.0);
-                        if conf >= 0.34 {
+                        let is_unstackable =
+                            is_unstackable_tradeable_item(&tmpl.name, &tmpl.category);
+                        let accepted = if has_badge {
+                            conf >= 0.62
+                        } else {
+                            is_unstackable && conf >= 0.82
+                        };
+                        if accepted {
+                            let (final_qty, final_unc) = if is_unstackable {
+                                (1, false)
+                            } else {
+                                (qty.max(1), qty_uncertain)
+                            };
                             slots.push(ParsedScreenshotSlot {
                                 name: tmpl.name.clone(),
                                 category: tmpl.category.clone(),
                                 icon: tmpl.icon.clone(),
-                                quantity: qty.max(1),
+                                quantity: final_qty,
                                 unit_exalted: tmpl.unit_exalted,
                                 match_confidence: conf,
-                                qty_uncertain,
+                                qty_uncertain: final_unc,
                                 norm_rect: [
                                     x0 as f32 / cw as f32,
                                     y0 as f32 / ch as f32,
@@ -246,14 +321,23 @@ pub fn parse_poe2_stash_screenshot_bytes(
             detected_slot_count = occupied_count;
         }
     } else {
-        // Cross-tab guard: catch a Currency tab screenshot accidentally scanned under another layout
+        // Cross-tab guard: catch a Currency or Essence screenshot accidentally scanned under another layout
         let looks_like_currency = !tab_kind.eq_ignore_ascii_case("Auto")
-            && !tab_kind.eq_ignore_ascii_case("Currency")
+            && !effective_kind.eq_ignore_ascii_case("Currency")
             && cw >= 120
             && ch >= 120
             && {
                 let ca = align_poe2_currency_grid(&canvas);
                 ca.fit_fraction >= 0.84 && ca.mean_contrast >= 0.55
+            };
+        let looks_like_essence = !looks_like_currency
+            && !tab_kind.eq_ignore_ascii_case("Auto")
+            && !effective_kind.eq_ignore_ascii_case("Essence")
+            && cw >= 120
+            && ch >= 120
+            && {
+                let ea = align_poe2_essence_grid(&canvas);
+                ea.fit_fraction >= 0.78 && ea.mean_contrast >= 0.42
             };
 
         if looks_like_currency {
@@ -261,13 +345,108 @@ pub fn parse_poe2_stash_screenshot_bytes(
             quality_warning = Some(format!(
                 "The screenshot was imported, but it looks like a \"Currency\" tab rather than the \"{tab_kind}\" layout. Change this tab's layout to Currency or import a matching \"{tab_kind}\" screenshot."
             ));
+        } else if looks_like_essence {
+            detected_slot_count = 0;
+            quality_warning = Some(format!(
+                "The screenshot was imported, but it looks like an \"Essence\" tab rather than the \"{tab_kind}\" layout. Change this tab's layout to Essence or import a matching \"{tab_kind}\" screenshot."
+            ));
+        } else if is_uniform_grid {
+            // Regular 12x12 / Quad 24x24 mixed stash tab: players routinely mix gear, Waystones,
+            // and Inscribed Ultimatums alongside stackable currency, Runes, Soul Cores, Catalysts,
+            // Omens, and Abyss bones. Match only high-confidence stackable/tradeable economy items
+            // instead of rejecting the tab or mispricing gear as expensive Uniques.
+            let grid_n: u32 = if effective_kind.eq_ignore_ascii_case("Quad 24x24") {
+                24
+            } else {
+                12
+            };
+            let grid_align = align_uniform_grid(&canvas, grid_n);
+            let boxes = detect_occupied_slot_boxes(&canvas, effective_kind);
+            detected_slot_count = boxes.len();
+
+            if !boxes.is_empty() {
+                let templates = templates_opt
+                    .get_or_insert_with(|| load_template_bank(prices, effective_kind, &cache_dir));
+                let mut matched_scores: Vec<f32> = Vec::with_capacity(boxes.len());
+                let mut badged_cells = 0usize;
+
+                for &(x0, y0, x1, y1) in &boxes {
+                    let bw = x1.saturating_sub(x0).max(1);
+                    let bh = y1.saturating_sub(y0).max(1);
+                    let slot_patch =
+                        image::imageops::crop_imm(&canvas, x0, y0, bw, bh).to_image();
+                    let (qty, qty_uncertain, has_badge) = read_slot_stack_count_ex(&slot_patch);
+                    if has_badge {
+                        badged_cells += 1;
+                    }
+
+                    let prepared = prepare_slot_patch(&slot_patch);
+                    if let Some((raw_tmpl, raw_score)) =
+                        match_best_template(templates, &prepared, 0.0)
+                    {
+                        let tmpl =
+                            disambiguate_tiered_currency_match(templates, raw_tmpl, &slot_patch);
+                        let conf = raw_score.clamp(0.0, 1.0);
+                        let is_unstackable =
+                            is_unstackable_tradeable_item(&tmpl.name, &tmpl.category);
+                        let accepted = if has_badge {
+                            conf >= 0.68
+                        } else {
+                            is_unstackable && conf >= 0.85
+                        };
+                        if accepted {
+                            let (final_qty, final_unc) = if is_unstackable {
+                                (1, false)
+                            } else {
+                                (qty.max(1), qty_uncertain)
+                            };
+                            matched_scores.push(conf);
+                            slots.push(ParsedScreenshotSlot {
+                                name: tmpl.name.clone(),
+                                category: tmpl.category.clone(),
+                                icon: tmpl.icon.clone(),
+                                quantity: final_qty,
+                                unit_exalted: tmpl.unit_exalted,
+                                match_confidence: conf,
+                                qty_uncertain: final_unc,
+                                norm_rect: [
+                                    x0 as f32 / cw as f32,
+                                    y0 as f32 / ch as f32,
+                                    x1 as f32 / cw as f32,
+                                    y1 as f32 / ch as f32,
+                                ],
+                            });
+                        }
+                    }
+                }
+
+                if !templates.is_empty() {
+                    let median_conf = if matched_scores.is_empty() {
+                        0.0
+                    } else {
+                        matched_scores.sort_by(|a, b| a.total_cmp(b));
+                        matched_scores[matched_scores.len() / 2]
+                    };
+                    let bad_non_grid = !grid_align.is_grid
+                        && (slots.is_empty() || median_conf < 0.72);
+                    let bad_empty_grid = grid_align.is_grid
+                        && badged_cells >= 4
+                        && slots.is_empty();
+                    if bad_non_grid || bad_empty_grid {
+                        slots.clear();
+                        quality_warning = Some(format!(
+                            "The screenshot was imported, but scan quality did not meet the verification standard for the \"{tab_kind}\" layout (misaligned grid or wrong tab type). Make sure you selected the right tab layout and imported the matching tab screenshot."
+                        ));
+                    }
+                }
+            }
         } else {
-            let boxes = detect_occupied_slot_boxes(&canvas, tab_kind);
+            let boxes = detect_occupied_slot_boxes(&canvas, effective_kind);
             detected_slot_count = boxes.len();
             if !boxes.is_empty() {
                 let templates = templates_opt
-                    .get_or_insert_with(|| load_template_bank(prices, tab_kind, &cache_dir));
-                let has_primary_filter = !primary_categories_for_tab_kind(tab_kind).is_empty();
+                    .get_or_insert_with(|| load_template_bank(prices, effective_kind, &cache_dir));
+                let has_primary_filter = !primary_categories_for_tab_kind(effective_kind).is_empty();
                 let mut raw_scores: Vec<f32> = Vec::with_capacity(boxes.len());
                 let mut primary_matches = 0usize;
 
@@ -278,7 +457,7 @@ pub fn parse_poe2_stash_screenshot_bytes(
                         image::imageops::crop_imm(&canvas, x0, y0, bw, bh).to_image();
 
                     // Read top-left stack count
-                    let (qty, qty_uncertain) = read_slot_stack_count(&slot_patch);
+                    let (qty, qty_uncertain, _) = read_slot_stack_count_ex(&slot_patch);
 
                     // Match inner artwork against cached PoE 2 icon templates
                     let prepared = prepare_slot_patch(&slot_patch);
@@ -291,7 +470,9 @@ pub fn parse_poe2_stash_screenshot_bytes(
                         y1 as f32 / ch as f32,
                     ];
 
-                    if let Some((tmpl, boosted_score)) = best_match {
+                    if let Some((raw_tmpl, boosted_score)) = best_match {
+                        let tmpl =
+                            disambiguate_tiered_currency_match(templates, raw_tmpl, &slot_patch);
                         let conf = boosted_score.clamp(0.0, 1.0);
                         if conf >= 0.34 {
                             let unbiased = if tmpl.is_primary_cat {
@@ -803,5 +984,175 @@ mod tests {
             "Expected Currency-in-Socketables mismatch warning, got {:?}",
             res_curr_in_sock.quality_warning
         );
+    }
+
+    #[test]
+    fn reads_abbreviated_k_stack_counts_and_distinguishes_unbadged_slots() {
+        let paint_glyph = |img: &mut RgbaImage, ox: u32, oy: u32, asp: f32, tmpl: &[u8; 96], gh: u32| -> u32 {
+            let gw = ((gh as f32 * asp).round() as u32).max(3);
+            for y in oy.saturating_sub(1)..=(oy + gh) {
+                for x in ox.saturating_sub(1)..=(ox + gw) {
+                    if x < img.width() && y < img.height() {
+                        img.put_pixel(x, y, image::Rgba([10, 12, 16, 255]));
+                    }
+                }
+            }
+            for dy in 0..gh {
+                let fy = ((dy as f32 + 0.5) * 12.0 / gh as f32 - 0.5).clamp(0.0, 11.0);
+                let iy0 = fy.floor() as usize;
+                let iy1 = (iy0 + 1).min(11);
+                let wy = fy - iy0 as f32;
+                for dx in 0..gw {
+                    let fx = ((dx as f32 + 0.5) * 8.0 / gw as f32 - 0.5).clamp(0.0, 7.0);
+                    let ix0 = fx.floor() as usize;
+                    let ix1 = (ix0 + 1).min(7);
+                    let wx = fx - ix0 as f32;
+                    let v = (tmpl[iy0 * 8 + ix0] as f32 * (1.0 - wx)
+                        + tmpl[iy0 * 8 + ix1] as f32 * wx)
+                        * (1.0 - wy)
+                        + (tmpl[iy1 * 8 + ix0] as f32 * (1.0 - wx)
+                            + tmpl[iy1 * 8 + ix1] as f32 * wx)
+                            * wy;
+                    let px = ox + dx;
+                    let py = oy + dy;
+                    if px < img.width() && py < img.height() && v > 18.0 {
+                        let c = (136.0 + (v / 255.0).clamp(0.0, 1.0) * 119.0)
+                            .round()
+                            .min(255.0) as u8;
+                        img.put_pixel(px, py, image::Rgba([c, c, c, 255]));
+                    }
+                }
+            }
+            ox + gw + 2
+        };
+
+        // 1. "49.5K" -> 49_500 with has_badge = true
+        let mut slot_k = RgbaImage::from_pixel(64, 64, image::Rgba([14, 18, 34, 255]));
+        let gh = 11u32;
+        let oy = 5u32;
+        let mut ox = 4u32;
+        ox = paint_glyph(&mut slot_k, ox, oy, FONTIN_8X12_TEMPLATES[4].0, &FONTIN_8X12_TEMPLATES[4].1, gh);
+        ox = paint_glyph(&mut slot_k, ox, oy, FONTIN_8X12_TEMPLATES[9].0, &FONTIN_8X12_TEMPLATES[9].1, gh);
+        // Baseline decimal dot `.`
+        for y in (oy + gh - 2)..(oy + gh) {
+            for x in ox..(ox + 2) {
+                slot_k.put_pixel(x, y, image::Rgba([248, 248, 248, 255]));
+            }
+        }
+        ox += 4;
+        ox = paint_glyph(&mut slot_k, ox, oy, FONTIN_8X12_TEMPLATES[5].0, &FONTIN_8X12_TEMPLATES[5].1, gh);
+        let _ = paint_glyph(&mut slot_k, ox, oy, FONTIN_8X12_K.0, &FONTIN_8X12_K.1, gh);
+
+        let (qty_k, unc_k, badge_k) = read_slot_stack_count_ex(&slot_k);
+        assert_eq!(qty_k, 49_500);
+        assert!(!unc_k);
+        assert!(badge_k);
+
+        // 2. Unbadged slot (no stack count text) -> (1, false, false)
+        let unbadged = RgbaImage::from_pixel(64, 64, image::Rgba([14, 18, 34, 255]));
+        let (qty_u, _, badge_u) = read_slot_stack_count_ex(&unbadged);
+        assert_eq!(qty_u, 1);
+        assert!(!badge_u);
+    }
+
+    #[test]
+    fn aligns_essence_82_slot_grid_and_snaps_bordered_12x12_without_subcropping() {
+        // 1. Synthetic 626x626 PoE 2 Essence tab with 3 populated dedicated slots across left/right/corrupted
+        let side = 626u32;
+        let mut ess = RgbaImage::from_pixel(side, side, image::Rgba([42, 42, 46, 255]));
+        let paint_ess_slot = |img: &mut RgbaImage, sx: f32, sy: f32, col: [u8; 4]| {
+            let x0 = (sx * side as f32).round() as u32;
+            let y0 = (sy * side as f32).round() as u32;
+            let x1 = ((sx + POE2_ESSENCE_SLOT_SIZE) * side as f32)
+                .round()
+                .min(side as f32) as u32;
+            let y1 = ((sy + POE2_ESSENCE_SLOT_SIZE) * side as f32)
+                .round()
+                .min(side as f32) as u32;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    img.put_pixel(x, y, image::Rgba(col));
+                }
+            }
+            (x0, y0, x1, y1)
+        };
+        for &(_, sx, sy) in POE2_ESSENCE_DEDICATED_SLOTS {
+            paint_ess_slot(&mut ess, sx, sy, [14, 14, 16, 255]);
+        }
+        for &(sx, sy) in POE2_ESSENCE_GENERIC_SLOTS {
+            paint_ess_slot(&mut ess, sx, sy, [14, 14, 16, 255]);
+        }
+        for &(name, cnt, col) in &[
+            ("Greater Essence of the Body", "41", [220, 65, 65, 255]),
+            ("Perfect Essence of Seeking", "12", [235, 210, 120, 255]),
+            ("Essence of the Abyss", "49", [95, 230, 85, 255]),
+        ] {
+            let &(_, sx, sy) = POE2_ESSENCE_DEDICATED_SLOTS
+                .iter()
+                .find(|&&(n, _, _)| n == name)
+                .expect("dedicated essence slot exists");
+            let (x0, y0, x1, y1) = paint_ess_slot(&mut ess, sx, sy, [12, 22, 48, 255]);
+            let cx = (x0 + x1) / 2;
+            let cy = (y0 + y1) / 2;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let dx = x as f32 - cx as f32;
+                    let dy = y as f32 - cy as f32;
+                    if dx * dx + dy * dy <= 11.0 * 11.0 {
+                        ess.put_pixel(x, y, image::Rgba(col));
+                    }
+                }
+            }
+            paint_fontin_digits_into(&mut ess, x0 + 4, y0 + 5, cnt, 10);
+        }
+
+        let mut ess_png = Vec::new();
+        image::DynamicImage::ImageRgba8(ess)
+            .write_to(&mut std::io::Cursor::new(&mut ess_png), image::ImageFormat::Png)
+            .expect("encode synthetic essence tab");
+        let prices = Poe2PriceTable {
+            divine_exalted: 250.0,
+            ..Default::default()
+        };
+
+        for kind in ["Essence", "Auto"] {
+            let res = parse_poe2_stash_screenshot_bytes(&ess_png, "ess-1", kind, "ess.png", &prices)
+                .expect("parse synthetic essence tab");
+            assert!(res.quality_warning.is_none(), "kind={kind}: {:?}", res.quality_warning);
+            assert_eq!(res.slots.len(), 3, "kind={kind}");
+            let by_name: HashMap<&str, u32> =
+                res.slots.iter().map(|s| (s.name.as_str(), s.quantity)).collect();
+            assert_eq!(by_name.get("Greater Essence of the Body"), Some(&41));
+            assert_eq!(by_name.get("Perfect Essence of Seeking"), Some(&12));
+            assert_eq!(by_name.get("Essence of the Abyss"), Some(&49));
+        }
+
+        // 2. Tight square 644x635 Normal 12x12 cutout with an 8px left border must NOT be
+        // sub-cropped on an internal grid line, and align_uniform_grid must lock onto x=[8..640].
+        let mut grid_img = RgbaImage::from_pixel(644, 635, image::Rgba([8, 8, 10, 255]));
+        let gx0 = 8u32;
+        let gx1 = 640u32;
+        let gy0 = 1u32;
+        let gy1 = 633u32;
+        for k in 0..=12u32 {
+            let lx = gx0 + (k * (gx1 - gx0)) / 12;
+            for y in gy0..=gy1 {
+                grid_img.put_pixel(lx, y, image::Rgba([54, 46, 30, 255]));
+            }
+            let ly = gy0 + (k * (gy1 - gy0)) / 12;
+            for x in gx0..=gx1 {
+                grid_img.put_pixel(x, ly, image::Rgba([54, 46, 30, 255]));
+            }
+        }
+        let cropped = crop_poe2_stash_canvas(&grid_img);
+        assert_eq!(
+            cropped.dimensions(),
+            (644, 635),
+            "Square 12x12 cutout must not be sub-cropped on internal grid lines"
+        );
+        let align = align_uniform_grid(&cropped, 12);
+        assert!(align.is_grid, "Expected verified 12x12 grid alignment: {align:?}");
+        assert!((align.x0 as i32 - gx0 as i32).abs() <= 2);
+        assert!((align.x1 as i32 - (gx1 + 1) as i32).abs() <= 2);
     }
 }

@@ -58,6 +58,25 @@ fn descriptor_cache() -> &'static parking_lot::Mutex<DescriptorCacheMap> {
     CACHE.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
 }
 
+/// All 1x1 stackable & tradeable economy categories eligible for `Normal 12x12` / `Quad 24x24` /
+/// `Auto` stash scans (deliberately excluding multi-slot or non-currency `Unique*`, `Waystone`,
+/// `Lineage Support`, and level-ambiguous `Uncut Gem` items).
+const STACKABLE_ECONOMY_CATEGORIES: &[&str] = &[
+    "Currency",
+    "Rune",
+    "Soul Core",
+    "Idol",
+    "Essence",
+    "Delirium",
+    "Breach",
+    "Ritual",
+    "Abyss",
+    "Expedition",
+    "Verisium",
+    "Vaal",
+    "Fragment",
+];
+
 pub(super) fn primary_categories_for_tab_kind(tab_kind: &str) -> &'static [&'static str] {
     match tab_kind.trim() {
         "Currency" => &["Currency"],
@@ -88,8 +107,6 @@ fn secondary_categories_for_tab_kind(tab_kind: &str) -> &'static [&'static str] 
             "Expedition",
             "Verisium",
             "Vaal",
-            "Uncut Gem",
-            "Lineage Support",
         ],
         "Socketables" | "Augment" => &["Vaal", "Currency", "Ritual", "Verisium"],
         "Delirium" => &["Fragment"],
@@ -97,9 +114,86 @@ fn secondary_categories_for_tab_kind(tab_kind: &str) -> &'static [&'static str] 
         "Breach" => &["Fragment"],
         "Ritual" => &["Fragment"],
         "Fragment" => &["Breach", "Delirium", "Ritual", "Expedition", "Verisium", "Currency"],
-        "Essence" => &["Currency"],
+        "Essence" => &[
+            "Currency",
+            "Abyss",
+            "Breach",
+            "Delirium",
+            "Ritual",
+            "Fragment",
+            "Rune",
+            "Soul Core",
+            "Idol",
+            "Expedition",
+            "Verisium",
+            "Vaal",
+        ],
         _ => &[],
     }
+}
+
+/// Items whose icon is identical across 5..20 levels with wildly different prices (e.g. Uncut Gem
+/// Lv16 = 0.1 ex vs Lv20 = 15-50 div; Thaumaturgic Flux Lv15 = 18 ex vs Lv20 = 7 div) cannot be
+/// safely priced from icon artwork alone.
+fn is_level_ambiguous_icon_item(name: &str, category: &str) -> bool {
+    category.eq_ignore_ascii_case("Uncut Gem")
+        || name.starts_with("Uncut ")
+        || name.starts_with("Thaumaturgic Flux (Level ")
+}
+
+/// True for genuine 1x1 unstackable tradeable keys/fragments (max stack size = 1) that never
+/// display a top-left stack digit in a regular stash tab.
+pub(super) fn is_unstackable_tradeable_item(name: &str, _category: &str) -> bool {
+    let lc = name.to_ascii_lowercase();
+    if lc.contains("splinter") {
+        return false;
+    }
+    lc.contains("reliquary key")
+        || lc.contains("wombgift")
+        || lc == "breachstone"
+        || lc == "simulacrum"
+        || lc.contains("audience with the king")
+        || lc.contains("invitation")
+}
+
+/// Disambiguates the 5 tiered PoE 2 currency orbs (`Transmutation`, `Augmentation`, `Regal`,
+/// `Exalted`, `Chaos`) whose icons are identical across Normal / Greater (`II`) / Perfect (`III`)
+/// tiers by inspecting the bottom-right Roman numeral badge on the slot patch.
+pub(super) fn disambiguate_tiered_currency_match<'a>(
+    templates: &'a [IconTemplate],
+    matched: &'a IconTemplate,
+    slot_patch: &RgbaImage,
+) -> &'a IconTemplate {
+    const TIERED_BASES: &[&str] = &[
+        "Orb of Transmutation",
+        "Orb of Augmentation",
+        "Regal Orb",
+        "Exalted Orb",
+        "Chaos Orb",
+    ];
+    let Some(&base) = TIERED_BASES.iter().find(|&&b| {
+        matched.name.eq_ignore_ascii_case(b)
+            || matched
+                .name
+                .strip_prefix("Greater ")
+                .is_some_and(|rest| rest.eq_ignore_ascii_case(b))
+            || matched
+                .name
+                .strip_prefix("Perfect ")
+                .is_some_and(|rest| rest.eq_ignore_ascii_case(b))
+    }) else {
+        return matched;
+    };
+
+    let target_name = match super::ocr::detect_bottom_right_tier_badge(slot_patch) {
+        Some(2) => format!("Greater {base}"),
+        Some(3) => format!("Perfect {base}"),
+        _ => base.to_string(),
+    };
+    templates
+        .iter()
+        .find(|t| t.name.eq_ignore_ascii_case(&target_name))
+        .unwrap_or(matched)
 }
 
 fn infer_static_item_category(name_lower: &str) -> Option<&'static str> {
@@ -220,9 +314,15 @@ fn collect_candidate_catalog_items(
 ) -> Vec<CandidateCatalogItem> {
     let primary = primary_categories_for_tab_kind(tab_kind);
     let secondary = secondary_categories_for_tab_kind(tab_kind);
-    let matches_cats = |cat: &str| -> (bool, bool) {
+    let matches_cats = |name: &str, cat: &str| -> (bool, bool) {
+        if is_level_ambiguous_icon_item(name, cat) {
+            return (false, false);
+        }
         if primary.is_empty() {
-            return (true, true);
+            let keep = STACKABLE_ECONOMY_CATEGORIES
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(cat));
+            return (keep, keep);
         }
         let is_p = primary.iter().any(|c| c.eq_ignore_ascii_case(cat));
         let is_s = secondary.iter().any(|c| c.eq_ignore_ascii_case(cat));
@@ -234,7 +334,7 @@ fn collect_candidate_catalog_items(
 
     // 1. All live-priced PoE 2 items matching the target tab categories
     for entry in prices.by_name.values() {
-        let (keep, is_primary) = matches_cats(&entry.category);
+        let (keep, is_primary) = matches_cats(&entry.name, &entry.category);
         if !keep {
             continue;
         }
@@ -261,7 +361,7 @@ fn collect_candidate_catalog_items(
             if seen_names.contains(&lc) {
                 continue;
             }
-            let (keep, is_primary) = matches_cats(&item.category);
+            let (keep, is_primary) = matches_cats(&item.name, &item.category);
             if !keep || item.icon.trim().is_empty() {
                 continue;
             }
@@ -283,13 +383,14 @@ fn collect_candidate_catalog_items(
             let Some(cat) = infer_static_item_category(lc) else {
                 continue;
             };
-            let (keep, is_primary) = matches_cats(cat);
+            let title_name = title_case_item_name(lc);
+            let (keep, is_primary) = matches_cats(&title_name, cat);
             if !keep {
                 continue;
             }
             seen_names.insert(lc.clone());
             out.push(CandidateCatalogItem {
-                name: title_case_item_name(lc),
+                name: title_name,
                 category: cat.to_string(),
                 icon: icon_url.clone(),
                 unit_exalted: 0.0,
@@ -389,7 +490,12 @@ pub async fn warm_poe2_icons_for_tab_kind(
         if seen.insert(url.to_string()) {
             jobs.push((url.to_string(), key, has_std, has_nohd));
         }
-        if jobs.len() >= 260 {
+        let max_jobs = if primary_categories_for_tab_kind(tab_kind).is_empty() {
+            720
+        } else {
+            260
+        };
+        if jobs.len() >= max_jobs {
             break;
         }
     }

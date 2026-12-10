@@ -22,8 +22,10 @@ fn detect_poe2_stash_crop_rect(img: &RgbaImage) -> Option<(u32, u32, u32, u32)> 
     }
 
     // Detect crisp silver-gray inner stash frame borders inside Stash-window cutouts
-    // (e.g. snips that include the top "STASH" header bar and/or right-hand tab list sidebar).
-    if w >= 240 && h >= 240 {
+    // (e.g. snips that include the top "STASH" header bar -> aspect < 0.93, and/or the
+    // right-hand tab list sidebar -> aspect > 1.07). Already-square tight stash cutouts
+    // (`0.93 <= aspect <= 1.07`) must NOT be sub-cropped on internal grid lines!
+    if w >= 240 && h >= 240 && !(0.93..=1.07).contains(&aspect) {
         let wu = w as usize;
         let hu = h as usize;
         let raw = img.as_raw();
@@ -378,6 +380,127 @@ fn detect_specialty_navy_slots(canvas: &RgbaImage, tab_kind: &str) -> Vec<(u32, 
     picked
 }
 
+/// Sub-pixel inner bounding box and periodicity fit for uniform `Normal 12x12` / `Quad 24x24` grids.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct UniformGridAlignment {
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
+    pub is_grid: bool,
+}
+
+/// Aligns a uniform `n x n` PoE 2 stash grid (`12x12` or `24x24`) to the exact inner bronze/dark
+/// grid lines using 35th-percentile row/column luminance profiles, eliminating outer border drift
+/// and cleanly separating uniform grids (`>= 10/13` line hits per axis) from specialty tabs.
+pub(super) fn align_uniform_grid(canvas: &RgbaImage, n: u32) -> UniformGridAlignment {
+    let w = canvas.width() as usize;
+    let h = canvas.height() as usize;
+    let total_lines = (n + 1) as usize;
+    if w < (n as usize * 8) || h < (n as usize * 8) {
+        return UniformGridAlignment {
+            x0: 0,
+            y0: 0,
+            x1: canvas.width(),
+            y1: canvas.height(),
+            is_grid: false,
+        };
+    }
+
+    let raw = canvas.as_raw();
+    let mut lum = Vec::with_capacity(w * h);
+    for px in raw.as_chunks::<4>().0 {
+        lum.push(0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32);
+    }
+
+    // 35th-percentile column/row luminance preserves grid lines even when >60% of cells are occupied
+    let mut col_prof = vec![0.0_f32; w];
+    let mut col_buf = vec![0.0_f32; h];
+    let col_k = (h * 35) / 100;
+    for x in 0..w {
+        for y in 0..h {
+            col_buf[y] = lum[y * w + x];
+        }
+        let (_, nth, _) = col_buf.select_nth_unstable_by(col_k, |a, b| a.total_cmp(b));
+        col_prof[x] = *nth;
+    }
+
+    let mut row_prof = vec![0.0_f32; h];
+    let mut row_buf = vec![0.0_f32; w];
+    let row_k = (w * 35) / 100;
+    for y in 0..h {
+        row_buf.copy_from_slice(&lum[y * w..(y + 1) * w]);
+        let (_, nth, _) = row_buf.select_nth_unstable_by(row_k, |a, b| a.total_cmp(b));
+        row_prof[y] = *nth;
+    }
+
+    let find_best_span = |prof: &[f32]| -> (usize, usize, usize, f32) {
+        let len = prof.len();
+        let max_pad = (len / 8).min(28);
+        let min_span = ((len as f32 * 0.88).round() as usize).max(n as usize * 6);
+        let probe_off = ((len as f32 / n as f32) * 0.08).round().clamp(2.0, 5.0) as usize;
+        let mut best_sc = f32::NEG_INFINITY;
+        let mut best = (0usize, len - 1, 0usize, 0.0_f32);
+        for s in 0..=max_pad {
+            for e in (len.saturating_sub(max_pad + 1))..len {
+                if e <= s + min_span {
+                    continue;
+                }
+                let span = (e - s) as f32;
+                let mut sc = 0.0_f32;
+                let mut hits = 0usize;
+                for k in 0..=n {
+                    let pos = ((s as f32 + k as f32 * span / n as f32).round() as usize)
+                        .clamp(1, len - 2);
+                    let p_line = prof[pos].max(prof[pos - 1]).max(prof[pos + 1]);
+                    let p_l = prof[pos.saturating_sub(probe_off)];
+                    let p_r = prof[(pos + probe_off).min(len - 1)];
+                    let diff = if k == 0 {
+                        p_line - p_r
+                    } else if k == n {
+                        p_line - p_l
+                    } else {
+                        p_line - 0.5 * (p_l + p_r)
+                    };
+                    sc += diff;
+                    if diff >= 6.0 {
+                        hits += 1;
+                    }
+                }
+                if sc > best_sc {
+                    best_sc = sc;
+                    best = (s, e, hits, sc);
+                }
+            }
+        }
+        best
+    };
+
+    let (x0, x1, x_hits, x_sc) = find_best_span(&col_prof);
+    let (y0, y1, y_hits, y_sc) = find_best_span(&row_prof);
+    let min_hits = ((total_lines as f32 * 0.72).ceil() as usize).max(9);
+    let min_axis_sc = n as f32 * 22.0;
+    let is_grid = x_hits >= min_hits && y_hits >= min_hits && x_sc >= min_axis_sc && y_sc >= min_axis_sc;
+
+    if is_grid {
+        UniformGridAlignment {
+            x0: x0 as u32,
+            y0: y0 as u32,
+            x1: (x1 + 1).min(w) as u32,
+            y1: (y1 + 1).min(h) as u32,
+            is_grid: true,
+        }
+    } else {
+        UniformGridAlignment {
+            x0: 0,
+            y0: 0,
+            x1: canvas.width(),
+            y1: canvas.height(),
+            is_grid: false,
+        }
+    }
+}
+
 /// Detects occupied item bounding boxes `(x0, y0, x1, y1)` inside the cropped stash canvas.
 pub(super) fn detect_occupied_slot_boxes(canvas: &RgbaImage, tab_kind: &str) -> Vec<(u32, u32, u32, u32)> {
     let w = canvas.width();
@@ -386,24 +509,28 @@ pub(super) fn detect_occupied_slot_boxes(canvas: &RgbaImage, tab_kind: &str) -> 
         return Vec::new();
     }
 
-    // 1. Uniform grid tabs (`Normal 12x12` or `Quad 24x24`)
+    // 1. Uniform grid tabs (`Normal 12x12` or `Quad 24x24`) with sub-pixel grid line snapping
     if matches!(tab_kind, "Normal 12x12" | "Quad 24x24") {
         let n: u32 = if tab_kind == "Quad 24x24" { 24 } else { 12 };
-        let cell_w = w as f32 / n as f32;
-        let cell_h = h as f32 / n as f32;
+        let grid = align_uniform_grid(canvas, n);
+        let gx0 = grid.x0 as f32;
+        let gy0 = grid.y0 as f32;
+        let cell_w = grid.x1.saturating_sub(grid.x0) as f32 / n as f32;
+        let cell_h = grid.y1.saturating_sub(grid.y0) as f32 / n as f32;
         let mut boxes = Vec::new();
         for row in 0..n {
             for col in 0..n {
-                let x0 = (col as f32 * cell_w).round() as u32;
-                let y0 = (row as f32 * cell_h).round() as u32;
-                let x1 = (((col + 1) as f32 * cell_w).round() as u32).min(w);
-                let y1 = (((row + 1) as f32 * cell_h).round() as u32).min(h);
+                let x0 = (gx0 + col as f32 * cell_w).round().max(0.0) as u32;
+                let y0 = (gy0 + row as f32 * cell_h).round().max(0.0) as u32;
+                let x1 = (gx0 + (col + 1) as f32 * cell_w).round().min(w as f32) as u32;
+                let y1 = (gy0 + (row + 1) as f32 * cell_h).round().min(h as f32) as u32;
                 if x1 <= x0 + 4 || y1 <= y0 + 4 {
                     continue;
                 }
                 let pad_x = ((x1 - x0) / 8).max(1);
                 let pad_y = ((y1 - y0) / 8).max(1);
                 let mut active = 0u32;
+                let mut navy = 0u32;
                 let mut total = 0u32;
                 for y in (y0 + pad_y)..(y1 - pad_y) {
                     for x in (x0 + pad_x)..(x1 - pad_x) {
@@ -418,10 +545,17 @@ pub(super) fn detect_occupied_slot_boxes(canvas: &RgbaImage, tab_kind: &str) -> 
                         if (vmax > 88 && sat > 0.20) || vmax > 165 {
                             active += 1;
                         }
+                        if p[0] < 48 && p[1] < 58 && p[2] > 20 && (p[2] as i32 - p[0] as i32) >= 7 {
+                            navy += 1;
+                        }
                         total += 1;
                     }
                 }
-                if total > 0 && (active as f32 / total as f32) >= 0.08 {
+                if total > 0
+                    && ((active as f32 / total as f32) >= 0.08
+                        || ((navy as f32 / total as f32) >= 0.14
+                            && (active as f32 / total as f32) >= 0.03))
+                {
                     boxes.push((x0, y0, x1, y1));
                 }
             }
@@ -666,27 +800,158 @@ pub(super) const POE2_CURRENCY_GENERIC_SLOTS: &[(f32, f32)] = &[
     (0.751, 0.893),
 ];
 
-/// Sub-pixel alignment offset and structural fit metrics for the fixed 51-slot PoE 2 Currency Tab grid.
+/// Normalized interior width/height of every square slot on the PoE 2 Essence Stash Tab.
+pub(super) const POE2_ESSENCE_SLOT_SIZE: f32 = 0.0775;
+
+/// Exact normalized `(x0, y0)` coordinates for all 82 dedicated slots on the PoE 2 Essence Tab:
+/// Left 10 rows x 4 tiers (Lesser / Normal / Greater / Perfect), Right 9 rows x 4 tiers,
+/// and Bottom-Center 3 rows x 2 Corrupted/Special Essences.
+pub(super) const POE2_ESSENCE_DEDICATED_SLOTS: &[(&str, f32, f32)] = &[
+    // Left side: 10 Essence families (rows 0..=9)
+    ("Lesser Essence of the Body", 0.045, 0.027),
+    ("Essence of the Body", 0.131, 0.027),
+    ("Greater Essence of the Body", 0.217, 0.027),
+    ("Perfect Essence of the Body", 0.309, 0.027),
+    ("Lesser Essence of the Mind", 0.045, 0.125),
+    ("Essence of the Mind", 0.131, 0.125),
+    ("Greater Essence of the Mind", 0.217, 0.125),
+    ("Perfect Essence of the Mind", 0.309, 0.125),
+    ("Lesser Essence of Enhancement", 0.045, 0.222),
+    ("Essence of Enhancement", 0.131, 0.222),
+    ("Greater Essence of Enhancement", 0.217, 0.222),
+    ("Perfect Essence of Enhancement", 0.309, 0.222),
+    ("Lesser Essence of Flames", 0.045, 0.319),
+    ("Essence of Flames", 0.131, 0.319),
+    ("Greater Essence of Flames", 0.217, 0.319),
+    ("Perfect Essence of Flames", 0.309, 0.319),
+    ("Lesser Essence of Insulation", 0.045, 0.415),
+    ("Essence of Insulation", 0.131, 0.415),
+    ("Greater Essence of Insulation", 0.217, 0.415),
+    ("Perfect Essence of Insulation", 0.309, 0.415),
+    ("Lesser Essence of Ice", 0.045, 0.513),
+    ("Essence of Ice", 0.131, 0.513),
+    ("Greater Essence of Ice", 0.217, 0.513),
+    ("Perfect Essence of Ice", 0.309, 0.513),
+    ("Lesser Essence of Thawing", 0.045, 0.610),
+    ("Essence of Thawing", 0.131, 0.610),
+    ("Greater Essence of Thawing", 0.217, 0.610),
+    ("Perfect Essence of Thawing", 0.309, 0.610),
+    ("Lesser Essence of Electricity", 0.045, 0.708),
+    ("Essence of Electricity", 0.131, 0.708),
+    ("Greater Essence of Electricity", 0.217, 0.708),
+    ("Perfect Essence of Electricity", 0.309, 0.708),
+    ("Lesser Essence of Grounding", 0.045, 0.804),
+    ("Essence of Grounding", 0.131, 0.804),
+    ("Greater Essence of Grounding", 0.217, 0.804),
+    ("Perfect Essence of Grounding", 0.309, 0.804),
+    ("Lesser Essence of Ruin", 0.045, 0.901),
+    ("Essence of Ruin", 0.131, 0.901),
+    ("Greater Essence of Ruin", 0.217, 0.901),
+    ("Perfect Essence of Ruin", 0.309, 0.901),
+    // Right side: 9 Essence families (rows 0..=8)
+    ("Lesser Essence of Command", 0.619, 0.027),
+    ("Essence of Command", 0.705, 0.027),
+    ("Greater Essence of Command", 0.791, 0.027),
+    ("Perfect Essence of Command", 0.887, 0.027),
+    ("Lesser Essence of Abrasion", 0.619, 0.125),
+    ("Essence of Abrasion", 0.705, 0.125),
+    ("Greater Essence of Abrasion", 0.791, 0.125),
+    ("Perfect Essence of Abrasion", 0.887, 0.125),
+    ("Lesser Essence of Sorcery", 0.619, 0.222),
+    ("Essence of Sorcery", 0.705, 0.222),
+    ("Greater Essence of Sorcery", 0.791, 0.222),
+    ("Perfect Essence of Sorcery", 0.887, 0.222),
+    ("Lesser Essence of Haste", 0.619, 0.319),
+    ("Essence of Haste", 0.705, 0.319),
+    ("Greater Essence of Haste", 0.791, 0.319),
+    ("Perfect Essence of Haste", 0.887, 0.319),
+    ("Lesser Essence of Alacrity", 0.619, 0.415),
+    ("Essence of Alacrity", 0.705, 0.415),
+    ("Greater Essence of Alacrity", 0.791, 0.415),
+    ("Perfect Essence of Alacrity", 0.887, 0.415),
+    ("Lesser Essence of Seeking", 0.619, 0.513),
+    ("Essence of Seeking", 0.705, 0.513),
+    ("Greater Essence of Seeking", 0.791, 0.513),
+    ("Perfect Essence of Seeking", 0.887, 0.513),
+    ("Lesser Essence of Battle", 0.619, 0.610),
+    ("Essence of Battle", 0.705, 0.610),
+    ("Greater Essence of Battle", 0.791, 0.610),
+    ("Perfect Essence of Battle", 0.887, 0.610),
+    ("Lesser Essence of the Infinite", 0.619, 0.708),
+    ("Essence of the Infinite", 0.705, 0.708),
+    ("Greater Essence of the Infinite", 0.791, 0.708),
+    ("Perfect Essence of the Infinite", 0.887, 0.708),
+    ("Lesser Essence of Opulence", 0.619, 0.804),
+    ("Essence of Opulence", 0.705, 0.804),
+    ("Greater Essence of Opulence", 0.791, 0.804),
+    ("Perfect Essence of Opulence", 0.887, 0.804),
+    // Bottom-center 2x3 Corrupted / Special Essences (rows 7..=9)
+    ("Essence of Hysteria", 0.423, 0.708),
+    ("Essence of Horror", 0.509, 0.708),
+    ("Essence of Delirium", 0.423, 0.806),
+    ("Essence of Insanity", 0.509, 0.806),
+    ("Essence of the Abyss", 0.423, 0.904),
+    ("Essence of the Breach", 0.509, 0.904),
+];
+
+/// Center-middle 2x2 generic free-form slots on the PoE 2 Essence Tab.
+pub(super) const POE2_ESSENCE_GENERIC_SLOTS: &[(f32, f32)] = &[
+    (0.423, 0.415),
+    (0.509, 0.415),
+    (0.423, 0.513),
+    (0.509, 0.513),
+];
+
+/// Sub-pixel alignment offset, horizontal scale, and structural fit metrics for fixed specialty grids
+/// (51-slot Currency Tab and 86-slot Essence Tab).
 #[derive(Debug, Clone, Copy)]
-pub(super) struct CurrencyGridAlignment {
+pub(super) struct FixedGridAlignment {
     pub dx: f32,
     pub dy: f32,
-    /// Fraction (`0.0..=1.0`) of the 51 fixed Currency slots whose interior is significantly
-    /// darker/navier than its immediate border ring.
+    pub scale_x: f32,
+    /// Fraction (`0.0..=1.0`) of fixed slots whose interior is darker/navier than its border ring.
     pub fit_fraction: f32,
-    /// Mean `(inner_mean - ring_mean)` across all 51 fixed Currency slots.
+    /// Mean `(inner_mean - ring_mean)` across all fixed slots.
     pub mean_contrast: f32,
 }
 
-/// Snaps the 51-slot PoE 2 Currency Tab grid to sub-pixel alignment across full-screen and
-/// region-snipped captures using a 2D integral image over dark/navy slot interiors.
-pub(super) fn align_poe2_currency_grid(canvas: &RgbaImage) -> CurrencyGridAlignment {
+impl FixedGridAlignment {
+    #[inline]
+    pub(super) fn slot_bounds(
+        &self,
+        sx: f32,
+        sy: f32,
+        slot_size: f32,
+        cw: u32,
+        ch: u32,
+    ) -> Option<(u32, u32, u32, u32)> {
+        let x0 = ((sx * self.scale_x + self.dx) * cw as f32).round().max(0.0) as u32;
+        let y0 = ((sy + self.dy) * ch as f32).round().max(0.0) as u32;
+        let x1 = (((sx + slot_size) * self.scale_x + self.dx) * cw as f32)
+            .round()
+            .min(cw as f32) as u32;
+        let y1 = ((sy + slot_size + self.dy) * ch as f32)
+            .round()
+            .min(ch as f32) as u32;
+        (x1 > x0 + 6 && y1 > y0 + 6).then_some((x0, y0, x1, y1))
+    }
+}
+
+fn align_fixed_slot_grid(
+    canvas: &RgbaImage,
+    dedicated: &[(&str, f32, f32)],
+    generic: &[(f32, f32)],
+    slot_size: f32,
+    ring_pad_frac: f32,
+    search_scale_x: bool,
+) -> FixedGridAlignment {
     let w = canvas.width() as usize;
     let h = canvas.height() as usize;
     if w < 64 || h < 64 {
-        return CurrencyGridAlignment {
+        return FixedGridAlignment {
             dx: 0.0,
             dy: 0.0,
+            scale_x: 1.0,
             fit_fraction: 0.0,
             mean_contrast: 0.0,
         };
@@ -703,57 +968,72 @@ pub(super) fn align_poe2_currency_grid(canvas: &RgbaImage) -> CurrencyGridAlignm
         dark + navy
     });
 
-    let pad = ((0.007 * w as f32).round() as isize).max(2);
-    let score_offset = |dx: f32, dy: f32| -> f32 {
+    let pad = ((ring_pad_frac * w as f32).round() as isize).max(2);
+    let score_offset = |dx: f32, dy: f32, scale_x: f32| -> f32 {
         let eval_one = |sx: f32, sy: f32| -> f32 {
-            let x0 = ((sx + dx) * w as f32).round() as isize;
+            let x0 = ((sx * scale_x + dx) * w as f32).round() as isize;
             let y0 = ((sy + dy) * h as f32).round() as isize;
-            let x1 = ((sx + POE2_CURRENCY_SLOT_SIZE + dx) * w as f32).round() as isize;
-            let y1 = ((sy + POE2_CURRENCY_SLOT_SIZE + dy) * h as f32).round() as isize;
+            let x1 = (((sx + slot_size) * scale_x + dx) * w as f32).round() as isize;
+            let y1 = ((sy + slot_size + dy) * h as f32).round() as isize;
             let inner = ii.rect_sum_signed(x0 + pad, y0 + pad, x1 - pad, y1 - pad);
             let outer = ii.rect_sum_signed(x0 - pad, y0 - pad, x1 + pad, y1 + pad);
             let full = ii.rect_sum_signed(x0, y0, x1, y1);
             inner - 1.4 * (outer - full)
         };
         let mut sc = 0.0_f32;
-        for &(_, sx, sy) in POE2_CURRENCY_DEDICATED_SLOTS {
+        for &(_, sx, sy) in dedicated {
             sc += eval_one(sx, sy);
         }
-        for &(sx, sy) in POE2_CURRENCY_GENERIC_SLOTS {
+        for &(sx, sy) in generic {
             sc += eval_one(sx, sy);
         }
         sc
     };
 
-    let search = |cx: f32, cy: f32, half: i32, step: f32| -> (f32, f32) {
+    let search = |cx: f32, cy: f32, half: i32, step: f32, scale_x: f32| -> (f32, f32, f32) {
         let mut best_sc = f32::NEG_INFINITY;
         let mut best = (cx, cy);
         for dy_i in -half..=half {
             let dy = cy + dy_i as f32 * step;
             for dx_i in -half..=half {
                 let dx = cx + dx_i as f32 * step;
-                let sc = score_offset(dx, dy);
+                let sc = score_offset(dx, dy, scale_x);
                 if sc > best_sc {
                     best_sc = sc;
                     best = (dx, dy);
                 }
             }
         }
-        best
+        (best.0, best.1, best_sc)
     };
 
-    let (cdx, cdy) = search(0.0, 0.0, 10, 0.003);
-    let (dx, dy) = search(cdx, cdy, 4, 0.0008);
+    let (cdx, cdy, _) = search(0.0, 0.0, 10, 0.003, 1.0);
+    let mut best_scale_x = 1.0_f32;
+    let (mut dx, mut dy, mut best_sc) = search(cdx, cdy, 4, 0.0008, 1.0);
+    if search_scale_x {
+        for &cand_s in &[0.985_f32, 0.992, 1.008, 1.016, 1.024] {
+            let (tx, ty, sc) = search(dx, dy, 4, 0.0012, cand_s);
+            if sc > best_sc {
+                best_sc = sc;
+                dx = tx;
+                dy = ty;
+                best_scale_x = cand_s;
+            }
+        }
+        let (rx, ry, _) = search(dx, dy, 3, 0.0006, best_scale_x);
+        dx = rx;
+        dy = ry;
+    }
 
-    // Measure area-normalized interior-vs-ring fit across all 51 fixed Currency slots
+    // Measure area-normalized interior-vs-ring fit across all fixed slots
     let mut fitting = 0usize;
     let mut total_slots = 0usize;
     let mut contrast_sum = 0.0_f32;
     let mut eval_fit = |sx: f32, sy: f32| {
-        let x0 = ((sx + dx) * w as f32).round() as isize;
+        let x0 = ((sx * best_scale_x + dx) * w as f32).round() as isize;
         let y0 = ((sy + dy) * h as f32).round() as isize;
-        let x1 = ((sx + POE2_CURRENCY_SLOT_SIZE + dx) * w as f32).round() as isize;
-        let y1 = ((sy + POE2_CURRENCY_SLOT_SIZE + dy) * h as f32).round() as isize;
+        let x1 = (((sx + slot_size) * best_scale_x + dx) * w as f32).round() as isize;
+        let y1 = ((sy + slot_size + dy) * h as f32).round() as isize;
         let in_w = ((x1 - pad) - (x0 + pad)).max(0);
         let in_h = ((y1 - pad) - (y0 + pad)).max(0);
         let full_w = (x1 - x0).max(0);
@@ -776,23 +1056,51 @@ pub(super) fn align_poe2_currency_grid(canvas: &RgbaImage) -> CurrencyGridAlignm
             fitting += 1;
         }
     };
-    for &(_, sx, sy) in POE2_CURRENCY_DEDICATED_SLOTS {
+    for &(_, sx, sy) in dedicated {
         eval_fit(sx, sy);
     }
-    for &(sx, sy) in POE2_CURRENCY_GENERIC_SLOTS {
+    for &(sx, sy) in generic {
         eval_fit(sx, sy);
     }
 
     let denom = total_slots.max(1) as f32;
-    CurrencyGridAlignment {
+    FixedGridAlignment {
         dx,
         dy,
+        scale_x: best_scale_x,
         fit_fraction: fitting as f32 / denom,
         mean_contrast: contrast_sum / denom,
     }
 }
 
-/// Classifies whether a cropped PoE 2 Currency Tab slot is occupied vs showing an empty ghost silhouette.
+/// Snaps the 51-slot PoE 2 Currency Tab grid to sub-pixel alignment across full-screen and
+/// region-snipped captures using a 2D integral image over dark/navy slot interiors.
+pub(super) fn align_poe2_currency_grid(canvas: &RgbaImage) -> FixedGridAlignment {
+    align_fixed_slot_grid(
+        canvas,
+        POE2_CURRENCY_DEDICATED_SLOTS,
+        POE2_CURRENCY_GENERIC_SLOTS,
+        POE2_CURRENCY_SLOT_SIZE,
+        0.007,
+        false,
+    )
+}
+
+/// Snaps the 86-slot PoE 2 Essence Tab grid (82 dedicated + 4 center wildcard slots) to sub-pixel
+/// alignment, compensating for tight left/right cutout margins via horizontal scale refinement.
+pub(super) fn align_poe2_essence_grid(canvas: &RgbaImage) -> FixedGridAlignment {
+    align_fixed_slot_grid(
+        canvas,
+        POE2_ESSENCE_DEDICATED_SLOTS,
+        POE2_ESSENCE_GENERIC_SLOTS,
+        POE2_ESSENCE_SLOT_SIZE,
+        0.0045,
+        true,
+    )
+}
+
+/// Classifies whether a cropped PoE 2 dedicated tab slot (Currency / Essence) is occupied vs
+/// showing an empty ghost silhouette or a hover tooltip overlay (`ALT INSPECT / USE / CTRL`).
 pub(super) fn is_currency_slot_occupied(patch: &RgbaImage) -> bool {
     let pw = patch.width() as usize;
     let ph = patch.height() as usize;
@@ -802,6 +1110,7 @@ pub(super) fn is_currency_slot_occupied(patch: &RgbaImage) -> bool {
     }
 
     let mut navy_cnt = 0usize;
+    let mut hover_green_cnt = 0usize;
     let mut bright_cnt = 0usize;
     let mut tl_white = 0usize;
     let tl_w = ((pw as f32 * 0.75).round() as usize).max(4).min(pw);
@@ -814,18 +1123,25 @@ pub(super) fn is_currency_slot_occupied(patch: &RgbaImage) -> bool {
         if p[0] < 48 && p[1] < 58 && p[2] > 20 && (p[2] as i32 - p[0] as i32) >= 7 {
             navy_cnt += 1;
         }
+        // Cursor-hovered occupied slot uses a dark forest-green highlight interior
+        if p[0] < 44 && (24..=92).contains(&p[1]) && p[2] < 52 && (p[1] as i32 - p[0] as i32) >= 8 {
+            hover_green_cnt += 1;
+        }
         if vmax > 105 {
             bright_cnt += 1;
         }
-        if idx / pw < tl_h && idx % pw < tl_w && vmax >= 175 && u32::from(vmax - vmin) * 100 <= u32::from(vmax) * 35 {
+        if idx / pw < tl_h
+            && idx % pw < tl_w
+            && vmax >= 175
+            && u32::from(vmax - vmin) * 100 <= u32::from(vmax) * 35
+        {
             tl_white += 1;
         }
     }
 
     let navy_frac = navy_cnt as f32 / total as f32;
+    let green_frac = hover_green_cnt as f32 / total as f32;
     let bright_frac = bright_cnt as f32 / total as f32;
-    (navy_frac >= 0.08 && (bright_frac >= 0.04 || tl_white >= 2))
-        || (tl_white >= 4 && bright_frac >= 0.05)
-        || bright_frac >= 0.14
+    (navy_frac >= 0.06 || green_frac >= 0.06) && (bright_frac >= 0.035 || tl_white >= 2)
 }
 
