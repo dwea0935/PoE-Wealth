@@ -227,6 +227,11 @@ pub struct ScreenshotConsent {
     pub accepted_at: String,
     pub app_version: String,
     pub scope: String,
+    /// Opt-in flag granting PoE Wealth permission to launch an interactive OS screen-region
+    /// capture when the user explicitly clicks `Capture Area`. Defaults to `false` for
+    /// backwards compatibility with existing `screenshot-consent.json` files.
+    #[serde(default)]
+    pub screen_capture_allowed: bool,
 }
 
 /// Loads the user's persisted offline screenshot-import consent artifact from the config directory.
@@ -253,6 +258,25 @@ pub fn save_screenshot_consent(typed_statement: &str) -> Result<ScreenshotConsen
         accepted_at: chrono::Utc::now().to_rfc3339(),
         app_version: crate::app_info::APP_VERSION.to_string(),
         scope: "user_provided_screenshots_only_offline_local_processing".to_string(),
+        screen_capture_allowed: false,
+    };
+    let json = serde_json::to_string_pretty(&consent)?;
+    atomic_write_bytes(&screenshot_consent_path(), json.as_bytes(), true)?;
+    Ok(consent)
+}
+
+/// Updates the interactive screen-region capture permission flag inside an already-accepted
+/// `screenshot-consent.json` artifact atomically (`0o600`).
+pub fn set_screen_capture_consent(allowed: bool) -> Result<ScreenshotConsent> {
+    let mut consent = load_screenshot_consent().ok_or_else(|| {
+        anyhow::anyhow!("Offline screenshot consent must be accepted before enabling Capture Area.")
+    })?;
+    consent.screen_capture_allowed = allowed;
+    consent.scope = if allowed {
+        "user_provided_screenshots_and_interactive_region_capture_offline_local_processing"
+            .to_string()
+    } else {
+        "user_provided_screenshots_only_offline_local_processing".to_string()
     };
     let json = serde_json::to_string_pretty(&consent)?;
     atomic_write_bytes(&screenshot_consent_path(), json.as_bytes(), true)?;

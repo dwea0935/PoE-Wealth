@@ -726,6 +726,7 @@ impl TrackerRuntime {
             | TrackerCommand::Poe2PricesLoaded { .. }
             | TrackerCommand::UpdatePoe2CurrencyRatePairs(..)
             | TrackerCommand::AcceptScreenshotConsent(..)
+            | TrackerCommand::SetPoe2ScreenCaptureConsent(..)
             | TrackerCommand::RevokeScreenshotConsent
             | TrackerCommand::CreatePoe2Tab { .. }
             | TrackerCommand::UpdatePoe2TabMeta { .. }

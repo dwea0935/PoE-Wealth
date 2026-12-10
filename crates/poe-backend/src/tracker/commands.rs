@@ -229,6 +229,8 @@ pub enum TrackerCommand {
     },
     /// Saves local `screenshot-consent.json` after verifying the exact user-typed agreement line.
     AcceptScreenshotConsent(String),
+    /// Grants or revokes interactive screen-region capture permission in `screenshot-consent.json`.
+    SetPoe2ScreenCaptureConsent(bool),
     /// Deletes `screenshot-consent.json` and disables offline screenshot import immediately.
     RevokeScreenshotConsent,
     /// Creates a new user-managed virtual PoE 2 stash tab in SQLite.

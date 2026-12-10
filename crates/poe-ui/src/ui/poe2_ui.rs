@@ -149,6 +149,8 @@ pub(super) struct Poe2UiState {
     pub review_hovered_idx: Option<usize>,
     pub review_add_query: String,
     pub review_add_qty: u32,
+    pub capture_consent_prompt_open: bool,
+    pub capture_in_flight: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub selected_snapshot_id: Option<i64>,
     stash_filter_stamp: Option<Poe2StashFilterStamp>,
     stash_filtered_indices: Vec<usize>,
@@ -195,6 +197,8 @@ impl Default for Poe2UiState {
             review_hovered_idx: None,
             review_add_query: String::new(),
             review_add_qty: 1,
+            capture_consent_prompt_open: false,
+            capture_in_flight: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             selected_snapshot_id: None,
             stash_filter_stamp: None,
             stash_filtered_indices: Vec::new(),
@@ -891,6 +895,72 @@ impl PoeWealthApp {
                 let _ = tx.send(TrackerCommand::Poe2ScreenshotParsed(Err(format!("{err:#}"))));
             }
         });
+    }
+
+    fn spawn_poe2_area_capture_for_tab(
+        &self,
+        ctx: &egui::Context,
+        tab_id: String,
+        tab_kind: String,
+    ) {
+        #[cfg(test)]
+        {
+            let _ = (ctx, tab_id, tab_kind);
+        }
+        #[cfg(not(test))]
+        {
+            use std::sync::atomic::Ordering;
+            if self
+                .poe2_ui
+                .capture_in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
+            let in_flight = self.poe2_ui.capture_in_flight.clone();
+            let tx = self.handle.cmd_tx.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                struct FlagReset(std::sync::Arc<std::sync::atomic::AtomicBool>);
+                impl Drop for FlagReset {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _reset = FlagReset(in_flight);
+
+                // Minimize PoE Wealth briefly so the Path of Exile 2 game window underneath is
+                // unobstructed while the user selects their stash area.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                ctx.request_repaint();
+                std::thread::sleep(std::time::Duration::from_millis(240));
+
+                let result = crate::poe2_screenshot::capture_screen_area_screenshot();
+
+                // Restore and focus PoE Wealth immediately once capture finishes or is cancelled.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.request_repaint();
+
+                match result {
+                    Ok(Some(captured)) => {
+                        let _ = tx.send(TrackerCommand::ParsePoe2ScreenshotBytes {
+                            tab_id,
+                            tab_kind,
+                            source_label: captured.source_label,
+                            bytes: captured.bytes,
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        let _ = tx.send(TrackerCommand::Poe2ScreenshotParsed(Err(format!(
+                            "{err:#}"
+                        ))));
+                    }
+                }
+            });
+        }
     }
 
     /// Handles explicit user drag-and-drop image files and `Ctrl+V` paste while viewing PoE 2 Stash
@@ -1701,18 +1771,32 @@ impl PoeWealthApp {
                     // Top Toolbar Card
                     column_card(ui, right_w, 0.0, |ui| {
                         let has_target = active_target.is_some();
+                        let capturing = self
+                            .poe2_ui
+                            .capture_in_flight
+                            .load(std::sync::atomic::Ordering::Acquire);
+                        let capture_allowed = state
+                            .screenshot_consent
+                            .as_ref()
+                            .is_some_and(|c| c.screen_capture_allowed);
+                        let busy = state.poe2_parsing_screenshot || capturing;
                         let bar_h = TOOLBAR_ROW_H;
+                        let wide_row1 = ui.available_width() >= 820.0;
                         toolbar_row(ui, bar_h, |ui| {
                             if let Some(ref tgt) = active_target {
                                 ui.label(
-                                    RichText::new("Tab Type Selection")
-                                        .font(Self::font_semibold(11.0))
-                                        .color(TEXT_SECONDARY),
+                                    RichText::new(if wide_row1 {
+                                        "Tab Type Selection"
+                                    } else {
+                                        "Tab Type"
+                                    })
+                                    .font(Self::font_semibold(11.0))
+                                    .color(TEXT_SECONDARY),
                                 );
                                 let mut cur_kind = tgt.tab_kind.clone();
                                 egui::ComboBox::from_id_salt("poe2_active_tab_kind_cb")
                                     .selected_text(cur_kind.as_str())
-                                    .width(110.0)
+                                    .width(if wide_row1 { 108.0 } else { 96.0 })
                                     .show_ui(ui, |ui| {
                                         for &k in crate::poe2_screenshot::POE2_TAB_KINDS {
                                             if ui
@@ -1737,23 +1821,72 @@ impl PoeWealthApp {
                                 );
                             }
 
-                            let import_btn = egui::Button::new(
-                                RichText::new("Import Screenshot")
-                                    .font(Self::font_semibold(11.5))
-                                    .color(if has_target && !state.poe2_parsing_screenshot {
-                                        Color32::from_rgb(16, 18, 24)
-                                    } else {
-                                        TEXT_MUTED
-                                    }),
+                            let capture_btn = egui::Button::new(
+                                RichText::new(if capturing {
+                                    "Capturing..."
+                                } else {
+                                    "Capture Area"
+                                })
+                                .font(Self::font_semibold(11.5))
+                                .color(if has_target && !busy {
+                                    Color32::from_rgb(16, 18, 24)
+                                } else {
+                                    TEXT_MUTED
+                                }),
                             )
-                            .fill(if has_target && !state.poe2_parsing_screenshot {
+                            .fill(if has_target && !busy {
                                 POE2_ACCENT
                             } else {
                                 BG_CARD_ALT
                             })
-                            .min_size(Vec2::new(124.0, bar_h));
+                            .min_size(Vec2::new(98.0, bar_h));
                             if ui
-                                .add_enabled(has_target && !state.poe2_parsing_screenshot, import_btn)
+                                .add_enabled(has_target && !busy, capture_btn)
+                                .on_hover_text(
+                                    "Select a region over Path of Exile 2, save it to your Screenshots folder, and scan it offline",
+                                )
+                                .clicked()
+                            {
+                                if capture_allowed {
+                                    self.poe2_ui.capture_consent_prompt_open = false;
+                                    if let Some(ref tgt) = active_target {
+                                        self.spawn_poe2_area_capture_for_tab(
+                                            ui.ctx(),
+                                            tgt.id.clone(),
+                                            tgt.tab_kind.clone(),
+                                        );
+                                    }
+                                } else {
+                                    self.poe2_ui.capture_consent_prompt_open =
+                                        !self.poe2_ui.capture_consent_prompt_open;
+                                }
+                            }
+
+                            let import_btn = egui::Button::new(
+                                RichText::new(if wide_row1 {
+                                    "Import Screenshot"
+                                } else {
+                                    "Import"
+                                })
+                                .font(Self::font_semibold(11.5))
+                                .color(if has_target && !busy {
+                                    POE2_ACCENT
+                                } else {
+                                    TEXT_MUTED
+                                }),
+                            )
+                            .fill(BG_CARD_ALT)
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if has_target && !busy {
+                                    POE2_ACCENT_DIM
+                                } else {
+                                    BORDER_SUBTLE
+                                },
+                            ))
+                            .min_size(Vec2::new(if wide_row1 { 122.0 } else { 66.0 }, bar_h));
+                            if ui
+                                .add_enabled(has_target && !busy, import_btn)
                                 .on_hover_text("Choose a PoE 2 stash screenshot PNG/JPG to parse offline")
                                 .clicked()
                             {
@@ -1767,9 +1900,13 @@ impl PoeWealthApp {
 
                             if ui
                                 .add_enabled(
-                                    has_target && !state.poe2_parsing_screenshot,
-                                    egui::Button::new("Paste (Ctrl+V)")
-                                        .min_size(Vec2::new(98.0, bar_h)),
+                                    has_target && !busy,
+                                    egui::Button::new(if wide_row1 {
+                                        "Paste (Ctrl+V)"
+                                    } else {
+                                        "Paste"
+                                    })
+                                    .min_size(Vec2::new(if wide_row1 { 96.0 } else { 56.0 }, bar_h)),
                                 )
                                 .on_hover_text("Parse a screenshot currently copied to your clipboard")
                                 .clicked()
@@ -1786,11 +1923,13 @@ impl PoeWealthApp {
                                 .add_enabled(
                                     has_target,
                                     egui::Button::new(if self.poe2_ui.manual_add_open {
-                                        "Hide Add Item"
-                                    } else {
+                                        if wide_row1 { "Hide Add Item" } else { "Hide" }
+                                    } else if wide_row1 {
                                         "+ Add Item"
+                                    } else {
+                                        "+ Item"
                                     })
-                                    .min_size(Vec2::new(88.0, bar_h)),
+                                    .min_size(Vec2::new(if wide_row1 { 86.0 } else { 60.0 }, bar_h)),
                                 )
                                 .clicked()
                             {
@@ -1800,21 +1939,92 @@ impl PoeWealthApp {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let can_snap = !state.poe2_priced_items.is_empty();
                                 let snap_btn = egui::Button::new(
-                                    RichText::new("Take Snapshot")
-                                        .font(Self::font_semibold(11.0))
-                                        .color(if can_snap { POE2_ACCENT } else { TEXT_MUTED }),
+                                    RichText::new(if wide_row1 {
+                                        "Take Snapshot"
+                                    } else {
+                                        "Snapshot"
+                                    })
+                                    .font(Self::font_semibold(11.0))
+                                    .color(if can_snap { POE2_ACCENT } else { TEXT_MUTED }),
                                 )
                                 .fill(BG_CARD_ALT)
                                 .stroke(Stroke::new(
                                     1.0_f32,
                                     if can_snap { POE2_ACCENT_DIM } else { BORDER_SUBTLE },
                                 ))
-                                .min_size(Vec2::new(102.0, bar_h));
+                                .min_size(Vec2::new(if wide_row1 { 100.0 } else { 76.0 }, bar_h));
                                 if ui.add_enabled(can_snap, snap_btn).clicked() {
                                     self.handle.send(TrackerCommand::TakePoe2Snapshot);
                                 }
                             });
                         });
+
+                        if self.poe2_ui.capture_consent_prompt_open && !capture_allowed {
+                            ui.add_space(8.0);
+                            egui::Frame::new()
+                                .fill(Color32::from_rgb(28, 22, 20))
+                                .stroke(Stroke::new(1.0_f32, POE2_ACCENT_DIM))
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(12, 9))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("ALLOW INTERACTIVE SCREEN AREA CAPTURE?")
+                                                .font(Self::font_semibold(10.5))
+                                                .color(POE2_ACCENT),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let cancel_btn = egui::Button::new(
+                                                    RichText::new("Cancel")
+                                                        .font(FontId::proportional(11.0))
+                                                        .color(TEXT_SECONDARY),
+                                                )
+                                                .fill(BG_CARD_ALT)
+                                                .min_size(Vec2::new(62.0, 24.0));
+                                                if ui.add(cancel_btn).clicked() {
+                                                    self.poe2_ui.capture_consent_prompt_open =
+                                                        false;
+                                                }
+                                                let allow_btn = egui::Button::new(
+                                                    RichText::new("Allow & Capture Area")
+                                                        .font(Self::font_semibold(11.0))
+                                                        .color(Color32::from_rgb(16, 18, 24)),
+                                                )
+                                                .fill(POE2_ACCENT)
+                                                .min_size(Vec2::new(146.0, 24.0));
+                                                if ui.add(allow_btn).clicked() {
+                                                    self.poe2_ui.capture_consent_prompt_open =
+                                                        false;
+                                                    self.handle.send(
+                                                        TrackerCommand::SetPoe2ScreenCaptureConsent(
+                                                            true,
+                                                        ),
+                                                    );
+                                                    if let Some(ref tgt) = active_target {
+                                                        self.spawn_poe2_area_capture_for_tab(
+                                                            ui.ctx(),
+                                                            tgt.id.clone(),
+                                                            tgt.tab_kind.clone(),
+                                                        );
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "When you click Capture Area, PoE Wealth minimizes briefly so Path of Exile 2 is visible, lets you select and confirm a stash area, saves the PNG into {} (like a normal screenshot), and immediately scans it offline. Nothing is ever captured automatically or uploaded. Saved locally in screenshot-consent.json and revocable anytime in Settings.",
+                                            crate::poe2_screenshot::default_screenshots_dir().display()
+                                        ))
+                                        .font(FontId::proportional(10.8))
+                                        .color(TEXT_SECONDARY),
+                                    );
+                                });
+                        }
 
                         if self.poe2_ui.manual_add_open {
                             if let Some(ref tgt) = active_target {
@@ -4422,6 +4632,7 @@ impl PoeWealthApp {
         let (mut rate_pairs, cur_names) = Self::collect_poe2_rate_pairs_and_names(state);
         let mut rates_changed = false;
         let mut revoke_consent = false;
+        let mut revoke_capture_only = false;
         let inc_tabs = state.poe2_tabs.iter().filter(|t| t.included).count();
         let tot_tabs = state.poe2_tabs.len();
         let p2 = &mut self.poe2_ui;
@@ -4586,8 +4797,41 @@ impl PoeWealthApp {
                         if ui.add(rev_btn).clicked() {
                             revoke_consent = true;
                         }
+                        if consent.screen_capture_allowed {
+                            let cap_btn = egui::Button::new(
+                                RichText::new("Revoke Capture")
+                                    .font(FontId::proportional(11.0))
+                                    .color(TEXT_SECONDARY),
+                            )
+                            .fill(BG_CARD_ALT)
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .min_size(Vec2::new(102.0, 24.0));
+                            if ui
+                                .add(cap_btn)
+                                .on_hover_text(
+                                    "Disable Capture Area permission while keeping manual screenshot import enabled",
+                                )
+                                .clicked()
+                            {
+                                revoke_capture_only = true;
+                            }
+                        }
                     });
                 });
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(if consent.screen_capture_allowed {
+                        "Interactive screen-area capture: Allowed"
+                    } else {
+                        "Interactive screen-area capture: Prompt before first capture"
+                    })
+                    .font(FontId::proportional(10.5))
+                    .color(if consent.screen_capture_allowed {
+                        POE2_ACCENT
+                    } else {
+                        TEXT_MUTED
+                    }),
+                );
             } else {
                 ui.horizontal(|ui| {
                     ui.label(
@@ -4619,6 +4863,9 @@ impl PoeWealthApp {
         }
         if revoke_consent {
             self.handle.send(TrackerCommand::RevokeScreenshotConsent);
+        } else if revoke_capture_only {
+            self.handle
+                .send(TrackerCommand::SetPoe2ScreenCaptureConsent(false));
         }
     }
 }
@@ -5653,6 +5900,7 @@ mod tests {
             accepted_at: now.to_rfc3339(),
             app_version: crate::app_info::APP_VERSION.to_string(),
             scope: "user_provided_screenshots_only_offline_local_processing".to_string(),
+            screen_capture_allowed: false,
         });
         let f_zero_tabs = run_frame(&mut app, &state, Vec::new());
         let zero_tab_texts = collect_texts(&f_zero_tabs.shapes);
@@ -5965,6 +6213,7 @@ mod tests {
             accepted_at: Utc::now().to_rfc3339(),
             app_version: crate::app_info::APP_VERSION.to_string(),
             scope: "user_provided_screenshots_only_offline_local_processing".to_string(),
+            screen_capture_allowed: false,
         });
         state.poe2_tabs = std::sync::Arc::new(vec![
             crate::db::Poe2VirtualTab {
@@ -6132,6 +6381,7 @@ mod tests {
 
         let row1_labels = [
             "Tab Type Selection",
+            "Capture Area",
             "Import Screenshot",
             "Paste (Ctrl+V)",
             "+ Add Item",
@@ -6253,5 +6503,34 @@ mod tests {
             cmd_rx.try_recv().is_err(),
             "Apply to Tab must stay disabled when a rejected scan has 0 review rows"
         );
+
+        // 5. Clicking Capture Area before screen_capture_allowed is granted opens the explicit
+        // permission prompt; confirming dispatches SetPoe2ScreenCaptureConsent(true).
+        state.poe2_pending_parse = None;
+        let f5 = run_frame(&mut app, &state, Vec::new());
+        let cap_pos = find_text_layout_center(&f5.shapes, "Capture Area")
+            .expect("Capture Area button must render");
+        let f5_prompt = click_at(&mut app, &state, cap_pos);
+        let t5 = collect_texts(&f5_prompt.shapes);
+        assert!(
+            t5.iter()
+                .any(|s| s == "ALLOW INTERACTIVE SCREEN AREA CAPTURE?")
+                && t5.iter().any(|s| s == "Allow & Capture Area"),
+            "Capture Area must prompt for explicit permission before first capture; saw: {t5:?}"
+        );
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "Opening Capture Area permission prompt must not dispatch capture consent yet"
+        );
+        let allow_pos = find_text_layout_center(&f5_prompt.shapes, "Allow & Capture Area")
+            .expect("Allow & Capture Area button must render");
+        let _ = click_at(&mut app, &state, allow_pos);
+        match cmd_rx
+            .try_recv()
+            .expect("Confirming prompt must dispatch SetPoe2ScreenCaptureConsent(true)")
+        {
+            TrackerCommand::SetPoe2ScreenCaptureConsent(allowed) => assert!(allowed),
+            other => panic!("Unexpected command: {other:?}"),
+        }
     }
 }

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use crate::config::{
     revoke_screenshot_consent, save_config, save_oauth_tokens, save_screenshot_consent,
+    set_screen_capture_consent,
 };
 use crate::db::{Poe2SnapshotItemEntry, WealthDb};
 use crate::goals::poe2_goal_db_league_key;
@@ -652,6 +653,27 @@ impl TrackerRuntime {
                         "Offline screenshot import enabled (saved {}).",
                         crate::config::screenshot_consent_path().display()
                     );
+                }
+                Err(err) => {
+                    g.poe2_parse_error = Some(format!("{err:#}"));
+                }
+            }
+            drop(g);
+            self.handle.request_repaint();
+        }
+        TrackerCommand::SetPoe2ScreenCaptureConsent(allowed) => {
+            let mut g = self.handle.state.lock();
+            match set_screen_capture_consent(allowed) {
+                Ok(consent) => {
+                    g.screenshot_consent = Some(consent);
+                    g.poe2_parse_error = None;
+                    g.poe2_status_banner = if allowed {
+                        "Interactive screen-region capture enabled (saved in screenshot-consent.json)."
+                            .to_string()
+                    } else {
+                        "Interactive screen-region capture permission revoked."
+                            .to_string()
+                    };
                 }
                 Err(err) => {
                     g.poe2_parse_error = Some(format!("{err:#}"));

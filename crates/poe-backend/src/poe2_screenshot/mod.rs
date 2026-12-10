@@ -11,7 +11,10 @@ use crate::config::icons_cache_dir;
 use crate::poe2_pricing::Poe2PriceTable;
 
 pub use ocr::read_slot_stack_count;
-pub use platform_io::{pick_screenshot_file_dialog, read_clipboard_image_bytes};
+pub use platform_io::{
+    capture_screen_area_screenshot, default_screenshots_dir, pick_screenshot_file_dialog,
+    read_clipboard_image_bytes, CapturedScreenshot,
+};
 pub use templates::warm_poe2_icons_for_tab_kind;
 
 #[cfg(test)]
