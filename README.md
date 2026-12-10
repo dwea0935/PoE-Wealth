@@ -7,8 +7,6 @@ Standalone native Rust (`eframe`/`egui`) net-worth, stash valuation, economy sna
 
 *(Self-developed independent app. This product isn't affiliated with or endorsed by Grinding Gear Games in any way.)*
 
-*(Self-developed independent app. This product isn't affiliated with or endorsed by Grinding Gear Games in any way.)*
-
 ![PoE Wealth Overview](assets/screenshots/overview.jpg)
 
 | PoE 1: Goal Tracking & Price History | PoE 2: Goal Tracking & Price History |
@@ -34,8 +32,6 @@ Standalone native Rust (`eframe`/`egui`) net-worth, stash valuation, economy sna
 
 ## Download
 Download the latest `v1.3.0` build for **Windows** or **Linux** from **[poewealth.cc](https://poewealth.cc)** or [GitHub Releases](https://github.com/dwea0935/PoE-Wealth/releases/latest), extract, and run. Every release includes `SHA256SUMS.txt` and `release-manifest.json` for both archives and extracted binaries (`poe-wealth.exe` and `poe-wealth`).
-
-*(Self-developed independent app. This product isn't affiliated with or endorsed by Grinding Gear Games in any way.)*
 
 *(Self-developed independent app. This product isn't affiliated with or endorsed by Grinding Gear Games in any way.)*
 
