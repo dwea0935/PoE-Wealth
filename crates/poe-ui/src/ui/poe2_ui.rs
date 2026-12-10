@@ -4660,6 +4660,25 @@ mod tests {
         shapes.iter().find_map(|cs| walk(&cs.shape, needle))
     }
 
+    /// Returns the text layout box center (`galley.rect`) rather than glyph ink bounds so
+    /// vertical toolbar alignment checks remain invariant across OS font ascender/descender
+    /// metrics (e.g., Windows `Segoe UI` + `Consolas` vs. Linux `Noto Sans` + `Liberation Mono`).
+    fn find_text_layout_center(
+        shapes: &[egui::epaint::ClippedShape],
+        needle: &str,
+    ) -> Option<egui::Pos2> {
+        fn walk(s: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+            match s {
+                egui::Shape::Text(t) if t.galley.text().trim() == needle => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()).center())
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|ch| walk(ch, needle)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+    }
+
     #[test]
     fn poe2_inventory_layout_is_symmetrical_non_overlapping_and_has_two_flasks_and_three_charms() {
         for u in [38.0_f32, 54.0, 72.0, 96.0] {
@@ -6120,12 +6139,12 @@ mod tests {
         ];
         let row1_ys: Vec<(&str, f32)> = row1_labels
             .iter()
-            .map(|&l| (l, find_text_center(&f1.shapes, l).expect(l).y))
+            .map(|&l| (l, find_text_layout_center(&f1.shapes, l).expect(l).y))
             .collect();
         let row1_ref = row1_ys[0].1;
         for (lbl, y) in &row1_ys {
             assert!(
-                (*y - row1_ref).abs() <= 1.5,
+                (*y - row1_ref).abs() <= 0.5,
                 "Toolbar Row 1 control '{lbl}' misaligned vertically: y={y} vs ref={row1_ref} ({row1_ys:?})"
             );
         }
@@ -6133,12 +6152,12 @@ mod tests {
         let row2_labels = ["Category: All", "Selected Tab", "All Tabs", "Divine", "Exalted"];
         let row2_ys: Vec<(&str, f32)> = row2_labels
             .iter()
-            .map(|&l| (l, find_text_center(&f1.shapes, l).expect(l).y))
+            .map(|&l| (l, find_text_layout_center(&f1.shapes, l).expect(l).y))
             .collect();
         let row2_ref = row2_ys[0].1;
         for (lbl, y) in &row2_ys {
             assert!(
-                (*y - row2_ref).abs() <= 1.5,
+                (*y - row2_ref).abs() <= 0.5,
                 "Toolbar Row 2 control '{lbl}' misaligned vertically: y={y} vs ref={row2_ref} ({row2_ys:?})"
             );
         }
@@ -6164,12 +6183,12 @@ mod tests {
             tabs
         });
         let f2b = run_frame(&mut app, &state, Vec::new());
-        let all_rail_pos =
-            find_text_center(&f2b.shapes, "All").expect("Virtual tabs All button must render");
-        let new_rail_pos =
-            find_text_center(&f2b.shapes, "+ New").expect("+ New button must render");
+        let all_rail_pos = find_text_layout_center(&f2b.shapes, "All")
+            .expect("Virtual tabs All button must render");
+        let new_rail_pos = find_text_layout_center(&f2b.shapes, "+ New")
+            .expect("+ New button must render");
         assert!(
-            (all_rail_pos.y - new_rail_pos.y).abs() <= 1.5 && all_rail_pos.x < new_rail_pos.x,
+            (all_rail_pos.y - new_rail_pos.y).abs() <= 0.5 && all_rail_pos.x < new_rail_pos.x,
             "All button must sit immediately left of + New on the same centerline: all={all_rail_pos:?}, new={new_rail_pos:?}"
         );
         let f3 = click_at(&mut app, &state, all_rail_pos);
