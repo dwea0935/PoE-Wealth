@@ -6146,13 +6146,17 @@ fn localization_renders_all_tabs_and_modals_in_en_uk_ru_and_switches_live() {
 
         app.credits_open = true;
         let _ = render_frame(&mut app, vec![]);
+        let _ = render_frame(&mut app, vec![]);
         let out_cred = render_frame(&mut app, vec![]);
         let cred_texts = collect(&out_cred);
+        let cred_title_r = cred_texts
+            .iter()
+            .find(|(s, _)| s == t(lang, "modals.credits_title"))
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| panic!("Credits modal missing localized title in {lang:?}"));
         assert!(
-            cred_texts
-                .iter()
-                .any(|(s, _)| s == t(lang, "modals.credits_title")),
-            "Credits modal missing localized title in {lang:?}"
+            cred_title_r.min.y >= 10.0 && cred_title_r.max.y <= min_sz.y,
+            "Credits modal title {cred_title_r:?} must stay strictly inside 1024x680 viewport in {lang:?}"
         );
         app.credits_open = false;
 
