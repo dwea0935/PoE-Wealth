@@ -224,20 +224,50 @@ pub fn parse_exchange_overview_json(
 
     let mut divine_exalted: Option<f64> = None;
     let mut divine_chaos: Option<f64> = None;
+    let mut primary_currency = "divine".to_string();
+    let mut rate_divine: Option<f64> = None;
+    let mut rate_exalted: Option<f64> = None;
+    let mut rate_chaos: Option<f64> = None;
     let mut icons: Vec<(String, String)> = Vec::new();
     let mut item_meta: HashMap<String, (String, String, String)> = HashMap::new();
 
     if let Some(core) = root.get("core") {
+        if let Some(p) = core.get("primary").and_then(|v| v.as_str()).map(str::trim) {
+            if !p.is_empty() {
+                primary_currency = p.to_ascii_lowercase();
+            }
+        }
         if let Some(rates) = core.get("rates") {
-            if let Some(ex) = rates.get("exalted").and_then(|v| v.as_f64()) {
-                if ex.is_finite() && ex > 0.0 {
-                    divine_exalted = Some(ex);
+            let sane_rate = |key: &str| {
+                rates
+                    .get(key)
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite() && *v > 0.0 && *v < MAX_SANE_POE2_EXALTED_PRICE)
+            };
+            rate_divine = sane_rate("divine");
+            rate_exalted = sane_rate("exalted");
+            rate_chaos = sane_rate("chaos");
+        }
+        match primary_currency.as_str() {
+            "exalted" => {
+                if let Some(r_div) = rate_divine {
+                    divine_exalted = Some(1.0 / r_div);
+                    if let Some(r_ch) = rate_chaos {
+                        divine_chaos = Some(r_ch / r_div);
+                    }
                 }
             }
-            if let Some(ch) = rates.get("chaos").and_then(|v| v.as_f64()) {
-                if ch.is_finite() && ch > 0.0 {
-                    divine_chaos = Some(ch);
+            "chaos" => {
+                if let Some(r_div) = rate_divine {
+                    divine_chaos = Some(1.0 / r_div);
+                    if let Some(r_ex) = rate_exalted {
+                        divine_exalted = Some(r_ex / r_div);
+                    }
                 }
+            }
+            _ => {
+                divine_exalted = rate_exalted;
+                divine_chaos = rate_chaos;
             }
         }
         if let Some(core_items) = core.get("items").and_then(|v| v.as_array()) {
@@ -288,6 +318,11 @@ pub fn parse_exchange_overview_json(
     }
 
     let div_ex = divine_exalted.unwrap_or(0.0);
+    let div_ch = divine_chaos.unwrap_or(0.0);
+    let max_pv = match primary_currency.as_str() {
+        "exalted" | "chaos" => MAX_SANE_POE2_EXALTED_PRICE,
+        _ => MAX_SANE_POE2_DIVINE_PRICE,
+    };
     let mut entries = Vec::new();
     if let Some(lines) = root.get("lines").and_then(|v| v.as_array()) {
         for line in lines {
@@ -301,13 +336,33 @@ pub fn parse_exchange_overview_json(
             let primary = line
                 .get("primaryValue")
                 .and_then(|v| v.as_f64())
-                .filter(|v| v.is_finite() && *v >= 0.0)
+                .filter(|v| v.is_finite() && *v >= 0.0 && *v < max_pv)
                 .unwrap_or(0.0);
             let vol = line
                 .get("volumePrimaryValue")
                 .and_then(|v| v.as_f64())
                 .filter(|v| v.is_finite() && *v >= 0.0)
                 .unwrap_or(0.0);
+            let (divine_value, exalted_value, volume_divine) = match primary_currency.as_str() {
+                "exalted" => {
+                    let div_v = if div_ex > 0.0 { primary / div_ex } else { 0.0 };
+                    let vol_d = if div_ex > 0.0 { vol / div_ex } else { 0.0 };
+                    (div_v, primary, vol_d)
+                }
+                "chaos" => {
+                    let div_v = if div_ch > 0.0 { primary / div_ch } else { 0.0 };
+                    let ex_v = if let Some(r_ex) = rate_exalted {
+                        primary * r_ex
+                    } else if div_ex > 0.0 {
+                        div_v * div_ex
+                    } else {
+                        0.0
+                    };
+                    let vol_d = if div_ch > 0.0 { vol / div_ch } else { 0.0 };
+                    (div_v, ex_v, vol_d)
+                }
+                _ => (primary, if div_ex > 0.0 { primary * div_ex } else { 0.0 }, vol),
+            };
             let spark_obj = line.get("sparkline");
             let change_7d_pct = spark_obj
                 .and_then(|s| s.get("totalChange"))
@@ -329,9 +384,9 @@ pub fn parse_exchange_overview_json(
                 details_id: details_id.clone(),
                 api_type: api_type.to_string(),
                 category: display_category.to_string(),
-                divine_value: primary,
-                exalted_value: if div_ex > 0.0 { primary * div_ex } else { 0.0 },
-                volume_divine: vol,
+                divine_value,
+                exalted_value,
+                volume_divine,
                 change_7d_pct,
                 sparkline,
                 icon: icon.clone(),
