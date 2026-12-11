@@ -47,6 +47,22 @@ pub struct ChangelogEntry {
 
 pub const CHANGELOG: &[ChangelogEntry] = &[
     ChangelogEntry {
+        version: "1.3.7",
+        date: "2026-12-11",
+        title: "Path of Exile 2 1.0 Launch Fixes (Conquerors of Wraeclast)",
+        changes: &[
+            "Prepared Path of Exile 2 economy and goal tracking for the 1.0 Conquerors of Wraeclast launch: newly launched challenge leagues are now strictly isolated from retired poe2scout leagues so Day-1 goals never display stale prices from previous leagues.",
+            "Automatically refreshes previously cached PoE 2 unique item tooltips from poe2db.tw so all 70+ reworked 1.0 uniques display their updated modifiers instead of pre-1.0 stats.",
+            "Added full category, pricing, and offline screenshot scanner support for new 1.0 Forgemarks (18 items including Crimson/Sanguine/Sovereign ores, hides, Bloodvials, and Bloodstones), Vaal currencies, and Cryptic Keys.",
+            "Shortened the local PoE 2 static icon catalog refresh window from 24 hours to 6 hours (with 0-byte ETag revalidation) so new 1.0 CDN icons and launch-day additions arrive promptly.",
+        ],
+        technical_review: &[
+            "Strict challenge-league isolation: Tightened select_poe2scout_unique_league in both poe2_pricing.rs and the poewealth.cc backend collector so named challenge leagues require an exact match on api.poe2scout.com while permanent leagues (Standard/Hardcore) retain their active-league fallback, paired with GGG Trade 2 /api/trade2/data/items unique backfill on the cache server.",
+            "1.0 tooltip cache invalidation: Bumped GOAL_TOOLTIP_REV from 3 to 4 in poe-core so existing SQLite-persisted PoE 2 unique goals automatically re-hydrate fresh 1.0.0 poe2db.tw modifiers without wiping user goal targets or history.",
+            "Forgemarks & 1.0 scanner coverage: Added Forgemarks and Vaal to POE2_NINJA_EXCHANGE_CATEGORIES, map_trade2_static_group_category, canonical_item_class, and poe2_screenshot STACKABLE_ECONOMY_CATEGORIES + infer_static_item_category, plus Cryptic Key to is_unstackable_tradeable_item.",
+        ],
+    },
+    ChangelogEntry {
         version: "1.3.6",
         date: "2026-12-11",
         title: "Shared Economy Cache Pipeline, Brotli + ETag Revalidation & Baseline Version Policy",
@@ -619,12 +635,13 @@ mod tests {
         assert_eq!(APP_NAME, "PoE Wealth");
         assert_eq!(APP_DEVELOPER, "Dwea");
         assert_eq!(APP_ID, "local.poe.wealth");
-        assert_eq!(APP_VERSION, "1.3.6");
+        assert_eq!(APP_VERSION, "1.3.7");
         assert!(APP_REPO_URL.contains("PoE-Wealth"));
         assert!(APP_PRIVACY_URL.ends_with("/PRIVACY.md"));
         assert!(APP_CODE_SIGNING_URL.ends_with("/CODE_SIGNING.md"));
         assert!(!CHANGELOG.is_empty());
         assert_eq!(CHANGELOG[0].version, APP_VERSION);
+        assert!(CHANGELOG.iter().any(|c| c.version == "1.3.6"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.3.5"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.3.4"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.3.2"));
