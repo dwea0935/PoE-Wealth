@@ -1,0 +1,137 @@
+name: Prune Legacy Release Binaries
+
+on:
+  workflow_dispatch:
+    inputs:
+      min_version:
+        description: "Minimum supported version (binary archives for strictly older releases are removed)"
+        required: true
+        default: "1.3.6"
+        type: string
+      dry_run:
+        description: "Preview which assets would be removed without deleting anything"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  prune-legacy-assets:
+    name: Remove pre-baseline release archives
+    runs-on: ubuntu-latest
+    steps:
+      - name: Prune binary archives older than min_version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          MIN_VERSION: ${{ inputs.min_version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.request
+
+          token = os.environ["GH_TOKEN"]
+          repo = os.environ["GH_REPO"]
+          min_ver_raw = os.environ["MIN_VERSION"].strip()
+          dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
+
+          def parse_ver(tag: str):
+              m = re.match(r"^[vV]?(\d+)\.(\d+)\.(\d+)", tag.strip())
+              if not m:
+                  return None
+              return tuple(int(x) for x in m.groups())
+
+          min_ver = parse_ver(min_ver_raw)
+          if not min_ver:
+              sys.exit(f"Invalid min_version: {min_ver_raw!r}")
+
+          def gh_api(method: str, path: str, body=None):
+              url = f"https://api.github.com{path}"
+              data = json.dumps(body).encode("utf-8") if body is not None else None
+              req = urllib.request.Request(url, data=data, method=method)
+              req.add_header("Authorization", f"Bearer {token}")
+              req.add_header("Accept", "application/vnd.github+json")
+              req.add_header("X-GitHub-Api-Version", "2022-11-28")
+              req.add_header("User-Agent", "PoE-Wealth-Release-Pruner/1.0")
+              if data is not None:
+                  req.add_header("Content-Type", "application/json")
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  raw = resp.read()
+                  return json.loads(raw) if raw else None
+
+          releases = []
+          page = 1
+          while True:
+              batch = gh_api("GET", f"/repos/{repo}/releases?per_page=100&page={page}")
+              if not batch:
+                  break
+              releases.extend(batch)
+              if len(batch) < 100:
+                  break
+              page += 1
+
+          print(f"Found {len(releases)} releases in {repo} (min_version={min_ver_raw}, dry_run={dry_run})")
+
+          # Safety check: ensure at least one published release >= min_version has both platform archives
+          has_supported = False
+          for rel in releases:
+              if rel.get("draft") or rel.get("prerelease"):
+                  continue
+              v = parse_ver(rel.get("tag_name", ""))
+              if v and v >= min_ver:
+                  names = [a["name"] for a in rel.get("assets", [])]
+                  if any(n.endswith(".zip") for n in names) and any(n.endswith(".tar.gz") for n in names):
+                      has_supported = True
+                      break
+
+          if not has_supported:
+              sys.exit(
+                  f"Aborting: no published release >= {min_ver_raw} has both .zip and .tar.gz assets yet."
+              )
+
+          notice_marker = "Archived Legacy Release"
+          notice_block = (
+              f"> **Archived Legacy Release:** Binary archives for versions older than `v{min_ver_raw}` "
+              "have been removed because pre-cache builds queried `poe.ninja` directly instead of using "
+              "the shared `poewealth.cc` cache. Please download the "
+              f"[latest release (v{min_ver_raw}+)](https://github.com/{repo}/releases/latest).\n\n"
+          )
+
+          deleted_assets = 0
+          updated_notes = 0
+          for rel in releases:
+              tag = rel.get("tag_name", "")
+              v = parse_ver(tag)
+              if not v or v >= min_ver:
+                  continue
+
+              binary_assets = [
+                  a for a in rel.get("assets", [])
+                  if a["name"].endswith(".zip") or a["name"].endswith(".tar.gz")
+              ]
+              for asset in binary_assets:
+                  print(f"  [{tag}] {'WOULD DELETE' if dry_run else 'DELETING'} asset {asset['name']} (id={asset['id']})")
+                  if not dry_run:
+                      gh_api("DELETE", f"/repos/{repo}/releases/assets/{asset['id']}")
+                  deleted_assets += 1
+
+              body = rel.get("body") or ""
+              if notice_marker not in body:
+                  print(f"  [{tag}] {'WOULD UPDATE' if dry_run else 'UPDATING'} release notice")
+                  if not dry_run:
+                      gh_api(
+                          "PATCH",
+                          f"/repos/{repo}/releases/{rel['id']}",
+                          {"body": notice_block + body},
+                      )
+                  updated_notes += 1
+
+          print(f"Done. Binary assets pruned: {deleted_assets}, release notes updated: {updated_notes}")
+          PY
