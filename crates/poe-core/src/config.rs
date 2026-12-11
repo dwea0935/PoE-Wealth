@@ -74,7 +74,7 @@ pub struct AppConfig {
     /// Automatically take a full-economy snapshot every N minutes (`0` = manual only, default `30`).
     #[serde(default = "default_auto_snapshot_mins")]
     pub auto_snapshot_mins: u32,
-    /// Automatically refresh `poe.ninja` prices every N minutes (`0` = manual only, default `5`).
+    /// Automatically refresh economy prices every N minutes (`0` = manual only, default `15`).
     #[serde(default = "default_auto_price_refresh_mins")]
     pub auto_price_refresh_mins: u32,
     /// Include equipped gear on character in net worth (default `false` — tracks liquid stash).
@@ -124,7 +124,7 @@ fn default_auto_snapshot_mins() -> u32 {
 }
 
 fn default_auto_price_refresh_mins() -> u32 {
-    5
+    15
 }
 
 impl Default for AppConfig {
@@ -618,6 +618,14 @@ pub fn poe2_price_cache_path(league: &str) -> PathBuf {
         "poe2_prices_{}.json",
         sanitize_league_cache_key(league)
     ))
+}
+
+pub fn leagues_cache_path() -> PathBuf {
+    app_data_dir().join("leagues_cache.json")
+}
+
+pub fn poe2_static_cache_path() -> PathBuf {
+    app_data_dir().join("poe2_static_cache.json")
 }
 
 /// Parses `config.json` and migrates legacy v1 (`target -> pay`) currency rate pairs once into

@@ -4,9 +4,9 @@ use super::*;
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8};
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 use crate::config::AppConfig;
 use crate::db::CharacterGearEvent;
@@ -524,6 +524,8 @@ impl TrackerHandle {
             oauth_cancel: Arc::new(AtomicBool::new(false)),
             account_epoch: Arc::new(AtomicU64::new(0)),
             archive_req_seq: Arc::new(AtomicU64::new(0)),
+            active_game_mode: Arc::new(AtomicU8::new(0)),
+            game_mode_notify: Arc::new(Notify::new()),
         }
     }
 }

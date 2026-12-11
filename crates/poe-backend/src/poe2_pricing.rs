@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-use crate::config::poe2_price_cache_path;
+use crate::config::{poe2_price_cache_path, poe2_static_cache_path};
 use crate::poe2_api::{is_private_poe2_league, Poe2LeagueCatalog};
 
 pub const CURRENT_POE2_PRICE_CACHE_SCHEMA_V: u8 = 3;
@@ -116,6 +116,9 @@ pub struct Poe2PriceTable {
     /// for both priced and unpriced official PoE 2 currency/socketable/league items.
     #[serde(default)]
     pub static_catalog: Vec<Poe2StaticCatalogItem>,
+    /// HTTP `ETag` returned by `poewealth.cc/api/economy/v1/poe2/prices/{slug}` for 0-byte `304` revalidation.
+    #[serde(default)]
+    pub etag: Option<String>,
     pub total_entries: usize,
     /// Precomputed sorted currency names for fast zero-allocation UI dropdowns.
     #[serde(skip)]
@@ -135,6 +138,7 @@ impl Default for Poe2PriceTable {
             by_name: HashMap::new(),
             icons_by_name: HashMap::new(),
             static_catalog: Vec::new(),
+            etag: None,
             total_entries: 0,
             cached_currency_names: Vec::new(),
         }
@@ -398,6 +402,93 @@ pub fn parse_trade2_static_catalog_json(body: &str) -> Result<Vec<Poe2StaticCata
         }
     }
     Ok(out)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DiskPoe2StaticCache {
+    fetched_at: DateTime<Utc>,
+    #[serde(default)]
+    etag: Option<String>,
+    items: Vec<Poe2StaticCatalogItem>,
+}
+
+/// Loads or refreshes the official PoE 2 Trade 2 static icon catalog with a 24-hour local disk
+/// cache and `ETag` revalidation against `poewealth.cc/api/economy/v1/poe2/static` (falling back
+/// directly to `www.pathofexile.com/api/trade2/data/static` if the cache endpoint is unreachable).
+pub async fn load_or_fetch_poe2_static_catalog(
+    client: &reqwest::Client,
+) -> Option<Vec<Poe2StaticCatalogItem>> {
+    let path = poe2_static_cache_path();
+    let disk: Option<DiskPoe2StaticCache> = crate::http_util::read_cache_json_sync(&path);
+    if let Some(ref cached) = disk {
+        let age_h = Utc::now().signed_duration_since(cached.fetched_at).num_hours();
+        if (0..=24).contains(&age_h) && !cached.items.is_empty() {
+            return Some(cached.items.clone());
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct Poe2StaticBundleWire {
+        #[serde(default)]
+        items: Vec<Poe2StaticCatalogItem>,
+    }
+
+    let url = format!("{}/poe2/static", poe_core::league::POEWEALTH_ECONOMY_API_BASE);
+    let prev_etag = disk.as_ref().and_then(|d| d.etag.as_deref());
+    match crate::http_util::get_json_conditional::<Poe2StaticBundleWire>(
+        client,
+        &url,
+        prev_etag,
+        std::time::Duration::from_secs(15),
+    )
+    .await
+    {
+        Ok(crate::http_util::ConditionalJson::Fresh { value, etag }) if !value.items.is_empty() => {
+            let record = DiskPoe2StaticCache {
+                fetched_at: Utc::now(),
+                etag,
+                items: value.items.clone(),
+            };
+            crate::http_util::write_cache_json_async(path, &record).await;
+            return Some(value.items);
+        }
+        Ok(crate::http_util::ConditionalJson::NotModified) => {
+            if let Some(mut cached) = disk {
+                cached.fetched_at = Utc::now();
+                let items = cached.items.clone();
+                crate::http_util::write_cache_json_async(path, &cached).await;
+                return Some(items);
+            }
+        }
+        _ => {}
+    }
+
+    // Fallback directly to GGG Trade 2 static endpoint
+    if let Ok(resp) = client
+        .get(GGG_TRADE2_STATIC_URL)
+        .header("User-Agent", crate::app_info::GGG_USER_AGENT)
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(text) = resp.text().await {
+                if let Ok(items) = parse_trade2_static_catalog_json(&text) {
+                    if !items.is_empty() {
+                        let record = DiskPoe2StaticCache {
+                            fetched_at: Utc::now(),
+                            etag: None,
+                            items: items.clone(),
+                        };
+                        crate::http_util::write_cache_json_async(path, &record).await;
+                        return Some(items);
+                    }
+                }
+            }
+        }
+    }
+
+    disk.map(|d| d.items)
 }
 
 #[derive(Debug, Clone)]
@@ -914,6 +1005,20 @@ impl Poe2PriceTable {
         }
     }
 
+    pub fn load_any_cached(league: &str) -> Option<Self> {
+        let mut table: Self =
+            crate::http_util::read_cache_json_sync(&poe2_price_cache_path(league))?;
+        if table.schema_v >= CURRENT_POE2_PRICE_CACHE_SCHEMA_V
+            && table.total_entries > 0
+            && !table.icons_by_name.is_empty()
+        {
+            table.cached_currency_names = Self::compute_currency_names(&table.by_name);
+            Some(table)
+        } else {
+            None
+        }
+    }
+
     pub fn save_cache(&self) {
         crate::http_util::write_cache_json_sync(&poe2_price_cache_path(&self.league), self);
     }
@@ -961,24 +1066,143 @@ impl Poe2PriceTable {
         Some(target / pay)
     }
 
-    /// Fetches all 14 live `poe.ninja/poe2` exchange categories AND GGG's public Trade 2 static
-    /// icon catalog concurrently over a shared HTTP connection pool.
+    /// Fetches PoE 2 prices preferring the pre-compressed `poewealth.cc/api/economy/v1/poe2/prices/{slug}`
+    /// bundle (1 request with `If-None-Match` `304` revalidation instead of 24+ upstream calls),
+    /// paired with a 24h-cached Trade 2 static icon catalog, falling back to direct `poe.ninja/poe2`
+    /// + `poe2scout` if the cache endpoint does not carry the requested league or is unreachable.
+    pub async fn refresh_live_with_client(
+        client: &reqwest::Client,
+        league: &str,
+        prev_cached: Option<&Self>,
+    ) -> Result<Self> {
+        if let Some(min_ver) = crate::http_util::economy_upgrade_required() {
+            return Err(crate::http_util::economy_upgrade_required_error(&min_ver));
+        }
+        #[derive(Deserialize)]
+        struct Poe2EconomyBundleWire {
+            #[serde(default)]
+            league: String,
+            #[serde(default)]
+            divine_exalted: f64,
+            #[serde(default)]
+            divine_chaos: f64,
+            #[serde(default)]
+            scout_league: String,
+            #[serde(default)]
+            scout_divine_exalted: f64,
+            #[serde(default)]
+            entries: Vec<Poe2PriceEntry>,
+            #[serde(default)]
+            icons_by_name: HashMap<String, String>,
+        }
+
+        let slug = poe_core::league::league_slug(league);
+        if !slug.is_empty() && !is_private_poe2_league(league) {
+            let url = format!(
+                "{}/poe2/prices/{slug}",
+                poe_core::league::POEWEALTH_ECONOMY_API_BASE
+            );
+            let prev_etag = prev_cached
+                .filter(|t| t.league.eq_ignore_ascii_case(league))
+                .and_then(|t| t.etag.as_deref());
+            match crate::http_util::get_json_conditional::<Poe2EconomyBundleWire>(
+                client,
+                &url,
+                prev_etag,
+                std::time::Duration::from_secs(18),
+            )
+            .await
+            {
+                Ok(crate::http_util::ConditionalJson::NotModified) => {
+                    if let Some(prev) = prev_cached {
+                        let mut refreshed = prev.clone();
+                        refreshed.fetched_at = Utc::now();
+                        if refreshed.static_catalog.is_empty() {
+                            if let Some(static_cat) = load_or_fetch_poe2_static_catalog(client).await {
+                                for item in &static_cat {
+                                    refreshed
+                                        .icons_by_name
+                                        .entry(item.name.to_ascii_lowercase())
+                                        .or_insert_with(|| item.icon.clone());
+                                }
+                                refreshed.static_catalog = static_cat;
+                                refreshed.finalize();
+                            }
+                        }
+                        refreshed.save_cache();
+                        return Ok(refreshed);
+                    }
+                }
+                Ok(crate::http_util::ConditionalJson::Fresh { value, etag }) => {
+                    if !value.entries.is_empty() {
+                        let static_cat = load_or_fetch_poe2_static_catalog(client)
+                            .await
+                            .unwrap_or_default();
+                        let mut table = Self {
+                            schema_v: CURRENT_POE2_PRICE_CACHE_SCHEMA_V,
+                            league: if value.league.trim().is_empty() {
+                                league.trim().to_string()
+                            } else {
+                                value.league.trim().to_string()
+                            },
+                            fetched_at: Utc::now(),
+                            divine_exalted: value.divine_exalted,
+                            divine_chaos: value.divine_chaos,
+                            scout_league: value.scout_league,
+                            scout_divine_exalted: value.scout_divine_exalted,
+                            icons_by_name: value.icons_by_name,
+                            etag,
+                            ..Self::default()
+                        };
+                        for item in &static_cat {
+                            table
+                                .icons_by_name
+                                .entry(item.name.to_ascii_lowercase())
+                                .or_insert_with(|| item.icon.clone());
+                        }
+                        table.static_catalog = static_cat;
+                        for entry in value.entries {
+                            let key = entry.name.to_ascii_lowercase();
+                            if !entry.icon.trim().is_empty() {
+                                table
+                                    .icons_by_name
+                                    .entry(key.clone())
+                                    .or_insert_with(|| entry.icon.clone());
+                            }
+                            table.by_name.entry(key).or_insert(entry);
+                        }
+                        table.finalize();
+                        if table.total_entries > 0 {
+                            table.save_cache();
+                            return Ok(table);
+                        }
+                    }
+                }
+                Ok(crate::http_util::ConditionalJson::UpgradeRequired { min_version }) => {
+                    return Err(crate::http_util::economy_upgrade_required_error(
+                        min_version.as_deref().unwrap_or("latest"),
+                    ));
+                }
+                Err(_) => {
+                    // Fall through cleanly to direct upstream fallback.
+                }
+            }
+        }
+
+        Self::fetch_live_direct_with_client(client, league).await
+    }
+
     pub async fn fetch_live_with_client(client: &reqwest::Client, league: &str) -> Result<Self> {
+        let disk_prev = Self::load_any_cached(league);
+        Self::refresh_live_with_client(client, league, disk_prev.as_ref()).await
+    }
+
+    /// Direct upstream fallback: fetches all 14 live `poe.ninja/poe2` exchange categories,
+    /// `poe2scout` uniques, and the 24h-cached Trade 2 static catalog.
+    async fn fetch_live_direct_with_client(client: &reqwest::Client, league: &str) -> Result<Self> {
         let enc_league = urlencoding::encode(league.trim());
 
-        let static_fut = async {
-            let resp = client
-                .get(GGG_TRADE2_STATIC_URL)
-                .header("User-Agent", crate::app_info::GGG_USER_AGENT)
-                .send()
-                .await
-                .ok()?;
-            if !resp.status().is_success() {
-                return None;
-            }
-            let text = resp.text().await.ok()?;
-            parse_trade2_static_catalog_json(&text).ok()
-        };
+        let static_fut = load_or_fetch_poe2_static_catalog(client);
 
         let mut cat_handles = Vec::with_capacity(POE2_NINJA_EXCHANGE_CATEGORIES.len());
         for &(api_type, display_cat) in POE2_NINJA_EXCHANGE_CATEGORIES {

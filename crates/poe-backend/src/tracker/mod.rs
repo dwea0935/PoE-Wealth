@@ -21,15 +21,15 @@ use chrono::Utc;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{mpsc, oneshot, Notify};
 
 use crate::client_log::{spawn_client_log_watcher, ZoneEvent};
 use crate::config::{
     database_path, history_path, load_config, load_oauth_tokens, load_poesessid,
-    load_screenshot_consent, save_config,
+    load_screenshot_consent, load_window_ini, save_config, GameMode,
 };
 use crate::db::WealthDb;
 pub use poe_core::models::snapshot::*;
@@ -105,9 +105,29 @@ pub struct TrackerHandle {
     oauth_cancel: Arc<AtomicBool>,
     account_epoch: Arc<AtomicU64>,
     archive_req_seq: Arc<AtomicU64>,
+    active_game_mode: Arc<AtomicU8>,
+    game_mode_notify: Arc<Notify>,
 }
 
 impl TrackerHandle {
+    pub fn active_game_mode(&self) -> GameMode {
+        if self.active_game_mode.load(Ordering::Relaxed) == 1 {
+            GameMode::Poe2
+        } else {
+            GameMode::Poe1
+        }
+    }
+
+    pub fn set_active_game_mode(&self, mode: GameMode) {
+        let next = match mode {
+            GameMode::Poe1 => 0u8,
+            GameMode::Poe2 => 1u8,
+        };
+        let prev = self.active_game_mode.swap(next, Ordering::AcqRel);
+        if prev != next {
+            self.game_mode_notify.notify_one();
+        }
+    }
     pub fn set_repaint_callback(&self, cb: impl Fn() + Send + Sync + 'static) {
         *self.repaint_fn.lock() = Some(Arc::new(cb));
     }
@@ -465,6 +485,12 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
     let oauth_cancel = Arc::new(AtomicBool::new(false));
     let account_epoch = Arc::new(AtomicU64::new(0));
 
+    let initial_game_mode = load_window_ini().game_mode;
+    let initial_mode_u8 = match initial_game_mode {
+        GameMode::Poe1 => 0u8,
+        GameMode::Poe2 => 1u8,
+    };
+
     let handle = TrackerHandle {
         state: Arc::clone(&state),
         cmd_tx: cmd_tx.clone(),
@@ -478,6 +504,8 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         oauth_cancel: Arc::clone(&oauth_cancel),
         account_epoch: Arc::clone(&account_epoch),
         archive_req_seq: Arc::new(AtomicU64::new(0)),
+        active_game_mode: Arc::new(AtomicU8::new(initial_mode_u8)),
+        game_mode_notify: Arc::new(Notify::new()),
     };
 
     let worker_handle = handle.clone();
@@ -494,12 +522,18 @@ pub fn spawn_tracker() -> Result<TrackerHandle> {
         .await;
     });
 
-    // Startup bootstrap: fetch active leagues & poe.ninja prices (1 lightweight request each),
-    // and populate characters/stash tabs once into SQLite if signed in and DB is still empty.
+    // Startup bootstrap: unified leagues catalog (1 shared cached call for both games) + prices
+    // strictly for the currently active game edition (inactive game lazy-loads on mode switch).
     let _ = cmd_tx.send(TrackerCommand::FetchLeagues);
     let _ = cmd_tx.send(TrackerCommand::FetchPoe2Leagues);
-    let _ = cmd_tx.send(TrackerCommand::RefreshPrices { force: false });
-    let _ = cmd_tx.send(TrackerCommand::RefreshPoe2Prices { force: false });
+    match initial_game_mode {
+        GameMode::Poe1 => {
+            let _ = cmd_tx.send(TrackerCommand::RefreshPrices { force: false });
+        }
+        GameMode::Poe2 => {
+            let _ = cmd_tx.send(TrackerCommand::RefreshPoe2Prices { force: false });
+        }
+    }
     if init_oauth_connected {
         let _ = cmd_tx.send(TrackerCommand::FetchPoe2Characters);
     }
@@ -568,6 +602,8 @@ pub(super) struct TrackerRuntime {
     pub(super) oauth_in_flight: bool,
     pub(super) compact_running: Arc<AtomicBool>,
     pub(super) unique_rolls_fetching: bool,
+    pub(super) last_poe1_price_check: Option<(String, Instant)>,
+    pub(super) last_poe2_price_check: Option<(String, Instant)>,
 }
 
 impl TrackerRuntime {
@@ -606,22 +642,25 @@ impl TrackerRuntime {
         )
         .ok();
         let mut unique_rolls_fetching = false;
-        if let Some(ref tc) = trade_client {
-            if !UniqueRollIndex::is_cache_fresh() {
-                unique_rolls_fetching = true;
-                let tc_c = tc.clone();
-                let tx_c = handle.cmd_tx.clone();
-                let lg = {
-                    let g = handle.state.lock();
-                    resolve_pricing_league(&g.config.league, &g.league_catalog)
-                };
-                tokio::spawn(async move {
-                    let idx = tc_c.load_or_fetch_unique_rolls(&lg).await;
-                    let _ = tx_c.send(TrackerCommand::UniqueRollsLoaded(idx));
-                });
+        if handle.active_game_mode() == GameMode::Poe1 {
+            if let Some(ref tc) = trade_client {
+                if !UniqueRollIndex::is_cache_fresh() {
+                    unique_rolls_fetching = true;
+                    let tc_c = tc.clone();
+                    let tx_c = handle.cmd_tx.clone();
+                    let lg = {
+                        let g = handle.state.lock();
+                        resolve_pricing_league(&g.config.league, &g.league_catalog)
+                    };
+                    tokio::spawn(async move {
+                        let idx = tc_c.load_or_fetch_unique_rolls(&lg).await;
+                        let _ = tx_c.send(TrackerCommand::UniqueRollsLoaded(idx));
+                    });
+                }
             }
         }
 
+        let mode_notify = Arc::clone(&handle.game_mode_notify);
         let mut rt = Self {
             handle,
             api,
@@ -642,10 +681,21 @@ impl TrackerRuntime {
             oauth_in_flight: false,
             compact_running: Arc::new(AtomicBool::new(false)),
             unique_rolls_fetching,
+            last_poe1_price_check: None,
+            last_poe2_price_check: None,
         };
 
+        // Add small per-session startup jitter (0..=45s) to prevent synchronized thundering herds
+        // when many clients start simultaneously at league launch.
+        let jitter_secs = {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0);
+            ((nanos ^ std::process::id()) % 46) as u64
+        };
         let mut auto_stash_tick = tokio::time::interval_at(
-            tokio::time::Instant::now() + Duration::from_secs(60),
+            tokio::time::Instant::now() + Duration::from_secs(60 + jitter_secs),
             Duration::from_secs(60),
         );
         auto_stash_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -654,6 +704,9 @@ impl TrackerRuntime {
             tokio::select! {
                 Some(cmd) = cmd_rx.recv() => {
                     rt.dispatch(cmd).await;
+                }
+                _ = mode_notify.notified() => {
+                    rt.handle_game_mode_activated().await;
                 }
                 Some(zone_ev) = zone_rx.recv() => {
                     let mut g = rt.handle.state.lock();
@@ -948,6 +1001,62 @@ impl TrackerRuntime {
         }
     }
 
+    async fn handle_game_mode_activated(&mut self) {
+        match self.handle.active_game_mode() {
+            GameMode::Poe1 => {
+                let (need_prices, resolved_league) = {
+                    let g = self.handle.state.lock();
+                    let age_mins = Utc::now()
+                        .signed_duration_since(g.prices.fetched_at)
+                        .num_minutes();
+                    let resolved = resolve_pricing_league(&g.config.league, &g.league_catalog);
+                    let need = g.prices.total_entries == 0
+                        || !g.prices.league.eq_ignore_ascii_case(&resolved)
+                        || age_mins > 25;
+                    (need, resolved)
+                };
+                if need_prices {
+                    self.handle_pricing_command(TrackerCommand::RefreshPrices { force: false })
+                        .await;
+                }
+                if !self.unique_rolls_fetching
+                    && self.unique_rolls.by_name.is_empty()
+                    && !UniqueRollIndex::is_cache_fresh()
+                {
+                    if let Some(ref tc) = self.trade_client {
+                        self.unique_rolls_fetching = true;
+                        let tc_c = tc.clone();
+                        let tx_c = self.handle.cmd_tx.clone();
+                        tokio::spawn(async move {
+                            let idx = tc_c.load_or_fetch_unique_rolls(&resolved_league).await;
+                            let _ = tx_c.send(TrackerCommand::UniqueRollsLoaded(idx));
+                        });
+                    }
+                }
+            }
+            GameMode::Poe2 => {
+                let need_prices = {
+                    let g = self.handle.state.lock();
+                    let age_mins = Utc::now()
+                        .signed_duration_since(g.poe2_prices.fetched_at)
+                        .num_minutes();
+                    let resolved = resolve_poe2_pricing_league(
+                        &g.config.poe2_league,
+                        &g.poe2_league_catalog,
+                    );
+                    !g.poe2_prices_loading
+                        && (g.poe2_prices.total_entries == 0
+                            || !g.poe2_prices.league.eq_ignore_ascii_case(&resolved)
+                            || age_mins > 25)
+                };
+                if need_prices {
+                    self.handle_poe2_command(TrackerCommand::RefreshPoe2Prices { force: false })
+                        .await;
+                }
+            }
+        }
+    }
+
     fn handle_periodic_tick(&mut self) {
         self.maybe_schedule_auto_update_check();
         let (snap_interval, price_interval, can_snapshot, can_price) = {
@@ -964,12 +1073,40 @@ impl TrackerRuntime {
             )
         };
 
+        if let Some(min_ver) = crate::http_util::economy_upgrade_required() {
+            let mut g = self.handle.state.lock();
+            let notice = format!(
+                "Update required: PoE Wealth v{min_ver}+ is needed for live market prices."
+            );
+            g.status_banner = notice.clone();
+            g.poe2_status_banner = notice;
+            let should_check = matches!(g.update_status, UpdateInstallStatus::Idle);
+            drop(g);
+            if should_check {
+                let _ = self.handle.cmd_tx.send(TrackerCommand::CheckForUpdates);
+            }
+            self.handle.request_repaint();
+            return;
+        }
+
         if price_interval > 0 && can_price {
             self.mins_since_price_refresh += 1;
             if self.mins_since_price_refresh >= price_interval {
                 self.mins_since_price_refresh = 0;
-                let _ = self.handle.cmd_tx.send(TrackerCommand::RefreshPrices { force: true });
-                let _ = self.handle.cmd_tx.send(TrackerCommand::RefreshPoe2Prices { force: true });
+                match self.handle.active_game_mode() {
+                    GameMode::Poe1 => {
+                        let _ = self
+                            .handle
+                            .cmd_tx
+                            .send(TrackerCommand::RefreshPrices { force: true });
+                    }
+                    GameMode::Poe2 => {
+                        let _ = self
+                            .handle
+                            .cmd_tx
+                            .send(TrackerCommand::RefreshPoe2Prices { force: true });
+                    }
+                }
             } else {
                 let rem = price_interval.saturating_sub(self.mins_since_price_refresh);
                 self.handle.state.lock().next_price_refresh_at =

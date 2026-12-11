@@ -1,13 +1,13 @@
 # Privacy Policy
 
-**Effective Date:** December 10, 2026  
+**Effective Date:** December 11, 2026  
 **Application:** PoE Wealth ([github.com/dwea0935/PoE-Wealth](https://github.com/dwea0935/PoE-Wealth))  
 **Website:** [poewealth.cc/privacy](https://poewealth.cc/privacy)  
 **Maintainer:** Dwea (`dwea0935`) · [dwea@poewealth.cc](mailto:dwea@poewealth.cc)
 
 ## Summary
 
-PoE Wealth is a free, open-source, local-first desktop application. This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. It collects **zero telemetry, analytics, crash reports, or usage tracking**, operates **no developer-owned servers**, and never shares your Path of Exile credentials or account data with any third party.
+PoE Wealth is a free, open-source, local-first desktop application. It collects **zero telemetry, analytics, crash reports, or usage tracking**, and never transmits your Path of Exile credentials, account name, stash items, or screenshots to any developer-owned or third-party relay server. `poewealth.cc` operates only a read-only public economy price cache (per `poe.ninja`'s API caching guidelines) and public release metadata endpoint.
 
 ## 1. Data Stored Locally on Your Device
 
@@ -33,8 +33,9 @@ When you use **Sign in with Path of Exile**, PoE Wealth opens an isolated, ephem
 PoE Wealth connects only to the following public or official services when you sign in, sync your stash or character, run gear/gem price estimates, refresh market prices, or view item tooltips:
 
 - **Grinding Gear Games** (`https://www.pathofexile.com`, `https://pathofexile.com`, `https://api.pathofexile.com`): Official Path of Exile 1 login, league list, character list, equipped gear/gems/passive jewels, your own stash tabs, and public Trade API price checks (`/api/trade/*` and `/api/trade2/*`). Your `POESESSID` cookie is sent **exclusively** to `pathofexile.com` endpoints, and PoE Wealth respects `X-Rate-Limit-*` response headers. See [Grinding Gear Games Terms of Use & Privacy Policy](https://www.pathofexile.com/legal/terms-of-use-and-privacy-policy).
-- **poe.ninja** (`https://poe.ninja`): Public, unauthenticated Path of Exile 1 & 2 league economy pricing, currency rates, and historical item prices. No account credentials, account names, or character names are sent. See [poe.ninja Privacy Policy](https://poe.ninja/privacy).
-- **poe2scout** (`https://poe2scout.com`): Public, unauthenticated Path of Exile 2 league discovery, live market pricing, and historical price graphs. No account credentials, account names, or character names are sent.
+- **PoE Wealth Economy Cache** (`https://poewealth.cc/api/economy/*`): Read-only, unauthenticated public Path of Exile 1 & 2 league catalogs and pre-cached economy price bundles aggregated from `poe.ninja` and `poe2scout` (following `poe.ninja`'s third-party backend caching guidelines) with conditional `ETag` requests. Zero credentials, account names, stash contents, or screenshots are ever sent.
+- **poe.ninja** (`https://poe.ninja`): Public, unauthenticated Path of Exile 1 & 2 historical item price lookups and automatic fallback pricing (for example, Private Leagues not in the shared economy cache). No account credentials, account names, or character names are sent. See [poe.ninja Privacy Policy](https://poe.ninja/privacy).
+- **poe2scout** (`https://poe2scout.com`): Public, unauthenticated Path of Exile 2 unique item price history and automatic fallback pricing. No account credentials, account names, or character names are sent.
 - **PoEDB & PoE2DB** (`https://poedb.tw`, `https://poe2db.tw`, `https://cdn.poedb.tw`): Public, unauthenticated Path of Exile 1 & 2 item tooltip details and stash-tab UI icons. See [PoEDB Privacy Policy](https://poedb.tw/us/privacy).
 - **Path of Exile CDN & Community Wiki** (`https://web.poecdn.com`, `https://www.poewiki.net`): Public, unauthenticated HD item icons and Divination Card artwork/frames, cached locally after download.
 - **Optional Release Update Checks** (`https://poewealth.cc/api/latest.json`, `https://api.github.com`, `https://github.com`): Triggered strictly when you click **Check for Updates** or explicitly opt in to **Auto-check** on startup (disabled by default). Requests fetch only public release metadata and checksums with zero credentials or account data. On Windows, updates open in your browser or run via `winget` (never downloaded in-process); on Linux, optional atomic updates verify both archive and extracted binary SHA-256 checksums over HTTPS.

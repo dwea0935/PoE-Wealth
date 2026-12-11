@@ -192,6 +192,8 @@ struct SiteLatestJson {
     checksums: Vec<SiteChecksum>,
     #[serde(default)]
     highlights: Vec<String>,
+    #[serde(default)]
+    min_supported_version: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -376,21 +378,49 @@ pub async fn fetch_latest_release_info(client: &reqwest::Client) -> Result<Avail
     }
 }
 
+static SITE_LATEST_CACHE: std::sync::OnceLock<
+    parking_lot::Mutex<Option<(String, AvailableUpdateInfo)>>,
+> = std::sync::OnceLock::new();
+
 async fn fetch_from_site_feed(client: &reqwest::Client) -> Result<AvailableUpdateInfo> {
-    let resp = client
+    let cache = SITE_LATEST_CACHE.get_or_init(|| parking_lot::Mutex::new(None));
+    let prev_etag = cache.lock().as_ref().map(|(etag, _)| etag.clone());
+    let mut req = client
         .get(LATEST_JSON_URL)
         .header("User-Agent", USER_AGENT)
+        .header(crate::http_util::CLIENT_VERSION_HEADER, APP_VERSION)
         .header("Accept", "application/json")
-        .timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(12));
+    if let Some(ref tag) = prev_etag {
+        req = req.header("If-None-Match", tag.as_str());
+    }
+    let resp = req
         .send()
         .await
         .context("Failed connecting to poewealth.cc/api/latest.json")?;
     let status = resp.status();
+    if status == reqwest::StatusCode::NOT_MODIFIED {
+        if let Some((_, info)) = cache.lock().clone() {
+            return Ok(info);
+        }
+    }
     if !status.is_success() {
         bail!("poewealth.cc returned HTTP {}", status.as_u16());
     }
+    let new_etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
     let body = resp.text().await.context("Failed reading latest.json body")?;
-    parse_site_latest_json(&body)
+    if let Ok(doc) = serde_json::from_str::<SiteLatestJson>(&body) {
+        crate::http_util::enforce_min_supported_version(doc.min_supported_version.as_deref());
+    }
+    let info = parse_site_latest_json(&body)?;
+    if let Some(tag) = new_etag {
+        *cache.lock() = Some((tag, info.clone()));
+    }
+    Ok(info)
 }
 
 async fn fetch_from_github_api(client: &reqwest::Client) -> Result<AvailableUpdateInfo> {

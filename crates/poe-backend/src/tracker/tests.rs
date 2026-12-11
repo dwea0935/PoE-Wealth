@@ -1332,3 +1332,16 @@ fn poe2_goal_drift_detection_and_custom_mageblood_price_priority_work() {
     assert!((st.poe2_goal_unit_exalted(&drifted_goal) - 280.0 * 1492.0).abs() < 1.0);
     assert!((st.poe2_goal_unit_exalted(&custom_mb) - 988.0 * 1492.0).abs() < 1.0);
 }
+
+#[test]
+fn active_game_mode_toggles_atomically_without_pushing_commands() {
+    let mut handle = TrackerHandle::dummy_for_test();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    handle.cmd_tx = tx;
+    assert_eq!(handle.active_game_mode(), crate::config::GameMode::Poe1);
+    handle.set_active_game_mode(crate::config::GameMode::Poe2);
+    assert_eq!(handle.active_game_mode(), crate::config::GameMode::Poe2);
+    handle.set_active_game_mode(crate::config::GameMode::Poe1);
+    assert_eq!(handle.active_game_mode(), crate::config::GameMode::Poe1);
+    assert!(rx.try_recv().is_err());
+}

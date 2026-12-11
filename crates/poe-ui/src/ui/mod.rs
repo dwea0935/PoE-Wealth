@@ -839,6 +839,7 @@ impl PoeWealthApp {
         if self.game_mode != mode {
             self.game_mode = mode;
             self.window_geom.game_mode = mode;
+            self.handle.set_active_game_mode(mode);
             self.window_geom_dirty = true;
             self.last_window_change = Instant::now();
             self.char_picker_open = false;

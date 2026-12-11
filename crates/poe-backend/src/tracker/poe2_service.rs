@@ -175,7 +175,9 @@ impl TrackerRuntime {
                     }
                 }
                 drop(g);
-                if switched_poe2_league {
+                if switched_poe2_league
+                    && self.handle.active_game_mode() == crate::config::GameMode::Poe2
+                {
                     let _ = self.handle
                         .cmd_tx
                         .send(TrackerCommand::RefreshPoe2Prices { force: false });
@@ -482,20 +484,34 @@ impl TrackerRuntime {
             self.handle.request_repaint();
         }
         TrackerCommand::RefreshPoe2Prices { force } => {
-            let (req_league, resolved_league, already_loading) = {
+            let (req_league, resolved_league, already_loading, prev_loaded_table) = {
                 let g = self.handle.state.lock();
                 let resolved = resolve_poe2_pricing_league(
                     &g.config.poe2_league,
                     &g.poe2_league_catalog,
                 );
+                let prev = (g.poe2_prices.total_entries > 0
+                    && g.poe2_prices.league.eq_ignore_ascii_case(&resolved))
+                .then(|| (*g.poe2_prices).clone());
                 (
                     g.config.poe2_league.clone(),
                     resolved,
                     g.poe2_prices_loading,
+                    prev,
                 )
             };
             if already_loading {
                 return;
+            }
+            if force {
+                if let Some((ref last_lg, last_at)) = self.last_poe2_price_check {
+                    if last_lg.eq_ignore_ascii_case(&resolved_league)
+                        && last_at.elapsed() < std::time::Duration::from_secs(45)
+                        && prev_loaded_table.is_some()
+                    {
+                        return;
+                    }
+                }
             }
             if !force {
                 if let Some(cached) = Poe2PriceTable::load_cached(&resolved_league, 25)
@@ -533,6 +549,8 @@ impl TrackerRuntime {
 
             let http_c = self.http_pool.clone();
             let tx = self.handle.cmd_tx.clone();
+            let prev_for_etag = prev_loaded_table
+                .or_else(|| Poe2PriceTable::load_any_cached(&resolved_league));
             tokio::spawn(async move {
                 let fallback_perm = if resolved_league.to_ascii_lowercase().starts_with("hc ")
                     || resolved_league.to_ascii_lowercase().contains("hardcore")
@@ -541,18 +559,24 @@ impl TrackerRuntime {
                 } else {
                     "Standard"
                 };
-                let res = match Poe2PriceTable::fetch_live_with_client(
+                let res = match Poe2PriceTable::refresh_live_with_client(
                     &http_c,
                     &resolved_league,
+                    prev_for_etag.as_ref(),
                 )
                 .await
                 {
                     Ok(t) if t.total_entries > 0 => Ok(Box::new(t)),
                     _ if !resolved_league.eq_ignore_ascii_case(fallback_perm) => {
-                        Poe2PriceTable::fetch_live_with_client(&http_c, fallback_perm)
-                            .await
-                            .map(Box::new)
-                            .map_err(|e| format!("{e:#}"))
+                        let perm_prev = Poe2PriceTable::load_any_cached(fallback_perm);
+                        Poe2PriceTable::refresh_live_with_client(
+                            &http_c,
+                            fallback_perm,
+                            perm_prev.as_ref(),
+                        )
+                        .await
+                        .map(Box::new)
+                        .map_err(|e| format!("{e:#}"))
                     }
                     Ok(t) => Ok(Box::new(t)),
                     Err(e) => Err(format!("{e:#}")),
@@ -567,6 +591,12 @@ impl TrackerRuntime {
             requested_league,
             result,
         } => {
+            if let Ok(ref t) = result {
+                if t.total_entries > 0 {
+                    self.last_poe2_price_check =
+                        Some((t.league.clone(), std::time::Instant::now()));
+                }
+            }
             let stale_ids = {
                 let mut g = self.handle.state.lock();
                 g.poe2_prices_loading = false;

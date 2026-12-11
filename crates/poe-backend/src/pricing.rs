@@ -39,6 +39,9 @@ pub struct PriceTable {
     /// `lowercased_name -> (raw_api_chaos, reason)`.
     #[serde(default)]
     pub vendor_clamps: HashMap<String, (f64, String)>,
+    /// HTTP `ETag` returned by `poewealth.cc/api/economy/v1/poe1/prices/{slug}` for 0-byte `304` revalidation.
+    #[serde(default)]
+    pub etag: Option<String>,
     pub total_entries: usize,
     /// Precomputed sorted currency names so UI dropdowns never re-scan 60k entries per frame.
     #[serde(skip)]
@@ -361,6 +364,7 @@ impl Default for PriceTable {
             currency_icons: HashMap::new(),
             graph_slots: HashMap::new(),
             vendor_clamps: HashMap::new(),
+            etag: None,
             total_entries: 0,
             cached_currency_names: Vec::new(),
             cached_graph_horizon: None,
@@ -420,13 +424,108 @@ impl PriceTable {
         Some(table)
     }
 
+    /// Loads a cached price table from disk regardless of age (strictly for `ETag` / `304` revalidation).
+    pub fn load_any_cached(league: &str) -> Option<Self> {
+        let mut table: Self = crate::http_util::read_cache_json_sync(&price_cache_path(league))?;
+        if table.schema_v < CURRENT_PRICE_CACHE_SCHEMA_V
+            || table.currency_icons.is_empty()
+            || table.total_entries == 0
+        {
+            return None;
+        }
+        table
+            .by_name
+            .retain(|k, _| !crate::poe_api::is_ignored_scroll_name(k));
+        table.cached_currency_names =
+            Self::compute_currency_names(&table.by_name, table.divine_chaos);
+        table.cached_graph_horizon = Some(Self::compute_graph_horizon(&table.by_name));
+        Some(table)
+    }
+
     pub fn save_cache(&self) {
         crate::http_util::write_cache_json_sync(&price_cache_path(&self.league), self);
     }
 
-    /// Fetches `dense/overviews` and `exchange/current/overview?type=Currency` concurrently over
-    /// a shared persistent `reqwest::Client` connection pool.
+    /// Fetches PoE 1 prices preferring the pre-compressed `poewealth.cc/api/economy/v1` cache
+    /// with conditional `If-None-Match` (`304 Not Modified`), automatically falling back to
+    /// direct `poe.ninja` endpoints for Private Leagues or if the cache endpoint is unreachable.
+    pub async fn refresh_live_with_client(
+        client: &reqwest::Client,
+        league: &str,
+        prev_cached: Option<&Self>,
+    ) -> Result<Self> {
+        if let Some(min_ver) = crate::http_util::economy_upgrade_required() {
+            return Err(crate::http_util::economy_upgrade_required_error(&min_ver));
+        }
+        if !is_private_league(league) {
+            #[derive(Deserialize)]
+            struct Poe1EconomyBundleWire {
+                #[serde(default)]
+                league: String,
+                dense: DenseOverviewsRoot,
+                #[serde(default)]
+                currency_icons: HashMap<String, String>,
+            }
+            let slug = poe_core::league::league_slug(league);
+            if !slug.is_empty() {
+                let url = format!(
+                    "{}/poe1/prices/{slug}",
+                    poe_core::league::POEWEALTH_ECONOMY_API_BASE
+                );
+                let prev_etag = prev_cached
+                    .filter(|t| t.league.eq_ignore_ascii_case(league))
+                    .and_then(|t| t.etag.as_deref());
+                match crate::http_util::get_json_conditional::<Poe1EconomyBundleWire>(
+                    client,
+                    &url,
+                    prev_etag,
+                    std::time::Duration::from_secs(18),
+                )
+                .await
+                {
+                    Ok(crate::http_util::ConditionalJson::NotModified) => {
+                        if let Some(prev) = prev_cached {
+                            let mut refreshed = prev.clone();
+                            refreshed.fetched_at = Utc::now();
+                            refreshed.save_cache();
+                            return Ok(refreshed);
+                        }
+                    }
+                    Ok(crate::http_util::ConditionalJson::Fresh { value, etag }) => {
+                        let resolved_name = if value.league.trim().is_empty() {
+                            league
+                        } else {
+                            value.league.trim()
+                        };
+                        let mut table = Self::from_dense_root(resolved_name, value.dense);
+                        table.currency_icons = value.currency_icons;
+                        table.etag = etag;
+                        if table.total_entries > 0 {
+                            table.save_cache();
+                            return Ok(table);
+                        }
+                    }
+                    Ok(crate::http_util::ConditionalJson::UpgradeRequired { min_version }) => {
+                        return Err(crate::http_util::economy_upgrade_required_error(
+                            min_version.as_deref().unwrap_or("latest"),
+                        ));
+                    }
+                    Err(_) => {
+                        // Fall through cleanly to direct poe.ninja fallback.
+                    }
+                }
+            }
+        }
+        Self::fetch_live_direct_with_client(client, league).await
+    }
+
     pub async fn fetch_live_with_client(client: &reqwest::Client, league: &str) -> Result<Self> {
+        let disk_prev = Self::load_any_cached(league);
+        Self::refresh_live_with_client(client, league, disk_prev.as_ref()).await
+    }
+
+    /// Direct upstream fallback: fetches `dense/overviews` and icon overviews from `poe.ninja`.
+    async fn fetch_live_direct_with_client(client: &reqwest::Client, league: &str) -> Result<Self> {
         let enc_league = urlencoding::encode(league.trim());
         let url = format!(
             "https://poe.ninja/poe1/api/economy/current/dense/overviews?league={enc_league}&language=en"
@@ -635,6 +734,7 @@ impl PriceTable {
             currency_icons: HashMap::new(),
             graph_slots,
             vendor_clamps,
+            etag: None,
             total_entries,
             cached_currency_names,
             cached_graph_horizon,
@@ -1343,9 +1443,27 @@ use crate::leagues::{
     permanent_league_rank,
 };
 
-/// Fetches both `poe.ninja` economy state and GGG's official active leagues list in parallel
+/// Fetches both `poe.ninja` economy state and GGG's official active leagues list
+/// (preferring the unified `poewealth.cc/api/economy/v1/leagues` cache with direct upstream fallback)
 /// so Trade, Hardcore, SSF, Ruthless, Standard, and outdated classification are all accurate.
 pub async fn fetch_league_catalog_with_client(client: &reqwest::Client) -> Result<LeagueCatalog> {
+    if let Some(bundle) = crate::http_util::fetch_cached_leagues_bundle(client).await {
+        if !bundle.poe1.ninja_economy.is_empty() || !bundle.poe1.official_active.is_empty() {
+            let current_challenge = bundle.poe1.current_challenge.or_else(|| {
+                detect_current_challenge_name(
+                    &bundle.poe1.ninja_economy,
+                    &bundle.poe1.official_active,
+                )
+            });
+            return Ok(LeagueCatalog {
+                current_challenge,
+                official_active: bundle.poe1.official_active,
+                ninja_economy: bundle.poe1.ninja_economy,
+                ninja_old_economy: bundle.poe1.ninja_old_economy,
+            });
+        }
+    }
+
     let ninja_fut = async {
         let resp = client
             .get("https://poe.ninja/poe1/api/data/index-state")

@@ -301,61 +301,101 @@ impl TradePriceClient {
                         .then_some(UniqueRollIndex { by_name: cached.by_name })
                 },
                 |cache_p| async move {
-                    let fetch_cat = |cat: &'static str| {
-                        let url = format!(
-                            "https://poe.ninja/poe1/api/economy/stash/current/item/overview?league={}&type={}",
-                            urlencoding::encode(&league),
-                            cat
-                        );
-                        let nc = ninja_client.clone();
-                        async move {
-                            let resp = nc.get(&url).header("Accept", "application/json").send().await.ok()?;
-                            resp.status().is_success().then_some(resp)?.json::<serde_json::Value>().await.ok()
+                    #[derive(Deserialize)]
+                    struct CachedUniqueRollsWire {
+                        #[serde(default)]
+                        by_name: HashMap<String, Vec<String>>,
+                    }
+
+                    let mut by_name: HashMap<String, Vec<UniqueModRange>> = HashMap::new();
+                    let insert_mod_text = |entry_vec: &mut Vec<UniqueModRange>, txt: &str| {
+                        if let Some(parsed) = parse_unique_mod_range(txt) {
+                            if let Some(existing) = entry_vec
+                                .iter_mut()
+                                .find(|e| e.template == parsed.template)
+                            {
+                                if existing.is_constant && !parsed.is_constant {
+                                    *existing = parsed;
+                                } else if !existing.is_constant && !parsed.is_constant {
+                                    existing.min = existing.min.min(parsed.min);
+                                    existing.max = existing.max.max(parsed.max);
+                                }
+                            } else {
+                                entry_vec.push(parsed);
+                            }
                         }
                     };
-                    let (r1, r2, r3, r4, r5) = tokio::join!(
-                        fetch_cat("UniqueWeapon"),
-                        fetch_cat("UniqueArmour"),
-                        fetch_cat("UniqueAccessory"),
-                        fetch_cat("UniqueFlask"),
-                        fetch_cat("UniqueJewel"),
+
+                    // 1. Prefer single pre-compressed poewealth.cc cache endpoint (1 call/24h instead of 5)
+                    let cache_url = format!(
+                        "{}/poe1/unique-rolls",
+                        poe_core::league::POEWEALTH_ECONOMY_API_BASE
                     );
-                    let mut by_name: HashMap<String, Vec<UniqueModRange>> = HashMap::new();
-                    for root in [r1, r2, r3, r4, r5].into_iter().flatten() {
-                        let Some(lines) = root.arr_field("lines") else {
-                            continue;
-                        };
-                        for line in lines {
-                            let Some(name) = line.str_field("name") else {
-                                continue;
-                            };
-                            let key = name.trim().to_ascii_lowercase();
-                            if key.is_empty() {
+                    if let Ok(crate::http_util::ConditionalJson::Fresh { value, .. }) =
+                        crate::http_util::get_json_conditional::<CachedUniqueRollsWire>(
+                            &ninja_client,
+                            &cache_url,
+                            None,
+                            Duration::from_secs(15),
+                        )
+                        .await
+                    {
+                        for (key, texts) in value.by_name {
+                            let k = key.trim().to_ascii_lowercase();
+                            if k.is_empty() {
                                 continue;
                             }
-                            let entry_vec = by_name.entry(key).or_default();
-                            for field in ["explicitModifiers", "implicitModifiers"] {
-                                let Some(arr) = line.arr_field(field) else {
+                            let entry_vec = by_name.entry(k).or_default();
+                            for txt in texts {
+                                insert_mod_text(entry_vec, &txt);
+                            }
+                        }
+                    }
+
+                    // 2. Fallback to direct poe.ninja 5-category fetch only if cache endpoint is unavailable
+                    //    (never fall back if poewealth.cc flagged this client build as requiring an upgrade)
+                    if by_name.is_empty() && crate::http_util::economy_upgrade_required().is_none() {
+                        let fetch_cat = |cat: &'static str| {
+                            let url = format!(
+                                "https://poe.ninja/poe1/api/economy/stash/current/item/overview?league={}&type={}",
+                                urlencoding::encode(&league),
+                                cat
+                            );
+                            let nc = ninja_client.clone();
+                            async move {
+                                let resp = nc.get(&url).header("Accept", "application/json").send().await.ok()?;
+                                resp.status().is_success().then_some(resp)?.json::<serde_json::Value>().await.ok()
+                            }
+                        };
+                        let (r1, r2, r3, r4, r5) = tokio::join!(
+                            fetch_cat("UniqueWeapon"),
+                            fetch_cat("UniqueArmour"),
+                            fetch_cat("UniqueAccessory"),
+                            fetch_cat("UniqueFlask"),
+                            fetch_cat("UniqueJewel"),
+                        );
+                        for root in [r1, r2, r3, r4, r5].into_iter().flatten() {
+                            let Some(lines) = root.arr_field("lines") else {
+                                continue;
+                            };
+                            for line in lines {
+                                let Some(name) = line.str_field("name") else {
                                     continue;
                                 };
-                                for m in arr {
-                                    let Some(txt) = m.str_field("text") else {
+                                let key = name.trim().to_ascii_lowercase();
+                                if key.is_empty() {
+                                    continue;
+                                }
+                                let entry_vec = by_name.entry(key).or_default();
+                                for field in ["explicitModifiers", "implicitModifiers"] {
+                                    let Some(arr) = line.arr_field(field) else {
                                         continue;
                                     };
-                                    if let Some(parsed) = parse_unique_mod_range(txt) {
-                                        if let Some(existing) = entry_vec
-                                            .iter_mut()
-                                            .find(|e| e.template == parsed.template)
-                                        {
-                                            if existing.is_constant && !parsed.is_constant {
-                                                *existing = parsed;
-                                            } else if !existing.is_constant && !parsed.is_constant {
-                                                existing.min = existing.min.min(parsed.min);
-                                                existing.max = existing.max.max(parsed.max);
-                                            }
-                                        } else {
-                                            entry_vec.push(parsed);
-                                        }
+                                    for m in arr {
+                                        let Some(txt) = m.str_field("text") else {
+                                            continue;
+                                        };
+                                        insert_mod_text(entry_vec, txt);
                                     }
                                 }
                             }

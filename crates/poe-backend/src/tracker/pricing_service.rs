@@ -3,8 +3,9 @@
 use anyhow::Result;
 use chrono::Utc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use crate::config::save_config;
+use crate::config::{save_config, GameMode};
 use crate::pricing::{
     build_sorted_league_list, is_private_league, resolve_pricing_league, PriceTable,
 };
@@ -44,12 +45,13 @@ impl TrackerRuntime {
                     (need_prices, resolved)
                 };
                 self.handle.request_repaint();
-                if need_price_refresh {
+                if self.handle.active_game_mode() == GameMode::Poe1 && need_price_refresh {
                     let _ = self.handle
                         .cmd_tx
                         .send(TrackerCommand::RefreshPrices { force: false });
                 }
-                if !self.unique_rolls_fetching
+                if self.handle.active_game_mode() == GameMode::Poe1
+                    && !self.unique_rolls_fetching
                     && self.unique_rolls.by_name.is_empty()
                     && !UniqueRollIndex::is_cache_fresh()
                 {
@@ -84,6 +86,22 @@ impl TrackerRuntime {
                 fallback_price_league.as_str()
             };
             self.mins_since_price_refresh = 0;
+
+            if force {
+                if let Some((ref last_lg, last_at)) = self.last_poe1_price_check {
+                    if last_lg.eq_ignore_ascii_case(primary_cache_key)
+                        && last_at.elapsed() < Duration::from_secs(45)
+                    {
+                        let mut g = self.handle.state.lock();
+                        if g.prices.total_entries > 0 {
+                            g.next_price_refresh_at = (price_mins > 0).then(|| {
+                                Utc::now() + chrono::Duration::minutes(price_mins as i64)
+                            });
+                            return;
+                        }
+                    }
+                }
+            }
 
             if !force {
                 let cached_opt = PriceTable::load_cached(primary_cache_key, 25)
@@ -123,6 +141,19 @@ impl TrackerRuntime {
                 }
             }
 
+            // Supply currently loaded / disk-cached table so poewealth.cc returns 0-byte 304
+            // Not Modified whenever prices have not changed since the last fetch.
+            let prev_for_fallback: Option<PriceTable> = {
+                let g = self.handle.state.lock();
+                if g.prices.total_entries > 0
+                    && g.prices.league.eq_ignore_ascii_case(&fallback_price_league)
+                {
+                    Some((*g.prices).clone())
+                } else {
+                    PriceTable::load_any_cached(&fallback_price_league)
+                }
+            };
+
             // For Private Leagues, try their own poe.ninja economy first; if poe.ninja
             // doesn't index that private league (0 entries), fall back cleanly to the
             // parent regular trade league so valuation still works!
@@ -133,7 +164,7 @@ impl TrackerRuntime {
                     Some(format!("Fetching poe.ninja prices for {league}...")),
                 );
                 if let Ok(pl_table) =
-                    PriceTable::fetch_live_with_client(&self.http_pool, &league).await
+                    PriceTable::refresh_live_with_client(&self.http_pool, &league, None).await
                 {
                     if pl_table.total_entries > 0 {
                         live_result = Some(Ok(pl_table));
@@ -149,9 +180,10 @@ impl TrackerRuntime {
                             "Fetching poe.ninja prices for {fallback_price_league}..."
                         )),
                     );
-                    PriceTable::fetch_live_with_client(
+                    PriceTable::refresh_live_with_client(
                         &self.http_pool,
                         &fallback_price_league,
+                        prev_for_fallback.as_ref(),
                     )
                     .await
                 }
@@ -159,6 +191,8 @@ impl TrackerRuntime {
 
             match final_res {
                 Ok(table) => {
+                    self.last_poe1_price_check =
+                        Some((primary_cache_key.to_string(), Instant::now()));
                     let mut g = self.handle.state.lock();
                     g.status_banner = if table.league.eq_ignore_ascii_case(&league) {
                         format!(

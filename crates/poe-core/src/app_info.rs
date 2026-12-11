@@ -14,7 +14,7 @@ pub const APP_REPO_URL: &str = env!("CARGO_PKG_REPOSITORY");
 pub const APP_PRIVACY_URL: &str = "https://github.com/dwea0935/PoE-Wealth/blob/main/PRIVACY.md";
 pub const APP_CODE_SIGNING_URL: &str =
     "https://github.com/dwea0935/PoE-Wealth/blob/main/CODE_SIGNING.md";
-pub const PRIVACY_EFFECTIVE_DATE: &str = "2026-12-10";
+pub const PRIVACY_EFFECTIVE_DATE: &str = "2026-12-11";
 
 /// Build-time git and target metadata injected solely by the thin root binary crate (`poe-wealth`)
 /// so git commits never invalidate compilation of workspace library crates.
@@ -46,6 +46,23 @@ pub struct ChangelogEntry {
 }
 
 pub const CHANGELOG: &[ChangelogEntry] = &[
+    ChangelogEntry {
+        version: "1.3.6",
+        date: "2026-12-11",
+        title: "Shared Economy Cache Pipeline, Brotli + ETag Revalidation & Baseline Version Policy",
+        changes: &[
+            "Moved scheduled Path of Exile 1 and 2 economy polling off individual desktop clients onto a read-only pre-compressed cache at poewealth.cc/api/economy/v1 (backed by Cloudflare edge caching), reducing per-user market traffic from ~324 direct upstream calls/hr down to 1 single Brotli bundle every 15 minutes (often 0-byte 304 Not Modified). Upgrading from v1.3.5 or earlier is strongly recommended.",
+            "Added active-game-only startup and background price refreshes: PoE Wealth now refreshes only whichever game (PoE 1 or PoE 2) is currently open and lazy-loads the other game on switch, with default refresh cadence tuned to 15 minutes, per-session startup jitter, and a 45-second manual refresh cooldown.",
+            "Split PoE 2 Trade static icon metadata into a 24-hour local disk cache instead of re-downloading it on every refresh, and collapsed PoE 1 Unique roll range lookups from 5 upstream calls down to 1 cached request per 24 hours.",
+            "Added X-PoEWealth-Version client headers, HTTP 426 Upgrade Required handling, and server-advertised min_supported_version gating (baseline v1.3.6) so obsolete future builds pause background polling cleanly instead of falling back to direct poe.ninja requests.",
+            "Updated HTTP User-Agent strings with project contact info per poe.ninja guidelines and updated the Privacy Policy to document the read-only public economy cache (zero account credentials, stash contents, or screenshots ever touch poewealth.cc).",
+        ],
+        technical_review: &[
+            "Three-layer read-only cache pipeline: poewealth.cc polls poe.ninja, poe.ninja/poe2, poe2scout, and GGG public league/static catalogs via a single background Tokio worker using conditional If-None-Match ETags, pre-compresses both Brotli and Gzip blobs once into RAM, and serves zero-copy Bytes behind Cloudflare Smart Tiered Caching (with automatic direct upstream fallback for Private Leagues or origin outages).",
+            "Zero-byte ETag revalidation & Brotli transport: Enabled reqwest brotli decoding, persisted per-league ETags alongside local disk price tables and poe2_static_cache.json, and added If-None-Match caching to poewealth.cc/api/latest.json update checks.",
+            "Forward-compatible baseline version gate: Embedded min_supported_version inside cached /api/economy/v1/leagues and /api/latest.json responses (avoiding CDN cache fragmentation) paired with X-PoEWealth-Version request headers for optional Cloudflare WAF 426 enforcement, ensuring gated builds never fall back to direct upstream polling.",
+        ],
+    },
     ChangelogEntry {
         version: "1.3.5",
         date: "2026-12-11",
@@ -476,7 +493,8 @@ pub const PRIVACY_POLICY_SECTIONS: &[PolicySection] = &[
         heading: "2. Outbound Network Requests",
         bullets: &[
             "Grinding Gear Games (pathofexile.com, api.pathofexile.com): PoE 1 login, leagues, characters, stash tabs, and Trade API queries (/api/trade*, /api/trade2*) using POESESSID strictly for pathofexile.com while obeying X-Rate-Limit headers.",
-            "poe.ninja & poe2scout (poe.ninja, poe2scout.com): public, unauthenticated PoE 1 & 2 league pricing, currency rates, and price history. Zero credentials or account names are sent.",
+            "PoE Wealth Economy Cache (poewealth.cc/api/economy/*): read-only, unauthenticated public economy price bundles cached from poe.ninja and poe2scout (per poe.ninja's API caching guidelines) using conditional ETag requests. Zero account names, credentials, stash contents, or screenshots are ever sent.",
+            "poe.ninja & poe2scout (poe.ninja, poe2scout.com): public, unauthenticated PoE 1 & 2 item price history and automatic fallback pricing when a private league or cache bundle is unavailable. Zero credentials or account names are sent.",
             "PoEDB, PoE2DB, PoE CDN & Wiki (poedb.tw, poe2db.tw, cdn.poedb.tw, web.poecdn.com, poewiki.net): public item tooltips, stash icons, HD art, and Divination Card frames cached locally.",
             "Optional update checks (manual or opt-in) fetch public metadata from poewealth.cc/api/latest.json or github.com with zero credentials; external links open in your browser only when clicked.",
         ],
@@ -531,19 +549,19 @@ pub const CODE_SIGNING_SECTIONS: &[PolicySection] = &[
     },
 ];
 
-/// Standard HTTP User-Agent sent to poe.ninja, PoE CDN, and poedb.tw.
+/// Standard HTTP User-Agent sent to poewealth.cc, poe.ninja, poe2scout, PoE CDN, and poedb.tw.
 #[cfg(target_os = "windows")]
 pub const USER_AGENT: &str = concat!(
     "PoE-Wealth/",
     env!("CARGO_PKG_VERSION"),
-    " (developed by Dwea; Windows)"
+    " (+https://poewealth.cc; contact: dwea@poewealth.cc; Windows)"
 );
 
 #[cfg(not(target_os = "windows"))]
 pub const USER_AGENT: &str = concat!(
     "PoE-Wealth/",
     env!("CARGO_PKG_VERSION"),
-    " (developed by Dwea; Linux Wayland)"
+    " (+https://poewealth.cc; contact: dwea@poewealth.cc; Linux)"
 );
 
 /// GGG-compliant User-Agent header for Path of Exile stash & character endpoints.
@@ -601,12 +619,13 @@ mod tests {
         assert_eq!(APP_NAME, "PoE Wealth");
         assert_eq!(APP_DEVELOPER, "Dwea");
         assert_eq!(APP_ID, "local.poe.wealth");
-        assert_eq!(APP_VERSION, "1.3.5");
+        assert_eq!(APP_VERSION, "1.3.6");
         assert!(APP_REPO_URL.contains("PoE-Wealth"));
         assert!(APP_PRIVACY_URL.ends_with("/PRIVACY.md"));
         assert!(APP_CODE_SIGNING_URL.ends_with("/CODE_SIGNING.md"));
         assert!(!CHANGELOG.is_empty());
         assert_eq!(CHANGELOG[0].version, APP_VERSION);
+        assert!(CHANGELOG.iter().any(|c| c.version == "1.3.5"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.3.4"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.3.2"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.3.0"));

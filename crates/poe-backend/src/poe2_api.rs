@@ -158,8 +158,18 @@ pub fn parse_poe2_ninja_index_leagues(body: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// Fetches public live PoE 2 leagues from GGG Trade 2 and `poe.ninja/poe2` over the shared HTTP pool.
+/// Fetches public live PoE 2 leagues preferring the unified `poewealth.cc/api/economy/v1/leagues`
+/// cache, falling back directly to GGG Trade 2 and `poe.ninja/poe2` if unavailable.
 pub async fn fetch_poe2_public_leagues(client: &reqwest::Client) -> Result<Poe2LeagueCatalog> {
+    if let Some(bundle) = crate::http_util::fetch_cached_leagues_bundle(client).await {
+        if !bundle.poe2.all_leagues.is_empty() {
+            return Ok(Poe2LeagueCatalog {
+                current_challenge: bundle.poe2.current_challenge,
+                all_leagues: bundle.poe2.all_leagues,
+            });
+        }
+    }
+
     let trade_fut = async {
         let resp = client
             .get(GGG_TRADE2_LEAGUES_URL)

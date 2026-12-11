@@ -2,18 +2,62 @@
 //! and single-flight async disk-cache helpers used across PoE 1 and PoE 2 backend clients.
 
 use anyhow::{bail, Context, Result};
-use serde::de::DeserializeOwned;
-use serde::Serialize;
+use chrono::{DateTime, Utc};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::{Mutex, RwLock};
 
-use crate::app_info::GGG_USER_AGENT;
-use crate::config::atomic_write_cache_bytes;
+use crate::app_info::{APP_VERSION, GGG_USER_AGENT, USER_AGENT};
+use crate::config::{atomic_write_cache_bytes, leagues_cache_path};
 use crate::rate_limit::GggRateLimiter;
+use poe_core::league::POEWEALTH_ECONOMY_API_BASE;
+
+pub const CLIENT_VERSION_HEADER: &str = "X-PoEWealth-Version";
+
+static ECONOMY_UPGRADE_REQUIRED: OnceLock<parking_lot::Mutex<Option<String>>> = OnceLock::new();
+
+/// Records that `poewealth.cc` requires a newer client version (`min_ver`) for live economy sync.
+/// Once set, live economy callers stop polling and never fall back to hammering `poe.ninja`.
+pub fn record_economy_upgrade_required(min_ver: &str) {
+    let clean = min_ver.trim().trim_start_matches('v').to_string();
+    let slot = ECONOMY_UPGRADE_REQUIRED.get_or_init(|| parking_lot::Mutex::new(None));
+    *slot.lock() = Some(if clean.is_empty() {
+        "latest".to_string()
+    } else {
+        clean
+    });
+}
+
+/// Checks a server-advertised `min_supported_version` against the compiled `APP_VERSION`
+/// and trips the upgrade gate if this binary is older than the baseline.
+pub fn enforce_min_supported_version(min_ver: Option<&str>) -> bool {
+    let Some(min_s) = min_ver.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if crate::updater::is_newer_version(min_s, APP_VERSION) {
+        record_economy_upgrade_required(min_s);
+        true
+    } else {
+        false
+    }
+}
+
+/// Returns `Some(min_version)` if `poewealth.cc` has flagged this client build as obsolete.
+pub fn economy_upgrade_required() -> Option<String> {
+    ECONOMY_UPGRADE_REQUIRED
+        .get()
+        .and_then(|m| m.lock().clone())
+}
+
+pub fn economy_upgrade_required_error(min_ver: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Update required: PoE Wealth v{min_ver}+ is required for live market prices. Open Settings -> Check for Updates."
+    )
+}
 
 /// Normalizes a PoE CDN asset URL (handling protocol-relative, root-relative, and bare paths).
 pub fn normalize_poecdn_url(raw: &str) -> String {
@@ -248,5 +292,180 @@ impl<T> AsyncDiskCache<T> {
             *self.slot.write().await = Some(Arc::clone(&arc_val));
         }
         Ok(arc_val)
+    }
+}
+
+/// Outcome of a conditional HTTP `GET` carrying `If-None-Match` and `X-PoEWealth-Version`.
+#[derive(Debug, Clone)]
+pub enum ConditionalJson<T> {
+    Fresh { value: T, etag: Option<String> },
+    NotModified,
+    UpgradeRequired { min_version: Option<String> },
+}
+
+/// Fetches JSON over HTTPS with `X-PoEWealth-Version` and optional `If-None-Match` (`ETag`).
+/// Returns `Ok(ConditionalJson::NotModified)` on HTTP 304 without downloading a body, and
+/// `Ok(ConditionalJson::UpgradeRequired)` on HTTP 426 so callers do not fall back to upstream.
+pub async fn get_json_conditional<T: DeserializeOwned>(
+    client: &reqwest::Client,
+    url: &str,
+    prev_etag: Option<&str>,
+    timeout: Duration,
+) -> Result<ConditionalJson<T>> {
+    let mut req = client
+        .get(url)
+        .header("User-Agent", USER_AGENT)
+        .header(CLIENT_VERSION_HEADER, APP_VERSION)
+        .header("Accept", "application/json")
+        .timeout(timeout);
+    if let Some(tag) = prev_etag.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header("If-None-Match", tag);
+    }
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("HTTP GET failed for {url}"))?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_MODIFIED {
+        return Ok(ConditionalJson::NotModified);
+    }
+    if status == reqwest::StatusCode::UPGRADE_REQUIRED {
+        let min_version = resp
+            .headers()
+            .get("x-min-supported-version")
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+        record_economy_upgrade_required(min_version.as_deref().unwrap_or("latest"));
+        return Ok(ConditionalJson::UpgradeRequired { min_version });
+    }
+    if !status.is_success() {
+        bail!("HTTP {} from {url}", status.as_u16());
+    }
+    let etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+    let value = resp
+        .json::<T>()
+        .await
+        .with_context(|| format!("Invalid JSON from {url}"))?;
+    Ok(ConditionalJson::Fresh { value, etag })
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EconomyLeaguesPoe1Wire {
+    #[serde(default)]
+    pub current_challenge: Option<String>,
+    #[serde(default)]
+    pub official_active: Vec<String>,
+    #[serde(default)]
+    pub ninja_economy: Vec<String>,
+    #[serde(default)]
+    pub ninja_old_economy: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EconomyLeaguesPoe2Wire {
+    #[serde(default)]
+    pub current_challenge: Option<String>,
+    #[serde(default)]
+    pub all_leagues: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EconomyLeaguesBundle {
+    #[serde(default)]
+    pub schema_v: u8,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub min_supported_version: Option<String>,
+    #[serde(default)]
+    pub poe1: EconomyLeaguesPoe1Wire,
+    #[serde(default)]
+    pub poe2: EconomyLeaguesPoe2Wire,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DiskLeaguesCache {
+    fetched_at: DateTime<Utc>,
+    #[serde(default)]
+    etag: Option<String>,
+    bundle: EconomyLeaguesBundle,
+}
+
+static LEAGUES_FETCH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+/// Loads or refreshes the unified PoE 1 + PoE 2 public league catalog from
+/// `https://poewealth.cc/api/economy/v1/leagues` with a 20-minute local disk cache and `ETag`
+/// revalidation (1 tiny single-flight call shared across both games).
+pub async fn fetch_cached_leagues_bundle(
+    client: &reqwest::Client,
+) -> Option<EconomyLeaguesBundle> {
+    let lock = LEAGUES_FETCH_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().await;
+
+    let path = leagues_cache_path();
+    let disk: Option<DiskLeaguesCache> = read_cache_json_sync(&path);
+    if let Some(ref cached) = disk {
+        enforce_min_supported_version(cached.bundle.min_supported_version.as_deref());
+        let age_mins = Utc::now().signed_duration_since(cached.fetched_at).num_minutes();
+        if (0..=20).contains(&age_mins) && !cached.bundle.poe1.ninja_economy.is_empty() {
+            return Some(cached.bundle.clone());
+        }
+    }
+
+    let url = format!("{POEWEALTH_ECONOMY_API_BASE}/leagues");
+    let prev_etag = disk.as_ref().and_then(|d| d.etag.as_deref());
+    match get_json_conditional::<EconomyLeaguesBundle>(
+        client,
+        &url,
+        prev_etag,
+        Duration::from_secs(12),
+    )
+    .await
+    {
+        Ok(ConditionalJson::Fresh { value, etag }) => {
+            enforce_min_supported_version(value.min_supported_version.as_deref());
+            let record = DiskLeaguesCache {
+                fetched_at: Utc::now(),
+                etag,
+                bundle: value.clone(),
+            };
+            write_cache_json_async(path, &record).await;
+            Some(value)
+        }
+        Ok(ConditionalJson::NotModified) => {
+            if let Some(mut cached) = disk {
+                enforce_min_supported_version(cached.bundle.min_supported_version.as_deref());
+                cached.fetched_at = Utc::now();
+                let bundle = cached.bundle.clone();
+                write_cache_json_async(path, &cached).await;
+                Some(bundle)
+            } else {
+                None
+            }
+        }
+        Ok(ConditionalJson::UpgradeRequired { .. }) => disk.map(|d| d.bundle),
+        Err(_) => disk.map(|d| d.bundle),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn economy_leagues_bundle_parses_min_supported_version() {
+        let raw = r#"{
+            "schema_v": 1,
+            "updated_at": "2026-12-11T15:00:00Z",
+            "min_supported_version": "1.3.6",
+            "poe1": {"current_challenge": "Covens", "official_active": [], "ninja_economy": ["Covens"], "ninja_old_economy": []},
+            "poe2": {"current_challenge": null, "all_leagues": ["Standard"]}
+        }"#;
+        let bundle: EconomyLeaguesBundle = serde_json::from_str(raw).unwrap();
+        assert_eq!(bundle.min_supported_version.as_deref(), Some("1.3.6"));
+        assert_eq!(CLIENT_VERSION_HEADER, "X-PoEWealth-Version");
     }
 }
