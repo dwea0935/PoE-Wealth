@@ -63,6 +63,7 @@ fn descriptor_cache() -> &'static parking_lot::Mutex<DescriptorCacheMap> {
 /// `Lineage Support`, and level-ambiguous `Uncut Gem` items).
 const STACKABLE_ECONOMY_CATEGORIES: &[&str] = &[
     "Currency",
+    "Forgemark",
     "Rune",
     "Soul Core",
     "Idol",
@@ -95,6 +96,7 @@ fn secondary_categories_for_tab_kind(tab_kind: &str) -> &'static [&'static str] 
     match tab_kind.trim() {
         // Currency tab has 14 generic bottom slots often holding Abyss bones, Splinters, Runes, Omens, etc.
         "Currency" => &[
+            "Forgemark",
             "Abyss",
             "Breach",
             "Delirium",
@@ -108,14 +110,15 @@ fn secondary_categories_for_tab_kind(tab_kind: &str) -> &'static [&'static str] 
             "Verisium",
             "Vaal",
         ],
-        "Socketables" | "Augment" => &["Vaal", "Currency", "Ritual", "Verisium"],
+        "Socketables" | "Augment" => &["Vaal", "Currency", "Ritual", "Verisium", "Forgemark"],
         "Delirium" => &["Fragment"],
         "Expedition" => &["Fragment", "Currency"],
         "Breach" => &["Fragment"],
         "Ritual" => &["Fragment"],
-        "Fragment" => &["Breach", "Delirium", "Ritual", "Expedition", "Verisium", "Currency"],
+        "Fragment" => &["Breach", "Delirium", "Ritual", "Expedition", "Verisium", "Forgemark", "Currency"],
         "Essence" => &[
             "Currency",
+            "Forgemark",
             "Abyss",
             "Breach",
             "Delirium",
@@ -149,6 +152,7 @@ pub(super) fn is_unstackable_tradeable_item(name: &str, _category: &str) -> bool
         return false;
     }
     lc.contains("reliquary key")
+        || lc == "cryptic key"
         || lc.contains("wombgift")
         || lc == "breachstone"
         || lc == "simulacrum"
@@ -230,6 +234,16 @@ fn infer_static_item_category(name_lower: &str) -> Option<&'static str> {
         || name_lower.contains("crest of ")
     {
         Some("Verisium")
+    } else if name_lower.contains("bloodvial")
+        || name_lower.contains("bloodstone")
+        || name_lower.ends_with(" iron")
+        || name_lower.ends_with(" copper")
+        || name_lower.ends_with(" hide")
+        || name_lower.ends_with(" leather")
+        || name_lower.ends_with(" gold")
+        || name_lower.ends_with(" silver")
+    {
+        Some("Forgemark")
     } else if name_lower.contains("expedition")
         || name_lower.contains(" flux")
         || name_lower.contains("'s saga")

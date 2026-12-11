@@ -8,7 +8,7 @@ pub struct GoalHistoryPoint {
     pub listing_count: u32,
 }
 
-pub const GOAL_TOOLTIP_REV: u32 = 3;
+pub const GOAL_TOOLTIP_REV: u32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackedGoal {
@@ -185,6 +185,9 @@ pub fn canonical_item_class(raw_cat: &str, reported_class: Option<u8>) -> u8 {
                 | "Idol"
                 | "Idols"
                 | "Verisium"
+                | "Forgemark"
+                | "Forgemarks"
+                | "Vaal"
         )
     {
         return 5;

@@ -34,6 +34,7 @@ pub fn poe2scout_unique_category(api_id: &str) -> Option<&'static str> {
 pub const POE2_NINJA_EXCHANGE_CATEGORIES: &[(&str, &str)] = &[
     ("Currency", "Currency"),
     ("Fragments", "Fragment"),
+    ("Forgemarks", "Forgemark"),
     ("Runes", "Rune"),
     ("SoulCores", "Soul Core"),
     ("Essences", "Essence"),
@@ -46,6 +47,7 @@ pub const POE2_NINJA_EXCHANGE_CATEGORIES: &[(&str, &str)] = &[
     ("Abyss", "Abyss"),
     ("Idols", "Idol"),
     ("Verisium", "Verisium"),
+    ("Vaal", "Vaal"),
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -355,6 +357,7 @@ fn map_trade2_static_group_category(group_id: &str, item_name: &str) -> &'static
     match group_id.trim() {
         "Currency" => "Currency",
         "Fragments" => "Fragment",
+        "Forgemarks" => "Forgemark",
         "Verisium" => "Verisium",
         "Runes" => "Rune",
         "Expedition" => "Expedition",
@@ -422,7 +425,7 @@ pub async fn load_or_fetch_poe2_static_catalog(
     let disk: Option<DiskPoe2StaticCache> = crate::http_util::read_cache_json_sync(&path);
     if let Some(ref cached) = disk {
         let age_h = Utc::now().signed_duration_since(cached.fetched_at).num_hours();
-        if (0..=24).contains(&age_h) && !cached.items.is_empty() {
+        if (0..=6).contains(&age_h) && !cached.items.is_empty() {
             return Some(cached.items.clone());
         }
     }
@@ -540,21 +543,20 @@ fn is_poe2_permanent_league(name: &str) -> bool {
 }
 
 /// Resolves the best `api.poe2scout.com` league for unique item pricing.
-/// Challenge leagues match directly; permanent leagues (`Standard`/`Hardcore`), which `poe2scout`
-/// does not index unique categories for, fall back to the active challenge league with matching
-/// hardcore polarity while preserving Divine ratios.
+/// Named challenge leagues strictly require an exact match so a newly launched league
+/// (e.g. `Conquerors of Wraeclast`) never inherits retired-league prices before `poe2scout`
+/// adds it. Permanent leagues (`Standard`/`Hardcore`), which `poe2scout` does not index
+/// unique categories for, fall back to the active challenge league with matching HC polarity.
 pub fn select_poe2scout_unique_league(
     requested: &str,
     leagues: &[Poe2ScoutLeague],
 ) -> Option<Poe2ScoutLeague> {
     let req = requested.trim();
     if !req.is_empty() && !is_poe2_permanent_league(req) {
-        if let Some(exact) = leagues
+        return leagues
             .iter()
-            .find(|l| l.value.eq_ignore_ascii_case(req) && l.divine_price > 0.0)
-        {
-            return Some(exact.clone());
-        }
+            .find(|l| l.value.eq_ignore_ascii_case(req))
+            .cloned();
     }
     let want_hc = is_poe2_hardcore_league(req);
     leagues
@@ -1466,6 +1468,7 @@ mod tests {
         assert_eq!(std_choice.value, "Forbidden Rites");
         let hc_choice = select_poe2scout_unique_league("Hardcore", &leagues).unwrap();
         assert_eq!(hc_choice.value, "HC Forbidden Rites");
+        assert!(select_poe2scout_unique_league("Conquerors of Wraeclast", &leagues).is_none());
 
         let uniques_json = r#"{
             "CurrentPage": 1,
