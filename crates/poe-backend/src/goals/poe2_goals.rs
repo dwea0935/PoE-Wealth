@@ -79,11 +79,11 @@ pub fn parse_poe2scout_daily_stats_history(body: &str, price_scale: f64) -> Vec<
         let Some(price) = row
             .get("Close")
             .and_then(|v| v.as_f64())
-            .filter(|v| v.is_finite() && *v > 0.0)
+            .filter(|v| v.is_finite() && *v > 0.0 && *v < crate::poe2_pricing::MAX_SANE_POE2_EXALTED_PRICE)
             .or_else(|| {
                 row.get("Average")
                     .and_then(|v| v.as_f64())
-                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .filter(|v| v.is_finite() && *v > 0.0 && *v < crate::poe2_pricing::MAX_SANE_POE2_EXALTED_PRICE)
             })
         else {
             continue;
@@ -129,7 +129,7 @@ pub fn parse_poe2scout_item_history(body: &str, price_scale: f64) -> Vec<GoalHis
         let Some(price) = row
             .get("Price")
             .and_then(|v| v.as_f64())
-            .filter(|v| v.is_finite() && *v > 0.0)
+            .filter(|v| v.is_finite() && *v > 0.0 && *v < crate::poe2_pricing::MAX_SANE_POE2_EXALTED_PRICE)
         else {
             continue;
         };

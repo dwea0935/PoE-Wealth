@@ -8,6 +8,10 @@ use crate::poe2_api::{is_private_poe2_league, Poe2LeagueCatalog};
 
 pub const CURRENT_POE2_PRICE_CACHE_SCHEMA_V: u8 = 3;
 pub const GGG_TRADE2_STATIC_URL: &str = "https://www.pathofexile.com/api/trade2/data/static";
+/// Rejects upstream overflow/sentinel prices (e.g. `poe2scout` emitting `i64::MAX` / `9.22e18`
+/// on newly launched leagues with `DivinePrice == 0`).
+pub const MAX_SANE_POE2_EXALTED_PRICE: f64 = 1e9;
+pub const MAX_SANE_POE2_DIVINE_PRICE: f64 = 1e7;
 pub use poe_core::league::POE2SCOUT_API_BASE;
 
 /// All live public `poe2scout` PoE 2 unique categories paired with canonical PoE category names
@@ -522,7 +526,7 @@ pub fn parse_poe2scout_leagues_json(body: &str) -> Result<Vec<Poe2ScoutLeague>> 
         let divine_price = row
             .get("DivinePrice")
             .and_then(|v| v.as_f64())
-            .filter(|v| v.is_finite() && *v > 0.0)
+            .filter(|v| v.is_finite() && *v > 0.0 && *v < MAX_SANE_POE2_EXALTED_PRICE)
             .unwrap_or(0.0);
         out.push(Poe2ScoutLeague {
             value,
@@ -639,7 +643,7 @@ pub fn parse_poe2scout_uniques_page(
         let current_ex = item
             .get("CurrentPrice")
             .and_then(|v| v.as_f64())
-            .filter(|v| v.is_finite() && *v > 0.0)
+            .filter(|v| v.is_finite() && *v > 0.0 && *v < MAX_SANE_POE2_EXALTED_PRICE)
             .unwrap_or(0.0);
         let divine_value = if current_ex > 0.0 && div_rate > 0.0 {
             current_ex / div_rate
@@ -662,7 +666,7 @@ pub fn parse_poe2scout_uniques_page(
                         let price = p
                             .get("Price")
                             .and_then(|v| v.as_f64())
-                            .filter(|v| v.is_finite() && *v > 0.0)?;
+                            .filter(|v| v.is_finite() && *v > 0.0 && *v < MAX_SANE_POE2_EXALTED_PRICE)?;
                         let ts = p.get("Time").and_then(|v| v.as_str()).unwrap_or("");
                         Some((ts, price))
                     })
@@ -746,7 +750,7 @@ pub fn parse_poe2scout_all_items_uniques(
         let current_ex = item
             .get("CurrentPrice")
             .and_then(|v| v.as_f64())
-            .filter(|v| v.is_finite() && *v > 0.0)
+            .filter(|v| v.is_finite() && *v > 0.0 && *v < MAX_SANE_POE2_EXALTED_PRICE)
             .unwrap_or(0.0);
         let divine_value = if current_ex > 0.0 && div_rate > 0.0 {
             current_ex / div_rate
