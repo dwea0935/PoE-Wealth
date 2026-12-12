@@ -1155,4 +1155,33 @@ mod tests {
         assert!((align.x0 as i32 - gx0 as i32).abs() <= 2);
         assert!((align.x1 as i32 - (gx1 + 1) as i32).abs() <= 2);
     }
+
+    #[test]
+    fn unstackable_fragment_classification_covers_1_0_pinnacle_fragments_and_excludes_stackables() {
+        for name in [
+            "Head of the King",
+            "Origin Core",
+            "Origin Cradle",
+            "Origin Spark",
+            "Shattered Triskelion",
+            "The Triskelion Reforged",
+            "Cowardly Fate",
+            "Deadly Fate",
+            "Victorious Fate",
+            "Ancient Crisis Fragment",
+            "Twilight Reliquary Key",
+            "An Audience with the King",
+            "Kulemak's Invitation",
+        ] {
+            assert!(
+                is_unstackable_tradeable_item(name, "Fragment"),
+                "{name} should be classified as unstackable tradeable fragment"
+            );
+        }
+        assert!(is_unstackable_tradeable_item("Cryptic Key", "Currency"));
+        assert!(!is_unstackable_tradeable_item("Breach Splinter", "Fragment"));
+        assert!(!is_unstackable_tradeable_item("Simulacrum Splinter", "Fragment"));
+        assert!(!is_unstackable_tradeable_item("Call of the Shadows", "Fragment"));
+        assert!(!is_unstackable_tradeable_item("Exalted Orb", "Currency"));
+    }
 }

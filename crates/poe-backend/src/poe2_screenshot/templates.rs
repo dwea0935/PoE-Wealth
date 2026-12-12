@@ -146,12 +146,13 @@ fn is_level_ambiguous_icon_item(name: &str, category: &str) -> bool {
 
 /// True for genuine 1x1 unstackable tradeable keys/fragments (max stack size = 1) that never
 /// display a top-left stack digit in a regular stash tab.
-pub(super) fn is_unstackable_tradeable_item(name: &str, _category: &str) -> bool {
+pub(super) fn is_unstackable_tradeable_item(name: &str, category: &str) -> bool {
     let lc = name.to_ascii_lowercase();
-    if lc.contains("splinter") {
+    if lc.contains("splinter") || lc == "call of the shadows" {
         return false;
     }
-    lc.contains("reliquary key")
+    category.eq_ignore_ascii_case("Fragment")
+        || lc.contains("reliquary key")
         || lc == "cryptic key"
         || lc.contains("wombgift")
         || lc == "breachstone"
