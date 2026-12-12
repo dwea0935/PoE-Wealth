@@ -47,6 +47,20 @@ pub struct ChangelogEntry {
 
 pub const CHANGELOG: &[ChangelogEntry] = &[
     ChangelogEntry {
+        version: "1.3.8",
+        date: "2026-12-12",
+        title: "PoE 2 1.0 Day-1 Pricing Hardening (Exalted Primary & Overflow Guards)",
+        changes: &[
+            "Added full support for Exalted-denominated and Chaos-denominated poe.ninja/poe2 economy payloads on Day-1 challenge leagues so direct fallback pricing converts accurately to Divine and Exalted Orbs right from launch hour and transitions cleanly when leagues mature to Divine primary.",
+            "Filtered out Day-1 poe2scout sentinel overflow prices (9.22e18 / i64::MAX placeholders emitted on newly discovered items) across both PoE 2 live valuation and goal price history charts so sparse launch listings never distort goal targets or sparklines.",
+            "Pairs with the live Conquerors of Wraeclast economy cache improvements already deployed on poewealth.cc (Day-1 poe2scout fallback coverage and automatic 1.0 unique catalog backfill).",
+        ],
+        technical_review: &[
+            "Dynamic poe.ninja/poe2 core.primary conversion: Replaced hardcoded Divine-primary assumptions in parse_poe2_ninja_exchange_category (poe2_pricing.rs) with explicit core.primary (divine, exalted, chaos) resolution using core.rates to compute exact divine_exalted, divine_chaos, and per-item exalted/divine unit prices with full unit test coverage.",
+            "Day-1 price sentinel rejection: Added MAX_SANE_POE2_EXALTED_PRICE (1e9) and MAX_SANE_POE2_DIVINE_PRICE (1e7) upper-bound guards in poe2_pricing.rs and goals/poe2_goals.rs so i64::MAX, NaN, and infinite values from sparse poe2scout listings are dropped before entering valuation tables or 90-day goal history curves.",
+        ],
+    },
+    ChangelogEntry {
         version: "1.3.7",
         date: "2026-12-11",
         title: "Path of Exile 2 1.0 Launch Fixes (Conquerors of Wraeclast)",
@@ -635,12 +649,13 @@ mod tests {
         assert_eq!(APP_NAME, "PoE Wealth");
         assert_eq!(APP_DEVELOPER, "Dwea");
         assert_eq!(APP_ID, "local.poe.wealth");
-        assert_eq!(APP_VERSION, "1.3.7");
+        assert_eq!(APP_VERSION, "1.3.8");
         assert!(APP_REPO_URL.contains("PoE-Wealth"));
         assert!(APP_PRIVACY_URL.ends_with("/PRIVACY.md"));
         assert!(APP_CODE_SIGNING_URL.ends_with("/CODE_SIGNING.md"));
         assert!(!CHANGELOG.is_empty());
         assert_eq!(CHANGELOG[0].version, APP_VERSION);
+        assert!(CHANGELOG.iter().any(|c| c.version == "1.3.7"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.3.6"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.3.5"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.3.4"));
