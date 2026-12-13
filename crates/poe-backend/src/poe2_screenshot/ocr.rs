@@ -89,22 +89,51 @@ fn match_fontin_glyph_crop(
         return None;
     }
     let gw = xb - xa;
-    let mut y0 = bh;
-    let mut y1 = 0usize;
+    // Measure total vertical extent and tallest contiguous vertical ink run. If a full-height
+    // glyph (`>= 60%` of band height) is separated by a blank row from <= 3 rows of disconnected
+    // item-artwork noise (e.g. Artificer's Orb rim), trim the disconnected speck.
+    let mut all_y0 = bh;
+    let mut all_y1 = 0usize;
+    let mut best_y0 = 0usize;
+    let mut best_y1 = 0usize;
+    let mut active_rows = 0usize;
+    let mut cur_start: Option<usize> = None;
     for y in 0..bh {
         let mut rmax = 0.0_f32;
         for x in xa..xb {
             rmax = rmax.max(band[y * bw + x]);
         }
         if rmax > 0.15 {
-            if y < y0 {
-                y0 = y;
+            active_rows += 1;
+            if y < all_y0 {
+                all_y0 = y;
             }
-            if y + 1 > y1 {
-                y1 = y + 1;
+            if y + 1 > all_y1 {
+                all_y1 = y + 1;
+            }
+            if cur_start.is_none() {
+                cur_start = Some(y);
+            }
+        } else if let Some(s) = cur_start.take() {
+            if (y - s) > (best_y1 - best_y0) {
+                best_y0 = s;
+                best_y1 = y;
             }
         }
     }
+    if let Some(s) = cur_start {
+        if (bh - s) > (best_y1 - best_y0) {
+            best_y0 = s;
+            best_y1 = bh;
+        }
+    }
+    let best_len = best_y1.saturating_sub(best_y0);
+    let other_rows = active_rows.saturating_sub(best_len);
+    let (y0, y1) = if best_len * 100 >= bh * 60 && other_rows > 0 && other_rows <= 3 {
+        (best_y0, best_y1)
+    } else {
+        (all_y0, all_y1)
+    };
     if y1 <= y0 + 3 {
         return None;
     }
@@ -140,7 +169,11 @@ fn match_fontin_glyph_crop(
         let mut best_sc = f32::NEG_INFINITY;
         let mut best_d = 0u32;
         let mut best_k = f32::NEG_INFINITY;
-        for dy in -1i32..=1 {
+        // Allow `dx = -1` strictly for digit `4` whose thin right crossbar tip can clip off the
+        // run edge (shifting its vertical stem onto cols 6-7), without letting `dx` inflate
+        // false-positive specular artwork scores on other digits.
+        const SHIFTS: &[(i32, i32)] = &[(0, 0), (0, -1), (0, 1), (-1, 0)];
+        for &(dx, dy) in SHIFTS {
             let mut gs = [0.0_f32; 96];
             let mut g_sum = 0.0_f32;
             for ty in 0..12usize {
@@ -149,9 +182,12 @@ fn match_fontin_glyph_crop(
                     let src_off = sy as usize * 8;
                     let dst_off = ty * 8;
                     for tx in 0..8usize {
-                        let v = grid[src_off + tx];
-                        gs[dst_off + tx] = v;
-                        g_sum += v;
+                        let sx = tx as i32 - dx;
+                        if (0..8).contains(&sx) {
+                            let v = grid[src_off + sx as usize];
+                            gs[dst_off + tx] = v;
+                            g_sum += v;
+                        }
                     }
                 }
             }
@@ -166,27 +202,32 @@ fn match_fontin_glyph_crop(
             for v in &mut gs {
                 *v *= inv_g_norm;
             }
-            let dy_pen = dy.unsigned_abs() as f32 * 0.02;
+            let shift_pen = (dx.unsigned_abs() + dy.unsigned_abs()) as f32 * 0.02;
 
             for (digit_idx, &(t_asp, ref t_unit)) in templates.iter().enumerate() {
+                if dx != 0 && digit_idx != 4 {
+                    continue;
+                }
                 let mut ncc = 0.0_f32;
                 for i in 0..96 {
                     ncc += gs[i] * t_unit[i];
                 }
-                let sc = ncc - (asp - t_asp).abs() * 0.25 - dy_pen;
+                let sc = ncc - (asp - t_asp).abs() * 0.25 - shift_pen;
                 if sc > best_sc {
                     best_sc = sc;
                     best_d = digit_idx as u32;
                 }
             }
 
-            let mut k_ncc = 0.0_f32;
-            for i in 0..96 {
-                k_ncc += gs[i] * k_unit[i];
-            }
-            let k_sc = k_ncc - (asp - k_asp).abs() * 0.25 - dy_pen;
-            if k_sc > best_k {
-                best_k = k_sc;
+            if dx == 0 {
+                let mut k_ncc = 0.0_f32;
+                for i in 0..96 {
+                    k_ncc += gs[i] * k_unit[i];
+                }
+                let k_sc = k_ncc - (asp - k_asp).abs() * 0.25 - shift_pen;
+                if k_sc > best_k {
+                    best_k = k_sc;
+                }
             }
         }
         (best_d, best_sc, best_k)
@@ -239,7 +280,9 @@ fn glyph_aligns_with_ref(y0: usize, y1: usize, ref_y0: usize, ref_y1: usize, exp
     let ref_h = ref_y1.saturating_sub(ref_y0).clamp(5, exp_h.max(5));
     let gh = y1.saturating_sub(y0);
     let expected_bot = (ref_y0 + ref_h).min(ref_y1);
-    gh * 100 >= ref_h * 65 && y0.abs_diff(ref_y0) <= 3 && y1 + 3 >= expected_bot
+    // Fontin ascenders (`6`, `8`) rise ~25-28% of cap height above `0`/`1`/`2`; scale tolerance with `exp_h`.
+    let max_y_diff = ((exp_h as f32 * 0.30).round() as usize).max(3);
+    gh * 100 >= ref_h * 65 && y0.abs_diff(ref_y0) <= max_y_diff && y1 + max_y_diff >= expected_bot
 }
 
 /// Detects a small Fontin decimal dot `.` sitting on the bottom baseline of the text band
@@ -358,29 +401,48 @@ pub(super) fn read_slot_stack_count_ex(slot_patch: &RgbaImage) -> (u32, bool, bo
         }
     }
 
-    // Lock vertical text baseline window onto the top-left stack digits without chopping off the
-    // bottom horizontal bar of `2` (full Fontin digit height is ~20-21% of slot height).
+    // Lock vertical text baseline window onto the crisp white Fontin `core` pixels so faint or
+    // warm-tinted orb artwork (Exalted/Divine forehead/chin) cannot drag the window downward.
+    // Never slide the top of the window past the first row containing crisp white `core` strokes
+    // in the leading-digit zone (which would chop off the top of `8` / `26` to chase chin pixels).
     let exp_h = ((sh as f32 * 0.205).round() as usize).clamp(6, rh);
-    let left_w = ((rw as f32 * 0.38).round() as usize).clamp(6, rw);
-    let max_yy = ((sh as f32 * 0.14).round() as usize)
+    let left_w = ((rw as f32 * 0.36).round() as usize).clamp(6, rw);
+    let lead_w = ((rw as f32 * 0.26).round() as usize).clamp(6, left_w);
+    let mut max_yy = ((sh as f32 * 0.045).round() as usize)
         .max(3)
         .min(rh.saturating_sub(exp_h));
+    if let Some(first_core_y) = (0..=max_yy).find(|&r| {
+        let row_off = r * rw;
+        (0..lead_w).filter(|&x| core[row_off + x]).count() >= 2
+    }) {
+        max_yy = max_yy.min(first_core_y);
+    }
     let mut best_y = 0usize;
     let mut best_s = -1.0_f32;
+    let mut best_raw_ink = 0.0_f32;
     for yy in 0..=max_yy {
         let mut s = 0.0_f32;
+        let mut raw_ink = 0.0_f32;
         for r in yy..(yy + exp_h) {
+            let row_off = r * rw;
             for x in 0..left_w {
-                s += ink[r * rw + x];
+                let v = ink[row_off + x];
+                raw_ink += v;
+                if core[row_off + x] {
+                    s += v + 1.0;
+                } else {
+                    s += v * 0.25;
+                }
             }
         }
-        let biased = s - yy as f32 * 0.05;
+        let biased = s - yy as f32 * 0.15;
         if biased > best_s {
             best_s = biased;
             best_y = yy;
+            best_raw_ink = raw_ink;
         }
     }
-    if best_s < 1.2 {
+    if best_raw_ink < 1.2 {
         return (1, false, false);
     }
 
@@ -505,6 +567,7 @@ pub(super) fn read_slot_stack_count_ex(slot_patch: &RgbaImage) -> (u32, bool, bo
         }
 
         let mut try_split = w_run > single_max_w;
+        let mut first_fallback: Option<GlyphMatch> = None;
         if !try_split {
             if count_core(a, b) < min_core {
                 if !digits.is_empty() {
@@ -533,13 +596,21 @@ pub(super) fn read_slot_stack_count_ex(slot_patch: &RgbaImage) -> (u32, bool, bo
                         break;
                     }
                 } else if m.score >= 0.34 {
-                    digits.push(m.digit);
-                    min_sc = min_sc.min(m.score);
-                    ref_bounds = Some((m.y0, m.y1));
-                } else if w_run >= 8 {
+                    // When a wide first-digit run (`w_run >= 8`) has a weak score (`< 0.56`), bright
+                    // item highlights may be touching the digit's right edge (e.g. Armourer's Scrap).
+                    // Try splitting off the highlight and fall back to `m` only if splitting fails.
+                    if w_run >= 6 && m.score < 0.56 {
+                        try_split = true;
+                        first_fallback = Some(m);
+                    } else {
+                        digits.push(m.digit);
+                        min_sc = min_sc.min(m.score);
+                        ref_bounds = Some((m.y0, m.y1));
+                    }
+                } else if w_run >= 6 {
                     try_split = true;
                 }
-            } else if w_run >= 8 {
+            } else if w_run >= 6 {
                 try_split = true;
             } else if !digits.is_empty() {
                 break;
@@ -551,7 +622,7 @@ pub(super) fn read_slot_stack_count_ex(slot_patch: &RgbaImage) -> (u32, bool, bo
             let mut cur = a;
             while cur + 1 < b && digits.len() < 6 && !saw_k {
                 let rem = b - cur;
-                if rem <= single_max_w {
+                if cur > a && rem <= single_max_w {
                     if let Some((ry0, ry1)) = ref_bounds {
                         if dot_digit_idx.is_none()
                             && is_baseline_decimal_dot(band, bw, bh, cur, b, ry0, ry1)
@@ -657,6 +728,13 @@ pub(super) fn read_slot_stack_count_ex(slot_patch: &RgbaImage) -> (u32, bool, bo
                 cur = ex;
                 if cur < b && col_sum[cur] < (bh as f32 * 0.12).max(0.50) {
                     cur += 1;
+                }
+            }
+            if digits.is_empty() {
+                if let Some(fb) = first_fallback {
+                    digits.push(fb.digit);
+                    min_sc = min_sc.min(fb.score);
+                    ref_bounds = Some((fb.y0, fb.y1));
                 }
             }
         }

@@ -21,11 +21,13 @@ fn detect_poe2_stash_crop_rect(img: &RgbaImage) -> Option<(u32, u32, u32, u32)> 
         return Some((x0, y0, side, side));
     }
 
-    // Detect crisp silver-gray inner stash frame borders inside Stash-window cutouts
-    // (e.g. snips that include the top "STASH" header bar -> aspect < 0.93, and/or the
-    // right-hand tab list sidebar -> aspect > 1.07). Already-square tight stash cutouts
-    // (`0.93 <= aspect <= 1.07`) must NOT be sub-cropped on internal grid lines!
-    if w >= 240 && h >= 240 && !(0.93..=1.07).contains(&aspect) {
+    // Detect crisp outer stash frame borders inside Stash-window cutouts:
+    // - Snips that include the top tab strip (`Currency | Fragments | Maps`, aspect ~0.92..0.97),
+    //   the full "STASH" header bar (aspect < 0.93), or the right-hand tab list sidebar
+    //   (aspect > 1.06).
+    // - Tight inner stash cutouts (`0.975 <= aspect <= 1.06`) must NOT be sub-cropped on
+    //   ornate inner borders or Normal 12x12 internal grid lines.
+    if w >= 240 && h >= 240 && !(0.975..=1.06).contains(&aspect) {
         let wu = w as usize;
         let hu = h as usize;
         let raw = img.as_raw();
@@ -73,42 +75,72 @@ fn detect_poe2_stash_crop_rect(img: &RgbaImage) -> Option<(u32, u32, u32, u32)> 
 
         let side = right_x.saturating_sub(left_x);
         let min_side = (wu.min(hu) as f32 * 0.55).round() as usize;
-        if left_s >= 0.45 && right_s >= 0.45 && side >= min_side && side <= hu {
+        if left_s >= 0.45
+            && right_s >= 0.45
+            && side >= min_side
+            && side <= hu
+            && right_x > left_x + 24
+        {
             let est_y0 = hu.saturating_sub(side);
-            let is_tight_crop = est_y0 <= (hu as f32 * 0.04).round() as usize
+            let y_lo = 2usize;
+            let y_hi = (est_y0 + (hu as f32 * 0.04).round() as usize).min(hu.saturating_sub(3));
+            let xa = left_x + 10;
+            let xb = right_x - 10;
+            let x_span = (xb - xa) as f32;
+
+            let horiz_edge = |y: usize| -> (f32, f32) {
+                let row_m2 = &lum[(y - 2) * wu..(y - 1) * wu];
+                let row_0 = &lum[y * wu..(y + 1) * wu];
+                let row_p2 = &lum[(y + 2) * wu..(y + 3) * wu];
+                let mut hits = 0u32;
+                let mut bright = 0u32;
+                for x in xa..xb {
+                    let adj_min = row_m2[x].min(row_p2[x]);
+                    if (row_0[x] - adj_min) > 22.0 {
+                        hits += 1;
+                    }
+                    if row_0[x] >= 90.0 {
+                        bright += 1;
+                    }
+                }
+                (hits as f32 / x_span, bright as f32 / x_span)
+            };
+
+            let (mut best_y, mut best_rank, mut best_top_sc) = (est_y0, -1.0_f32, -1.0_f32);
+            for y in y_lo..=y_hi {
+                let (top_sc, top_br) = horiz_edge(y);
+                if top_sc < 0.45 {
+                    continue;
+                }
+                // Reward matching bottom border at `y + side` when extra margin exists below the frame.
+                let bot_y = y + side;
+                let bot_bonus = if bot_y >= 2 && bot_y + 2 < hu {
+                    horiz_edge(bot_y).0 * 0.55
+                } else if bot_y + 2 >= hu && bot_y <= hu + (hu as f32 * 0.02).round() as usize {
+                    // Bottom border sits flush with the bottom edge of the snip
+                    0.35
+                } else {
+                    0.0
+                };
+                // Slight preference for bright silver outer frames over dim interior divider lines
+                let rank = top_sc + bot_bonus + top_br * 0.15;
+                if rank > best_rank {
+                    best_rank = rank;
+                    best_y = y;
+                    best_top_sc = top_sc;
+                }
+            }
+
+            let is_tight_crop = best_y <= (hu as f32 * 0.03).round() as usize
                 && left_x <= (wu as f32 * 0.03).round() as usize
-                && right_x >= (wu as f32 * 0.97).round() as usize;
-            if !is_tight_crop && right_x > left_x + 24 {
-                let y_lo = est_y0.saturating_sub((hu as f32 * 0.06).round() as usize).max(2);
-                let y_hi = (est_y0 + (hu as f32 * 0.06).round() as usize).min(hu - 3);
-                let xa = left_x + 10;
-                let xb = right_x - 10;
-                let x_span = (xb - xa) as f32;
-                let (mut best_y, mut best_ys) = (est_y0, -1.0_f32);
-                for y in y_lo..=y_hi {
-                    let row_m2 = &lum[(y - 2) * wu..(y - 1) * wu];
-                    let row_0 = &lum[y * wu..(y + 1) * wu];
-                    let row_p2 = &lum[(y + 2) * wu..(y + 3) * wu];
-                    let mut hits = 0u32;
-                    for x in xa..xb {
-                        let adj_min = row_m2[x].min(row_p2[x]);
-                        if (row_0[x] - adj_min) > 22.0 {
-                            hits += 1;
-                        }
-                    }
-                    let sc = hits as f32 / x_span;
-                    if sc > best_ys {
-                        best_ys = sc;
-                        best_y = y;
-                    }
-                }
-                if best_ys >= 0.45 {
-                    let side_u32 = (side as u32)
-                        .min(w.saturating_sub(left_x as u32))
-                        .min(h.saturating_sub(best_y as u32))
-                        .max(1);
-                    return Some((left_x as u32, best_y as u32, side_u32, side_u32));
-                }
+                && right_x >= (wu as f32 * 0.97).round() as usize
+                && (best_y + side) >= (hu as f32 * 0.96).round() as usize;
+            if !is_tight_crop && best_top_sc >= 0.45 {
+                let side_u32 = (side as u32)
+                    .min(w.saturating_sub(left_x as u32))
+                    .min(h.saturating_sub(best_y as u32))
+                    .max(1);
+                return Some((left_x as u32, best_y as u32, side_u32, side_u32));
             }
         }
     }
@@ -1011,7 +1043,7 @@ fn align_fixed_slot_grid(
     let mut best_scale_x = 1.0_f32;
     let (mut dx, mut dy, mut best_sc) = search(cdx, cdy, 4, 0.0008, 1.0);
     if search_scale_x {
-        for &cand_s in &[0.985_f32, 0.992, 1.008, 1.016, 1.024] {
+        for &cand_s in &[0.970_f32, 0.977, 0.984, 0.992, 1.008, 1.016, 1.024] {
             let (tx, ty, sc) = search(dx, dy, 4, 0.0012, cand_s);
             if sc > best_sc {
                 best_sc = sc;
@@ -1082,7 +1114,7 @@ pub(super) fn align_poe2_currency_grid(canvas: &RgbaImage) -> FixedGridAlignment
         POE2_CURRENCY_GENERIC_SLOTS,
         POE2_CURRENCY_SLOT_SIZE,
         0.007,
-        false,
+        true,
     )
 }
 

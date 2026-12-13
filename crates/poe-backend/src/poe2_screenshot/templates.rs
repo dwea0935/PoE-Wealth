@@ -505,7 +505,10 @@ pub async fn warm_poe2_icons_for_tab_kind(
         if seen.insert(url.to_string()) {
             jobs.push((url.to_string(), key, has_std, has_nohd));
         }
-        let max_jobs = if primary_categories_for_tab_kind(tab_kind).is_empty() {
+        let max_jobs = if primary_categories_for_tab_kind(tab_kind).is_empty()
+            || tab_kind.eq_ignore_ascii_case("Currency")
+            || tab_kind.eq_ignore_ascii_case("Essence")
+        {
             720
         } else {
             260

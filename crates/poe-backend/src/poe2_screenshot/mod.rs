@@ -1184,4 +1184,38 @@ mod tests {
         assert!(!is_unstackable_tradeable_item("Call of the Shadows", "Fragment"));
         assert!(!is_unstackable_tradeable_item("Exalted Orb", "Currency"));
     }
+
+    #[test]
+    fn crops_tab_strip_currency_cutout_and_reads_high_res_digits() {
+        // 1. Synthesize an 874x909 Currency cutout that includes the ~47px top tab strip
+        // (`aspect = 0.961`, silver outer frame at x=10..857, y=47..894 -> 847x847 inner square).
+        let mut snip = RgbaImage::from_pixel(874, 909, image::Rgba([14, 14, 15, 255]));
+        let silver = image::Rgba([170, 165, 156, 255]);
+        for x in 10..=857u32 {
+            snip.put_pixel(x, 47, silver);
+            snip.put_pixel(x, 894, silver);
+        }
+        for y in 47..=894u32 {
+            snip.put_pixel(10, y, silver);
+            snip.put_pixel(857, y, silver);
+        }
+        let cropped = crop_poe2_stash_canvas(&snip);
+        assert_eq!(cropped.width(), cropped.height());
+        assert!(
+            (cropped.width() as i32 - 847).abs() <= 2,
+            "Expected ~847x847 cropped Currency canvas without top tab strip, got {}x{}",
+            cropped.width(),
+            cropped.height()
+        );
+
+        // 2. Verify high-res (72x72 slot) Fontin OCR handles ascender + short pair (`80`) and
+        // `34` / `4` cleanly without dropping digits or letting lower specular highlights drag ty.
+        for &(label, expected) in &[("80", 80u32), ("34", 34), ("4", 4), ("69", 69)] {
+            let mut slot = RgbaImage::from_pixel(72, 72, image::Rgba([14, 22, 48, 255]));
+            paint_fontin_digits_into(&mut slot, 7, 5, label, 14);
+            let (qty, unc, has_badge) = read_slot_stack_count_ex(&slot);
+            assert!(has_badge, "expected stack badge for {label}");
+            assert_eq!(qty, expected, "OCR mismatch for {label} (unc={unc})");
+        }
+    }
 }
