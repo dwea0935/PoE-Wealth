@@ -47,6 +47,23 @@ pub struct ChangelogEntry {
 
 pub const CHANGELOG: &[ChangelogEntry] = &[
     ChangelogEntry {
+        version: "1.3.9",
+        date: "2026-12-13",
+        title: "PoE 2 Tab-Strip Screenshot Cropping, High-Res Fontin OCR & Forgemark/Fragment Scanner Fixes",
+        changes: &[
+            "Fixed PoE 2 Currency and specialty stash captures that include the top tab header strip (Currency | Fragments | Maps | Augment) so they automatically crop to the exact inner stash frame instead of triggering a layout mismatch warning.",
+            "Enabled horizontal scale alignment on PoE 2 Currency tab scans so right-edge slots (Artificer's Orb, Arcanist's Etcher, Gemcutter's Prism, Scroll of Wisdom) align cleanly across both outer-frame and tight inner cutouts.",
+            "Hardened high-resolution Fontin stack-count OCR (1440p/4K and large snips): prevents bright orb highlights on Divine Orb, Exalted Orb, Armourer's Scrap, and Artificer's Orb from pulling the digit band downward, scales ascender/short-digit baseline tolerance for pairs like 80, and fixes clipped-crossbar 4 detection (4, 34).",
+            "Expanded icon warmup for PoE 2 Currency and Essence tabs (260 -> 720) so all 1.0 Forgemarks (including Crimson Leather, Crimson Iron, Vermilion Gold, Crimson Copper, Crimson Silver, and Scarlet Hide) match accurately in generic bottom slots instead of missing or matching pricier Forgemarks.",
+            "Updated PoE 2 Normal 12x12 and Quad 24x24 dump-tab scanning to recognize all unstackable 1.0 pinnacle and endgame Fragments (Head of the King, Origin Core/Cradle/Spark, The Triskelion Reforged, Shattered Triskelion, Fates, and Crisis Fragments) while preserving stack-count OCR on Splinters and Call of the Shadows.",
+        ],
+        technical_review: &[
+            "Outer-frame tab-strip cropping & scale_x refinement: Narrowed the tight-cutout skip band in detect_poe2_stash_crop_rect (slots.rs) from 0.93..=1.07 to 0.975..=1.06 with top+bottom outer border ranking, and enabled search_scale_x on align_poe2_currency_grid.",
+            "Core-weighted OCR band lock & glyph isolation: Weighted vertical band selection in read_slot_stack_count_ex (ocr.rs) toward crisp white Fontin core strokes clamped by first_core_y, scaled glyph_aligns_with_ref tolerance with exp_h, added guarded disconnected-speck trimming and dx = -1 support for digit 4, and extended highlight-bridged first-digit splitting to w_run >= 6.",
+            "Wildcard-slot warmup & 1.0 Fragment classification: Raised warm_poe2_icons_for_tab_kind max_jobs from 260 to 720 for Currency and Essence tabs, and generalized is_unstackable_tradeable_item (templates.rs) to all Fragment items excluding Splinters and Call of the Shadows.",
+        ],
+    },
+    ChangelogEntry {
         version: "1.3.8",
         date: "2026-12-12",
         title: "PoE 2 1.0 Day-1 Pricing Hardening (Exalted Primary & Overflow Guards)",
@@ -649,12 +666,13 @@ mod tests {
         assert_eq!(APP_NAME, "PoE Wealth");
         assert_eq!(APP_DEVELOPER, "Dwea");
         assert_eq!(APP_ID, "local.poe.wealth");
-        assert_eq!(APP_VERSION, "1.3.8");
+        assert_eq!(APP_VERSION, "1.3.9");
         assert!(APP_REPO_URL.contains("PoE-Wealth"));
         assert!(APP_PRIVACY_URL.ends_with("/PRIVACY.md"));
         assert!(APP_CODE_SIGNING_URL.ends_with("/CODE_SIGNING.md"));
         assert!(!CHANGELOG.is_empty());
         assert_eq!(CHANGELOG[0].version, APP_VERSION);
+        assert!(CHANGELOG.iter().any(|c| c.version == "1.3.8"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.3.7"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.3.6"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.3.5"));
