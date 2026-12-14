@@ -16,6 +16,82 @@ pub struct GearQueryPrefs {
     pub mods: Vec<GearModPref>,
 }
 
+/// Canonical 5 in-game sub-tabs inside the Path of Exile 2 `Augment` stash tab.
+pub const POE2_AUGMENT_SUB_TABS: &[&str] = &[
+    "Runes",
+    "Kalguuran Runes",
+    "Soul Cores",
+    "Idols",
+    "Ancient Augments",
+];
+
+/// Returns `true` for the PoE 2 `Augment` stash tab kind (including legacy `"Socketables"` rows).
+pub fn is_poe2_augment_tab_kind(tab_kind: &str) -> bool {
+    let k = tab_kind.trim();
+    k.eq_ignore_ascii_case("Augment") || k.eq_ignore_ascii_case("Socketables")
+}
+
+/// Canonicalizes legacy `"Socketables"` tab kind names to `"Augment"`.
+pub fn canonicalize_poe2_tab_kind(tab_kind: &str) -> &str {
+    let k = tab_kind.trim();
+    if k.eq_ignore_ascii_case("Socketables") || k.eq_ignore_ascii_case("Augment") {
+        "Augment"
+    } else {
+        k
+    }
+}
+
+/// Returns the canonical PoE 2 `Augment` sub-tab name if `sub_tab` matches one of the 5 sub-tabs,
+/// or `""` otherwise.
+pub fn canonicalize_poe2_augment_sub_tab(sub_tab: &str) -> &'static str {
+    let clean = sub_tab.trim();
+    POE2_AUGMENT_SUB_TABS
+        .iter()
+        .copied()
+        .find(|s| s.eq_ignore_ascii_case(clean))
+        .unwrap_or("")
+}
+
+/// Infers which of the 5 PoE 2 `Augment` sub-tabs an item belongs to from its name and category.
+pub fn infer_poe2_augment_sub_tab(item_name: &str, category: &str) -> &'static str {
+    let lc = item_name.trim().to_ascii_lowercase();
+    let cat = category.trim();
+    if cat.eq_ignore_ascii_case("Soul Core")
+        || lc.contains("soul core")
+        || lc.ends_with("'s thesis")
+    {
+        return "Soul Cores";
+    }
+    if cat.eq_ignore_ascii_case("Idol")
+        || lc.starts_with("idol of ")
+        || lc.ends_with(" idol")
+        || lc.starts_with("carved ")
+    {
+        return "Idols";
+    }
+    if lc.starts_with("ancient ") {
+        return "Ancient Augments";
+    }
+    if lc.starts_with("warding rune")
+        || lc.starts_with("rune of ")
+        || lc.contains("of aldur")
+        || lc.starts_with("aldur's ")
+        || lc.starts_with("astrid's ")
+        || lc.starts_with("cadigan's ")
+        || lc.starts_with("katla's ")
+        || lc.starts_with("kolr's ")
+        || lc.starts_with("medved's ")
+        || lc.starts_with("serle's ")
+        || lc.starts_with("thrud's ")
+        || lc.starts_with("uhtred's ")
+        || lc.starts_with("vorana's ")
+        || lc.starts_with("emergent ")
+    {
+        return "Kalguuran Runes";
+    }
+    "Runes"
+}
+
 /// User-created virtual PoE 2 stash tab populated via opt-in screenshot import or manual entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Poe2VirtualTab {
@@ -34,6 +110,9 @@ pub struct Poe2VirtualItem {
     pub id: i64,
     pub tab_id: String,
     pub league: String,
+    /// Optional sub-tab identifier (used for the 5 `Augment` sub-tabs; empty for single-page tabs).
+    #[serde(default)]
+    pub sub_tab: String,
     pub name: String,
     pub category: String,
     pub quantity: u32,

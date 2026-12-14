@@ -108,6 +108,7 @@ struct Poe2StashFilterStamp {
     items_len: usize,
     filter_selected: bool,
     selected_tab_id: Option<String>,
+    augment_sub_tab: String,
     category: String,
     query: String,
 }
@@ -130,6 +131,7 @@ pub(super) struct Poe2UiState {
     pub new_tab_name: String,
     pub new_tab_kind: String,
     pub selected_tab_id: Option<String>,
+    pub selected_augment_sub_tab: String,
     pub last_seen_created_tab_seq: u64,
     pub filter_to_selected_tab: bool,
     pub manual_add_open: bool,
@@ -138,6 +140,8 @@ pub(super) struct Poe2UiState {
     pub review_seq: u64,
     pub review_tab_id: String,
     pub review_tab_kind: String,
+    pub review_sub_tab: String,
+    pub review_merge_mode: bool,
     pub review_source: String,
     pub review_detected_slots: usize,
     pub review_template_count: usize,
@@ -178,6 +182,7 @@ impl Default for Poe2UiState {
             new_tab_name: String::new(),
             new_tab_kind: "Currency".to_string(),
             selected_tab_id: None,
+            selected_augment_sub_tab: String::new(),
             last_seen_created_tab_seq: 0,
             filter_to_selected_tab: true,
             manual_add_open: false,
@@ -186,6 +191,8 @@ impl Default for Poe2UiState {
             review_seq: 0,
             review_tab_id: String::new(),
             review_tab_kind: String::new(),
+            review_sub_tab: String::new(),
+            review_merge_mode: false,
             review_source: String::new(),
             review_detected_slots: 0,
             review_template_count: 0,
@@ -869,7 +876,15 @@ impl PoeWealthApp {
         state.poe2_tabs.first()
     }
 
-    fn spawn_poe2_file_picker_for_tab(&self, tab_id: String, tab_kind: String) {
+    fn active_poe2_sub_tab_for(&self, tab_kind: &str) -> String {
+        if crate::db::is_poe2_augment_tab_kind(tab_kind) {
+            self.poe2_ui.selected_augment_sub_tab.clone()
+        } else {
+            String::new()
+        }
+    }
+
+    fn spawn_poe2_file_picker_for_tab(&self, tab_id: String, tab_kind: String, sub_tab: String) {
         let tx = self.handle.cmd_tx.clone();
         std::thread::spawn(move || {
             let Some(path) = crate::poe2_screenshot::pick_screenshot_file_dialog() else {
@@ -884,6 +899,7 @@ impl PoeWealthApp {
                     let _ = tx.send(TrackerCommand::ParsePoe2ScreenshotBytes {
                         tab_id,
                         tab_kind,
+                        sub_tab,
                         source_label,
                         bytes,
                     });
@@ -898,13 +914,19 @@ impl PoeWealthApp {
         });
     }
 
-    fn spawn_poe2_clipboard_paste_for_tab(&self, tab_id: String, tab_kind: String) {
+    fn spawn_poe2_clipboard_paste_for_tab(
+        &self,
+        tab_id: String,
+        tab_kind: String,
+        sub_tab: String,
+    ) {
         let tx = self.handle.cmd_tx.clone();
         std::thread::spawn(move || match crate::poe2_screenshot::read_clipboard_image_bytes() {
             Ok(bytes) => {
                 let _ = tx.send(TrackerCommand::ParsePoe2ScreenshotBytes {
                     tab_id,
                     tab_kind,
+                    sub_tab,
                     source_label: "Clipboard screenshot".to_string(),
                     bytes,
                 });
@@ -921,10 +943,11 @@ impl PoeWealthApp {
         lang: AppLanguage,
         tab_id: String,
         tab_kind: String,
+        sub_tab: String,
     ) {
         #[cfg(test)]
         {
-            let _ = (ctx, lang, tab_id, tab_kind);
+            let _ = (ctx, lang, tab_id, tab_kind, sub_tab);
         }
         #[cfg(not(test))]
         {
@@ -967,6 +990,7 @@ impl PoeWealthApp {
                         let _ = tx.send(TrackerCommand::ParsePoe2ScreenshotBytes {
                             tab_id,
                             tab_kind,
+                            sub_tab,
                             source_label: captured.source_label,
                             bytes: captured.bytes,
                         });
@@ -992,6 +1016,7 @@ impl PoeWealthApp {
         let Some(target) = self.active_poe2_target_tab(state).cloned() else {
             return;
         };
+        let sub_tab = self.active_poe2_sub_tab_for(&target.tab_kind);
 
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for file in dropped {
@@ -1004,6 +1029,7 @@ impl PoeWealthApp {
                 self.handle.send(TrackerCommand::ParsePoe2ScreenshotBytes {
                     tab_id: target.id.clone(),
                     tab_kind: target.tab_kind.clone(),
+                    sub_tab,
                     source_label: label,
                     bytes: bytes.to_vec(),
                 });
@@ -1019,6 +1045,7 @@ impl PoeWealthApp {
                         self.handle.send(TrackerCommand::ParsePoe2ScreenshotBytes {
                             tab_id: target.id.clone(),
                             tab_kind: target.tab_kind.clone(),
+                            sub_tab,
                             source_label: label,
                             bytes,
                         });
@@ -1050,7 +1077,7 @@ impl PoeWealthApp {
                 })
             });
             if paste_pressed {
-                self.spawn_poe2_clipboard_paste_for_tab(target.id, target.tab_kind);
+                self.spawn_poe2_clipboard_paste_for_tab(target.id, target.tab_kind, sub_tab);
             }
         }
     }
@@ -1061,6 +1088,18 @@ impl PoeWealthApp {
                 self.poe2_ui.review_seq = state.poe2_parse_seq;
                 self.poe2_ui.review_tab_id = parsed.tab_id.clone();
                 self.poe2_ui.review_tab_kind = parsed.tab_kind.clone();
+                self.poe2_ui.review_sub_tab = if crate::db::is_poe2_augment_tab_kind(&parsed.tab_kind)
+                {
+                    let canon = crate::db::canonicalize_poe2_augment_sub_tab(&parsed.sub_tab);
+                    if !canon.is_empty() {
+                        canon.to_string()
+                    } else {
+                        "Runes".to_string()
+                    }
+                } else {
+                    String::new()
+                };
+                self.poe2_ui.review_merge_mode = false;
                 self.poe2_ui.review_source = parsed.source_label.clone();
                 self.poe2_ui.review_detected_slots = parsed.detected_slot_count;
                 self.poe2_ui.review_template_count = parsed.template_count;
@@ -1095,6 +1134,8 @@ impl PoeWealthApp {
         {
             self.poe2_ui.review_tab_id.clear();
             self.poe2_ui.review_tab_kind.clear();
+            self.poe2_ui.review_sub_tab.clear();
+            self.poe2_ui.review_merge_mode = false;
             self.poe2_ui.review_source.clear();
             self.poe2_ui.review_rows.clear();
             self.poe2_ui.review_quality_warning = None;
@@ -1666,12 +1707,20 @@ impl PoeWealthApp {
                                                 inner_action_interacted = true;
                                             }
                                             if scan_resp.clicked() {
+                                                let changed = self.poe2_ui.selected_tab_id.as_deref()
+                                                    != Some(tab.id.as_str());
                                                 self.poe2_ui.selected_tab_id =
                                                     Some(tab.id.clone());
                                                 self.poe2_ui.filter_to_selected_tab = true;
+                                                if changed {
+                                                    self.poe2_ui.selected_augment_sub_tab.clear();
+                                                }
+                                                let sub_tab =
+                                                    self.active_poe2_sub_tab_for(&tab.tab_kind);
                                                 self.spawn_poe2_file_picker_for_tab(
                                                     tab.id.clone(),
                                                     tab.tab_kind.clone(),
+                                                    sub_tab,
                                                 );
                                             }
 
@@ -1760,6 +1809,10 @@ impl PoeWealthApp {
                             }
 
                             if select_clicked {
+                                if self.poe2_ui.selected_tab_id.as_deref() != Some(tab.id.as_str())
+                                {
+                                    self.poe2_ui.selected_augment_sub_tab.clear();
+                                }
                                 self.poe2_ui.selected_tab_id = Some(tab.id.clone());
                                 self.poe2_ui.filter_to_selected_tab = true;
                             }
@@ -1835,7 +1888,7 @@ impl PoeWealthApp {
                                     .font(Self::font_semibold(11.0))
                                     .color(TEXT_SECONDARY),
                                 );
-                                let mut cur_kind = tgt.tab_kind.clone();
+                                let mut cur_kind = crate::db::canonicalize_poe2_tab_kind(&tgt.tab_kind).to_string();
                                 egui::ComboBox::from_id_salt("poe2_active_tab_kind_cb")
                                     .selected_text(t_category(lang, cur_kind.as_str()))
                                     .width(if wide_row1 { 108.0 } else { 96.0 })
@@ -1849,6 +1902,9 @@ impl PoeWealthApp {
                                                 )
                                                 .changed()
                                             {
+                                                if !crate::db::is_poe2_augment_tab_kind(&cur_kind) {
+                                                    self.poe2_ui.selected_augment_sub_tab.clear();
+                                                }
                                                 self.handle.send(
                                                     TrackerCommand::UpdatePoe2TabMeta {
                                                         tab_id: tgt.id.clone(),
@@ -1894,11 +1950,13 @@ impl PoeWealthApp {
                                 if capture_allowed {
                                     self.poe2_ui.capture_consent_prompt_open = false;
                                     if let Some(ref tgt) = active_target {
+                                        let sub_tab = self.active_poe2_sub_tab_for(&tgt.tab_kind);
                                         self.spawn_poe2_area_capture_for_tab(
                                             ui.ctx(),
                                             lang,
                                             tgt.id.clone(),
                                             tgt.tab_kind.clone(),
+                                            sub_tab,
                                         );
                                     }
                                 } else {
@@ -1936,9 +1994,11 @@ impl PoeWealthApp {
                                 .clicked()
                             {
                                 if let Some(ref tgt) = active_target {
+                                    let sub_tab = self.active_poe2_sub_tab_for(&tgt.tab_kind);
                                     self.spawn_poe2_file_picker_for_tab(
                                         tgt.id.clone(),
                                         tgt.tab_kind.clone(),
+                                        sub_tab,
                                     );
                                 }
                             }
@@ -1957,9 +2017,11 @@ impl PoeWealthApp {
                                 .clicked()
                             {
                                 if let Some(ref tgt) = active_target {
+                                    let sub_tab = self.active_poe2_sub_tab_for(&tgt.tab_kind);
                                     self.spawn_poe2_clipboard_paste_for_tab(
                                         tgt.id.clone(),
                                         tgt.tab_kind.clone(),
+                                        sub_tab,
                                     );
                                 }
                             }
@@ -2053,11 +2115,14 @@ impl PoeWealthApp {
                                                         ),
                                                     );
                                                     if let Some(ref tgt) = active_target {
+                                                        let sub_tab =
+                                                            self.active_poe2_sub_tab_for(&tgt.tab_kind);
                                                         self.spawn_poe2_area_capture_for_tab(
                                                             ui.ctx(),
                                                             lang,
                                                             tgt.id.clone(),
                                                             tgt.tab_kind.clone(),
+                                                            sub_tab,
                                                         );
                                                     }
                                                 }
@@ -2086,11 +2151,22 @@ impl PoeWealthApp {
                                 ui.separator();
                                 ui.add_space(6.0);
                                 toolbar_row(ui, bar_h, |ui| {
+                                    let add_target_lbl = if crate::db::is_poe2_augment_tab_kind(
+                                        &tgt.tab_kind,
+                                    ) && !self.poe2_ui.selected_augment_sub_tab.is_empty()
+                                    {
+                                        format!(
+                                            "{} · {}",
+                                            tgt.name, self.poe2_ui.selected_augment_sub_tab
+                                        )
+                                    } else {
+                                        tgt.name.clone()
+                                    };
                                     ui.label(
                                         RichText::new(tf(
                                             lang,
                                             "poe2.add_to_tab",
-                                            &[("tab", &tgt.name)],
+                                            &[("tab", &add_target_lbl)],
                                         ))
                                         .font(Self::font_semibold(11.0))
                                         .color(TEXT_SECONDARY),
@@ -2125,6 +2201,7 @@ impl PoeWealthApp {
                                     {
                                         self.handle.send(TrackerCommand::AddPoe2ManualItem {
                                             tab_id: tgt.id.clone(),
+                                            sub_tab: self.active_poe2_sub_tab_for(&tgt.tab_kind),
                                             name: self.poe2_ui.manual_item_query.trim().to_string(),
                                             quantity: self.poe2_ui.manual_item_qty.max(1),
                                         });
@@ -2178,6 +2255,78 @@ impl PoeWealthApp {
                                         }
                                     }
                                 }
+                            }
+                        }
+
+                        // Augment 5-sub-tab strip (Runes, Kalguuran Runes, Soul Cores, Idols, Ancient Augments)
+                        let active_is_augment = self.poe2_ui.filter_to_selected_tab
+                            && active_target
+                                .as_ref()
+                                .is_some_and(|t| crate::db::is_poe2_augment_tab_kind(&t.tab_kind));
+                        if active_is_augment {
+                            if let Some(ref tgt) = active_target {
+                                ui.add_space(8.0);
+                                ui.separator();
+                                ui.add_space(6.0);
+                                let mut sub_counts = [0usize; 5];
+                                let mut all_sub_cnt = 0usize;
+                                for it in state.poe2_raw_items.iter() {
+                                    if it.tab_id == tgt.id {
+                                        all_sub_cnt += 1;
+                                        if let Some(pos) = crate::db::POE2_AUGMENT_SUB_TABS
+                                            .iter()
+                                            .position(|s| s.eq_ignore_ascii_case(&it.sub_tab))
+                                        {
+                                            sub_counts[pos] += 1;
+                                        }
+                                    }
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                                    ui.label(
+                                        RichText::new(t(lang, "poe2.augment_sub_tabs_hint"))
+                                            .font(Self::font_semibold(10.5))
+                                            .color(TEXT_MUTED),
+                                    );
+                                    let all_lbl = if all_sub_cnt > 0 {
+                                        format!("{} ({all_sub_cnt})", t(lang, "common.all"))
+                                    } else {
+                                        t(lang, "common.all").to_string()
+                                    };
+                                    if toolbar_toggle_pill(
+                                        ui,
+                                        &all_lbl,
+                                        self.poe2_ui.selected_augment_sub_tab.is_empty(),
+                                        24.0,
+                                        ModeTheme::poe2(),
+                                    ) {
+                                        self.poe2_ui.selected_augment_sub_tab.clear();
+                                    }
+                                    for (idx, &sub_name) in
+                                        crate::db::POE2_AUGMENT_SUB_TABS.iter().enumerate()
+                                    {
+                                        let cnt = sub_counts[idx];
+                                        let pill_lbl = if cnt > 0 {
+                                            format!("{sub_name} ({cnt})")
+                                        } else {
+                                            sub_name.to_string()
+                                        };
+                                        let is_active = self
+                                            .poe2_ui
+                                            .selected_augment_sub_tab
+                                            .eq_ignore_ascii_case(sub_name);
+                                        if toolbar_toggle_pill(
+                                            ui,
+                                            &pill_lbl,
+                                            is_active,
+                                            24.0,
+                                            ModeTheme::poe2(),
+                                        ) {
+                                            self.poe2_ui.selected_augment_sub_tab =
+                                                sub_name.to_string();
+                                        }
+                                    }
+                                });
                             }
                         }
 
@@ -2323,19 +2472,27 @@ impl PoeWealthApp {
                         || !self.poe2_ui.review_tab_id.is_empty()
                     {
                         column_card(ui, right_w, main_card_h, |ui| {
+                            let review_is_augment =
+                                crate::db::is_poe2_augment_tab_kind(&self.poe2_ui.review_tab_kind);
                             let target_tab_name = state
                                 .poe2_tabs
                                 .iter()
                                 .find(|t| t.id == self.poe2_ui.review_tab_id)
                                 .map(|t| t.name.clone())
                                 .unwrap_or_else(|| t(lang, "poe2.selected_tab_btn").to_string());
+                            let target_tab_display =
+                                if review_is_augment && !self.poe2_ui.review_sub_tab.is_empty() {
+                                    format!("{target_tab_name} · {}", self.poe2_ui.review_sub_tab)
+                                } else {
+                                    target_tab_name.clone()
+                                };
 
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
                                     RichText::new(tf(
                                         lang,
                                         "poe2.verify_screenshot",
-                                        &[("tab", &target_tab_name)],
+                                        &[("tab", &target_tab_display)],
                                     ))
                                     .font(Self::font_semibold(11.0))
                                     .color(POE2_ACCENT),
@@ -2377,6 +2534,18 @@ impl PoeWealthApp {
                                         .fill(if can_apply { POE2_ACCENT } else { BG_CARD_ALT })
                                         .min_size(Vec2::new(104.0, 26.0));
                                         if ui.add_enabled(can_apply, apply_btn).clicked() {
+                                            let apply_sub = if review_is_augment {
+                                                let c = crate::db::canonicalize_poe2_augment_sub_tab(
+                                                    &self.poe2_ui.review_sub_tab,
+                                                );
+                                                if c.is_empty() {
+                                                    "Runes".to_string()
+                                                } else {
+                                                    c.to_string()
+                                                }
+                                            } else {
+                                                String::new()
+                                            };
                                             let items: Vec<crate::db::Poe2VirtualItem> = self
                                                 .poe2_ui
                                                 .review_rows
@@ -2398,6 +2567,7 @@ impl PoeWealthApp {
                                                         id: 0,
                                                         tab_id: self.poe2_ui.review_tab_id.clone(),
                                                         league: state.config.poe2_league.clone(),
+                                                        sub_tab: apply_sub.clone(),
                                                         name: entry
                                                             .map(|e| e.name.clone())
                                                             .unwrap_or_else(|| {
@@ -2410,8 +2580,16 @@ impl PoeWealthApp {
                                                     }
                                                 })
                                                 .collect();
+                                            if !apply_sub.is_empty()
+                                                && !self.poe2_ui.selected_augment_sub_tab.is_empty()
+                                            {
+                                                self.poe2_ui.selected_augment_sub_tab =
+                                                    apply_sub.clone();
+                                            }
                                             self.handle.send(TrackerCommand::ApplyPoe2ParsedTab {
                                                 tab_id: self.poe2_ui.review_tab_id.clone(),
+                                                sub_tab: apply_sub,
+                                                merge: self.poe2_ui.review_merge_mode,
                                                 items,
                                                 take_snapshot: self.poe2_ui.review_take_snapshot,
                                             });
@@ -2426,13 +2604,46 @@ impl PoeWealthApp {
                                             self.handle
                                                 .send(TrackerCommand::DismissPoe2ScreenshotPreview);
                                         }
-                                        ui.checkbox(
-                                            &mut self.poe2_ui.review_take_snapshot,
-                                            RichText::new(t(lang, "poe2.record_snapshot"))
-                                                .font(FontId::proportional(11.0))
-                                                .color(TEXT_SECONDARY),
-                                        );
                                     },
+                                );
+                            });
+
+                            ui.add_space(4.0);
+                            toolbar_row(ui, 24.0, |ui| {
+                                if review_is_augment {
+                                    ui.label(
+                                        RichText::new(t(lang, "poe2.sub_tab_lbl"))
+                                            .font(Self::font_semibold(10.5))
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                    if self.poe2_ui.review_sub_tab.is_empty() {
+                                        self.poe2_ui.review_sub_tab = "Runes".to_string();
+                                    }
+                                    egui::ComboBox::from_id_salt("poe2_review_sub_tab_cb")
+                                        .selected_text(&self.poe2_ui.review_sub_tab)
+                                        .width(138.0)
+                                        .show_ui(ui, |ui| {
+                                            for &s in crate::db::POE2_AUGMENT_SUB_TABS {
+                                                ui.selectable_value(
+                                                    &mut self.poe2_ui.review_sub_tab,
+                                                    s.to_string(),
+                                                    s,
+                                                );
+                                            }
+                                        });
+                                }
+                                ui.checkbox(
+                                    &mut self.poe2_ui.review_merge_mode,
+                                    RichText::new(t(lang, "poe2.merge_update_mode"))
+                                        .font(FontId::proportional(11.0))
+                                        .color(TEXT_SECONDARY),
+                                )
+                                .on_hover_text(t(lang, "poe2.merge_update_tip"));
+                                ui.checkbox(
+                                    &mut self.poe2_ui.review_take_snapshot,
+                                    RichText::new(t(lang, "poe2.record_snapshot"))
+                                        .font(FontId::proportional(11.0))
+                                        .color(TEXT_SECONDARY),
                                 );
                             });
 
@@ -2779,11 +2990,21 @@ impl PoeWealthApp {
                         });
                     } else {
                         // Live PoE 2 Stash Valuation Table (cached filtered index list; zero per-frame lowercasing)
+                        let active_is_augment = self.poe2_ui.filter_to_selected_tab
+                            && active_target
+                                .as_ref()
+                                .is_some_and(|t| crate::db::is_poe2_augment_tab_kind(&t.tab_kind));
+                        let active_sub_filter = if active_is_augment {
+                            self.poe2_ui.selected_augment_sub_tab.as_str()
+                        } else {
+                            ""
+                        };
                         let filter_hit = self.poe2_ui.stash_filter_stamp.as_ref().is_some_and(|st| {
                             st.items_gen == state.poe2_items_gen
                                 && st.items_len == state.poe2_priced_items.len()
                                 && st.filter_selected == self.poe2_ui.filter_to_selected_tab
                                 && st.selected_tab_id == self.poe2_ui.selected_tab_id
+                                && st.augment_sub_tab == active_sub_filter
                                 && st.category == self.poe2_ui.stash_category
                                 && st.query == self.poe2_ui.stash_search
                         });
@@ -2798,6 +3019,11 @@ impl PoeWealthApp {
                                             continue;
                                         }
                                     }
+                                    if !active_sub_filter.is_empty()
+                                        && !r.sub_tab.eq_ignore_ascii_case(active_sub_filter)
+                                    {
+                                        continue;
+                                    }
                                 }
                                 if !poe2_category_matches_filter(
                                     &r.category,
@@ -2809,6 +3035,7 @@ impl PoeWealthApp {
                                     && !contains_case_insensitive(&r.name, &q_low)
                                     && !contains_case_insensitive(&r.category, &q_low)
                                     && !contains_case_insensitive(&r.tab_name, &q_low)
+                                    && !contains_case_insensitive(&r.sub_tab, &q_low)
                                 {
                                     continue;
                                 }
@@ -2822,6 +3049,7 @@ impl PoeWealthApp {
                                 items_len: state.poe2_priced_items.len(),
                                 filter_selected: self.poe2_ui.filter_to_selected_tab,
                                 selected_tab_id: self.poe2_ui.selected_tab_id.clone(),
+                                augment_sub_tab: active_sub_filter.to_string(),
                                 category: self.poe2_ui.stash_category.clone(),
                                 query: self.poe2_ui.stash_search.clone(),
                             });
@@ -2833,10 +3061,15 @@ impl PoeWealthApp {
                             let fc_s = filtered_count.to_string();
                             let scope_label = if self.poe2_ui.filter_to_selected_tab {
                                 if let Some(ref tgt) = active_target {
+                                    let tab_scope = if !active_sub_filter.is_empty() {
+                                        format!("{} · {active_sub_filter}", tgt.name)
+                                    } else {
+                                        tgt.name.clone()
+                                    };
                                     tf(
                                         lang,
                                         "poe2.stash_items_tab_hdr",
-                                        &[("tab", &tgt.name), ("count", &fc_s)],
+                                        &[("tab", &tab_scope), ("count", &fc_s)],
                                     )
                                 } else {
                                     tf(lang, "poe2.stash_items_hdr", &[("count", &fc_s)])
@@ -2877,7 +3110,7 @@ impl PoeWealthApp {
                             // Shared fixed column widths so header and every row align pixel-for-pixel
                             let col_gap = 10.0_f32;
                             let cat_w = 84.0_f32;
-                            let tab_w = 92.0_f32;
+                            let tab_w = 124.0_f32;
                             let qty_w = 54.0_f32;
                             let unit_w = 82.0_f32;
                             let total_w = 88.0_f32;
@@ -2977,6 +3210,12 @@ impl PoeWealthApp {
                                                     lang,
                                                     "poe2.empty_tab_unchecked",
                                                     &[("tab", &tgt.name)],
+                                                )
+                                            } else if !active_sub_filter.is_empty() {
+                                                tf(
+                                                    lang,
+                                                    "poe2.empty_drop_into_subtab",
+                                                    &[("tab", &tgt.name), ("sub", active_sub_filter)],
                                                 )
                                             } else {
                                                 tf(
@@ -3147,11 +3386,19 @@ impl PoeWealthApp {
                                                                 .font(FontId::proportional(11.0))
                                                                 .color(TEXT_MUTED),
                                                             );
+                                                            let tab_display = if row.sub_tab.is_empty() {
+                                                                row.tab_name.clone()
+                                                            } else {
+                                                                format!(
+                                                                    "{} · {}",
+                                                                    row.tab_name, row.sub_tab
+                                                                )
+                                                            };
                                                             render_left_col(
                                                                 ui,
                                                                 tab_w,
                                                                 22.0,
-                                                                RichText::new(&row.tab_name)
+                                                                RichText::new(tab_display)
                                                                     .font(FontId::proportional(
                                                                         11.0,
                                                                     ))
@@ -6066,6 +6313,7 @@ mod tests {
             crate::poe2_screenshot::ScreenshotParseResult {
                 tab_id: "p2_curr".to_string(),
                 tab_kind: "Currency".to_string(),
+                sub_tab: String::new(),
                 source_label: "currency_tab.png".to_string(),
                 preview_rgba: [18, 20, 26, 255].repeat(64 * 64),
                 preview_size: [64, 64],
@@ -6111,10 +6359,14 @@ mod tests {
         match cmd_rx.try_recv().expect("ApplyPoe2ParsedTab expected") {
             TrackerCommand::ApplyPoe2ParsedTab {
                 tab_id,
+                sub_tab,
+                merge,
                 items,
                 take_snapshot,
             } => {
                 assert_eq!(tab_id, "p2_curr");
+                assert!(sub_tab.is_empty());
+                assert!(!merge);
                 assert_eq!(items.len(), 2);
                 assert!(take_snapshot);
             }
@@ -6128,6 +6380,7 @@ mod tests {
                 id: 1,
                 tab_id: "p2_curr".to_string(),
                 league: "Standard".to_string(),
+                sub_tab: String::new(),
                 name: "Divine Orb".to_string(),
                 category: "Currency".to_string(),
                 quantity: 12,
@@ -6138,6 +6391,7 @@ mod tests {
                 id: 2,
                 tab_id: "p2_curr".to_string(),
                 league: "Standard".to_string(),
+                sub_tab: String::new(),
                 name: "Exalted Orb".to_string(),
                 category: "Currency".to_string(),
                 quantity: 350,
@@ -6367,8 +6621,8 @@ mod tests {
             crate::db::Poe2VirtualTab {
                 id: "p2_sock".to_string(),
                 league: "Standard".to_string(),
-                name: "Socketables".to_string(),
-                tab_kind: "Socketables".to_string(),
+                name: "Augment".to_string(),
+                tab_kind: "Augment".to_string(),
                 sort_order: 1,
                 included: true,
                 last_scanned_at: None,
@@ -6388,6 +6642,7 @@ mod tests {
                 id: 1,
                 tab_id: "p2_curr".to_string(),
                 league: "Standard".to_string(),
+                sub_tab: String::new(),
                 name: "Divine Orb".to_string(),
                 category: "Currency".to_string(),
                 quantity: 5,
@@ -6398,6 +6653,7 @@ mod tests {
                 id: 2,
                 tab_id: "p2_sock".to_string(),
                 league: "Standard".to_string(),
+                sub_tab: "Runes".to_string(),
                 name: "Greater Body Rune".to_string(),
                 category: "Rune".to_string(),
                 quantity: 57,
@@ -6551,17 +6807,25 @@ mod tests {
             );
         }
 
-        // 2. Clicking the second virtual tab's metadata row selects Socketables and filters items
-        let sock_meta = "Socketables  ·  1 items  ·  Not scanned";
+        // 2. Clicking the second virtual tab's metadata row selects Augment and filters items
+        let sock_meta = "Augment  ·  1 items  ·  Not scanned";
         let sock_pos = find_text_center(&f1.shapes, sock_meta)
-            .expect("Socketables virtual tab metadata row must render");
+            .expect("Augment virtual tab metadata row must render");
         let f2 = click_at(&mut app, &state, sock_pos);
         let t2 = collect_texts(&f2.shapes);
         assert_eq!(app.poe2_ui.selected_tab_id.as_deref(), Some("p2_sock"));
         assert!(t2.iter().any(|s| s == "Greater Body Rune"));
         assert!(
+            t2.iter().any(|s| s == "Runes (1)")
+                && t2.iter().any(|s| s == "Kalguuran Runes")
+                && t2.iter().any(|s| s == "Soul Cores")
+                && t2.iter().any(|s| s == "Idols")
+                && t2.iter().any(|s| s == "Ancient Augments"),
+            "Selecting Augment tab must render all 5 Augment sub-tab pills; saw: {t2:?}"
+        );
+        assert!(
             !t2.iter().any(|s| s == "Divine Orb"),
-            "Clicking Socketables card must show only Socketables items; saw: {t2:?}"
+            "Clicking Augment card must show only Augment items; saw: {t2:?}"
         );
 
         // 3. Clicking the virtual tabs rail "All" button (next to "+ New") checks any unchecked
@@ -6611,7 +6875,8 @@ mod tests {
         state.poe2_pending_parse = Some(std::sync::Arc::new(
             crate::poe2_screenshot::ScreenshotParseResult {
                 tab_id: "p2_sock".to_string(),
-                tab_kind: "Socketables".to_string(),
+                tab_kind: "Augment".to_string(),
+                sub_tab: "Runes".to_string(),
                 source_label: "wrong.png".to_string(),
                 preview_rgba: [18, 20, 26, 255].repeat(64 * 64),
                 preview_size: [64, 64],
@@ -6669,6 +6934,116 @@ mod tests {
             .expect("Confirming prompt must dispatch SetPoe2ScreenCaptureConsent(true)")
         {
             TrackerCommand::SetPoe2ScreenCaptureConsent(allowed) => assert!(allowed),
+            other => panic!("Unexpected command: {other:?}"),
+        }
+
+        // 6. Augment sub-tab pills filter independently and Review panel dispatches sub_tab + merge flag
+        state.poe2_raw_items = std::sync::Arc::new(vec![
+            crate::db::Poe2VirtualItem {
+                id: 1,
+                tab_id: "p2_curr".to_string(),
+                league: "Standard".to_string(),
+                sub_tab: String::new(),
+                name: "Divine Orb".to_string(),
+                category: "Currency".to_string(),
+                quantity: 5,
+                icon: String::new(),
+                confidence: 0.99,
+            },
+            crate::db::Poe2VirtualItem {
+                id: 2,
+                tab_id: "p2_sock".to_string(),
+                league: "Standard".to_string(),
+                sub_tab: "Runes".to_string(),
+                name: "Greater Body Rune".to_string(),
+                category: "Rune".to_string(),
+                quantity: 57,
+                icon: String::new(),
+                confidence: 0.92,
+            },
+            crate::db::Poe2VirtualItem {
+                id: 3,
+                tab_id: "p2_sock".to_string(),
+                league: "Standard".to_string(),
+                sub_tab: "Soul Cores".to_string(),
+                name: "Soul Core of Azcapa".to_string(),
+                category: "Soul Core".to_string(),
+                quantity: 4,
+                icon: String::new(),
+                confidence: 0.94,
+            },
+        ]);
+        state.recompute_poe2_valuation();
+        app.poe2_ui.selected_tab_id = Some("p2_sock".to_string());
+        app.poe2_ui.filter_to_selected_tab = true;
+        app.poe2_ui.selected_augment_sub_tab.clear();
+        let f6_all = run_frame(&mut app, &state, Vec::new());
+        let sc_pill_pos = find_text_layout_center(&f6_all.shapes, "Soul Cores (1)")
+            .expect("Soul Cores (1) sub-tab pill must render");
+        let f6_sc = click_at(&mut app, &state, sc_pill_pos);
+        let t6_sc = collect_texts(&f6_sc.shapes);
+        assert_eq!(app.poe2_ui.selected_augment_sub_tab, "Soul Cores");
+        assert!(t6_sc.iter().any(|s| s == "Soul Core of Azcapa"));
+        assert!(
+            !t6_sc.iter().any(|s| s == "Greater Body Rune"),
+            "Selecting Soul Cores sub-tab must hide Runes items; saw: {t6_sc:?}"
+        );
+
+        state.poe2_parse_seq = 3;
+        state.poe2_pending_parse = Some(std::sync::Arc::new(
+            crate::poe2_screenshot::ScreenshotParseResult {
+                tab_id: "p2_sock".to_string(),
+                tab_kind: "Augment".to_string(),
+                sub_tab: "Soul Cores".to_string(),
+                source_label: "soul_cores.png".to_string(),
+                preview_rgba: [18, 20, 26, 255].repeat(64 * 64),
+                preview_size: [64, 64],
+                slots: vec![crate::poe2_screenshot::ParsedScreenshotSlot {
+                    name: "Soul Core of Atmohua".to_string(),
+                    category: "Soul Core".to_string(),
+                    icon: String::new(),
+                    quantity: 3,
+                    unit_exalted: 12.0,
+                    match_confidence: 0.93,
+                    qty_uncertain: false,
+                    norm_rect: [0.1, 0.1, 0.25, 0.25],
+                }],
+                detected_slot_count: 1,
+                template_count: 52,
+                elapsed_ms: 15,
+                quality_warning: None,
+            },
+        ));
+        let f7 = run_frame(&mut app, &state, Vec::new());
+        let t7 = collect_texts(&f7.shapes);
+        assert!(
+            t7.iter().any(|s| s == "VERIFY SCREENSHOT -> Augment · Soul Cores"),
+            "Augment review header must display target sub-tab; saw: {t7:?}"
+        );
+        let merge_cb_pos = find_text_layout_center(&f7.shapes, "Update / merge")
+            .expect("Update / merge checkbox must render in review bar");
+        let f7_merged = click_at(&mut app, &state, merge_cb_pos);
+        assert!(app.poe2_ui.review_merge_mode);
+        let apply_pos = find_text_center(&f7_merged.shapes, "Apply to Tab")
+            .expect("Apply to Tab button must render");
+        let _ = click_at(&mut app, &state, apply_pos);
+        match cmd_rx
+            .try_recv()
+            .expect("Apply to Tab must dispatch ApplyPoe2ParsedTab")
+        {
+            TrackerCommand::ApplyPoe2ParsedTab {
+                tab_id,
+                sub_tab,
+                merge,
+                items,
+                ..
+            } => {
+                assert_eq!(tab_id, "p2_sock");
+                assert_eq!(sub_tab, "Soul Cores");
+                assert!(merge);
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].sub_tab, "Soul Cores");
+            }
             other => panic!("Unexpected command: {other:?}"),
         }
     }

@@ -58,7 +58,7 @@ impl WealthDb {
         conn.execute_batch(include_str!("../schema.sql"))
             .context("Failed initializing SQLite schema")?;
 
-        const CURRENT_DB_SCHEMA_VERSION: i32 = 1;
+        const CURRENT_DB_SCHEMA_VERSION: i32 = 2;
         let schema_v: i32 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap_or(0);
@@ -98,6 +98,7 @@ impl WealthDb {
                 "ALTER TABLE economy_snapshots ADD COLUMN flow_count INTEGER NOT NULL DEFAULT 0",
                 "ALTER TABLE economy_snapshots ADD COLUMN price_count INTEGER NOT NULL DEFAULT 0",
                 "ALTER TABLE economy_snapshots ADD COLUMN build_character TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE poe2_stash_items ADD COLUMN sub_tab TEXT NOT NULL DEFAULT ''",
             ] {
                 let _ = conn.execute(ddl, []);
             }
@@ -123,10 +124,44 @@ impl WealthDb {
                     ON character_manual_viscera (lower(league), lower(character_name));
                  CREATE INDEX IF NOT EXISTS idx_poe2_items_tab_name_lc
                     ON poe2_stash_items (tab_id, lower(name));
+                 CREATE INDEX IF NOT EXISTS idx_poe2_items_tab_sub_name_lc
+                    ON poe2_stash_items (tab_id, sub_tab, lower(name));
                  CREATE INDEX IF NOT EXISTS idx_stash_items_league_frame
                     ON stash_items (league, frame_type);",
             )
             .context("Failed creating SQLite indexes")?;
+
+            // Seamless migration for legacy PoE 2 "Socketables" tabs -> "Augment" + 5 sub-tabs
+            let _ = conn.execute(
+                "UPDATE poe2_stash_tabs
+                 SET name = CASE WHEN lower(trim(name)) = 'socketables' THEN 'Augment' ELSE name END,
+                     tab_kind = 'Augment'
+                 WHERE lower(trim(tab_kind)) = 'socketables'",
+                [],
+            );
+            let legacy_aug_items: Vec<(i64, String, String)> = conn
+                .prepare(
+                    "SELECT i.id, i.name, i.category
+                     FROM poe2_stash_items i
+                     JOIN poe2_stash_tabs t ON t.id = i.tab_id
+                     WHERE lower(trim(t.tab_kind)) IN ('augment', 'socketables')
+                       AND trim(i.sub_tab) = ''",
+                )
+                .and_then(|mut st| {
+                    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                })
+                .unwrap_or_default();
+            if !legacy_aug_items.is_empty() {
+                if let Ok(mut up) =
+                    conn.prepare("UPDATE poe2_stash_items SET sub_tab = ?1 WHERE id = ?2")
+                {
+                    for (item_id, name, cat) in legacy_aug_items {
+                        let sub = infer_poe2_augment_sub_tab(&name, &cat);
+                        let _ = up.execute(params![sub, item_id]);
+                    }
+                }
+            }
 
             // Purge ignored basic scrolls/scraps from cached tables and rolling baseline
             // so they neither inflate valuation nor fabricate phantom negative snapshot diffs.
@@ -1924,6 +1959,7 @@ mod tests {
                     id: 0,
                     tab_id: tab.id.clone(),
                     league: "Standard".to_string(),
+                    sub_tab: String::new(),
                     name: "Divine Orb".to_string(),
                     category: "Currency".to_string(),
                     quantity: 3,
@@ -1934,6 +1970,7 @@ mod tests {
                     id: 0,
                     tab_id: tab.id.clone(),
                     league: "Standard".to_string(),
+                    sub_tab: String::new(),
                     name: "Divine Orb".to_string(),
                     category: "Currency".to_string(),
                     quantity: 2,
@@ -1988,6 +2025,180 @@ mod tests {
         db.delete_poe2_tab(&tab.id).unwrap();
         assert!(db.load_poe2_tabs("Standard").unwrap().is_empty());
         assert!(db.load_poe2_items("Standard").unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn poe2_augment_sub_tabs_scoped_replace_merge_and_v1_migration() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe-wealth-p2aug-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("legacy_v1.db");
+
+        // 1. Seed a simulated pre-v2 SQLite database WITHOUT `sub_tab` and with a legacy `"Socketables"` tab
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch(
+                "CREATE TABLE poe2_stash_tabs (
+                    id TEXT PRIMARY KEY,
+                    league TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    tab_kind TEXT NOT NULL DEFAULT 'Currency',
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    included INTEGER NOT NULL DEFAULT 1,
+                    last_scanned_at TEXT
+                );
+                CREATE TABLE poe2_stash_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tab_id TEXT NOT NULL,
+                    league TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    category TEXT NOT NULL DEFAULT 'Currency',
+                    quantity INTEGER NOT NULL DEFAULT 1,
+                    icon TEXT NOT NULL DEFAULT '',
+                    confidence REAL NOT NULL DEFAULT 1.0
+                );
+                INSERT INTO poe2_stash_tabs (id, league, name, tab_kind, sort_order, included)
+                    VALUES ('legacy_sock', 'Standard', 'Socketables', 'Socketables', 0, 1);
+                INSERT INTO poe2_stash_items (tab_id, league, name, category, quantity) VALUES
+                    ('legacy_sock', 'Standard', 'Greater Body Rune', 'Rune', 10),
+                    ('legacy_sock', 'Standard', 'Warding Rune of Courage', 'Rune', 4),
+                    ('legacy_sock', 'Standard', 'Soul Core of Azcapa', 'Soul Core', 2),
+                    ('legacy_sock', 'Standard', 'Bear Idol', 'Idol', 5),
+                    ('legacy_sock', 'Standard', 'Ancient Rune of Blades', 'Rune', 1);
+                PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+
+        // 2. Opening with WealthDb seamlessly upgrades v1 -> v2, renames Socketables -> Augment, and backfills all 5 sub-tabs
+        let db = WealthDb::open(&db_path).unwrap();
+        let tabs = db.load_poe2_tabs("Standard").unwrap();
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].name, "Augment");
+        assert_eq!(tabs[0].tab_kind, "Augment");
+
+        let migrated = db.load_poe2_items("Standard").unwrap();
+        let by_name: HashMap<&str, (&str, u32)> = migrated
+            .iter()
+            .map(|it| (it.name.as_str(), (it.sub_tab.as_str(), it.quantity)))
+            .collect();
+        assert_eq!(by_name.get("Greater Body Rune"), Some(&("Runes", 10)));
+        assert_eq!(by_name.get("Warding Rune of Courage"), Some(&("Kalguuran Runes", 4)));
+        assert_eq!(by_name.get("Soul Core of Azcapa"), Some(&("Soul Cores", 2)));
+        assert_eq!(by_name.get("Bear Idol"), Some(&("Idols", 5)));
+        assert_eq!(by_name.get("Ancient Rune of Blades"), Some(&("Ancient Augments", 1)));
+
+        // 3. Scoped replace on `Soul Cores` replaces ONLY `Soul Cores` without erasing the other 4 sub-tabs
+        db.apply_poe2_tab_items(
+            "legacy_sock",
+            "Standard",
+            "Soul Cores",
+            false,
+            &[Poe2VirtualItem {
+                id: 0,
+                tab_id: "legacy_sock".to_string(),
+                league: "Standard".to_string(),
+                sub_tab: "Soul Cores".to_string(),
+                name: "Soul Core of Atmohua".to_string(),
+                category: "Soul Core".to_string(),
+                quantity: 7,
+                icon: String::new(),
+                confidence: 0.95,
+            }],
+        )
+        .unwrap();
+        let after_sc = db.load_poe2_items("Standard").unwrap();
+        assert_eq!(after_sc.len(), 5);
+        assert!(after_sc.iter().any(|it| it.name == "Greater Body Rune" && it.sub_tab == "Runes"));
+        assert!(after_sc.iter().any(|it| it.name == "Bear Idol" && it.sub_tab == "Idols"));
+        assert!(after_sc.iter().any(|it| it.name == "Ancient Rune of Blades" && it.sub_tab == "Ancient Augments"));
+        assert!(after_sc.iter().any(|it| it.name == "Soul Core of Atmohua" && it.quantity == 7));
+        assert!(!after_sc.iter().any(|it| it.name == "Soul Core of Azcapa"));
+
+        // 4. Merge / Update mode on a single-page Currency tab updates scanned items without erasing unscanned ones
+        let curr = db.create_poe2_tab("Standard", "Currency", "Currency").unwrap();
+        db.apply_poe2_tab_items(
+            &curr.id,
+            "Standard",
+            "",
+            false,
+            &[
+                Poe2VirtualItem {
+                    id: 0,
+                    tab_id: curr.id.clone(),
+                    league: "Standard".to_string(),
+                    sub_tab: String::new(),
+                    name: "Divine Orb".to_string(),
+                    category: "Currency".to_string(),
+                    quantity: 3,
+                    icon: String::new(),
+                    confidence: 0.99,
+                },
+                Poe2VirtualItem {
+                    id: 0,
+                    tab_id: curr.id.clone(),
+                    league: "Standard".to_string(),
+                    sub_tab: String::new(),
+                    name: "Exalted Orb".to_string(),
+                    category: "Currency".to_string(),
+                    quantity: 20,
+                    icon: String::new(),
+                    confidence: 0.99,
+                },
+            ],
+        )
+        .unwrap();
+
+        // Partial capture scans only Exalted Orb (now 26) + Chaos Orb (12); Divine Orb (3) must remain intact
+        db.apply_poe2_tab_items(
+            &curr.id,
+            "Standard",
+            "",
+            true,
+            &[
+                Poe2VirtualItem {
+                    id: 0,
+                    tab_id: curr.id.clone(),
+                    league: "Standard".to_string(),
+                    sub_tab: String::new(),
+                    name: "Exalted Orb".to_string(),
+                    category: "Currency".to_string(),
+                    quantity: 26,
+                    icon: String::new(),
+                    confidence: 0.99,
+                },
+                Poe2VirtualItem {
+                    id: 0,
+                    tab_id: curr.id.clone(),
+                    league: "Standard".to_string(),
+                    sub_tab: String::new(),
+                    name: "Chaos Orb".to_string(),
+                    category: "Currency".to_string(),
+                    quantity: 12,
+                    icon: String::new(),
+                    confidence: 0.98,
+                },
+            ],
+        )
+        .unwrap();
+
+        let curr_items: HashMap<String, u32> = db
+            .load_poe2_items("Standard")
+            .unwrap()
+            .into_iter()
+            .filter(|it| it.tab_id == curr.id)
+            .map(|it| (it.name, it.quantity))
+            .collect();
+        assert_eq!(curr_items.get("Divine Orb"), Some(&3));
+        assert_eq!(curr_items.get("Exalted Orb"), Some(&26));
+        assert_eq!(curr_items.get("Chaos Orb"), Some(&12));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

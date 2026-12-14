@@ -788,6 +788,7 @@ impl TrackerRuntime {
         TrackerCommand::ParsePoe2ScreenshotBytes {
             tab_id,
             tab_kind,
+            sub_tab,
             source_label,
             bytes,
         } => {
@@ -822,6 +823,7 @@ impl TrackerRuntime {
                         &bytes,
                         &tab_id,
                         &tab_kind,
+                        &sub_tab,
                         &source_label,
                         &prices_arc,
                     )
@@ -872,12 +874,35 @@ impl TrackerRuntime {
         }
         TrackerCommand::ApplyPoe2ParsedTab {
             tab_id,
+            sub_tab,
+            merge,
             items,
             take_snapshot,
         } => {
             let mut g = self.handle.state.lock();
             let lg = g.config.poe2_league.clone();
-            match self.db.replace_poe2_tab_items(&tab_id, &lg, &items) {
+            let tab_meta = g.poe2_tabs.iter().find(|t| t.id == tab_id).cloned();
+            let is_augment = tab_meta
+                .as_ref()
+                .is_some_and(|t| crate::db::is_poe2_augment_tab_kind(&t.tab_kind));
+            // For Augment tabs, always scope writes to one of the 5 sub-tabs so the other 4
+            // sub-tabs are never accidentally erased.
+            let effective_sub_tab: &str = if is_augment {
+                let canon = crate::db::canonicalize_poe2_augment_sub_tab(&sub_tab);
+                if !canon.is_empty() {
+                    canon
+                } else if let Some(first) = items.first() {
+                    crate::db::infer_poe2_augment_sub_tab(&first.name, &first.category)
+                } else {
+                    "Runes"
+                }
+            } else {
+                ""
+            };
+            match self
+                .db
+                .apply_poe2_tab_items(&tab_id, &lg, effective_sub_tab, merge, &items)
+            {
                 Ok(()) => {
                     g.poe2_pending_parse = None;
                     g.poe2_parse_error = None;
@@ -893,22 +918,22 @@ impl TrackerRuntime {
                         );
                         reload_poe2_snapshots_only_from_db(&mut g, &self.db);
                     }
-                    let tab_name = g
-                        .poe2_tabs
-                        .iter()
-                        .find(|t| t.id == tab_id)
-                        .map(|t| t.name.clone())
+                    let tab_name = tab_meta
+                        .map(|t| t.name)
                         .unwrap_or_else(|| "tab".to_string());
+                    let target_lbl = if effective_sub_tab.is_empty() {
+                        tab_name
+                    } else {
+                        format!("{tab_name} · {effective_sub_tab}")
+                    };
+                    let verb = if merge { "Merged into" } else { "Updated" };
                     g.poe2_status_banner = if take_snapshot {
                         format!(
-                            "Updated \"{tab_name}\" ({} stack(s)) and recorded PoE 2 snapshot.",
+                            "{verb} \"{target_lbl}\" ({} stack(s)) and recorded PoE 2 snapshot.",
                             items.len()
                         )
                     } else {
-                        format!(
-                            "Updated \"{tab_name}\" ({} stack(s)).",
-                            items.len()
-                        )
+                        format!("{verb} \"{target_lbl}\" ({} stack(s)).", items.len())
                     };
                 }
                 Err(err) => {
@@ -921,11 +946,17 @@ impl TrackerRuntime {
         }
         TrackerCommand::AddPoe2ManualItem {
             tab_id,
+            sub_tab,
             name,
             quantity,
         } => {
             let mut g = self.handle.state.lock();
             let lg = g.config.poe2_league.clone();
+            let is_augment = g
+                .poe2_tabs
+                .iter()
+                .find(|t| t.id == tab_id)
+                .is_some_and(|t| crate::db::is_poe2_augment_tab_kind(&t.tab_kind));
             let key = name.trim().to_ascii_lowercase();
             let (canon_name, cat, icon) =
                 if let Some(e) = g.poe2_prices.by_name.get(&key) {
@@ -947,10 +978,21 @@ impl TrackerRuntime {
                             .to_string(),
                     )
                 };
+            let effective_sub_tab: &str = if is_augment {
+                let canon = crate::db::canonicalize_poe2_augment_sub_tab(&sub_tab);
+                if !canon.is_empty() {
+                    canon
+                } else {
+                    crate::db::infer_poe2_augment_sub_tab(&canon_name, &cat)
+                }
+            } else {
+                ""
+            };
             if !canon_name.is_empty() && quantity > 0 {
                 if let Err(err) = self.db.upsert_poe2_tab_item(
                     &tab_id,
                     &lg,
+                    effective_sub_tab,
                     &canon_name,
                     &cat,
                     quantity,

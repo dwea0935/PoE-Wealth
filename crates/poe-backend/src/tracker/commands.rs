@@ -256,6 +256,7 @@ pub enum TrackerCommand {
     ParsePoe2ScreenshotBytes {
         tab_id: String,
         tab_kind: String,
+        sub_tab: String,
         source_label: String,
         bytes: Vec<u8>,
     },
@@ -266,12 +267,15 @@ pub enum TrackerCommand {
     /// Applies user-verified items from a screenshot review to a virtual PoE 2 stash tab.
     ApplyPoe2ParsedTab {
         tab_id: String,
+        sub_tab: String,
+        merge: bool,
         items: Vec<Poe2VirtualItem>,
         take_snapshot: bool,
     },
     /// Manually adds or increments an item stack inside a virtual PoE 2 stash tab.
     AddPoe2ManualItem {
         tab_id: String,
+        sub_tab: String,
         name: String,
         quantity: u32,
     },

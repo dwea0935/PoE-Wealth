@@ -4,7 +4,8 @@ use rusqlite::params;
 
 use super::WealthDb;
 use poe_core::models::storage::{
-    Poe2Snapshot, Poe2SnapshotItemEntry, Poe2SnapshotItemFlow, Poe2VirtualItem, Poe2VirtualTab,
+    canonicalize_poe2_tab_kind, Poe2Snapshot, Poe2SnapshotItemEntry, Poe2SnapshotItemFlow,
+    Poe2VirtualItem, Poe2VirtualTab,
 };
 
 impl WealthDb {
@@ -47,7 +48,7 @@ impl WealthDb {
         let kind = if tab_kind.trim().is_empty() {
             "Currency"
         } else {
-            tab_kind.trim()
+            canonicalize_poe2_tab_kind(tab_kind)
         };
         let conn = self.conn.lock();
         let next_order: i64 = conn
@@ -89,9 +90,10 @@ impl WealthDb {
 
     pub fn update_poe2_tab_meta(&self, tab_id: &str, name: &str, tab_kind: &str) -> Result<()> {
         let conn = self.conn.lock();
+        let kind = canonicalize_poe2_tab_kind(tab_kind);
         conn.execute(
             "UPDATE poe2_stash_tabs SET name = ?1, tab_kind = ?2 WHERE id = ?3",
-            params![name.trim(), tab_kind.trim(), tab_id],
+            params![name.trim(), kind, tab_id],
         )?;
         Ok(())
     }
@@ -108,7 +110,7 @@ impl WealthDb {
     pub fn load_poe2_items(&self, league: &str) -> Result<Vec<Poe2VirtualItem>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, tab_id, league, name, category, quantity, icon, confidence
+            "SELECT id, tab_id, league, sub_tab, name, category, quantity, icon, confidence
              FROM poe2_stash_items
              WHERE league = ?1
              ORDER BY id ASC",
@@ -119,11 +121,12 @@ impl WealthDb {
                     id: r.get(0)?,
                     tab_id: r.get(1)?,
                     league: r.get(2)?,
-                    name: r.get(3)?,
-                    category: r.get(4)?,
-                    quantity: r.get::<_, i64>(5)?.max(0) as u32,
-                    icon: r.get(6)?,
-                    confidence: r.get::<_, f64>(7)? as f32,
+                    sub_tab: r.get(3)?,
+                    name: r.get(4)?,
+                    category: r.get(5)?,
+                    quantity: r.get::<_, i64>(6)?.max(0) as u32,
+                    icon: r.get(7)?,
+                    confidence: r.get::<_, f64>(8)? as f32,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -137,11 +140,28 @@ impl WealthDb {
         league: &str,
         items: &[Poe2VirtualItem],
     ) -> Result<()> {
+        self.apply_poe2_tab_items(tab_id, league, "", false, items)
+    }
+
+    /// Applies scanned items to a virtual PoE 2 stash tab (or one `sub_tab` slice of an `Augment` tab).
+    ///
+    /// - When `merge == false`: replaces only rows belonging to `(tab_id, sub_tab)` (leaving other
+    ///   sub-tabs untouched when `sub_tab` is non-empty, or replacing the whole tab when empty).
+    /// - When `merge == true`: preserves unscanned items in `(tab_id, sub_tab)` and updates the
+    ///   quantity/metadata of matched items (or inserts new items).
+    pub fn apply_poe2_tab_items(
+        &self,
+        tab_id: &str,
+        league: &str,
+        sub_tab: &str,
+        merge: bool,
+        items: &[Poe2VirtualItem],
+    ) -> Result<()> {
+        let clean_sub = sub_tab.trim();
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        tx.execute("DELETE FROM poe2_stash_items WHERE tab_id = ?1", params![tab_id])?;
 
-        // Merge duplicate item names cleanly inside the same tab
+        // Aggregate duplicate item names cleanly inside the same scan payload
         let mut merged: Vec<(String, String, u32, String, f32)> = Vec::new();
         for it in items {
             let nm = it.name.trim();
@@ -165,15 +185,64 @@ impl WealthDb {
             }
         }
 
-        {
+        if merge {
+            let mut find_stmt = tx.prepare(
+                "SELECT id FROM poe2_stash_items
+                 WHERE tab_id = ?1 AND sub_tab = ?2 AND lower(name) = lower(?3)
+                 LIMIT 1",
+            )?;
+            let mut update_stmt = tx.prepare(
+                "UPDATE poe2_stash_items
+                 SET quantity = ?1,
+                     category = ?2,
+                     icon = CASE WHEN ?3 != '' THEN ?3 ELSE icon END,
+                     confidence = ?4
+                 WHERE id = ?5",
+            )?;
+            let mut insert_stmt = tx.prepare(
+                "INSERT INTO poe2_stash_items (tab_id, league, sub_tab, name, category, quantity, icon, confidence)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            for (name, cat, qty, icon, conf) in &merged {
+                let existing_id: Option<i64> = find_stmt
+                    .query_row(params![tab_id, clean_sub, name], |r| r.get(0))
+                    .ok();
+                if let Some(eid) = existing_id {
+                    update_stmt.execute(params![*qty as i64, cat, icon, *conf as f64, eid])?;
+                } else {
+                    insert_stmt.execute(params![
+                        tab_id,
+                        league,
+                        clean_sub,
+                        name,
+                        cat,
+                        *qty as i64,
+                        icon,
+                        *conf as f64
+                    ])?;
+                }
+            }
+        } else {
+            if clean_sub.is_empty() {
+                tx.execute(
+                    "DELETE FROM poe2_stash_items WHERE tab_id = ?1",
+                    params![tab_id],
+                )?;
+            } else {
+                tx.execute(
+                    "DELETE FROM poe2_stash_items WHERE tab_id = ?1 AND sub_tab = ?2",
+                    params![tab_id, clean_sub],
+                )?;
+            }
             let mut stmt = tx.prepare(
-                "INSERT INTO poe2_stash_items (tab_id, league, name, category, quantity, icon, confidence)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO poe2_stash_items (tab_id, league, sub_tab, name, category, quantity, icon, confidence)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?;
             for (name, cat, qty, icon, conf) in &merged {
                 stmt.execute(params![
                     tab_id,
                     league,
+                    clean_sub,
                     name,
                     cat,
                     *qty as i64,
@@ -192,16 +261,19 @@ impl WealthDb {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_poe2_tab_item(
         &self,
         tab_id: &str,
         league: &str,
+        sub_tab: &str,
         name: &str,
         category: &str,
         quantity: u32,
         icon: &str,
     ) -> Result<()> {
         let clean = name.trim();
+        let clean_sub = sub_tab.trim();
         if clean.is_empty() || quantity == 0 {
             return Ok(());
         }
@@ -210,8 +282,8 @@ impl WealthDb {
         let existing: Option<(i64, i64)> = tx
             .query_row(
                 "SELECT id, quantity FROM poe2_stash_items
-                 WHERE tab_id = ?1 AND lower(name) = lower(?2) LIMIT 1",
-                params![tab_id, clean],
+                 WHERE tab_id = ?1 AND sub_tab = ?2 AND lower(name) = lower(?3) LIMIT 1",
+                params![tab_id, clean_sub, clean],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .ok();
@@ -222,9 +294,9 @@ impl WealthDb {
             )?;
         } else {
             tx.execute(
-                "INSERT INTO poe2_stash_items (tab_id, league, name, category, quantity, icon, confidence)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1.0)",
-                params![tab_id, league, clean, category, quantity as i64, icon],
+                "INSERT INTO poe2_stash_items (tab_id, league, sub_tab, name, category, quantity, icon, confidence)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1.0)",
+                params![tab_id, league, clean_sub, clean, category, quantity as i64, icon],
             )?;
         }
         let now = Utc::now().to_rfc3339();

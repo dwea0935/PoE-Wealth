@@ -6303,8 +6303,8 @@ fn poe2_virtual_tabs_header_never_overlaps_in_en_uk_ru() {
             crate::db::Poe2VirtualTab {
                 id: "t2".to_string(),
                 league: "Standard".to_string(),
-                name: "Socketables".to_string(),
-                tab_kind: "Socketables".to_string(),
+                name: "Augment".to_string(),
+                tab_kind: "Augment".to_string(),
                 included: true,
                 sort_order: 1,
                 last_scanned_at: None,

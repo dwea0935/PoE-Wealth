@@ -603,11 +603,11 @@ pub(super) fn detect_occupied_slot_boxes(canvas: &RgbaImage, tab_kind: &str) -> 
     // 3. Low-resolution fallback (< 180px): morphological connected-component detection
     let s = w.min(h) as f32;
     let top_cut_frac = match tab_kind {
-        "Socketables" | "Breach" | "Fragment" => 0.105_f32,
+        "Socketables" | "Augment" | "Breach" | "Fragment" => 0.105_f32,
         _ => 0.032_f32,
     };
     let bot_cut_frac = match tab_kind {
-        "Essence" | "Socketables" => 0.885_f32,
+        "Essence" | "Socketables" | "Augment" => 0.885_f32,
         _ => 0.980_f32,
     };
     let min_x_cut = (w as f32 * 0.022).round() as u32;

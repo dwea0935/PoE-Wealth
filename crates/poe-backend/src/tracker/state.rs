@@ -109,6 +109,8 @@ pub struct Poe2PricedRow {
     pub id: i64,
     pub tab_id: String,
     pub tab_name: String,
+    #[serde(default)]
+    pub sub_tab: String,
     pub name: String,
     pub category: String,
     pub quantity: u32,
@@ -607,6 +609,7 @@ impl TrackerState {
                 id: it.id,
                 tab_id: it.tab_id.clone(),
                 tab_name: tab_name.to_string(),
+                sub_tab: it.sub_tab.clone(),
                 name: it.name.clone(),
                 category,
                 quantity: it.quantity,

@@ -314,6 +314,7 @@ CREATE TABLE IF NOT EXISTS poe2_stash_items (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     tab_id      TEXT NOT NULL REFERENCES poe2_stash_tabs(id) ON DELETE CASCADE,
     league      TEXT NOT NULL,
+    sub_tab     TEXT NOT NULL DEFAULT '',
     name        TEXT NOT NULL,
     category    TEXT NOT NULL DEFAULT 'Currency',
     quantity    INTEGER NOT NULL DEFAULT 1,

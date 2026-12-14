@@ -79,11 +79,23 @@ const STACKABLE_ECONOMY_CATEGORIES: &[&str] = &[
 ];
 
 pub(super) fn primary_categories_for_tab_kind(tab_kind: &str) -> &'static [&'static str] {
+    primary_categories_for_tab_kind_sub(tab_kind, "")
+}
+
+pub(super) fn primary_categories_for_tab_kind_sub(
+    tab_kind: &str,
+    sub_tab: &str,
+) -> &'static [&'static str] {
     match tab_kind.trim() {
         "Currency" => &["Currency"],
         "Essence" => &["Essence"],
         "Delirium" => &["Delirium"],
-        "Socketables" | "Augment" => &["Rune", "Soul Core", "Idol"],
+        "Socketables" | "Augment" => match sub_tab.trim() {
+            "Soul Cores" => &["Soul Core"],
+            "Idols" => &["Idol"],
+            "Runes" | "Kalguuran Runes" | "Ancient Augments" => &["Rune"],
+            _ => &["Rune", "Soul Core", "Idol"],
+        },
         "Expedition" => &["Expedition", "Verisium"],
         "Breach" => &["Breach"],
         "Ritual" => &["Ritual"],
@@ -92,7 +104,7 @@ pub(super) fn primary_categories_for_tab_kind(tab_kind: &str) -> &'static [&'sta
     }
 }
 
-fn secondary_categories_for_tab_kind(tab_kind: &str) -> &'static [&'static str] {
+fn secondary_categories_for_tab_kind_sub(tab_kind: &str, sub_tab: &str) -> &'static [&'static str] {
     match tab_kind.trim() {
         // Currency tab has 14 generic bottom slots often holding Abyss bones, Splinters, Runes, Omens, etc.
         "Currency" => &[
@@ -110,7 +122,14 @@ fn secondary_categories_for_tab_kind(tab_kind: &str) -> &'static [&'static str] 
             "Verisium",
             "Vaal",
         ],
-        "Socketables" | "Augment" => &["Vaal", "Currency", "Ritual", "Verisium", "Forgemark"],
+        "Socketables" | "Augment" => match sub_tab.trim() {
+            "Soul Cores" => &["Rune", "Idol", "Vaal", "Currency", "Ritual", "Verisium", "Forgemark"],
+            "Idols" => &["Rune", "Soul Core", "Vaal", "Currency", "Ritual", "Verisium", "Forgemark"],
+            "Runes" | "Kalguuran Runes" | "Ancient Augments" => {
+                &["Soul Core", "Idol", "Vaal", "Currency", "Ritual", "Verisium", "Forgemark"]
+            }
+            _ => &["Vaal", "Currency", "Ritual", "Verisium", "Forgemark"],
+        },
         "Delirium" => &["Fragment"],
         "Expedition" => &["Fragment", "Currency"],
         "Breach" => &["Fragment"],
@@ -326,9 +345,10 @@ struct CandidateCatalogItem {
 fn collect_candidate_catalog_items(
     prices: &Poe2PriceTable,
     tab_kind: &str,
+    sub_tab: &str,
 ) -> Vec<CandidateCatalogItem> {
-    let primary = primary_categories_for_tab_kind(tab_kind);
-    let secondary = secondary_categories_for_tab_kind(tab_kind);
+    let primary = primary_categories_for_tab_kind_sub(tab_kind, sub_tab);
+    let secondary = secondary_categories_for_tab_kind_sub(tab_kind, sub_tab);
     let matches_cats = |name: &str, cat: &str| -> (bool, bool) {
         if is_level_ambiguous_icon_item(name, cat) {
             return (false, false);
@@ -486,7 +506,7 @@ pub async fn warm_poe2_icons_for_tab_kind(
         }
     }
 
-    let candidates = collect_candidate_catalog_items(prices, tab_kind);
+    let candidates = collect_candidate_catalog_items(prices, tab_kind, "");
     let mut jobs: Vec<(String, String, bool, bool)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
@@ -510,6 +530,8 @@ pub async fn warm_poe2_icons_for_tab_kind(
             || tab_kind.eq_ignore_ascii_case("Essence")
         {
             720
+        } else if poe_core::models::storage::is_poe2_augment_tab_kind(tab_kind) {
+            400
         } else {
             260
         };
@@ -702,9 +724,10 @@ pub(super) fn build_template_from_rgba(
 pub(super) fn load_template_bank(
     prices: &Poe2PriceTable,
     tab_kind: &str,
+    sub_tab: &str,
     cache_dir: &Path,
 ) -> Vec<IconTemplate> {
-    let candidates = collect_candidate_catalog_items(prices, tab_kind);
+    let candidates = collect_candidate_catalog_items(prices, tab_kind, sub_tab);
     let mut bank = Vec::with_capacity(candidates.len());
 
     // Single directory snapshot replaces 2 * N per-file stat syscalls on every parse.

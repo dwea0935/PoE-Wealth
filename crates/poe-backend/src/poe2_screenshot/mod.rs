@@ -35,11 +35,15 @@ use templates::{
     score_template_against_prepared, IconTemplate,
 };
 
+use poe_core::models::storage::{
+    canonicalize_poe2_augment_sub_tab, infer_poe2_augment_sub_tab, is_poe2_augment_tab_kind,
+};
+
 pub const POE2_TAB_KINDS: &[&str] = &[
     "Currency",
     "Essence",
     "Delirium",
-    "Socketables",
+    "Augment",
     "Expedition",
     "Breach",
     "Ritual",
@@ -68,6 +72,9 @@ pub struct ParsedScreenshotSlot {
 pub struct ScreenshotParseResult {
     pub tab_id: String,
     pub tab_kind: String,
+    /// Target `Augment` sub-tab (`Runes`, `Kalguuran Runes`, `Soul Cores`, `Idols`, `Ancient Augments`),
+    /// or empty string for single-page tabs.
+    pub sub_tab: String,
     pub source_label: String,
     pub preview_rgba: Vec<u8>,
     pub preview_size: [usize; 2],
@@ -86,6 +93,7 @@ pub fn parse_poe2_stash_screenshot_bytes(
     image_bytes: &[u8],
     tab_id: &str,
     tab_kind: &str,
+    sub_tab: &str,
     source_label: &str,
     prices: &Poe2PriceTable,
 ) -> Result<ScreenshotParseResult> {
@@ -238,7 +246,7 @@ pub fn parse_poe2_stash_screenshot_bytes(
             // Visually verify occupied dedicated slots against cached icons when available
             if !dedicated_patches.is_empty() {
                 let templates = templates_opt
-                    .get_or_insert_with(|| load_template_bank(prices, effective_kind, &cache_dir));
+                    .get_or_insert_with(|| load_template_bank(prices, effective_kind, sub_tab, &cache_dir));
                 if !templates.is_empty() {
                     let mut icon_scores: Vec<f32> = Vec::with_capacity(dedicated_patches.len());
                     for (item_name, patch) in &dedicated_patches {
@@ -278,7 +286,7 @@ pub fn parse_poe2_stash_screenshot_bytes(
                     occupied_count += 1;
                     let (qty, qty_uncertain, has_badge) = read_slot_stack_count_ex(&patch);
                     let templates = templates_opt.get_or_insert_with(|| {
-                        load_template_bank(prices, effective_kind, &cache_dir)
+                        load_template_bank(prices, effective_kind, sub_tab, &cache_dir)
                     });
                     let prepared = prepare_slot_patch(&patch);
                     if let Some((raw_tmpl, raw_score)) =
@@ -366,7 +374,7 @@ pub fn parse_poe2_stash_screenshot_bytes(
 
             if !boxes.is_empty() {
                 let templates = templates_opt
-                    .get_or_insert_with(|| load_template_bank(prices, effective_kind, &cache_dir));
+                    .get_or_insert_with(|| load_template_bank(prices, effective_kind, sub_tab, &cache_dir));
                 let mut matched_scores: Vec<f32> = Vec::with_capacity(boxes.len());
                 let mut badged_cells = 0usize;
 
@@ -445,7 +453,7 @@ pub fn parse_poe2_stash_screenshot_bytes(
             detected_slot_count = boxes.len();
             if !boxes.is_empty() {
                 let templates = templates_opt
-                    .get_or_insert_with(|| load_template_bank(prices, effective_kind, &cache_dir));
+                    .get_or_insert_with(|| load_template_bank(prices, effective_kind, sub_tab, &cache_dir));
                 let has_primary_filter = !primary_categories_for_tab_kind(effective_kind).is_empty();
                 let mut raw_scores: Vec<f32> = Vec::with_capacity(boxes.len());
                 let mut primary_matches = 0usize;
@@ -543,9 +551,12 @@ pub fn parse_poe2_stash_screenshot_bytes(
         image::imageops::FilterType::Triangle,
     );
 
+    let resolved_sub_tab = resolve_augment_sub_tab(effective_kind, sub_tab, &slots);
+
     Ok(ScreenshotParseResult {
         tab_id: tab_id.to_string(),
         tab_kind: tab_kind.to_string(),
+        sub_tab: resolved_sub_tab,
         source_label: source_label.to_string(),
         preview_rgba: preview_img.into_raw(),
         preview_size: [prev_w as usize, prev_h as usize],
@@ -555,6 +566,55 @@ pub fn parse_poe2_stash_screenshot_bytes(
         elapsed_ms: t0.elapsed().as_millis() as u64,
         quality_warning,
     })
+}
+
+/// Resolves which of the 5 `Augment` sub-tabs a parsed screenshot belongs to.
+/// Respects an explicitly requested sub-tab unless zero matched items belong to it and
+/// at least 75% of matched items agree on a different sub-tab.
+fn resolve_augment_sub_tab(
+    tab_kind: &str,
+    requested_sub_tab: &str,
+    slots: &[ParsedScreenshotSlot],
+) -> String {
+    if !is_poe2_augment_tab_kind(tab_kind) {
+        return String::new();
+    }
+    let req = canonicalize_poe2_augment_sub_tab(requested_sub_tab);
+    let mut counts: [(&'static str, usize); 5] = [
+        ("Runes", 0),
+        ("Kalguuran Runes", 0),
+        ("Soul Cores", 0),
+        ("Idols", 0),
+        ("Ancient Augments", 0),
+    ];
+    for s in slots {
+        let inferred = infer_poe2_augment_sub_tab(&s.name, &s.category);
+        if let Some(entry) = counts.iter_mut().find(|(k, _)| *k == inferred) {
+            entry.1 += 1;
+        }
+    }
+    let best = counts
+        .iter()
+        .max_by_key(|(_, c)| *c)
+        .copied()
+        .unwrap_or(("Runes", 0));
+
+    if !req.is_empty() {
+        let req_count = counts
+            .iter()
+            .find(|(k, _)| *k == req)
+            .map(|(_, c)| *c)
+            .unwrap_or(0);
+        if !slots.is_empty() && req_count == 0 && best.1 * 4 >= slots.len() * 3 {
+            best.0.to_string()
+        } else {
+            req.to_string()
+        }
+    } else if best.1 > 0 {
+        best.0.to_string()
+    } else {
+        "Runes".to_string()
+    }
 }
 
 
@@ -813,6 +873,7 @@ mod tests {
             &png_bytes,
             "curr-1",
             "Currency",
+            "",
             "synthetic-currency.png",
             &prices,
         )
@@ -880,7 +941,7 @@ mod tests {
             }
             paint_fontin_digits_into(&mut tab, sx + 4, sy + 5, label, 11);
         }
-        let detected = detect_occupied_slot_boxes(&tab, "Socketables");
+        let detected = detect_occupied_slot_boxes(&tab, "Augment");
         assert_eq!(
             detected.len(),
             2,
@@ -919,6 +980,7 @@ mod tests {
             &wrong_png,
             "curr-1",
             "Currency",
+            "",
             "wrong_tab.png",
             &prices,
         )
@@ -970,18 +1032,20 @@ mod tests {
         let res_curr_in_sock = parse_poe2_stash_screenshot_bytes(
             &curr_png,
             "sock-1",
-            "Socketables",
-            "currency_in_socketables.png",
+            "Augment",
+            "Runes",
+            "currency_in_augment.png",
             &prices,
         )
-        .expect("parse currency in socketables");
+        .expect("parse currency in augment");
         assert!(res_curr_in_sock.slots.is_empty());
+        assert_eq!(res_curr_in_sock.sub_tab, "Runes");
         assert!(
             res_curr_in_sock
                 .quality_warning
                 .as_deref()
-                .is_some_and(|w| w.contains("Currency") && w.contains("Socketables")),
-            "Expected Currency-in-Socketables mismatch warning, got {:?}",
+                .is_some_and(|w| w.contains("Currency") && w.contains("Augment")),
+            "Expected Currency-in-Augment mismatch warning, got {:?}",
             res_curr_in_sock.quality_warning
         );
     }
@@ -1116,8 +1180,9 @@ mod tests {
         };
 
         for kind in ["Essence", "Auto"] {
-            let res = parse_poe2_stash_screenshot_bytes(&ess_png, "ess-1", kind, "ess.png", &prices)
-                .expect("parse synthetic essence tab");
+            let res =
+                parse_poe2_stash_screenshot_bytes(&ess_png, "ess-1", kind, "", "ess.png", &prices)
+                    .expect("parse synthetic essence tab");
             assert!(res.quality_warning.is_none(), "kind={kind}: {:?}", res.quality_warning);
             assert_eq!(res.slots.len(), 3, "kind={kind}");
             let by_name: HashMap<&str, u32> =
@@ -1231,5 +1296,72 @@ mod tests {
         let (qty_26, unc_26, badge_26) = read_slot_stack_count_ex(&exalt_26);
         assert!(badge_26);
         assert_eq!(qty_26, 26, "Expected 26 with bright lower orb chin, got {qty_26} (unc={unc_26})");
+    }
+
+    #[test]
+    fn resolves_augment_sub_tabs_across_all_five_categories() {
+        let mk = |name: &str, category: &str| ParsedScreenshotSlot {
+            name: name.to_string(),
+            category: category.to_string(),
+            icon: String::new(),
+            quantity: 3,
+            unit_exalted: 1.0,
+            match_confidence: 0.9,
+            qty_uncertain: false,
+            norm_rect: [0.0; 4],
+        };
+
+        assert_eq!(
+            resolve_augment_sub_tab("Augment", "", &[mk("Greater Body Rune", "Rune")]),
+            "Runes"
+        );
+        assert_eq!(
+            resolve_augment_sub_tab(
+                "Augment",
+                "",
+                &[
+                    mk("Warding Rune of Armature", "Rune"),
+                    mk("Rune of Vitality", "Rune"),
+                    mk("Aldur's Legacy", "Rune"),
+                ],
+            ),
+            "Kalguuran Runes"
+        );
+        assert_eq!(
+            resolve_augment_sub_tab(
+                "Augment",
+                "",
+                &[mk("Soul Core of Azcapa", "Soul Core"), mk("Guatelitzi's Thesis", "Soul Core")],
+            ),
+            "Soul Cores"
+        );
+        assert_eq!(
+            resolve_augment_sub_tab(
+                "Augment",
+                "",
+                &[mk("Bear Idol", "Idol"), mk("Carved Majesty", "Idol")],
+            ),
+            "Idols"
+        );
+        assert_eq!(
+            resolve_augment_sub_tab("Augment", "", &[mk("Ancient Rune of Blades", "Rune")]),
+            "Ancient Augments"
+        );
+        // Auto-switches away from mismatched explicit sub-tab when 100% of items belong to another
+        assert_eq!(
+            resolve_augment_sub_tab(
+                "Augment",
+                "Runes",
+                &[mk("Soul Core of Atmohua", "Soul Core"), mk("Soul Core of Xopec", "Soul Core")],
+            ),
+            "Soul Cores"
+        );
+        // Respects explicit sub-tab when scan is empty
+        assert_eq!(resolve_augment_sub_tab("Augment", "Idols", &[]), "Idols");
+        // Single-page tabs stay empty
+        assert_eq!(
+            resolve_augment_sub_tab("Currency", "Runes", &[mk("Exalted Orb", "Currency")]),
+            ""
+        );
     }
 }
