@@ -1208,8 +1208,9 @@ mod tests {
             cropped.height()
         );
 
-        // 2. Verify high-res (72x72 slot) Fontin OCR handles ascender + short pair (`80`) and
-        // `34` / `4` cleanly without dropping digits or letting lower specular highlights drag ty.
+        // 2. Verify high-res (72x72 slot) Fontin OCR handles ascender + short pair (`80`),
+        // `34` / `4`, and short + tall-ascender pair (`26` with bright chin artwork below `y=20`)
+        // cleanly without clipping the top hook of `6` or splitting it into `215` / `23`.
         for &(label, expected) in &[("80", 80u32), ("34", 34), ("4", 4), ("69", 69)] {
             let mut slot = RgbaImage::from_pixel(72, 72, image::Rgba([14, 22, 48, 255]));
             paint_fontin_digits_into(&mut slot, 7, 5, label, 14);
@@ -1217,5 +1218,18 @@ mod tests {
             assert!(has_badge, "expected stack badge for {label}");
             assert_eq!(qty, expected, "OCR mismatch for {label} (unc={unc})");
         }
+
+        let mut exalt_26 = RgbaImage::from_pixel(72, 72, image::Rgba([14, 22, 48, 255]));
+        // Short `2` at y=7..19 followed by tall ascender `6` at y=5..19, plus bright orb chin at y=20..24
+        paint_fontin_digits_into(&mut exalt_26, 10, 7, "2", 12);
+        paint_fontin_digits_into(&mut exalt_26, 20, 5, "6", 14);
+        for y in 20..24u32 {
+            for x in 10..22u32 {
+                exalt_26.put_pixel(x, y, image::Rgba([225, 215, 195, 255]));
+            }
+        }
+        let (qty_26, unc_26, badge_26) = read_slot_stack_count_ex(&exalt_26);
+        assert!(badge_26);
+        assert_eq!(qty_26, 26, "Expected 26 with bright lower orb chin, got {qty_26} (unc={unc_26})");
     }
 }

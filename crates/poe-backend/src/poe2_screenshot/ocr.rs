@@ -404,16 +404,16 @@ pub(super) fn read_slot_stack_count_ex(slot_patch: &RgbaImage) -> (u32, bool, bo
     // Lock vertical text baseline window onto the crisp white Fontin `core` pixels so faint or
     // warm-tinted orb artwork (Exalted/Divine forehead/chin) cannot drag the window downward.
     // Never slide the top of the window past the first row containing crisp white `core` strokes
-    // in the leading-digit zone (which would chop off the top of `8` / `26` to chase chin pixels).
+    // across `left_w` (covering both 1st and 2nd digits so pairs like `26` or `38` where a tall
+    // ascender `6`/`8` follows a shorter digit never lose their top hook to lower orb highlights).
     let exp_h = ((sh as f32 * 0.205).round() as usize).clamp(6, rh);
     let left_w = ((rw as f32 * 0.36).round() as usize).clamp(6, rw);
-    let lead_w = ((rw as f32 * 0.26).round() as usize).clamp(6, left_w);
     let mut max_yy = ((sh as f32 * 0.045).round() as usize)
         .max(3)
         .min(rh.saturating_sub(exp_h));
     if let Some(first_core_y) = (0..=max_yy).find(|&r| {
         let row_off = r * rw;
-        (0..lead_w).filter(|&x| core[row_off + x]).count() >= 2
+        (0..left_w).filter(|&x| core[row_off + x]).count() >= 2
     }) {
         max_yy = max_yy.min(first_core_y);
     }
