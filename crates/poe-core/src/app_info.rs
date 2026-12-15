@@ -47,6 +47,23 @@ pub struct ChangelogEntry {
 
 pub const CHANGELOG: &[ChangelogEntry] = &[
     ChangelogEntry {
+        version: "1.3.10",
+        date: "2026-12-15",
+        title: "PoE 2 Abyss Tab Scanner, Augment 5-Sub-Tab Support, Displaced Rune Fix & Capture Restore",
+        changes: &[
+            "Added full 21-slot PoE 2 Abyss stash tab support (Kulemak's Invitation, 12 Abyss bones, and 8 Abyssal Omens) in both Abyss and Auto detection modes, along with a dedicated Abyss category filter and multi-peak outer border detection for near-square STASH + tab-list sidebar captures.",
+            "Renamed Socketables to Augment with 5 independent sub-tabs (Runes, Kalguuran Runes, Soul Cores, Idols, Ancient Augments) so scanning one sub-tab updates only that page instead of wiping the other pages, plus automatic SQLite migration and an Update / merge toggle in the scan review modal.",
+            "Fixed scanning of displaced PoE 2 1.0 Augment slots rendered below the bottom stash frame (such as Greater Vision Rune next to the UPGRADE button) while ignoring the UPGRADE button itself.",
+            "Hardened Fontin stack-count OCR against short-before-tall digit pairs (such as 26 on Exalted Orb), bright glowing blue rune rings (10, 11, 1, 2), and compact displaced slots.",
+            "Improved Capture Area window restoration so PoE Wealth reliably unminimizes and raises back above the game on Windows and Linux X11, and dispatches Wayland xdg_activation_v1 attention/raise requests on Wayland desktops.",
+        ],
+        technical_review: &[
+            "21-slot Abyss layout & multi-peak sidebar border solver: Added POE2_ABYSS_DEDICATED_SLOTS and align_poe2_abyss_grid in slots.rs, unstackable badge-less Kulemak's Invitation occupancy checks in mod.rs, and 8-peak right-border evaluation with 12x12/24x24 uniform-grid bypass in detect_poe2_stash_crop_rect.",
+            "Augment 5-sub-tab schema & footer rune detection: Migrated SQLite poe2_virtual_tabs/items (v1 -> v2) with per-sub_tab storage and review-time merge toggle; extended crop_poe2_stash_canvas_owned by 14% on Augment tabs with a secondary compact footer scan and interior navy trimming in detect_specialty_navy_slots.",
+            "OCR chroma/band hardening & foreground restore: Tightened white Fontin chroma ramps (core <= 30), added 3-row connected downward extension and 8-connected column run splitting in ocr.rs, added synchronous Win32 foreground-lock restoration before overlay teardown in platform_io.rs, and added async minimize settle + AlwaysOnTop pulse / Wayland RequestUserAttention(Critical) in poe2_ui.rs.",
+        ],
+    },
+    ChangelogEntry {
         version: "1.3.9",
         date: "2026-12-13",
         title: "PoE 2 Tab-Strip Screenshot Cropping, High-Res Fontin OCR & Forgemark/Fragment Scanner Fixes",
@@ -666,12 +683,13 @@ mod tests {
         assert_eq!(APP_NAME, "PoE Wealth");
         assert_eq!(APP_DEVELOPER, "Dwea");
         assert_eq!(APP_ID, "local.poe.wealth");
-        assert_eq!(APP_VERSION, "1.3.9");
+        assert_eq!(APP_VERSION, "1.3.10");
         assert!(APP_REPO_URL.contains("PoE-Wealth"));
         assert!(APP_PRIVACY_URL.ends_with("/PRIVACY.md"));
         assert!(APP_CODE_SIGNING_URL.ends_with("/CODE_SIGNING.md"));
         assert!(!CHANGELOG.is_empty());
         assert_eq!(CHANGELOG[0].version, APP_VERSION);
+        assert!(CHANGELOG.iter().any(|c| c.version == "1.3.9"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.3.8"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.3.7"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.3.6"));
