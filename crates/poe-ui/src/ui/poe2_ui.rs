@@ -18,6 +18,7 @@ pub(super) const POE2_STASH_CATEGORIES: &[&str] = &[
     "All",
     "Currency",
     "Essence",
+    "Abyss",
     "Delirium",
     "Rune",
     "Soul Core",
@@ -980,10 +981,40 @@ impl PoeWealthApp {
 
                 let result = crate::poe2_screenshot::capture_screen_area_screenshot(lang);
 
-                // Restore and focus PoE Wealth immediately once capture finishes or is cancelled.
+                // Restore and raise PoE Wealth back above the game window once capture finishes.
+                // On X11/Windows, `Minimized(false)` settles asynchronously so we wait briefly
+                // before pulsing `AlwaysOnTop` + `Focus` (otherwise `winit` skips `focus_window`
+                // while `is_minimized` is still true). On Wayland, `xdg-shell` ignores
+                // `Minimized(false)`, so we also invoke `RequestUserAttention(Critical)` which
+                // triggers `xdg_activation_v1::activate` on KWin/Hyprland/Sway/GNOME.
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 ctx.request_repaint();
+                #[cfg(target_os = "linux")]
+                let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+                #[cfg(not(target_os = "linux"))]
+                let is_wayland = false;
+
+                if is_wayland {
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                        egui::UserAttentionType::Critical,
+                    ));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    ctx.request_repaint();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                        egui::WindowLevel::AlwaysOnTop,
+                    ));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    ctx.request_repaint();
+                    std::thread::sleep(std::time::Duration::from_millis(70));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                        egui::WindowLevel::Normal,
+                    ));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    ctx.request_repaint();
+                }
 
                 match result {
                     Ok(Some(captured)) => {

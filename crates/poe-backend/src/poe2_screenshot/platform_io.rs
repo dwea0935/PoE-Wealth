@@ -928,8 +928,13 @@ mod windows_capture {
     const CS_VREDRAW: u32 = 0x0001;
 
     const HWND_TOPMOST: Hwnd = -1isize as Hwnd;
+    const HWND_NOTOPMOST: Hwnd = -2isize as Hwnd;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_SHOWWINDOW: u32 = 0x0040;
+    const SW_RESTORE: i32 = 9;
+    const GW_OWNER: u32 = 4;
 
     const SM_XVIRTUALSCREEN: i32 = 76;
     const SM_YVIRTUALSCREEN: i32 = 77;
@@ -1082,6 +1087,7 @@ mod windows_capture {
     extern "system" {
         fn GetModuleHandleW(lp_module_name: *const u16) -> Hinstance;
         fn GetProcAddress(h_module: Hinstance, lp_proc_name: *const u8) -> *const c_void;
+        fn GetCurrentProcessId() -> u32;
     }
 
     #[link(name = "user32")]
@@ -1126,6 +1132,16 @@ mod windows_capture {
             u_flags: u32,
         ) -> i32;
         fn SetForegroundWindow(hwnd: Hwnd) -> i32;
+        fn BringWindowToTop(hwnd: Hwnd) -> i32;
+        fn ShowWindow(hwnd: Hwnd, n_cmd_show: i32) -> i32;
+        fn IsIconic(hwnd: Hwnd) -> i32;
+        fn IsWindowVisible(hwnd: Hwnd) -> i32;
+        fn GetWindow(hwnd: Hwnd, u_cmd: u32) -> Hwnd;
+        fn GetWindowThreadProcessId(hwnd: Hwnd, lpdw_process_id: *mut u32) -> u32;
+        fn EnumWindows(
+            lp_enum_func: Option<unsafe extern "system" fn(Hwnd, isize) -> i32>,
+            l_param: isize,
+        ) -> i32;
         fn SetFocus(hwnd: Hwnd) -> Hwnd;
         fn SetCapture(hwnd: Hwnd) -> Hwnd;
         fn ReleaseCapture() -> i32;
@@ -2203,6 +2219,10 @@ mod windows_capture {
                 DispatchMessageW(&msg);
             }
 
+            // Restore and raise the main PoE Wealth window BEFORE destroying our topmost capture
+            // overlay so our process still holds Windows' foreground lock over fullscreen games.
+            restore_main_window_to_foreground(&session.borrow());
+
             // Immediately dismiss all overlay windows before PNG encoding so desktop feels instant
             drop(_windows_guard);
             drop(contexts);
@@ -2230,6 +2250,64 @@ mod windows_capture {
             )?;
             let saved_path = save_screenshot_bytes_to_dir(&default_screenshots_dir(), &png_bytes)?;
             Ok(Some(finalize_captured_bytes(png_bytes, Some(saved_path))?))
+        }
+    }
+
+    /// Synchronously restores and raises our process's main application window to the foreground
+    /// while our capture overlay still owns the Windows foreground lock.
+    unsafe fn restore_main_window_to_foreground(session: &CaptureSession) {
+        struct EnumCtx {
+            pid: u32,
+            overlays: Vec<Hwnd>,
+            found: Hwnd,
+        }
+        unsafe extern "system" fn enum_proc(hwnd: Hwnd, l_param: isize) -> i32 {
+            let ctx = &mut *(l_param as *mut EnumCtx);
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != ctx.pid || ctx.overlays.contains(&hwnd) {
+                return 1;
+            }
+            if !GetWindow(hwnd, GW_OWNER).is_null() {
+                return 1;
+            }
+            if IsWindowVisible(hwnd) != 0 || IsIconic(hwnd) != 0 {
+                ctx.found = hwnd;
+                return 0;
+            }
+            1
+        }
+
+        let mut ctx = EnumCtx {
+            pid: GetCurrentProcessId(),
+            overlays: session.monitors.iter().map(|m| m.hwnd).collect(),
+            found: std::ptr::null_mut(),
+        };
+        EnumWindows(Some(enum_proc), (&mut ctx as *mut EnumCtx) as isize);
+        if !ctx.found.is_null() {
+            if IsIconic(ctx.found) != 0 {
+                ShowWindow(ctx.found, SW_RESTORE);
+            }
+            SetWindowPos(
+                ctx.found,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            BringWindowToTop(ctx.found);
+            SetForegroundWindow(ctx.found);
+            SetWindowPos(
+                ctx.found,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
         }
     }
 }

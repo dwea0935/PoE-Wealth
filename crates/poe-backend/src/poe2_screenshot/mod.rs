@@ -23,11 +23,11 @@ use ocr::{FONTIN_8X12_K, FONTIN_8X12_TEMPLATES};
 #[cfg(test)]
 pub use slots::crop_poe2_stash_canvas;
 use slots::{
-    align_poe2_currency_grid, align_poe2_essence_grid, align_uniform_grid,
+    align_poe2_abyss_grid, align_poe2_currency_grid, align_poe2_essence_grid, align_uniform_grid,
     crop_poe2_stash_canvas_owned, detect_occupied_slot_boxes, is_currency_slot_occupied,
-    FixedGridAlignment, POE2_CURRENCY_DEDICATED_SLOTS, POE2_CURRENCY_GENERIC_SLOTS,
-    POE2_CURRENCY_SLOT_SIZE, POE2_ESSENCE_DEDICATED_SLOTS, POE2_ESSENCE_GENERIC_SLOTS,
-    POE2_ESSENCE_SLOT_SIZE,
+    FixedGridAlignment, POE2_ABYSS_DEDICATED_SLOTS, POE2_ABYSS_SLOT_SIZE,
+    POE2_CURRENCY_DEDICATED_SLOTS, POE2_CURRENCY_GENERIC_SLOTS, POE2_CURRENCY_SLOT_SIZE,
+    POE2_ESSENCE_DEDICATED_SLOTS, POE2_ESSENCE_GENERIC_SLOTS, POE2_ESSENCE_SLOT_SIZE,
 };
 use templates::{
     disambiguate_tiered_currency_match, is_unstackable_tradeable_item, load_template_bank,
@@ -42,6 +42,7 @@ use poe_core::models::storage::{
 pub const POE2_TAB_KINDS: &[&str] = &[
     "Currency",
     "Essence",
+    "Abyss",
     "Delirium",
     "Augment",
     "Expedition",
@@ -101,7 +102,7 @@ pub fn parse_poe2_stash_screenshot_bytes(
     let dyn_img = image::load_from_memory(image_bytes)
         .context("Could not decode screenshot (expected PNG, JPG, or WebP)")?;
     let full_rgba = dyn_img.into_rgba8();
-    let canvas = crop_poe2_stash_canvas_owned(full_rgba);
+    let canvas = crop_poe2_stash_canvas_owned(full_rgba, tab_kind);
     let cw = canvas.width().max(1);
     let ch = canvas.height().max(1);
 
@@ -112,7 +113,7 @@ pub fn parse_poe2_stash_screenshot_bytes(
     let detected_slot_count: usize;
     let mut quality_warning: Option<String> = None;
 
-    // Resolve "Auto" layout by testing structural grid signatures (Currency -> Essence -> Normal 12x12)
+    // Resolve "Auto" layout by testing structural grid signatures (Currency -> Essence -> Abyss -> Normal 12x12)
     let effective_kind: &str = if tab_kind.eq_ignore_ascii_case("Auto") && cw >= 120 && ch >= 120 {
         let ca = align_poe2_currency_grid(&canvas);
         if ca.fit_fraction >= 0.82 && ca.mean_contrast >= 0.50 {
@@ -121,10 +122,15 @@ pub fn parse_poe2_stash_screenshot_bytes(
             let ea = align_poe2_essence_grid(&canvas);
             if ea.fit_fraction >= 0.72 && ea.mean_contrast >= 0.32 {
                 "Essence"
-            } else if align_uniform_grid(&canvas, 12).is_grid {
-                "Normal 12x12"
             } else {
-                tab_kind
+                let aa = align_poe2_abyss_grid(&canvas);
+                if aa.fit_fraction >= 0.76 && aa.mean_contrast >= 0.38 {
+                    "Abyss"
+                } else if align_uniform_grid(&canvas, 12).is_grid {
+                    "Normal 12x12"
+                } else {
+                    tab_kind
+                }
             }
         }
     } else {
@@ -133,10 +139,11 @@ pub fn parse_poe2_stash_screenshot_bytes(
 
     let is_fixed_currency = effective_kind.eq_ignore_ascii_case("Currency") && cw >= 120 && ch >= 120;
     let is_fixed_essence = effective_kind.eq_ignore_ascii_case("Essence") && cw >= 120 && ch >= 120;
+    let is_fixed_abyss = effective_kind.eq_ignore_ascii_case("Abyss") && cw >= 120 && ch >= 120;
     let is_uniform_grid =
         effective_kind.eq_ignore_ascii_case("Normal 12x12") || effective_kind.eq_ignore_ascii_case("Quad 24x24");
 
-    if is_fixed_currency || is_fixed_essence {
+    if is_fixed_currency || is_fixed_essence || is_fixed_abyss {
         struct FixedLayoutSpec<'a> {
             layout_name: &'a str,
             dedicated_spec: &'a [(&'static str, f32, f32)],
@@ -158,7 +165,7 @@ pub fn parse_poe2_stash_screenshot_bytes(
                 min_contrast: 0.40,
                 default_cat: "Currency",
             }
-        } else {
+        } else if is_fixed_essence {
             FixedLayoutSpec {
                 layout_name: "Essence",
                 dedicated_spec: POE2_ESSENCE_DEDICATED_SLOTS,
@@ -168,6 +175,17 @@ pub fn parse_poe2_stash_screenshot_bytes(
                 min_fit: 0.65,
                 min_contrast: 0.28,
                 default_cat: "Essence",
+            }
+        } else {
+            FixedLayoutSpec {
+                layout_name: "Abyss",
+                dedicated_spec: POE2_ABYSS_DEDICATED_SLOTS,
+                generic_spec: &[],
+                slot_size: POE2_ABYSS_SLOT_SIZE,
+                align: align_poe2_abyss_grid(&canvas),
+                min_fit: 0.68,
+                min_contrast: 0.30,
+                default_cat: "Abyss",
             }
         };
         let FixedLayoutSpec {
@@ -200,12 +218,37 @@ pub fn parse_poe2_stash_screenshot_bytes(
                     continue;
                 }
                 let (qty, qty_uncertain, has_badge) = read_slot_stack_count_ex(&patch);
-                // Every occupied Currency/Essence dedicated slot renders a top-left stack count
-                // (even `1`). Skipping badge-less slots rejects empty blue ghost orbs partially
-                // overlaid by hover tooltips (`ALT INSPECT / USE / CTRL QUICK MOVE`).
+                let is_unstackable_dedicated = is_unstackable_tradeable_item(item_name, default_cat);
+                // Every occupied stackable Currency/Essence/Abyss slot renders a top-left stack
+                // count (even `1`). Skipping badge-less stackable slots rejects empty ghost icons
+                // overlaid by hover tooltips, while still allowing unstackable dedicated items
+                // such as `Kulemak's Invitation` when their navy occupied backdrop is present.
                 if !has_badge {
-                    continue;
+                    if !is_unstackable_dedicated {
+                        continue;
+                    }
+                    let total_px = (patch.width() * patch.height()).max(1) as f32;
+                    let navy_px = patch
+                        .as_raw()
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|p| {
+                            p[0] < 48
+                                && p[1] < 58
+                                && p[2] > 20
+                                && (p[2] as i32 - p[0] as i32) >= 7
+                        })
+                        .count() as f32;
+                    if navy_px / total_px < 0.12 {
+                        continue;
+                    }
                 }
+                let (final_qty, final_unc) = if is_unstackable_dedicated && !has_badge {
+                    (1, false)
+                } else {
+                    (qty.max(1), qty_uncertain)
+                };
                 occupied_count += 1;
                 dedicated_patches.push((item_name, patch));
                 let key = item_name.to_ascii_lowercase();
@@ -230,10 +273,10 @@ pub fn parse_poe2_stash_screenshot_bytes(
                     name: item_name.to_string(),
                     category,
                     icon,
-                    quantity: qty.max(1),
+                    quantity: final_qty,
                     unit_exalted,
                     match_confidence: 0.99,
-                    qty_uncertain,
+                    qty_uncertain: final_unc,
                     norm_rect: [
                         x0 as f32 / cw as f32,
                         y0 as f32 / ch as f32,
@@ -329,7 +372,7 @@ pub fn parse_poe2_stash_screenshot_bytes(
             detected_slot_count = occupied_count;
         }
     } else {
-        // Cross-tab guard: catch a Currency or Essence screenshot accidentally scanned under another layout
+        // Cross-tab guard: catch a Currency, Essence, or Abyss screenshot accidentally scanned under another layout
         let looks_like_currency = !tab_kind.eq_ignore_ascii_case("Auto")
             && !effective_kind.eq_ignore_ascii_case("Currency")
             && cw >= 120
@@ -347,6 +390,16 @@ pub fn parse_poe2_stash_screenshot_bytes(
                 let ea = align_poe2_essence_grid(&canvas);
                 ea.fit_fraction >= 0.78 && ea.mean_contrast >= 0.42
             };
+        let looks_like_abyss = !looks_like_currency
+            && !looks_like_essence
+            && !tab_kind.eq_ignore_ascii_case("Auto")
+            && !effective_kind.eq_ignore_ascii_case("Abyss")
+            && cw >= 120
+            && ch >= 120
+            && {
+                let aa = align_poe2_abyss_grid(&canvas);
+                aa.fit_fraction >= 0.80 && aa.mean_contrast >= 0.45
+            };
 
         if looks_like_currency {
             detected_slot_count = 0;
@@ -357,6 +410,11 @@ pub fn parse_poe2_stash_screenshot_bytes(
             detected_slot_count = 0;
             quality_warning = Some(format!(
                 "The screenshot was imported, but it looks like an \"Essence\" tab rather than the \"{tab_kind}\" layout. Change this tab's layout to Essence or import a matching \"{tab_kind}\" screenshot."
+            ));
+        } else if looks_like_abyss {
+            detected_slot_count = 0;
+            quality_warning = Some(format!(
+                "The screenshot was imported, but it looks like an \"Abyss\" tab rather than the \"{tab_kind}\" layout. Change this tab's layout to Abyss or import a matching \"{tab_kind}\" screenshot."
             ));
         } else if is_uniform_grid {
             // Regular 12x12 / Quad 24x24 mixed stash tab: players routinely mix gear, Waystones,
@@ -1363,5 +1421,224 @@ mod tests {
             resolve_augment_sub_tab("Currency", "Runes", &[mk("Exalted Orb", "Currency")]),
             ""
         );
+    }
+
+    #[test]
+    fn aligns_abyss_21_slot_grid_and_crops_near_square_sidebar_cutout() {
+        // Synthesize a 1024x981 near-square STASH + right tab-list sidebar cutout (`aspect = 1.044`)
+        // including a decoy bright right-hand scrollbar at x=1013 and the true silver outer frame
+        // at x=18..786, y=150..918 (`side = 768`).
+        let mut snip = RgbaImage::from_pixel(1024, 981, image::Rgba([20, 20, 22, 255]));
+        let (fx0, fy0, side) = (18u32, 150u32, 768u32);
+        let fx1 = fx0 + side;
+        let fy1 = fy0 + side;
+        // Fill inner canvas with subtle dark green-charcoal Abyss background
+        for y in fy0..=fy1 {
+            for x in fx0..=fx1 {
+                snip.put_pixel(x, y, image::Rgba([38, 42, 36, 255]));
+            }
+        }
+        // Crisp silver outer stash frame
+        let silver = image::Rgba([168, 162, 148, 255]);
+        for x in fx0..=fx1 {
+            snip.put_pixel(x, fy0, silver);
+            snip.put_pixel(x, fy1, silver);
+        }
+        for y in fy0..=fy1 {
+            snip.put_pixel(fx0, y, silver);
+            snip.put_pixel(fx1, y, silver);
+        }
+        // Decoy right-hand tab-list scrollbar at x=1013 (must NOT shadow the true right frame x=786)
+        for y in 120..960u32 {
+            snip.put_pixel(1013, y, image::Rgba([190, 178, 140, 255]));
+        }
+
+        let paint_abyss_slot = |img: &mut RgbaImage, sx: f32, sy: f32, col: [u8; 4]| {
+            let x0 = fx0 + (sx * side as f32).round() as u32;
+            let y0 = fy0 + (sy * side as f32).round() as u32;
+            let x1 = fx0 + ((sx + POE2_ABYSS_SLOT_SIZE) * side as f32).round() as u32;
+            let y1 = fy0 + ((sy + POE2_ABYSS_SLOT_SIZE) * side as f32).round() as u32;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    img.put_pixel(x, y, image::Rgba(col));
+                }
+            }
+            (x0, y0, x1, y1)
+        };
+        for &(_, sx, sy) in POE2_ABYSS_DEDICATED_SLOTS {
+            paint_abyss_slot(&mut snip, sx, sy, [12, 13, 15, 255]);
+        }
+
+        // Populate 3 stackable Abyss items + 1 unbadged unstackable Kulemak's Invitation
+        for &(name, cnt, col) in &[
+            ("Preserved Jawbone", Some("15"), [215, 210, 195, 255]),
+            ("Omen of the Sovereign", Some("2"), [150, 235, 95, 255]),
+            ("Omen of Dextral Necromancy", Some("1"), [135, 225, 110, 255]),
+            ("Kulemak's Invitation", None, [180, 230, 135, 255]),
+        ] {
+            let &(_, sx, sy) = POE2_ABYSS_DEDICATED_SLOTS
+                .iter()
+                .find(|&&(n, _, _)| n == name)
+                .expect("dedicated abyss slot exists");
+            let (x0, y0, x1, y1) = paint_abyss_slot(&mut snip, sx, sy, [14, 24, 54, 255]);
+            let cx = (x0 + x1) / 2;
+            let cy = (y0 + y1) / 2;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let dx = x as f32 - cx as f32;
+                    let dy = y as f32 - cy as f32;
+                    if dx * dx + dy * dy <= 12.0 * 12.0 {
+                        snip.put_pixel(x, y, image::Rgba(col));
+                    }
+                }
+            }
+            if let Some(digits) = cnt {
+                paint_fontin_digits_into(&mut snip, x0 + 5, y0 + 5, digits, 12);
+            }
+        }
+
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(snip)
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .expect("encode synthetic abyss tab");
+        let prices = Poe2PriceTable {
+            divine_exalted: 250.0,
+            ..Default::default()
+        };
+
+        for kind in ["Abyss", "Auto"] {
+            let res = parse_poe2_stash_screenshot_bytes(
+                &png_bytes,
+                "abyss-1",
+                kind,
+                "",
+                "abyss.png",
+                &prices,
+            )
+            .expect("parse synthetic abyss tab");
+            assert!(
+                res.quality_warning.is_none(),
+                "kind={kind} unexpected warning: {:?}",
+                res.quality_warning
+            );
+            assert_eq!(res.slots.len(), 4, "kind={kind} slots={:?}", res.slots);
+            let by_name: HashMap<&str, u32> =
+                res.slots.iter().map(|s| (s.name.as_str(), s.quantity)).collect();
+            assert_eq!(by_name.get("Preserved Jawbone"), Some(&15));
+            assert_eq!(by_name.get("Omen of the Sovereign"), Some(&2));
+            assert_eq!(by_name.get("Omen of Dextral Necromancy"), Some(&1));
+            assert_eq!(by_name.get("Kulemak's Invitation"), Some(&1));
+        }
+    }
+
+    #[test]
+    fn preserves_displaced_augment_footer_rune_and_ignores_upgrade_button() {
+        // Synthesize an 874x965 Augment (Runes) snip:
+        // - Top tab strip y=0..46
+        // - Silver outer frame at x=10..857, y=47..894 (side=847 -> bottom frame sits at y=850
+        //   if side=803, so use x=35..838, y=47..850 with side=803 and a 115px footer below).
+        let mut snip = RgbaImage::from_pixel(874, 965, image::Rgba([14, 14, 15, 255]));
+        let (fx0, fy0, side) = (35u32, 47u32, 803u32);
+        let fx1 = fx0 + side;
+        let fy1 = fy0 + side;
+        for y in fy0..=fy1 {
+            for x in fx0..=fx1 {
+                snip.put_pixel(x, y, image::Rgba([34, 34, 38, 255]));
+            }
+        }
+        let silver = image::Rgba([168, 164, 154, 255]);
+        for x in fx0..=fx1 {
+            snip.put_pixel(x, fy0, silver);
+            snip.put_pixel(x, fy1, silver);
+        }
+        for y in fy0..=fy1 {
+            snip.put_pixel(fx0, y, silver);
+            snip.put_pixel(fx1, y, silver);
+        }
+
+        // 1. Standard occupied rune slot inside the main Augment canvas (`68x68`)
+        let (ix0, iy0) = (fx0 + 185, fy0 + 135);
+        for y in iy0..(iy0 + 68) {
+            for x in ix0..(ix0 + 68) {
+                snip.put_pixel(x, y, image::Rgba([12, 22, 54, 255]));
+            }
+        }
+        for y in (iy0 + 16)..(iy0 + 56) {
+            for x in (ix0 + 14)..(ix0 + 54) {
+                let ddx = x as f32 - (ix0 + 34) as f32;
+                let ddy = y as f32 - (iy0 + 36) as f32;
+                let r2 = ddx * ddx + ddy * ddy;
+                if (120.0..=320.0).contains(&r2) {
+                    snip.put_pixel(x, y, image::Rgba([115, 195, 255, 255]));
+                }
+            }
+        }
+        paint_fontin_digits_into(&mut snip, ix0 + 5, iy0 + 5, "10", 12);
+
+        // 2. Displaced smaller Greater Vision Rune slot (`52x50`) below the bottom border (`y=860..910`)
+        let (dx0, dy0, dw, dh) = (fx0 + 150, fy1 + 10, 52u32, 50u32);
+        for y in dy0..(dy0 + dh) {
+            for x in dx0..(dx0 + dw) {
+                snip.put_pixel(x, y, image::Rgba([12, 22, 54, 255]));
+            }
+        }
+        // Bright blue rune glow right beneath the stack digit `2`
+        for y in (dy0 + 14)..(dy0 + 42) {
+            for x in (dx0 + 8)..(dx0 + 44) {
+                let ddx = x as f32 - (dx0 + 26) as f32;
+                let ddy = y as f32 - (dy0 + 28) as f32;
+                let r2 = ddx * ddx + ddy * ddy;
+                if (121.0..=256.0).contains(&r2) {
+                    snip.put_pixel(x, y, image::Rgba([115, 195, 255, 255]));
+                }
+            }
+        }
+        paint_fontin_digits_into(&mut snip, dx0 + 4, dy0 + 4, "2", 10);
+
+        // 3. Decoy centered bronze UPGRADE button (`170x48`) in the footer (must NOT be detected)
+        for y in (fy1 + 35)..(fy1 + 83) {
+            for x in (fx0 + 315)..(fx0 + 485) {
+                let border = y == fy1 + 35 || y == fy1 + 82 || x == fx0 + 315 || x == fx0 + 484;
+                snip.put_pixel(
+                    x,
+                    y,
+                    if border {
+                        image::Rgba([130, 114, 82, 255])
+                    } else {
+                        image::Rgba([28, 25, 20, 255])
+                    },
+                );
+            }
+        }
+
+        let cropped = crop_poe2_stash_canvas_owned(snip, "Augment");
+        assert!(
+            cropped.height() > cropped.width() + 24,
+            "Augment crop must preserve bottom footer for displaced rune, got {}x{}",
+            cropped.width(),
+            cropped.height()
+        );
+        let boxes = detect_occupied_slot_boxes(&cropped, "Augment");
+        assert_eq!(
+            boxes.len(),
+            2,
+            "Expected interior rune + displaced footer rune only (no UPGRADE button), got {boxes:?}"
+        );
+        let footer_box = boxes
+            .iter()
+            .copied()
+            .find(|&(_, y0, _, _)| y0 >= cropped.width())
+            .expect("displaced footer rune slot must be detected below main frame");
+        let footer_patch = image::imageops::crop_imm(
+            &cropped,
+            footer_box.0,
+            footer_box.1,
+            footer_box.2 - footer_box.0,
+            footer_box.3 - footer_box.1,
+        )
+        .to_image();
+        let (qty, _, has_badge) = read_slot_stack_count_ex(&footer_patch);
+        assert!(has_badge, "expected stack badge on displaced footer rune");
+        assert_eq!(qty, 2, "expected exact stack count 2 on displaced footer rune");
     }
 }

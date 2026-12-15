@@ -386,15 +386,15 @@ pub(super) fn read_slot_stack_count_ex(slot_patch: &RgbaImage) -> (u32, bool, bo
             }
             let idx = y * rw + x;
             let chroma = chroma_arr[idx];
-            if (lum[idx] - lmin) >= 62.0 && lmin < 105.0 && chroma <= 72.0 {
-                let chroma_scale = if chroma <= 52.0 {
+            if (lum[idx] - lmin) >= 62.0 && lmin < 105.0 && chroma <= 44.0 {
+                let chroma_scale = if chroma <= 26.0 {
                     1.0_f32
                 } else {
-                    ((72.0 - chroma) * 0.05).clamp(0.0, 1.0)
+                    ((44.0 - chroma) / 18.0).clamp(0.0, 1.0)
                 };
                 let v = ((vmin_arr[idx] - 136.0) / 95.0).clamp(0.0, 1.0) * chroma_scale;
                 ink[idx] = v;
-                if vmin_arr[idx] >= 182.0 && chroma <= 58.0 {
+                if vmin_arr[idx] >= 182.0 && chroma <= 30.0 {
                     core[idx] = true;
                 }
             }
@@ -451,8 +451,51 @@ pub(super) fn read_slot_stack_count_ex(slot_patch: &RgbaImage) -> (u32, bool, bo
     if ty0 > 0 && (0..left_w).any(|x| ink[(ty0 - 1) * rw + x] >= 0.42) {
         ty0 -= 1;
     }
-    if ty1 + 1 < rh && (0..left_w).any(|x| ink[(ty1 + 1) * rw + x] >= 0.42) {
-        ty1 += 1;
+    // Extend `ty1` downward ONLY when a crisp white stroke continues through 3 consecutive rows
+    // `(ty1 - 1) -> ty1 -> (ty1 + 1)` across up to the first 3 digits (`0..ext_w`).
+    // On standard slots (`sh >= 56`), require vertical continuity (`same column x` or at most 1px
+    // curve shift on the final row) so diagonal glowing rune rings below `1` never trigger extension,
+    // while genuine descenders (`9` in `69`) extend cleanly. On compact slots (`sh < 56`, e.g.
+    // displaced 50x48 Augment runes whose Fontin digits remain 12px tall), allow 8-connected
+    // extension up to 2 rows.
+    let ext_w = ((rw as f32 * 0.55).round() as usize).clamp(left_w, rw);
+    let max_ext = if sh < 56 { 2 } else { 1 };
+    for _ in 0..max_ext {
+        if ty1 + 1 >= rh || ty1 == 0 {
+            break;
+        }
+        let connected = if sh < 56 {
+            (0..left_w).any(|x| {
+                if ink[(ty1 + 1) * rw + x] < 0.42 {
+                    return false;
+                }
+                let xa = x.saturating_sub(1);
+                let xb = (x + 1).min(left_w - 1);
+                (xa..=xb).any(|px| {
+                    if !(core[ty1 * rw + px] || ink[ty1 * rw + px] >= 0.50) {
+                        return false;
+                    }
+                    let pa = px.saturating_sub(1);
+                    let pb = (px + 1).min(left_w - 1);
+                    (pa..=pb)
+                        .any(|p2| core[(ty1 - 1) * rw + p2] || ink[(ty1 - 1) * rw + p2] >= 0.50)
+                })
+            })
+        } else {
+            (0..ext_w).any(|x| {
+                if !core[(ty1 + 1) * rw + x] {
+                    return false;
+                }
+                let xa = x.saturating_sub(1);
+                let xb = (x + 1).min(ext_w - 1);
+                (xa..=xb).any(|px| core[ty1 * rw + px] && core[(ty1 - 1) * rw + px])
+            })
+        };
+        if connected {
+            ty1 += 1;
+        } else {
+            break;
+        }
     }
     let bh = ty1 - ty0 + 1;
     let bw = rw;
@@ -476,6 +519,20 @@ pub(super) fn read_slot_stack_count_ex(slot_patch: &RgbaImage) -> (u32, bool, bo
         }
     }
 
+    let cols_8_connected = |x_prev: usize, x_cur: usize| -> bool {
+        for y in 0..bh {
+            if band[y * bw + x_cur] > 0.18 {
+                let ya = y.saturating_sub(1);
+                let yb = (y + 1).min(bh - 1);
+                for py in ya..=yb {
+                    if band[py * bw + x_prev] > 0.18 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    };
     let max_gap = ((bh as f32 * 0.34).round() as usize).max(2);
     let start_limit = ((rw as f32 * 0.28).round() as usize).max(8);
     let mut runs: Vec<(usize, usize)> = Vec::new();
@@ -484,7 +541,10 @@ pub(super) fn read_slot_stack_count_ex(slot_patch: &RgbaImage) -> (u32, bool, bo
     for x in 0..bw {
         let active = col_sum[x] >= 0.36 && col_max[x] >= 0.28;
         if active {
-            if !in_r {
+            if in_r && x > r0 && !cols_8_connected(x - 1, x) {
+                runs.push((r0, x));
+                r0 = x;
+            } else if !in_r {
                 if runs.is_empty() && x > start_limit {
                     break;
                 }

@@ -99,6 +99,7 @@ pub(super) fn primary_categories_for_tab_kind_sub(
         "Expedition" => &["Expedition", "Verisium"],
         "Breach" => &["Breach"],
         "Ritual" => &["Ritual"],
+        "Abyss" => &["Abyss", "Ritual", "Fragment"],
         "Fragment" => &["Fragment", "Abyss"],
         _ => &[],
     }
@@ -134,6 +135,7 @@ fn secondary_categories_for_tab_kind_sub(tab_kind: &str, sub_tab: &str) -> &'sta
         "Expedition" => &["Fragment", "Currency"],
         "Breach" => &["Fragment"],
         "Ritual" => &["Fragment"],
+        "Abyss" => &["Currency"],
         "Fragment" => &["Breach", "Delirium", "Ritual", "Expedition", "Verisium", "Forgemark", "Currency"],
         "Essence" => &[
             "Currency",

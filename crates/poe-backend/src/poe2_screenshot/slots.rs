@@ -22,12 +22,15 @@ fn detect_poe2_stash_crop_rect(img: &RgbaImage) -> Option<(u32, u32, u32, u32)> 
     }
 
     // Detect crisp outer stash frame borders inside Stash-window cutouts:
-    // - Snips that include the top tab strip (`Currency | Fragments | Maps`, aspect ~0.92..0.97),
+    // - Snips that include the top tab strip (`Currency | Fragments | Maps`, aspect ~0.86..0.97),
     //   the full "STASH" header bar (aspect < 0.93), or the right-hand tab list sidebar
-    //   (aspect > 1.06).
-    // - Tight inner stash cutouts (`0.975 <= aspect <= 1.06`) must NOT be sub-cropped on
-    //   ornate inner borders or Normal 12x12 internal grid lines.
-    if w >= 240 && h >= 240 && !(0.975..=1.06).contains(&aspect) {
+    //   (which can even land near 1:1 aspect, e.g. 1024x981 = 1.044, when both top header and
+    //   right sidebar are included).
+    // - Tight inner stash cutouts (`0.975 <= aspect <= 1.06`) must NOT be sub-cropped on ornate
+    //   inner borders or Normal 12x12 internal grid lines, so inside that near-square band we only
+    //   accept a crop when all 4 borders are ultra-crisp AND a clear header + right sidebar exist.
+    let near_square_guard = (0.975..=1.06).contains(&aspect);
+    if w >= 240 && h >= 240 {
         let wu = w as usize;
         let hu = h as usize;
         let raw = img.as_raw();
@@ -65,77 +68,141 @@ fn detect_poe2_stash_crop_rect(img: &RgbaImage) -> Option<(u32, u32, u32, u32)> 
         }
 
         let rx_lo = ((wu as f32 * 0.55).round() as usize).clamp(lx_hi, wu.saturating_sub(2));
-        let (mut right_x, mut right_s) = (rx_lo, -1.0_f32);
-        for (x, &sc) in v_scores.iter().enumerate().take(wu - 2).skip(rx_lo) {
-            if sc > right_s {
-                right_s = sc;
-                right_x = x;
+        let min_side = (wu.min(hu) as f32 * 0.55).round() as usize;
+
+        // Collect up to 8 separated right-border peaks so right-hand tab-list scrollbars
+        // (e.g. x=1013 on a 1024x981 STASH+sidebar snip) do not shadow the true inner right
+        // stash border (e.g. x=786).
+        let mut right_cands: Vec<(usize, f32)> = v_scores
+            .iter()
+            .enumerate()
+            .take(wu - 2)
+            .skip(rx_lo)
+            .filter_map(|(x, &sc)| {
+                let side = x.saturating_sub(left_x);
+                (sc >= 0.45 && side >= min_side && side <= hu && x > left_x + 24)
+                    .then_some((x, sc))
+            })
+            .collect();
+        right_cands.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut right_peaks: Vec<(usize, f32)> = Vec::new();
+        for (rx, sc) in right_cands {
+            if !right_peaks
+                .iter()
+                .any(|&(px, _)| (px as isize - rx as isize).abs() < 12)
+            {
+                right_peaks.push((rx, sc));
+                if right_peaks.len() >= 8 {
+                    break;
+                }
             }
         }
 
-        let side = right_x.saturating_sub(left_x);
-        let min_side = (wu.min(hu) as f32 * 0.55).round() as usize;
-        if left_s >= 0.45
-            && right_s >= 0.45
-            && side >= min_side
-            && side <= hu
-            && right_x > left_x + 24
-        {
-            let est_y0 = hu.saturating_sub(side);
-            let y_lo = 2usize;
-            let y_hi = (est_y0 + (hu as f32 * 0.04).round() as usize).min(hu.saturating_sub(3));
-            let xa = left_x + 10;
-            let xb = right_x - 10;
-            let x_span = (xb - xa) as f32;
+        if left_s >= 0.45 && !right_peaks.is_empty() {
+            let mut best_choice: Option<(usize, usize, usize, f32, f32, f32, f32)> = None;
 
-            let horiz_edge = |y: usize| -> (f32, f32) {
-                let row_m2 = &lum[(y - 2) * wu..(y - 1) * wu];
-                let row_0 = &lum[y * wu..(y + 1) * wu];
-                let row_p2 = &lum[(y + 2) * wu..(y + 3) * wu];
-                let mut hits = 0u32;
-                let mut bright = 0u32;
-                for x in xa..xb {
-                    let adj_min = row_m2[x].min(row_p2[x]);
-                    if (row_0[x] - adj_min) > 22.0 {
-                        hits += 1;
-                    }
-                    if row_0[x] >= 90.0 {
-                        bright += 1;
-                    }
-                }
-                (hits as f32 / x_span, bright as f32 / x_span)
-            };
-
-            let (mut best_y, mut best_rank, mut best_top_sc) = (est_y0, -1.0_f32, -1.0_f32);
-            for y in y_lo..=y_hi {
-                let (top_sc, top_br) = horiz_edge(y);
-                if top_sc < 0.45 {
+            for &(right_x, right_s) in &right_peaks {
+                let side = right_x.saturating_sub(left_x);
+                let est_y0 = hu.saturating_sub(side);
+                let y_lo = 2usize;
+                let y_hi = (est_y0 + (hu as f32 * 0.04).round() as usize).min(hu.saturating_sub(3));
+                let xa = left_x + 10;
+                let xb = right_x - 10;
+                if xb <= xa + 12 {
                     continue;
                 }
-                // Reward matching bottom border at `y + side` when extra margin exists below the frame.
-                let bot_y = y + side;
-                let bot_bonus = if bot_y >= 2 && bot_y + 2 < hu {
-                    horiz_edge(bot_y).0 * 0.55
-                } else if bot_y + 2 >= hu && bot_y <= hu + (hu as f32 * 0.02).round() as usize {
-                    // Bottom border sits flush with the bottom edge of the snip
-                    0.35
-                } else {
-                    0.0
+                let x_span = (xb - xa) as f32;
+
+                let horiz_edge = |y: usize| -> (f32, f32) {
+                    let row_m2 = &lum[(y - 2) * wu..(y - 1) * wu];
+                    let row_0 = &lum[y * wu..(y + 1) * wu];
+                    let row_p2 = &lum[(y + 2) * wu..(y + 3) * wu];
+                    let mut hits = 0u32;
+                    let mut bright = 0u32;
+                    for x in xa..xb {
+                        let adj_min = row_m2[x].min(row_p2[x]);
+                        if (row_0[x] - adj_min) > 22.0 {
+                            hits += 1;
+                        }
+                        if row_0[x] >= 90.0 {
+                            bright += 1;
+                        }
+                    }
+                    (hits as f32 / x_span, bright as f32 / x_span)
                 };
-                // Slight preference for bright silver outer frames over dim interior divider lines
-                let rank = top_sc + bot_bonus + top_br * 0.15;
-                if rank > best_rank {
-                    best_rank = rank;
-                    best_y = y;
-                    best_top_sc = top_sc;
+
+                let (mut best_y, mut best_rank, mut best_top_sc, mut best_bot_sc) =
+                    (est_y0, -1.0_f32, -1.0_f32, 0.0_f32);
+                for y in y_lo..=y_hi {
+                    let (top_sc, top_br) = horiz_edge(y);
+                    if top_sc < 0.45 {
+                        continue;
+                    }
+                    let bot_y = y + side;
+                    let (bot_sc, bot_bonus) = if bot_y >= 2 && bot_y + 2 < hu {
+                        let bs = horiz_edge(bot_y).0;
+                        (bs, bs * 0.65)
+                    } else if bot_y + 2 >= hu && bot_y <= hu + (hu as f32 * 0.02).round() as usize {
+                        // Bottom border sits flush with the bottom edge of the snip
+                        (0.75, 0.35)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let rank = right_s * 0.40 + top_sc + bot_bonus + top_br * 0.15;
+                    if rank > best_rank {
+                        best_rank = rank;
+                        best_y = y;
+                        best_top_sc = top_sc;
+                        best_bot_sc = bot_sc;
+                    }
+                }
+
+                if best_top_sc < 0.45 {
+                    continue;
+                }
+                let is_tight_crop = best_y <= (hu as f32 * 0.03).round() as usize
+                    && left_x <= (wu as f32 * 0.03).round() as usize
+                    && right_x >= (wu as f32 * 0.97).round() as usize
+                    && (best_y + side) >= (hu as f32 * 0.96).round() as usize;
+                if is_tight_crop {
+                    continue;
+                }
+                if near_square_guard {
+                    // Inside near-square aspect ratios, only crop genuine "STASH header + right
+                    // tab-list sidebar" captures where the stash square sits below the header,
+                    // fills most of the height down toward the bottom edge, and all 4 frame borders
+                    // are unmistakably crisp (never sub-crop tight Normal 12x12 / Quad 24x24 grids).
+                    let has_header_and_sidebar = best_y >= (hu as f32 * 0.10).round() as usize
+                        && right_x <= (wu as f32 * 0.88).round() as usize
+                        && side >= (hu as f32 * 0.65).round() as usize
+                        && (best_y + side) >= (hu as f32 * 0.82).round() as usize;
+                    let ultra_crisp = left_s >= 0.70
+                        && right_s >= 0.70
+                        && best_top_sc >= 0.75
+                        && best_bot_sc >= 0.75;
+                    if !(has_header_and_sidebar && ultra_crisp) {
+                        continue;
+                    }
+                }
+                if best_choice.is_none_or(|(_, _, _, _, _, _, r)| best_rank > r) {
+                    best_choice = Some((
+                        right_x,
+                        best_y,
+                        side,
+                        right_s,
+                        best_top_sc,
+                        best_bot_sc,
+                        best_rank,
+                    ));
                 }
             }
 
-            let is_tight_crop = best_y <= (hu as f32 * 0.03).round() as usize
-                && left_x <= (wu as f32 * 0.03).round() as usize
-                && right_x >= (wu as f32 * 0.97).round() as usize
-                && (best_y + side) >= (hu as f32 * 0.96).round() as usize;
-            if !is_tight_crop && best_top_sc >= 0.45 {
+            if let Some((_, best_y, side, _, _, _, _)) = best_choice {
+                if near_square_guard
+                    && (align_uniform_grid(img, 12).is_grid || align_uniform_grid(img, 24).is_grid)
+                {
+                    return None;
+                }
                 let side_u32 = (side as u32)
                     .min(w.saturating_sub(left_x as u32))
                     .min(h.saturating_sub(best_y as u32))
@@ -159,8 +226,15 @@ pub fn crop_poe2_stash_canvas(img: &RgbaImage) -> RgbaImage {
     }
 }
 
-pub(super) fn crop_poe2_stash_canvas_owned(img: RgbaImage) -> RgbaImage {
-    if let Some((x0, y0, cw, ch)) = detect_poe2_stash_crop_rect(&img) {
+pub(super) fn crop_poe2_stash_canvas_owned(img: RgbaImage, tab_kind: &str) -> RgbaImage {
+    if let Some((x0, y0, cw, mut ch)) = detect_poe2_stash_crop_rect(&img) {
+        // PoE 2 1.0 renders a displaced rune slot (e.g. Greater Vision Rune) just below the
+        // Augment tab's bottom border next to the `UPGRADE` button; keep up to 14% footer margin
+        // below the frame when present so it stays visible and scannable.
+        if poe_core::models::storage::is_poe2_augment_tab_kind(tab_kind) {
+            let extra = ((cw as f32 * 0.14).round() as u32).min(img.height().saturating_sub(y0 + ch));
+            ch = ch.saturating_add(extra);
+        }
         image::imageops::crop_imm(&img, x0, y0, cw, ch).to_image()
     } else {
         img
@@ -298,8 +372,13 @@ fn detect_specialty_navy_slots(canvas: &RgbaImage, tab_kind: &str) -> Vec<(u32, 
         "Socketables" | "Augment" | "Breach" | "Fragment" => 0.115_f32,
         _ => 0.015_f32,
     };
-    let top_cut = ((h as f32 * top_cut_frac).round() as usize).max(2);
-    let bot_cut = h.saturating_sub(s + 2);
+    let main_h = if poe_core::models::storage::is_poe2_augment_tab_kind(tab_kind) && h > w {
+        w
+    } else {
+        h
+    };
+    let top_cut = ((main_h as f32 * top_cut_frac).round() as usize).max(2);
+    let bot_cut = main_h.saturating_sub(s + 2);
     let right_cut = w.saturating_sub(s + 2);
     if bot_cut <= top_cut || right_cut <= 2 {
         return Vec::new();
@@ -398,7 +477,106 @@ fn detect_specialty_navy_slots(canvas: &RgbaImage, tab_kind: &str) -> Vec<(u32, 
         let passes_occ =
             (m.inner / area >= 0.14 && m.tlw >= 4.0) || (m.inner / area >= 0.28 && br_v / area >= 0.15);
         if m.ring <= m.inner * 0.30 && passes_occ && !overlaps(&picked, bx, by) {
-            picked.push((bx as u32, by as u32, (bx + s) as u32, (by + s) as u32));
+            picked.push(trim_slot_to_navy_interior(&ii_navy, bx, by, bx + s, by + s));
+        }
+    }
+
+    // Secondary compact footer scan on `Augment` tabs when the extended bottom strip below the
+    // main border is present: catches PoE 2 1.0's displaced outside-border rune slot (drawn at
+    // ~0.064 * W next to `UPGRADE`) while ignoring the borderless `UPGRADE` button itself.
+    if poe_core::models::storage::is_poe2_augment_tab_kind(tab_kind) && h > w + 24 {
+        let s_small = ((w as f32 * 0.064).round() as usize).max(16);
+        let pad_sm = ((s_small as f32 * 0.06).round() as usize).max(2);
+        let area_sm = ((s_small - 2) * (s_small - 2)) as f32;
+        let tl_h_sm = ((s_small as f32 * 0.42).round() as usize).max(6);
+        let tl_w_sm = ((s_small as f32 * 0.68).round() as usize).max(8);
+        let y_start_sm = w.saturating_sub(s / 4).max(2);
+        let y_end_sm = h.saturating_sub(s_small + 2);
+        let x_end_sm = w.saturating_sub(s_small + 2);
+
+        if y_end_sm > y_start_sm && x_end_sm > 2 {
+            let score_sm = |x: usize, y: usize| -> NavySlotMetrics {
+                let inner = ii_navy.rect_sum(x + 1, y + 1, x + s_small - 1, y + s_small - 1);
+                let outer = ii_navy.rect_sum(
+                    x.saturating_sub(pad_sm),
+                    y.saturating_sub(pad_sm),
+                    x + s_small + pad_sm,
+                    y + s_small + pad_sm,
+                );
+                let ring = (outer - ii_navy.rect_sum(x, y, x + s_small, y + s_small)).max(0.0);
+                let tlw = ii_white.rect_sum(x + 1, y + 1, x + tl_w_sm, y + tl_h_sm);
+                NavySlotMetrics {
+                    inner,
+                    ring,
+                    tlw,
+                    score: inner - 3.2 * ring + tlw.min(25.0) * 8.0,
+                }
+            };
+
+            let step_sm = (s_small / 18).max(2);
+            let mut sm_cands: Vec<(f32, usize, usize)> = Vec::new();
+            let mut ys = y_start_sm;
+            while ys < y_end_sm {
+                let mut xs = 2usize;
+                while xs < x_end_sm {
+                    let inner = ii_navy.rect_sum(xs + 1, ys + 1, xs + s_small - 1, ys + s_small - 1);
+                    if inner / area_sm >= 0.14 {
+                        let m = score_sm(xs, ys);
+                        let br = ii_bright
+                            .rect_sum(xs + 1, ys + 1, xs + s_small - 1, ys + s_small - 1)
+                            / area_sm;
+                        if m.ring <= m.inner * 0.35 && m.tlw >= 4.0 && br >= 0.03 {
+                            sm_cands.push((m.score, xs, ys));
+                        }
+                    }
+                    xs += step_sm;
+                }
+                ys += step_sm;
+            }
+            sm_cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let min_dist_sm = (s_small as f32 * 0.85).round() as isize;
+            let ref_sm = step_sm as isize;
+            for (sc, cx, cy) in sm_cands {
+                let dup = picked.iter().any(|&(px0, py0, px1, py1)| {
+                    let pcx = ((px0 + px1) / 2) as isize;
+                    let pcy = ((py0 + py1) / 2) as isize;
+                    let ncx = (cx + s_small / 2) as isize;
+                    let ncy = (cy + s_small / 2) as isize;
+                    (ncx - pcx).abs() < min_dist_sm && (ncy - pcy).abs() < min_dist_sm
+                });
+                if dup {
+                    continue;
+                }
+                let (mut best_sc, mut bx, mut by) = (sc, cx, cy);
+                for dy in -ref_sm..=ref_sm {
+                    let ny = cy as isize + dy;
+                    if ny < y_start_sm as isize || ny as usize + s_small + 2 >= h {
+                        continue;
+                    }
+                    for dx in -ref_sm..=ref_sm {
+                        let nx = cx as isize + dx;
+                        if nx < 2 || nx as usize + s_small + 2 >= w {
+                            continue;
+                        }
+                        let s2 = score_sm(nx as usize, ny as usize).score;
+                        if s2 > best_sc {
+                            best_sc = s2;
+                            bx = nx as usize;
+                            by = ny as usize;
+                        }
+                    }
+                }
+                let m = score_sm(bx, by);
+                if m.inner / area_sm >= 0.14 && m.tlw >= 4.0 && m.ring <= m.inner * 0.35 {
+                    picked.push(trim_slot_to_navy_interior(
+                        &ii_navy,
+                        bx,
+                        by,
+                        bx + s_small,
+                        by + s_small,
+                    ));
+                }
+            }
         }
     }
 
@@ -410,6 +588,62 @@ fn detect_specialty_navy_slots(canvas: &RgbaImage, tab_kind: &str) -> Vec<(u32, 
         ra.cmp(&rb).then_with(|| a.0.cmp(&b.0))
     });
     picked
+}
+
+/// Trims outer frame border pixels off a detected specialty slot box so it hugs the exact
+/// deep-navy occupied interior and keeps Fontin stack digits aligned at their native top-left offset.
+fn trim_slot_to_navy_interior(
+    ii_navy: &IntegralImage<u32>,
+    mut x0: usize,
+    mut y0: usize,
+    mut x1: usize,
+    mut y1: usize,
+) -> (u32, u32, u32, u32) {
+    let max_trim_x = (x1.saturating_sub(x0) / 5).max(2);
+    let max_trim_y = (y1.saturating_sub(y0) / 5).max(2);
+
+    let mut t = 0;
+    while t < max_trim_y && y0 + 16 < y1 {
+        let row_w = (x1 - x0) as f32;
+        if ii_navy.rect_sum(x0, y0, x1, y0 + 1) < row_w * 0.10 {
+            y0 += 1;
+            t += 1;
+        } else {
+            break;
+        }
+    }
+    t = 0;
+    while t < max_trim_y && y0 + 16 < y1 {
+        let row_w = (x1 - x0) as f32;
+        if ii_navy.rect_sum(x0, y1 - 1, x1, y1) < row_w * 0.10 {
+            y1 -= 1;
+            t += 1;
+        } else {
+            break;
+        }
+    }
+    t = 0;
+    while t < max_trim_x && x0 + 16 < x1 {
+        let col_h = (y1 - y0) as f32;
+        if ii_navy.rect_sum(x0, y0, x0 + 1, y1) < col_h * 0.10 {
+            x0 += 1;
+            t += 1;
+        } else {
+            break;
+        }
+    }
+    t = 0;
+    while t < max_trim_x && x0 + 16 < x1 {
+        let col_h = (y1 - y0) as f32;
+        if ii_navy.rect_sum(x1 - 1, y0, x1, y1) < col_h * 0.10 {
+            x1 -= 1;
+            t += 1;
+        } else {
+            break;
+        }
+    }
+
+    (x0 as u32, y0 as u32, x1 as u32, y1 as u32)
 }
 
 /// Sub-pixel inner bounding box and periodicity fit for uniform `Normal 12x12` / `Quad 24x24` grids.
@@ -934,6 +1168,38 @@ pub(super) const POE2_ESSENCE_GENERIC_SLOTS: &[(f32, f32)] = &[
     (0.509, 0.513),
 ];
 
+/// Normalized interior width/height of every square slot on the PoE 2 Abyss Stash Tab.
+pub(super) const POE2_ABYSS_SLOT_SIZE: f32 = 0.0828;
+
+/// Exact normalized `(x0, y0)` coordinates for all 21 dedicated slots on the PoE 2 Abyss Tab:
+/// Upper 13-slot bone/invitation diamond (`Kulemak's Invitation`, Cranium, Jawbones, Collarbones,
+/// Ribs, Vertebrae) + bottom 8-slot Abyssal Omen row.
+pub(super) const POE2_ABYSS_DEDICATED_SLOTS: &[(&str, f32, f32)] = &[
+    // Upper 13 Abyss invitation & bone slots
+    ("Kulemak's Invitation", 0.461, 0.098),
+    ("Preserved Cranium", 0.461, 0.254),
+    ("Gnawed Jawbone", 0.357, 0.358),
+    ("Preserved Jawbone", 0.461, 0.358),
+    ("Ancient Jawbone", 0.565, 0.358),
+    ("Gnawed Collarbone", 0.305, 0.462),
+    ("Preserved Collarbone", 0.409, 0.462),
+    ("Ancient Collarbone", 0.513, 0.462),
+    ("Altered Collarbone", 0.617, 0.462),
+    ("Gnawed Rib", 0.357, 0.566),
+    ("Preserved Rib", 0.461, 0.566),
+    ("Ancient Rib", 0.565, 0.566),
+    ("Preserved Vertebrae", 0.461, 0.670),
+    // Bottom 8 Abyssal Omen slots
+    ("Omen of Abyssal Echoes", 0.097, 0.826),
+    ("Omen of the Sovereign", 0.201, 0.826),
+    ("Omen of the Liege", 0.305, 0.826),
+    ("Omen of the Blackblooded", 0.409, 0.826),
+    ("Omen of Putrefaction", 0.513, 0.826),
+    ("Omen of Light", 0.617, 0.826),
+    ("Omen of Sinistral Necromancy", 0.721, 0.826),
+    ("Omen of Dextral Necromancy", 0.825, 0.826),
+];
+
 /// Sub-pixel alignment offset, horizontal scale, and structural fit metrics for fixed specialty grids
 /// (51-slot Currency Tab and 86-slot Essence Tab).
 #[derive(Debug, Clone, Copy)]
@@ -1127,6 +1393,19 @@ pub(super) fn align_poe2_essence_grid(canvas: &RgbaImage) -> FixedGridAlignment 
         POE2_ESSENCE_GENERIC_SLOTS,
         POE2_ESSENCE_SLOT_SIZE,
         0.0045,
+        true,
+    )
+}
+
+/// Snaps the 21-slot PoE 2 Abyss Tab grid (13 invitation/bone + 8 Abyssal Omen slots) to
+/// sub-pixel alignment across full-screen, STASH+sidebar, and tab-strip captures.
+pub(super) fn align_poe2_abyss_grid(canvas: &RgbaImage) -> FixedGridAlignment {
+    align_fixed_slot_grid(
+        canvas,
+        POE2_ABYSS_DEDICATED_SLOTS,
+        &[],
+        POE2_ABYSS_SLOT_SIZE,
+        0.006,
         true,
     )
 }
