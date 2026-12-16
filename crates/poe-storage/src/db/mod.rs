@@ -58,7 +58,7 @@ impl WealthDb {
         conn.execute_batch(include_str!("../schema.sql"))
             .context("Failed initializing SQLite schema")?;
 
-        const CURRENT_DB_SCHEMA_VERSION: i32 = 2;
+        const CURRENT_DB_SCHEMA_VERSION: i32 = 3;
         let schema_v: i32 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap_or(0);
@@ -131,7 +131,9 @@ impl WealthDb {
             )
             .context("Failed creating SQLite indexes")?;
 
-            // Seamless migration for legacy PoE 2 "Socketables" tabs -> "Augment" + 5 sub-tabs
+            // Seamless migration for legacy PoE 2 "Socketables" tabs -> "Augment" + 5 sub-tabs,
+            // and v2 -> v3 repair moving Kalguuran Runes (Ancient Rune / Warding Rune / Rune of)
+            // previously misfiled under "Ancient Augments" into "Kalguuran Runes".
             let _ = conn.execute(
                 "UPDATE poe2_stash_tabs
                  SET name = CASE WHEN lower(trim(name)) = 'socketables' THEN 'Augment' ELSE name END,
@@ -139,26 +141,28 @@ impl WealthDb {
                  WHERE lower(trim(tab_kind)) = 'socketables'",
                 [],
             );
-            let legacy_aug_items: Vec<(i64, String, String)> = conn
+            let aug_fix_items: Vec<(i64, String, String, String)> = conn
                 .prepare(
-                    "SELECT i.id, i.name, i.category
+                    "SELECT i.id, i.sub_tab, i.name, i.category
                      FROM poe2_stash_items i
                      JOIN poe2_stash_tabs t ON t.id = i.tab_id
                      WHERE lower(trim(t.tab_kind)) IN ('augment', 'socketables')
-                       AND trim(i.sub_tab) = ''",
+                       AND (trim(i.sub_tab) = '' OR i.sub_tab = 'Ancient Augments')",
                 )
                 .and_then(|mut st| {
-                    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
                         .collect::<std::result::Result<Vec<_>, _>>()
                 })
                 .unwrap_or_default();
-            if !legacy_aug_items.is_empty() {
+            if !aug_fix_items.is_empty() {
                 if let Ok(mut up) =
                     conn.prepare("UPDATE poe2_stash_items SET sub_tab = ?1 WHERE id = ?2")
                 {
-                    for (item_id, name, cat) in legacy_aug_items {
-                        let sub = infer_poe2_augment_sub_tab(&name, &cat);
-                        let _ = up.execute(params![sub, item_id]);
+                    for (item_id, cur_sub, name, cat) in aug_fix_items {
+                        let inferred = infer_poe2_augment_sub_tab(&name, &cat);
+                        if cur_sub.trim().is_empty() || inferred == "Kalguuran Runes" {
+                            let _ = up.execute(params![inferred, item_id]);
+                        }
                     }
                 }
             }
@@ -2069,15 +2073,16 @@ mod tests {
                 INSERT INTO poe2_stash_items (tab_id, league, name, category, quantity) VALUES
                     ('legacy_sock', 'Standard', 'Greater Body Rune', 'Rune', 10),
                     ('legacy_sock', 'Standard', 'Warding Rune of Courage', 'Rune', 4),
+                    ('legacy_sock', 'Standard', 'Ancient Rune of Blades', 'Rune', 3),
                     ('legacy_sock', 'Standard', 'Soul Core of Azcapa', 'Soul Core', 2),
                     ('legacy_sock', 'Standard', 'Bear Idol', 'Idol', 5),
-                    ('legacy_sock', 'Standard', 'Ancient Rune of Blades', 'Rune', 1);
+                    ('legacy_sock', 'Standard', 'Amanamu''s Gaze', 'Abyss', 1);
                 PRAGMA user_version = 1;",
             )
             .unwrap();
         }
 
-        // 2. Opening with WealthDb seamlessly upgrades v1 -> v2, renames Socketables -> Augment, and backfills all 5 sub-tabs
+        // 2. Opening with WealthDb seamlessly upgrades v1 -> v3, renames Socketables -> Augment, and backfills all 5 sub-tabs
         let db = WealthDb::open(&db_path).unwrap();
         let tabs = db.load_poe2_tabs("Standard").unwrap();
         assert_eq!(tabs.len(), 1);
@@ -2091,9 +2096,10 @@ mod tests {
             .collect();
         assert_eq!(by_name.get("Greater Body Rune"), Some(&("Runes", 10)));
         assert_eq!(by_name.get("Warding Rune of Courage"), Some(&("Kalguuran Runes", 4)));
+        assert_eq!(by_name.get("Ancient Rune of Blades"), Some(&("Kalguuran Runes", 3)));
         assert_eq!(by_name.get("Soul Core of Azcapa"), Some(&("Soul Cores", 2)));
         assert_eq!(by_name.get("Bear Idol"), Some(&("Idols", 5)));
-        assert_eq!(by_name.get("Ancient Rune of Blades"), Some(&("Ancient Augments", 1)));
+        assert_eq!(by_name.get("Amanamu's Gaze"), Some(&("Ancient Augments", 1)));
 
         // 3. Scoped replace on `Soul Cores` replaces ONLY `Soul Cores` without erasing the other 4 sub-tabs
         db.apply_poe2_tab_items(
@@ -2115,10 +2121,11 @@ mod tests {
         )
         .unwrap();
         let after_sc = db.load_poe2_items("Standard").unwrap();
-        assert_eq!(after_sc.len(), 5);
+        assert_eq!(after_sc.len(), 6);
         assert!(after_sc.iter().any(|it| it.name == "Greater Body Rune" && it.sub_tab == "Runes"));
+        assert!(after_sc.iter().any(|it| it.name == "Ancient Rune of Blades" && it.sub_tab == "Kalguuran Runes"));
         assert!(after_sc.iter().any(|it| it.name == "Bear Idol" && it.sub_tab == "Idols"));
-        assert!(after_sc.iter().any(|it| it.name == "Ancient Rune of Blades" && it.sub_tab == "Ancient Augments"));
+        assert!(after_sc.iter().any(|it| it.name == "Amanamu's Gaze" && it.sub_tab == "Ancient Augments"));
         assert!(after_sc.iter().any(|it| it.name == "Soul Core of Atmohua" && it.quantity == 7));
         assert!(!after_sc.iter().any(|it| it.name == "Soul Core of Azcapa"));
 

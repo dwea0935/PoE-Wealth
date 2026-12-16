@@ -384,6 +384,13 @@ impl PoeWealthApp {
                 .unwrap_or(NavTab::Overview);
         }
         apply_mode_visuals(&cc.egui_ctx, initial_game_mode);
+        // On Wayland we request an alpha-capable EGL config at startup for transparent capture
+        // hiding, but mark the surface opaque during normal use so the compositor skips alpha blending.
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            cc.egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::Transparent(false));
+        }
         Self {
             handle,
             build_meta,
@@ -603,7 +610,25 @@ impl PoeWealthApp {
 }
 
 impl eframe::App for PoeWealthApp {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        if self
+            .poe2_ui
+            .capture_hidden_wayland
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return [0.0, 0.0, 0.0, 0.0];
+        }
+        visuals.window_fill().to_normalized_gamma_f32()
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self
+            .poe2_ui
+            .capture_hidden_wayland
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
         self.track_window_geometry(ctx);
         self.icons.poll(ctx);
 

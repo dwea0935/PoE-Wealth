@@ -156,6 +156,7 @@ pub(super) struct Poe2UiState {
     pub review_add_qty: u32,
     pub capture_consent_prompt_open: bool,
     pub capture_in_flight: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub capture_hidden_wayland: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub selected_snapshot_id: Option<i64>,
     stash_filter_stamp: Option<Poe2StashFilterStamp>,
     stash_filtered_indices: Vec<usize>,
@@ -207,6 +208,7 @@ impl Default for Poe2UiState {
             review_add_qty: 1,
             capture_consent_prompt_open: false,
             capture_in_flight: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            capture_hidden_wayland: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             selected_snapshot_id: None,
             stash_filter_stamp: None,
             stash_filtered_indices: Vec::new(),
@@ -962,6 +964,7 @@ impl PoeWealthApp {
                 return;
             }
             let in_flight = self.poe2_ui.capture_in_flight.clone();
+            let hidden_wayland = self.poe2_ui.capture_hidden_wayland.clone();
             let tx = self.handle.cmd_tx.clone();
             let ctx = ctx.clone();
             std::thread::spawn(move || {
@@ -973,35 +976,72 @@ impl PoeWealthApp {
                 }
                 let _reset = FlagReset(in_flight);
 
-                // Minimize PoE Wealth briefly so the Path of Exile 2 game window underneath is
-                // unobstructed while the user selects their stash area on any monitor.
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                ctx.request_repaint();
-                std::thread::sleep(std::time::Duration::from_millis(300));
-
-                let result = crate::poe2_screenshot::capture_screen_area_screenshot(lang);
-
-                // Restore and raise PoE Wealth back above the game window once capture finishes.
-                // On X11/Windows, `Minimized(false)` settles asynchronously so we wait briefly
-                // before pulsing `AlwaysOnTop` + `Focus` (otherwise `winit` skips `focus_window`
-                // while `is_minimized` is still true). On Wayland, `xdg-shell` ignores
-                // `Minimized(false)`, so we also invoke `RequestUserAttention(Critical)` which
-                // triggers `xdg_activation_v1::activate` on KWin/Hyprland/Sway/GNOME.
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                ctx.request_repaint();
                 #[cfg(target_os = "linux")]
                 let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
                 #[cfg(not(target_os = "linux"))]
                 let is_wayland = false;
 
+                struct WaylandHideGuard {
+                    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+                    ctx: egui::Context,
+                    active: bool,
+                }
+                impl Drop for WaylandHideGuard {
+                    fn drop(&mut self) {
+                        if self.active {
+                            self.flag.store(false, Ordering::Release);
+                            self.ctx
+                                .send_viewport_cmd(egui::ViewportCommand::MousePassthrough(false));
+                            self.ctx
+                                .send_viewport_cmd(egui::ViewportCommand::Transparent(false));
+                            self.ctx.request_repaint();
+                        }
+                    }
+                }
+
+                // Hide PoE Wealth so the Path of Exile 2 window underneath is unobstructed.
+                // On Wayland, `xdg-shell` forbids clients from unminimizing themselves after
+                // `Minimized(true)`, so instead we keep the window unminimized at the top of the
+                // Z-order and render a 100% transparent click-through surface during capture;
+                // once the portal closes, GNOME/KDE/Hyprland returns focus directly to PoE Wealth
+                // and we instantaneously repaint opaque on top of the game.
+                let mut wl_guard = WaylandHideGuard {
+                    flag: hidden_wayland,
+                    ctx: ctx.clone(),
+                    active: false,
+                };
                 if is_wayland {
-                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    wl_guard.active = true;
+                    wl_guard.flag.store(true, Ordering::Release);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Transparent(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(true));
+                    ctx.request_repaint();
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    ctx.request_repaint();
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                } else {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    ctx.request_repaint();
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
+
+                let result = crate::poe2_screenshot::capture_screen_area_screenshot(lang);
+
+                if is_wayland {
+                    // Restore solid opaque rendering + full input region immediately while we
+                    // still sit on top of Path of Exile 2 in Wayland's window stack.
+                    drop(wl_guard);
+                    std::thread::sleep(std::time::Duration::from_millis(30));
                     ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
                         egui::UserAttentionType::Critical,
                     ));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     ctx.request_repaint();
                 } else {
+                    // On X11/Windows, `Minimized(false)` settles asynchronously so wait briefly
+                    // before pulsing `AlwaysOnTop` + `Focus` (otherwise `winit` skips `focus_window`
+                    // while `is_minimized` is still true).
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.request_repaint();
                     std::thread::sleep(std::time::Duration::from_millis(100));
                     ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                         egui::WindowLevel::AlwaysOnTop,

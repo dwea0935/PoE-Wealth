@@ -24,8 +24,8 @@ use ocr::{FONTIN_8X12_K, FONTIN_8X12_TEMPLATES};
 pub use slots::crop_poe2_stash_canvas;
 use slots::{
     align_poe2_abyss_grid, align_poe2_currency_grid, align_poe2_essence_grid, align_uniform_grid,
-    crop_poe2_stash_canvas_owned, detect_occupied_slot_boxes, is_currency_slot_occupied,
-    FixedGridAlignment, POE2_ABYSS_DEDICATED_SLOTS, POE2_ABYSS_SLOT_SIZE,
+    crop_poe2_stash_canvas_owned, detect_augment_active_sub_tab, detect_occupied_slot_boxes,
+    is_currency_slot_occupied, FixedGridAlignment, POE2_ABYSS_DEDICATED_SLOTS, POE2_ABYSS_SLOT_SIZE,
     POE2_CURRENCY_DEDICATED_SLOTS, POE2_CURRENCY_GENERIC_SLOTS, POE2_CURRENCY_SLOT_SIZE,
     POE2_ESSENCE_DEDICATED_SLOTS, POE2_ESSENCE_GENERIC_SLOTS, POE2_ESSENCE_SLOT_SIZE,
 };
@@ -124,7 +124,7 @@ pub fn parse_poe2_stash_screenshot_bytes(
                 "Essence"
             } else {
                 let aa = align_poe2_abyss_grid(&canvas);
-                if aa.fit_fraction >= 0.76 && aa.mean_contrast >= 0.38 {
+                if aa.fit_fraction >= 0.86 && aa.mean_contrast >= 0.48 {
                     "Abyss"
                 } else if align_uniform_grid(&canvas, 12).is_grid {
                     "Normal 12x12"
@@ -142,6 +142,15 @@ pub fn parse_poe2_stash_screenshot_bytes(
     let is_fixed_abyss = effective_kind.eq_ignore_ascii_case("Abyss") && cw >= 120 && ch >= 120;
     let is_uniform_grid =
         effective_kind.eq_ignore_ascii_case("Normal 12x12") || effective_kind.eq_ignore_ascii_case("Quad 24x24");
+    // For Augment tabs, detect the highlighted sub-tab button directly from the top 5-icon bar
+    // BEFORE template loading so scanning Soul Cores / Kalguuran Runes / Idols / Ancient Augments
+    // while another sub-tab is selected in PoE Wealth loads the exact right primary template bank.
+    let visual_augment_sub_tab = if is_poe2_augment_tab_kind(effective_kind) {
+        detect_augment_active_sub_tab(&canvas)
+    } else {
+        None
+    };
+    let effective_sub_tab = visual_augment_sub_tab.unwrap_or(sub_tab);
 
     if is_fixed_currency || is_fixed_essence || is_fixed_abyss {
         struct FixedLayoutSpec<'a> {
@@ -510,8 +519,9 @@ pub fn parse_poe2_stash_screenshot_bytes(
             let boxes = detect_occupied_slot_boxes(&canvas, effective_kind);
             detected_slot_count = boxes.len();
             if !boxes.is_empty() {
-                let templates = templates_opt
-                    .get_or_insert_with(|| load_template_bank(prices, effective_kind, sub_tab, &cache_dir));
+                let templates = templates_opt.get_or_insert_with(|| {
+                    load_template_bank(prices, effective_kind, effective_sub_tab, &cache_dir)
+                });
                 let has_primary_filter = !primary_categories_for_tab_kind(effective_kind).is_empty();
                 let mut raw_scores: Vec<f32> = Vec::with_capacity(boxes.len());
                 let mut primary_matches = 0usize;
@@ -609,7 +619,11 @@ pub fn parse_poe2_stash_screenshot_bytes(
         image::imageops::FilterType::Triangle,
     );
 
-    let resolved_sub_tab = resolve_augment_sub_tab(effective_kind, sub_tab, &slots);
+    let resolved_sub_tab = if let Some(visual) = visual_augment_sub_tab {
+        visual.to_string()
+    } else {
+        resolve_augment_sub_tab(effective_kind, sub_tab, &slots)
+    };
 
     Ok(ScreenshotParseResult {
         tab_id: tab_id.to_string(),
@@ -1379,7 +1393,9 @@ mod tests {
                 "",
                 &[
                     mk("Warding Rune of Armature", "Rune"),
-                    mk("Rune of Vitality", "Rune"),
+                    mk("Ancient Rune of Prowess", "Rune"),
+                    mk("Ancient Rune of Control", "Rune"),
+                    mk("Rune of Renown", "Rune"),
                     mk("Aldur's Legacy", "Rune"),
                 ],
             ),
@@ -1389,7 +1405,7 @@ mod tests {
             resolve_augment_sub_tab(
                 "Augment",
                 "",
-                &[mk("Soul Core of Azcapa", "Soul Core"), mk("Guatelitzi's Thesis", "Soul Core")],
+                &[mk("Soul Core of Azcapa", "Soul Core"), mk("Jiquani's Soul Core of Munitions", "Soul Core")],
             ),
             "Soul Cores"
         );
@@ -1397,12 +1413,21 @@ mod tests {
             resolve_augment_sub_tab(
                 "Augment",
                 "",
-                &[mk("Bear Idol", "Idol"), mk("Carved Majesty", "Idol")],
+                &[mk("Bear Idol", "Idol"), mk("Idol of Oak", "Idol")],
             ),
             "Idols"
         );
         assert_eq!(
-            resolve_augment_sub_tab("Augment", "", &[mk("Ancient Rune of Blades", "Rune")]),
+            resolve_augment_sub_tab(
+                "Augment",
+                "",
+                &[
+                    mk("Amanamu's Gaze", "Abyss"),
+                    mk("Guatelitzi's Thesis", "Soul Core"),
+                    mk("Emergent Vigour", "Rune"),
+                    mk("Carved Majesty", "Idol"),
+                ],
+            ),
             "Ancient Augments"
         );
         // Auto-switches away from mismatched explicit sub-tab when 100% of items belong to another
@@ -1640,5 +1665,58 @@ mod tests {
         let (qty, _, has_badge) = read_slot_stack_count_ex(&footer_patch);
         assert!(has_badge, "expected stack badge on displaced footer rune");
         assert_eq!(qty, 2, "expected exact stack count 2 on displaced footer rune");
+    }
+
+    #[test]
+    fn detects_active_augment_sub_tab_glow_and_rejects_crystal_and_speck_ocr_noise() {
+        // 1. Visual active-button glow detection across all 5 Augment sub-tabs
+        const CENTERS: [f32; 5] = [0.304, 0.402, 0.500, 0.598, 0.696];
+        const EXPECTED: [&str; 5] = [
+            "Runes",
+            "Kalguuran Runes",
+            "Soul Cores",
+            "Idols",
+            "Ancient Augments",
+        ];
+        for (idx, (&cx, &expected)) in CENTERS.iter().zip(EXPECTED.iter()).enumerate() {
+            let mut canvas = RgbaImage::from_pixel(600, 600, image::Rgba([20, 22, 26, 255]));
+            let bx = (cx * 600.0).round() as u32;
+            for y in 36..52u32 {
+                for x in (bx - 16)..(bx + 16) {
+                    canvas.put_pixel(x, y, image::Rgba([215, 130, 38, 255]));
+                }
+            }
+            assert_eq!(
+                detect_augment_active_sub_tab(&canvas),
+                Some(expected),
+                "button index {idx} should resolve to {expected}"
+            );
+        }
+
+        // 2. Fontin `3` beside a solid bright-white Perfect Essence crystal piercing below the
+        // baseline must read `3` and never carve a phantom trailing `1` (`31` / `313`).
+        let mut ess3 = RgbaImage::from_pixel(66, 66, image::Rgba([14, 22, 48, 255]));
+        paint_fontin_digits_into(&mut ess3, 7, 7, "3", 12);
+        // Solid bright neutral-white crystal mass starting at x=16 and piercing straight down to y=30
+        for y in 5..30u32 {
+            for x in 16..27u32 {
+                ess3.put_pixel(x, y, image::Rgba([238, 236, 232, 255]));
+            }
+        }
+        let (q3, _, b3) = read_slot_stack_count_ex(&ess3);
+        assert!(b3);
+        assert_eq!(q3, 3, "Expected 3 beside white crystal spike, got {q3}");
+
+        // 3. Fontin `1` with a tiny disconnected bottom-left rune sparkle must still read `1` (not `3`).
+        let mut rune1 = RgbaImage::from_pixel(68, 68, image::Rgba([14, 22, 48, 255]));
+        paint_fontin_digits_into(&mut rune1, 10, 8, "1", 12);
+        for y in 18..20u32 {
+            for x in 7..9u32 {
+                rune1.put_pixel(x, y, image::Rgba([235, 240, 245, 255]));
+            }
+        }
+        let (q1, _, b1) = read_slot_stack_count_ex(&rune1);
+        assert!(b1);
+        assert_eq!(q1, 1, "Expected 1 with disconnected bottom-left sparkle, got {q1}");
     }
 }

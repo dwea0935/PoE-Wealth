@@ -140,7 +140,12 @@ fn detect_poe2_stash_crop_rect(img: &RgbaImage) -> Option<(u32, u32, u32, u32)> 
                     }
                     let bot_y = y + side;
                     let (bot_sc, bot_bonus) = if bot_y >= 2 && bot_y + 2 < hu {
-                        let bs = horiz_edge(bot_y).0;
+                        let by_lo = bot_y.saturating_sub(2).max(2);
+                        let by_hi = (bot_y + 2).min(hu - 3);
+                        let mut bs = 0.0_f32;
+                        for by in by_lo..=by_hi {
+                            bs = bs.max(horiz_edge(by).0);
+                        }
                         (bs, bs * 0.65)
                     } else if bot_y + 2 >= hu && bot_y <= hu + (hu as f32 * 0.02).round() as usize {
                         // Bottom border sits flush with the bottom edge of the snip
@@ -176,10 +181,14 @@ fn detect_poe2_stash_crop_rect(img: &RgbaImage) -> Option<(u32, u32, u32, u32)> 
                         && right_x <= (wu as f32 * 0.88).round() as usize
                         && side >= (hu as f32 * 0.65).round() as usize
                         && (best_y + side) >= (hu as f32 * 0.82).round() as usize;
-                    let ultra_crisp = left_s >= 0.70
+                    let ultra_crisp = (left_s >= 0.70
                         && right_s >= 0.70
                         && best_top_sc >= 0.75
-                        && best_bot_sc >= 0.75;
+                        && best_bot_sc >= 0.75)
+                        || (left_s >= 0.85
+                            && right_s >= 0.85
+                            && best_top_sc >= 0.85
+                            && best_bot_sc >= 0.45);
                     if !(has_header_and_sidebar && ultra_crisp) {
                         continue;
                     }
@@ -1200,13 +1209,77 @@ pub(super) const POE2_ABYSS_DEDICATED_SLOTS: &[(&str, f32, f32)] = &[
     ("Omen of Dextral Necromancy", 0.825, 0.826),
 ];
 
-/// Sub-pixel alignment offset, horizontal scale, and structural fit metrics for fixed specialty grids
-/// (51-slot Currency Tab and 86-slot Essence Tab).
+/// Detects which of the 5 PoE 2 `Augment` sub-tabs (`Runes`, `Kalguuran Runes`, `Soul Cores`,
+/// `Idols`, `Ancient Augments`) is currently highlighted in the top icon selector bar by measuring
+/// the warm amber/orange bottom border glow across the 5 canonical button slots.
+pub(super) fn detect_augment_active_sub_tab(canvas: &RgbaImage) -> Option<&'static str> {
+    const SUB_TABS: [&str; 5] = [
+        "Runes",
+        "Kalguuran Runes",
+        "Soul Cores",
+        "Idols",
+        "Ancient Augments",
+    ];
+    const CENTERS: [f32; 5] = [0.304, 0.402, 0.500, 0.598, 0.696];
+
+    let cw = canvas.width() as usize;
+    let ch = canvas.height() as usize;
+    if cw < 200 || ch < 160 {
+        return None;
+    }
+    let ya = ((cw as f32 * 0.010).round() as usize).min(ch.saturating_sub(1));
+    let yb = ((cw as f32 * 0.095).round() as usize).clamp(ya + 1, ch);
+    let half_w = ((cw as f32 * 0.042).round() as usize).max(4);
+    let raw = canvas.as_raw();
+
+    let mut scores = [0u32; 5];
+    for (idx, &cx_frac) in CENTERS.iter().enumerate() {
+        let cx = (cx_frac * cw as f32).round() as usize;
+        let xa = cx.saturating_sub(half_w);
+        let xb = (cx + half_w).min(cw);
+        let mut warm = 0u32;
+        for y in ya..yb {
+            let row_off = y * cw * 4;
+            for x in xa..xb {
+                let i = row_off + x * 4;
+                let (r, g, b) = (raw[i], raw[i + 1], raw[i + 2]);
+                if r > 120
+                    && g > 55
+                    && b < 85
+                    && (r as i32 - b as i32) > 65
+                    && (r as i32 - g as i32) > 20
+                {
+                    warm += 1;
+                }
+            }
+        }
+        scores[idx] = warm;
+    }
+
+    let (best_idx, &best_sc) = scores.iter().enumerate().max_by_key(|&(_, s)| s)?;
+    let second_sc = scores
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != best_idx)
+        .map(|(_, &s)| s)
+        .max()
+        .unwrap_or(0);
+    let min_warm = ((cw as f32 * 0.025).round() as u32).max(16);
+    if best_sc >= min_warm && best_sc >= second_sc.saturating_mul(3).max(min_warm) {
+        Some(SUB_TABS[best_idx])
+    } else {
+        None
+    }
+}
+
+/// Sub-pixel alignment offset, 2D scale, and structural fit metrics for fixed specialty grids
+/// (51-slot Currency Tab, 86-slot Essence Tab, and 21-slot Abyss Tab).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct FixedGridAlignment {
     pub dx: f32,
     pub dy: f32,
     pub scale_x: f32,
+    pub scale_y: f32,
     /// Fraction (`0.0..=1.0`) of fixed slots whose interior is darker/navier than its border ring.
     pub fit_fraction: f32,
     /// Mean `(inner_mean - ring_mean)` across all fixed slots.
@@ -1224,11 +1297,11 @@ impl FixedGridAlignment {
         ch: u32,
     ) -> Option<(u32, u32, u32, u32)> {
         let x0 = ((sx * self.scale_x + self.dx) * cw as f32).round().max(0.0) as u32;
-        let y0 = ((sy + self.dy) * ch as f32).round().max(0.0) as u32;
+        let y0 = ((sy * self.scale_y + self.dy) * ch as f32).round().max(0.0) as u32;
         let x1 = (((sx + slot_size) * self.scale_x + self.dx) * cw as f32)
             .round()
             .min(cw as f32) as u32;
-        let y1 = ((sy + slot_size + self.dy) * ch as f32)
+        let y1 = (((sy + slot_size) * self.scale_y + self.dy) * ch as f32)
             .round()
             .min(ch as f32) as u32;
         (x1 > x0 + 6 && y1 > y0 + 6).then_some((x0, y0, x1, y1))
@@ -1241,7 +1314,7 @@ fn align_fixed_slot_grid(
     generic: &[(f32, f32)],
     slot_size: f32,
     ring_pad_frac: f32,
-    search_scale_x: bool,
+    search_scale: bool,
 ) -> FixedGridAlignment {
     let w = canvas.width() as usize;
     let h = canvas.height() as usize;
@@ -1250,6 +1323,7 @@ fn align_fixed_slot_grid(
             dx: 0.0,
             dy: 0.0,
             scale_x: 1.0,
+            scale_y: 1.0,
             fit_fraction: 0.0,
             mean_contrast: 0.0,
         };
@@ -1267,12 +1341,12 @@ fn align_fixed_slot_grid(
     });
 
     let pad = ((ring_pad_frac * w as f32).round() as isize).max(2);
-    let score_offset = |dx: f32, dy: f32, scale_x: f32| -> f32 {
+    let score_offset = |dx: f32, dy: f32, scale_x: f32, scale_y: f32| -> f32 {
         let eval_one = |sx: f32, sy: f32| -> f32 {
             let x0 = ((sx * scale_x + dx) * w as f32).round() as isize;
-            let y0 = ((sy + dy) * h as f32).round() as isize;
+            let y0 = ((sy * scale_y + dy) * h as f32).round() as isize;
             let x1 = (((sx + slot_size) * scale_x + dx) * w as f32).round() as isize;
-            let y1 = ((sy + slot_size + dy) * h as f32).round() as isize;
+            let y1 = (((sy + slot_size) * scale_y + dy) * h as f32).round() as isize;
             let inner = ii.rect_sum_signed(x0 + pad, y0 + pad, x1 - pad, y1 - pad);
             let outer = ii.rect_sum_signed(x0 - pad, y0 - pad, x1 + pad, y1 + pad);
             let full = ii.rect_sum_signed(x0, y0, x1, y1);
@@ -1288,14 +1362,14 @@ fn align_fixed_slot_grid(
         sc
     };
 
-    let search = |cx: f32, cy: f32, half: i32, step: f32, scale_x: f32| -> (f32, f32, f32) {
+    let search = |cx: f32, cy: f32, half: i32, step: f32, scale_x: f32, scale_y: f32| -> (f32, f32, f32) {
         let mut best_sc = f32::NEG_INFINITY;
         let mut best = (cx, cy);
         for dy_i in -half..=half {
             let dy = cy + dy_i as f32 * step;
             for dx_i in -half..=half {
                 let dx = cx + dx_i as f32 * step;
-                let sc = score_offset(dx, dy, scale_x);
+                let sc = score_offset(dx, dy, scale_x, scale_y);
                 if sc > best_sc {
                     best_sc = sc;
                     best = (dx, dy);
@@ -1305,20 +1379,52 @@ fn align_fixed_slot_grid(
         (best.0, best.1, best_sc)
     };
 
-    let (cdx, cdy, _) = search(0.0, 0.0, 10, 0.003, 1.0);
+    let (cdx, cdy, _) = search(0.0, 0.0, 10, 0.003, 1.0, 1.0);
     let mut best_scale_x = 1.0_f32;
-    let (mut dx, mut dy, mut best_sc) = search(cdx, cdy, 4, 0.0008, 1.0);
-    if search_scale_x {
-        for &cand_s in &[0.970_f32, 0.977, 0.984, 0.992, 1.008, 1.016, 1.024] {
-            let (tx, ty, sc) = search(dx, dy, 4, 0.0012, cand_s);
+    let mut best_scale_y = 1.0_f32;
+    let (mut dx, mut dy, mut best_sc) = search(cdx, cdy, 4, 0.0008, 1.0, 1.0);
+    if search_scale {
+        // Pass 1: isotropic scale sweep (handles outer-frame padding vs tight inner cutouts cleanly)
+        for &cand_s in &[
+            0.935_f32, 0.945, 0.955, 0.965, 0.975, 0.985, 0.992, 1.008, 1.016, 1.024,
+        ] {
+            let init_dx = dx + 0.5 * (best_scale_x - cand_s);
+            let init_dy = dy + 0.5 * (best_scale_y - cand_s);
+            let (tx, ty, sc) = search(init_dx, init_dy, 4, 0.0014, cand_s, cand_s);
             if sc > best_sc {
                 best_sc = sc;
                 dx = tx;
                 dy = ty;
                 best_scale_x = cand_s;
+                best_scale_y = cand_s;
             }
         }
-        let (rx, ry, _) = search(dx, dy, 3, 0.0006, best_scale_x);
+        // Pass 2: fine decoupled X and Y scale refinement for slightly non-square cutouts
+        let base_sx = best_scale_x;
+        for &delta in &[-0.016_f32, -0.008, -0.004, 0.004, 0.008, 0.016] {
+            let cand_sx = (base_sx + delta).clamp(0.925, 1.035);
+            let init_dx = dx + 0.5 * (best_scale_x - cand_sx);
+            let (tx, ty, sc) = search(init_dx, dy, 3, 0.0010, cand_sx, best_scale_y);
+            if sc > best_sc {
+                best_sc = sc;
+                dx = tx;
+                dy = ty;
+                best_scale_x = cand_sx;
+            }
+        }
+        let base_sy = best_scale_y;
+        for &delta in &[-0.016_f32, -0.008, -0.004, 0.004, 0.008, 0.016] {
+            let cand_sy = (base_sy + delta).clamp(0.925, 1.035);
+            let init_dy = dy + 0.5 * (best_scale_y - cand_sy);
+            let (tx, ty, sc) = search(dx, init_dy, 3, 0.0010, best_scale_x, cand_sy);
+            if sc > best_sc {
+                best_sc = sc;
+                dx = tx;
+                dy = ty;
+                best_scale_y = cand_sy;
+            }
+        }
+        let (rx, ry, _) = search(dx, dy, 3, 0.0006, best_scale_x, best_scale_y);
         dx = rx;
         dy = ry;
     }
@@ -1329,9 +1435,9 @@ fn align_fixed_slot_grid(
     let mut contrast_sum = 0.0_f32;
     let mut eval_fit = |sx: f32, sy: f32| {
         let x0 = ((sx * best_scale_x + dx) * w as f32).round() as isize;
-        let y0 = ((sy + dy) * h as f32).round() as isize;
+        let y0 = ((sy * best_scale_y + dy) * h as f32).round() as isize;
         let x1 = (((sx + slot_size) * best_scale_x + dx) * w as f32).round() as isize;
-        let y1 = ((sy + slot_size + dy) * h as f32).round() as isize;
+        let y1 = (((sy + slot_size) * best_scale_y + dy) * h as f32).round() as isize;
         let in_w = ((x1 - pad) - (x0 + pad)).max(0);
         let in_h = ((y1 - pad) - (y0 + pad)).max(0);
         let full_w = (x1 - x0).max(0);
@@ -1366,6 +1472,7 @@ fn align_fixed_slot_grid(
         dx,
         dy,
         scale_x: best_scale_x,
+        scale_y: best_scale_y,
         fit_fraction: fitting as f32 / denom,
         mean_contrast: contrast_sum / denom,
     }

@@ -93,8 +93,9 @@ pub(super) fn primary_categories_for_tab_kind_sub(
         "Socketables" | "Augment" => match sub_tab.trim() {
             "Soul Cores" => &["Soul Core"],
             "Idols" => &["Idol"],
-            "Runes" | "Kalguuran Runes" | "Ancient Augments" => &["Rune"],
-            _ => &["Rune", "Soul Core", "Idol"],
+            "Runes" | "Kalguuran Runes" => &["Rune"],
+            "Ancient Augments" => &["Abyss", "Soul Core", "Rune", "Idol"],
+            _ => &["Rune", "Soul Core", "Idol", "Abyss"],
         },
         "Expedition" => &["Expedition", "Verisium"],
         "Breach" => &["Breach"],
@@ -126,9 +127,10 @@ fn secondary_categories_for_tab_kind_sub(tab_kind: &str, sub_tab: &str) -> &'sta
         "Socketables" | "Augment" => match sub_tab.trim() {
             "Soul Cores" => &["Rune", "Idol", "Vaal", "Currency", "Ritual", "Verisium", "Forgemark"],
             "Idols" => &["Rune", "Soul Core", "Vaal", "Currency", "Ritual", "Verisium", "Forgemark"],
-            "Runes" | "Kalguuran Runes" | "Ancient Augments" => {
+            "Runes" | "Kalguuran Runes" => {
                 &["Soul Core", "Idol", "Vaal", "Currency", "Ritual", "Verisium", "Forgemark"]
             }
+            "Ancient Augments" => &["Vaal", "Currency", "Ritual", "Verisium", "Forgemark"],
             _ => &["Vaal", "Currency", "Ritual", "Verisium", "Forgemark"],
         },
         "Delirium" => &["Fragment"],

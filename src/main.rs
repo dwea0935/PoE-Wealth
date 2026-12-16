@@ -181,6 +181,13 @@ fn run() -> Result<()> {
         .with_inner_size([win_geom.width, win_geom.height])
         .with_min_inner_size([config::MIN_WINDOW_WIDTH, config::MIN_WINDOW_HEIGHT])
         .with_maximized(win_geom.maximized);
+    // On Wayland, request an alpha-capable EGL surface so Capture Area can render 100%
+    // transparent during screenshots instead of minimizing (since xdg-shell forbids clients
+    // from unminimizing themselves after capture finishes).
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        viewport = viewport.with_transparent(true);
+    }
     if let Some(icon) = load_embedded_window_icon() {
         viewport = viewport.with_icon(icon);
     }

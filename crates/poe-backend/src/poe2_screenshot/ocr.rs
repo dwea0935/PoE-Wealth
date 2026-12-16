@@ -137,8 +137,105 @@ fn match_fontin_glyph_crop(
     if y1 <= y0 + 3 {
         return None;
     }
-    let gh = y1 - y0;
-    let asp = gw as f32 / gh as f32;
+    let raw_gh = y1 - y0;
+
+    // Prune tiny disconnected bottom-corner glow specks (e.g. bright blue/purple rune rings
+    // sitting below the bottom-left of a Fontin `1`, which otherwise widen `gx0` and skew `1`
+    // toward `3`). Real Fontin digits are 8-connected strokes or have serifs in the upper body.
+    let mut clean = vec![0.0_f32; gw * raw_gh];
+    for ly in 0..raw_gh {
+        for lx in 0..gw {
+            clean[ly * gw + lx] = band[(y0 + ly) * bw + (xa + lx)];
+        }
+    }
+    let mut labels = vec![0u16; gw * raw_gh];
+    let mut comp_stats: Vec<(usize, usize, usize, usize, usize)> = Vec::new(); // (area, min_x, max_x, min_y, max_y)
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    for ly in 0..raw_gh {
+        for lx in 0..gw {
+            let idx = ly * gw + lx;
+            if labels[idx] != 0 || clean[idx] <= 0.25 {
+                continue;
+            }
+            let cid = (comp_stats.len() + 1) as u16;
+            labels[idx] = cid;
+            stack.push((lx, ly));
+            let (mut area, mut c_x0, mut c_x1, mut c_y0, mut c_y1) = (0usize, lx, lx, ly, ly);
+            while let Some((cx, cy)) = stack.pop() {
+                area += 1;
+                c_x0 = c_x0.min(cx);
+                c_x1 = c_x1.max(cx);
+                c_y0 = c_y0.min(cy);
+                c_y1 = c_y1.max(cy);
+                for dy in -1isize..=1 {
+                    let ny = cy as isize + dy;
+                    if ny < 0 || ny >= raw_gh as isize {
+                        continue;
+                    }
+                    for dx in -1isize..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let nx = cx as isize + dx;
+                        if nx < 0 || nx >= gw as isize {
+                            continue;
+                        }
+                        let nidx = ny as usize * gw + nx as usize;
+                        if labels[nidx] == 0 && clean[nidx] > 0.25 {
+                            labels[nidx] = cid;
+                            stack.push((nx as usize, ny as usize));
+                        }
+                    }
+                }
+            }
+            comp_stats.push((area, c_x0, c_x1, c_y0, c_y1));
+        }
+    }
+
+    let mut sub_x0 = 0usize;
+    let mut sub_x1 = gw;
+    let mut sub_y0 = 0usize;
+    let mut sub_y1 = raw_gh;
+    if comp_stats.len() >= 2 {
+        let main_area = comp_stats.iter().map(|c| c.0).max().unwrap_or(0);
+        let mut dropped_any = false;
+        for (i, &(area, _, _, cy0, _)) in comp_stats.iter().enumerate() {
+            if area * 5 <= main_area && cy0 * 100 >= raw_gh * 60 {
+                let cid = (i + 1) as u16;
+                for (px_i, &lbl) in labels.iter().enumerate() {
+                    if lbl == cid {
+                        clean[px_i] = 0.0;
+                    }
+                }
+                dropped_any = true;
+            }
+        }
+        if dropped_any {
+            let (mut tx0, mut tx1, mut ty0, mut ty1) = (gw, 0usize, raw_gh, 0usize);
+            for ly in 0..raw_gh {
+                for lx in 0..gw {
+                    if clean[ly * gw + lx] > 0.22 {
+                        tx0 = tx0.min(lx);
+                        tx1 = tx1.max(lx + 1);
+                        ty0 = ty0.min(ly);
+                        ty1 = ty1.max(ly + 1);
+                    }
+                }
+            }
+            if tx1 > tx0 && ty1 > ty0 + 3 {
+                sub_x0 = tx0;
+                sub_x1 = tx1;
+                sub_y0 = ty0;
+                sub_y1 = ty1;
+            }
+        }
+    }
+
+    let c_gw = sub_x1 - sub_x0;
+    let gh = sub_y1 - sub_y0;
+    let y0 = y0 + sub_y0;
+    let y1 = y0 + gh;
+    let asp = c_gw as f32 / gh as f32;
 
     // Bilinear resample glyph slice onto canonical 8x12 grid
     let mut g = [0.0_f32; 96];
@@ -148,14 +245,14 @@ fn match_fontin_glyph_crop(
         let iy1 = (iy0 + 1).min(gh - 1);
         let wy = fy - iy0 as f32;
         for tx in 0..8usize {
-            let fx = ((tx as f32 + 0.5) * gw as f32 / 8.0 - 0.5).clamp(0.0, (gw - 1) as f32);
+            let fx = ((tx as f32 + 0.5) * c_gw as f32 / 8.0 - 0.5).clamp(0.0, (c_gw - 1) as f32);
             let ix0 = fx.floor() as usize;
-            let ix1 = (ix0 + 1).min(gw - 1);
+            let ix1 = (ix0 + 1).min(c_gw - 1);
             let wx = fx - ix0 as f32;
-            let v00 = band[(y0 + iy0) * bw + (xa + ix0)];
-            let v10 = band[(y0 + iy0) * bw + (xa + ix1)];
-            let v01 = band[(y0 + iy1) * bw + (xa + ix0)];
-            let v11 = band[(y0 + iy1) * bw + (xa + ix1)];
+            let v00 = clean[(sub_y0 + iy0) * gw + (sub_x0 + ix0)];
+            let v10 = clean[(sub_y0 + iy0) * gw + (sub_x0 + ix1)];
+            let v01 = clean[(sub_y0 + iy1) * gw + (sub_x0 + ix0)];
+            let v11 = clean[(sub_y0 + iy1) * gw + (sub_x0 + ix1)];
             let top = v00 * (1.0 - wx) + v10 * wx;
             let bot = v01 * (1.0 - wx) + v11 * wx;
             g[ty * 8 + tx] = top * (1.0 - wy) + bot * wy;
@@ -408,8 +505,8 @@ pub(super) fn read_slot_stack_count_ex(slot_patch: &RgbaImage) -> (u32, bool, bo
     // ascender `6`/`8` follows a shorter digit never lose their top hook to lower orb highlights).
     let exp_h = ((sh as f32 * 0.205).round() as usize).clamp(6, rh);
     let left_w = ((rw as f32 * 0.36).round() as usize).clamp(6, rw);
-    let mut max_yy = ((sh as f32 * 0.045).round() as usize)
-        .max(3)
+    let mut max_yy = ((sh as f32 * 0.11).round() as usize)
+        .max(5)
         .min(rh.saturating_sub(exp_h));
     if let Some(first_core_y) = (0..=max_yy).find(|&r| {
         let row_off = r * rw;
@@ -576,6 +673,28 @@ pub(super) fn read_slot_stack_count_ex(slot_patch: &RgbaImage) -> (u32, bool, bo
         }
         c
     };
+    // Rejects solid neutral-white item artwork (such as Perfect Essence crystal spikes) that
+    // pierces continuously past the bottom of the Fontin text baseline instead of ending on a dark
+    // outline, while ignoring colored backgrounds such as blue rune rings directly below digits.
+    let pierces_below_baseline = |xa: usize, xb: usize| -> bool {
+        if ty1 + 2 >= rh || xb <= xa {
+            return false;
+        }
+        let w = xb - xa;
+        let mut bright_cols = 0usize;
+        for x in xa..xb {
+            let i1 = (ty1 + 1) * rw + x;
+            let i2 = (ty1 + 2) * rw + x;
+            if vmin_arr[i1] >= 140.0
+                && chroma_arr[i1] <= 44.0
+                && vmin_arr[i2] >= 140.0
+                && chroma_arr[i2] <= 44.0
+            {
+                bright_cols += 1;
+            }
+        }
+        bright_cols * 2 >= w && bright_cols >= 2
+    };
     let min_core = (bh / 3).max(2);
     while let Some(&(a, b)) = runs.first() {
         let mut rows_active = 0usize;
@@ -647,7 +766,7 @@ pub(super) fn read_slot_stack_count_ex(slot_patch: &RgbaImage) -> (u32, bool, bo
                         saw_k = true;
                         min_sc = min_sc.min(m.k_score);
                         break;
-                    } else if m.score >= 0.55 {
+                    } else if m.score >= 0.55 && !pierces_below_baseline(a, b) {
                         digits.push(m.digit);
                         min_sc = min_sc.min(m.score);
                     } else if w_run >= 8 {
@@ -702,7 +821,7 @@ pub(super) fn read_slot_stack_count_ex(slot_patch: &RgbaImage) -> (u32, bool, bo
                                     min_sc = min_sc.min(m.k_score);
                                     break;
                                 }
-                                if m.score >= 0.55 {
+                                if m.score >= 0.55 && !pierces_below_baseline(cur, b) {
                                     digits.push(m.digit);
                                     min_sc = min_sc.min(m.score);
                                     break;
@@ -734,6 +853,17 @@ pub(super) fn read_slot_stack_count_ex(slot_patch: &RgbaImage) -> (u32, bool, bo
                         let ex = sx + ww;
                         if count_core(sx, ex) < min_core {
                             continue;
+                        }
+                        if ref_bounds.is_some() {
+                            // Never carve a fake trailing digit (especially `1`) out of a solid
+                            // crystal/highlight mass where the cut boundary has no valley or the
+                            // mass pierces straight below the Fontin text baseline.
+                            if ex < b && col_sum[ex] >= bh as f32 * 0.38 {
+                                continue;
+                            }
+                            if pierces_below_baseline(sx, ex) {
+                                continue;
+                            }
                         }
                         if let Some(m) = match_fontin_glyph_crop(band, bw, bh, sx, ex) {
                             if let Some((ry0, ry1)) = ref_bounds {

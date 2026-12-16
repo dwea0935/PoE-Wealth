@@ -56,24 +56,28 @@ pub fn canonicalize_poe2_augment_sub_tab(sub_tab: &str) -> &'static str {
 pub fn infer_poe2_augment_sub_tab(item_name: &str, category: &str) -> &'static str {
     let lc = item_name.trim().to_ascii_lowercase();
     let cat = category.trim();
-    if cat.eq_ignore_ascii_case("Soul Core")
-        || lc.contains("soul core")
+    // Ancient Augments ("Limited to: 1 Ancient Augment" across Gazes, Theses, Emergents, Carved, Raven-Touched)
+    if lc.ends_with("'s gaze")
         || lc.ends_with("'s thesis")
+        || lc.starts_with("emergent ")
+        || lc.starts_with("carved ")
+        || lc == "raven-touched shard"
     {
+        return "Ancient Augments";
+    }
+    if cat.eq_ignore_ascii_case("Soul Core") || lc.contains("soul core") {
         return "Soul Cores";
     }
     if cat.eq_ignore_ascii_case("Idol")
         || lc.starts_with("idol of ")
         || lc.ends_with(" idol")
-        || lc.starts_with("carved ")
     {
         return "Idols";
     }
-    if lc.starts_with("ancient ") {
-        return "Ancient Augments";
-    }
-    if lc.starts_with("warding rune")
+    if lc.starts_with("ancient rune")
+        || lc.starts_with("warding rune")
         || lc.starts_with("rune of ")
+        || lc == "masterwork rune"
         || lc.contains("of aldur")
         || lc.starts_with("aldur's ")
         || lc.starts_with("astrid's ")
@@ -85,7 +89,6 @@ pub fn infer_poe2_augment_sub_tab(item_name: &str, category: &str) -> &'static s
         || lc.starts_with("thrud's ")
         || lc.starts_with("uhtred's ")
         || lc.starts_with("vorana's ")
-        || lc.starts_with("emergent ")
     {
         return "Kalguuran Runes";
     }
