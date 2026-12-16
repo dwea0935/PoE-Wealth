@@ -47,6 +47,22 @@ pub struct ChangelogEntry {
 
 pub const CHANGELOG: &[ChangelogEntry] = &[
     ChangelogEntry {
+        version: "1.3.11",
+        date: "2026-12-16",
+        title: "Wayland Capture Foreground Fix, Visual Augment Sub-Tab Detection & Essence 2D Alignment",
+        changes: &[
+            "Fixed PoE Wealth staying hidden in the background after Capture Area on GNOME and other Wayland desktops: instead of minimizing (which xdg-shell forbids apps from undoing), PoE Wealth now renders a 100% transparent click-through surface during the portal capture and snaps straight back opaque on top of Path of Exile 2 as soon as capture finishes or cancels.",
+            "Fixed Kalguuran Runes being misfiled under Ancient Augments: Ancient Rune of *, Warding Rune of *, Rune of *, and Masterwork Rune now classify under Kalguuran Runes, while Ancient Augments covers Gaze, Thesis, Emergent, Carved, and Raven-Touched Shard items, with an automatic SQLite migration moving any previously misfiled Kalguuran Runes cleanly.",
+            "Added direct visual detection of the active orange highlight on the 5 Augment sub-tab buttons so scanning Runes, Kalguuran Runes, Soul Cores, Idols, or Ancient Augments automatically routes to the right sub-tab and template bank regardless of which sub-tab is currently open in PoE Wealth.",
+            "Upgraded PoE 2 Essence and fixed-grid alignment to full 2D horizontal + vertical scaling so full-frame STASH + sidebar Essence captures align cleanly across all 82 slots (fixing misreads like Essence of the Abyss 24 -> 4 and Perfect Essence of Abrasion 313 -> 3), and pruned disconnected bottom-corner rune glow specks on high-res Fontin digits.",
+        ],
+        technical_review: &[
+            "Wayland transparent capture hiding: Enabled an alpha-capable EGL config on Wayland in main.rs, kept wl_surface opaque during normal operation via ViewportCommand::Transparent(false), and toggled transparent clear_color([0,0,0,0]) + MousePassthrough(true) with an RAII Drop guard in poe2_ui.rs so Wayland window stacking order stays intact across portal capture.",
+            "Visual Augment sub-tab solver & SQLite v2 -> v3 self-heal: Added detect_augment_active_sub_tab in slots.rs scanning the 5 canonical sub-tab button centers before template bank loading, corrected infer_poe2_augment_sub_tab in storage.rs, and added a v3 schema upgrade in poe-storage re-filing misclassified Kalguuran Runes.",
+            "2D fixed-grid scale refinement & crystal/speck OCR guards: Extended FixedGridAlignment / align_fixed_slot_grid to independent (scale_x, scale_y) over 0.935..=1.024 with +-2px bottom-border search, added 8-connected bottom-corner speck pruning in match_fontin_glyph_crop, widened first-core-clamped vertical search, and added neutral-white crystal piercing rejection in ocr.rs.",
+        ],
+    },
+    ChangelogEntry {
         version: "1.3.10",
         date: "2026-12-15",
         title: "PoE 2 Abyss Tab Scanner, Augment 5-Sub-Tab Support, Displaced Rune Fix & Capture Restore",
@@ -683,12 +699,13 @@ mod tests {
         assert_eq!(APP_NAME, "PoE Wealth");
         assert_eq!(APP_DEVELOPER, "Dwea");
         assert_eq!(APP_ID, "local.poe.wealth");
-        assert_eq!(APP_VERSION, "1.3.10");
+        assert_eq!(APP_VERSION, "1.3.11");
         assert!(APP_REPO_URL.contains("PoE-Wealth"));
         assert!(APP_PRIVACY_URL.ends_with("/PRIVACY.md"));
         assert!(APP_CODE_SIGNING_URL.ends_with("/CODE_SIGNING.md"));
         assert!(!CHANGELOG.is_empty());
         assert_eq!(CHANGELOG[0].version, APP_VERSION);
+        assert!(CHANGELOG.iter().any(|c| c.version == "1.3.10"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.3.9"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.3.8"));
         assert!(CHANGELOG.iter().any(|c| c.version == "1.3.7"));
